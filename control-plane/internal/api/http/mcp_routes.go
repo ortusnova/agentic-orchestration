@@ -612,8 +612,10 @@ func (h *mcpHandler) rpcErrorFromErr(err error) (int, *mcpRPCError) {
 			status = http.StatusForbidden
 		case domain.ErrCodeNotFound:
 			status = http.StatusNotFound
-		case domain.ErrCodeConflict, domain.ErrCodeInvalidTransition:
+		case domain.ErrCodeConflict, domain.ErrCodeInvalidTransition, domain.ErrCodeImmutableAudit:
 			status = http.StatusConflict
+		case domain.ErrCodeFailedPrecondition:
+			status = http.StatusPreconditionFailed
 		case domain.ErrCodeStoreClosed:
 			status = http.StatusServiceUnavailable
 		}

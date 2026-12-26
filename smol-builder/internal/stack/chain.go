@@ -155,7 +155,7 @@ func hashEntry(h hash.Hash, root, path string) error {
 		}
 		field(kind)
 		field(strconv.FormatInt(info.Size(), 10))
-		f, err := os.Open(path) //nolint:gosec // path comes from walking the build context
+		f, err := os.Open(path) //nolint:gosec // G304: path comes from walking the build context
 		if err != nil {
 			return err
 		}

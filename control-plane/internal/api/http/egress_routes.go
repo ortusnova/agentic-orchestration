@@ -882,16 +882,16 @@ func accumulateBillingMode(dst map[string]map[string]any, mode billing.Mode, ent
 		}
 		dst[key] = cur
 	}
-	cur["input_tokens"] = cur["input_tokens"].(int64) + max(int64(0), asNonNegInt64(entry["input_tokens"]))
-	cur["output_tokens"] = cur["output_tokens"].(int64) + max(int64(0), asNonNegInt64(entry["output_tokens"]))
-	cur["cache_read_tokens"] = cur["cache_read_tokens"].(int64) + max(int64(0), asNonNegInt64(entry["cache_read_tokens"]))
-	cur["cache_write_tokens"] = cur["cache_write_tokens"].(int64) + max(int64(0), asNonNegInt64(entry["cache_write_tokens"]))
-	cur["total_tokens"] = cur["total_tokens"].(int64) + max(int64(0), asNonNegInt64(entry["total_tokens"]))
-	cur["requests"] = cur["requests"].(int64) + max(int64(0), asNonNegInt64(entry["requests"]))
+	cur["input_tokens"] = asNonNegInt64(cur["input_tokens"]) + max(int64(0), asNonNegInt64(entry["input_tokens"]))
+	cur["output_tokens"] = asNonNegInt64(cur["output_tokens"]) + max(int64(0), asNonNegInt64(entry["output_tokens"]))
+	cur["cache_read_tokens"] = asNonNegInt64(cur["cache_read_tokens"]) + max(int64(0), asNonNegInt64(entry["cache_read_tokens"]))
+	cur["cache_write_tokens"] = asNonNegInt64(cur["cache_write_tokens"]) + max(int64(0), asNonNegInt64(entry["cache_write_tokens"]))
+	cur["total_tokens"] = asNonNegInt64(cur["total_tokens"]) + max(int64(0), asNonNegInt64(entry["total_tokens"]))
+	cur["requests"] = asNonNegInt64(cur["requests"]) + max(int64(0), asNonNegInt64(entry["requests"]))
 	if perJob {
-		cur["job_count"] = cur["job_count"].(int64) + 1
+		cur["job_count"] = asNonNegInt64(cur["job_count"]) + 1
 	} else {
-		cur["job_count"] = cur["job_count"].(int64) + max(int64(0), asNonNegInt64(entry["job_count"]))
+		cur["job_count"] = asNonNegInt64(cur["job_count"]) + max(int64(0), asNonNegInt64(entry["job_count"]))
 	}
 	if mode == billing.ModeAPI {
 		if cost, hasCost := asOptFloat64(entry["cost_usd"]); hasCost {

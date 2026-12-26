@@ -683,13 +683,11 @@ func appendUniqueStrings(base, extra []string) []string {
 // struct without error).
 func requireJSONObjectRoot(raw []byte, label string) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
-	tok, err := dec.Token()
-	if err != nil {
-		// Let the typed decoder report malformed JSON syntax or EOF.
-		return nil
-	}
-	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
-		return fmt.Errorf("workclass %s: root JSON value must be an object", label)
+	// Let the typed decoder report malformed JSON syntax or EOF.
+	if tok, err := dec.Token(); err == nil {
+		if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+			return fmt.Errorf("workclass %s: root JSON value must be an object", label)
+		}
 	}
 	return nil
 }
@@ -699,12 +697,11 @@ func requireJSONObjectRoot(raw []byte, label string) error {
 // resolution), because encoding/json silently keeps the last key.
 func rejectDuplicateJSONKeys(raw []byte, label string) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
-	tok, err := dec.Token()
-	if err != nil {
-		// Let the typed decoder report malformed JSON syntax.
-		return nil
+	// Let the typed decoder report malformed JSON syntax.
+	if tok, err := dec.Token(); err == nil {
+		return checkJSONTokenDuplicates(dec, tok, label, "")
 	}
-	return checkJSONTokenDuplicates(dec, tok, label, "")
+	return nil
 }
 
 func checkJSONTokenDuplicates(dec *json.Decoder, first json.Token, label, pathPrefix string) error {
@@ -718,11 +715,11 @@ func checkJSONTokenDuplicates(dec *json.Decoder, first json.Token, label, pathPr
 		for dec.More() {
 			keyTok, err := dec.Token()
 			if err != nil {
-				return nil
+				break
 			}
 			key, ok := keyTok.(string)
 			if !ok {
-				return nil
+				break
 			}
 			normKey := strings.ToLower(key)
 			if seen[normKey] {
@@ -735,7 +732,7 @@ func checkJSONTokenDuplicates(dec *json.Decoder, first json.Token, label, pathPr
 			seen[normKey] = true
 			valTok, err := dec.Token()
 			if err != nil {
-				return nil
+				break
 			}
 			childPath := key
 			if pathPrefix != "" {
@@ -751,7 +748,7 @@ func checkJSONTokenDuplicates(dec *json.Decoder, first json.Token, label, pathPr
 		for dec.More() {
 			valTok, err := dec.Token()
 			if err != nil {
-				return nil
+				break
 			}
 			childPath := fmt.Sprintf("%s[%d]", pathPrefix, idx)
 			if err := checkJSONTokenDuplicates(dec, valTok, label, childPath); err != nil {

@@ -630,6 +630,7 @@ func (rt *WorkLedgerRouter) buildPlanStatusResponse(ctx context.Context, project
 			inProgressCount++
 		case domain.StoryStatusApproved:
 			readyCount++
+		case domain.StoryStatusDraft, domain.StoryStatusRejected, domain.StoryStatusCanceled:
 		}
 		if len(deliverables) < limit {
 			deliverables = append(deliverables, map[string]any{

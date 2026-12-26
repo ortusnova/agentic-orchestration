@@ -210,19 +210,18 @@ func (r *Runner) waitHatchetWorkflowRun(ctx context.Context, runID string) error
 	statusURL := fmt.Sprintf("%s/api/v1/stable/workflow-runs/%s", r.cfg.HatchetURL, url.PathEscape(runID))
 	return pollUntil(ctx, 2*time.Second, func(pctx context.Context) (bool, error) {
 		st, doc, _, err := r.doJSON(pctx, http.MethodGet, statusURL, actor, nil, nil)
-		if err != nil || st != http.StatusOK {
-			return false, nil
-		}
-		target := doc
-		if runObj, ok := doc["run"].(map[string]any); ok {
-			target = runObj
-		}
-		cur := strings.ToUpper(asString(target["status"]))
-		switch cur {
-		case "COMPLETED", "SUCCEEDED":
-			return true, nil
-		case "FAILED", "CANCELLED":
-			return false, fmt.Errorf("hatchet run %s ended with status %s", runID, cur)
+		if err == nil && st == http.StatusOK {
+			target := doc
+			if runObj, ok := doc["run"].(map[string]any); ok {
+				target = runObj
+			}
+			cur := strings.ToUpper(asString(target["status"]))
+			switch cur {
+			case "COMPLETED", "SUCCEEDED":
+				return true, nil
+			case "FAILED", "CANCELLED":
+				return false, fmt.Errorf("hatchet run %s ended with status %s", runID, cur)
+			}
 		}
 		return false, nil
 	})

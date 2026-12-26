@@ -439,7 +439,7 @@ func readToken(path string) (string, error) {
 	if path == "" {
 		return "", errors.New("no token file given")
 	}
-	data, err := os.ReadFile(path) //nolint:gosec // the operator names the token file
+	data, err := os.ReadFile(path) //nolint:gosec // G304: the operator names the token file
 	if err != nil {
 		return "", err
 	}

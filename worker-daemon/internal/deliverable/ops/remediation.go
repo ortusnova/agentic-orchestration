@@ -640,7 +640,7 @@ func (e *RemediationEngine) ValidatePaths(ctx context.Context, paths []string) (
 	}
 	res, err := e.evaluator().CheckPaths(ctx, WorkClassOpsRepair, paths)
 	if err != nil {
-		return res, fmt.Errorf("%w: policy evaluation error: %v", ErrSecurityBoundaryBlocked, err)
+		return res, fmt.Errorf("%w: policy evaluation error: %w", ErrSecurityBoundaryBlocked, err)
 	}
 	if !res.Allowed {
 		return res, fmt.Errorf("%w: %s", ErrSecurityBoundaryBlocked, res.Reason)
@@ -653,7 +653,7 @@ func (e *RemediationEngine) ValidatePaths(ctx context.Context, paths []string) (
 		if _, isPathEval := e.PolicyEval.(*PathPolicyEvaluator); !isPathEval {
 			polRes, polErr := DefaultPolicyEvaluator(pol.ProtectedPaths...).CheckPaths(ctx, WorkClassOpsRepair, paths)
 			if polErr != nil {
-				return polRes, fmt.Errorf("%w: protected_paths evaluation error: %v", ErrSecurityBoundaryBlocked, polErr)
+				return polRes, fmt.Errorf("%w: protected_paths evaluation error: %w", ErrSecurityBoundaryBlocked, polErr)
 			}
 			if !polRes.Allowed {
 				return polRes, fmt.Errorf("%w: %s", ErrSecurityBoundaryBlocked, polRes.Reason)

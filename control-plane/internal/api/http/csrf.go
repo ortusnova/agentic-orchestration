@@ -43,6 +43,8 @@ func (a *Authenticator) checkOrigin(r *http.Request) string {
 		switch res.principal.AuthMethod {
 		case domain.AuthMethodBearerToken, domain.AuthMethodOIDC, domain.AuthMethodOIDCDevice:
 			return ""
+		case domain.AuthMethodAuthentikProxy, domain.AuthMethodLocalScrypt:
+			// Proxy-injected and local cookie/session auth remain subject to CSRF origin checks below.
 		}
 	}
 

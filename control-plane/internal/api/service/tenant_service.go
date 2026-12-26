@@ -80,7 +80,7 @@ func (s *TenantService) IsPlatformAdmin(ctx context.Context, p domain.Principal)
 	_ = s.sys.System(ctx, func(sys system.Repos) error {
 		adminTenant, err := sys.Tenants.GetPlatformAdminTenant(ctx)
 		if err != nil {
-			return nil
+			return err
 		}
 		match = adminTenant.Status == domain.TenantStatusActive &&
 			adminTenant.IsPlatformAdmin &&

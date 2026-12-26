@@ -1331,19 +1331,18 @@ func (a *Adapter) inspectLocalWorkspaceDiff(ctx context.Context, spec StorySpec,
 			rootDir = confined
 		}
 	}
-	dotGitInfo, err := os.Lstat(filepath.Join(rootDir, ".git"))
-	if err != nil {
-		return PRDiff{}, false, nil
+	if dotGitInfo, err := os.Lstat(filepath.Join(rootDir, ".git")); err == nil {
+		if dotGitInfo.Mode()&os.ModeSymlink != 0 {
+			return PRDiff{}, false, errors.New("engineering: refusing workspace with symlink .git")
+		}
+		baseRef := firstNonEmpty(space.Metadata["base_sha"], spec.BaseBranch)
+		if baseRef == "" || headSHA == "" {
+			return PRDiff{}, false, nil
+		}
+		diff, err := InspectLocalGitDiff(ctx, gitBin, rootDir, baseRef, headSHA, defaultMaxPRPatchBytes)
+		return diff, err == nil, err
 	}
-	if dotGitInfo.Mode()&os.ModeSymlink != 0 {
-		return PRDiff{}, false, errors.New("engineering: refusing workspace with symlink .git")
-	}
-	baseRef := firstNonEmpty(space.Metadata["base_sha"], spec.BaseBranch)
-	if baseRef == "" || headSHA == "" {
-		return PRDiff{}, false, nil
-	}
-	diff, err := InspectLocalGitDiff(ctx, gitBin, rootDir, baseRef, headSHA, defaultMaxPRPatchBytes)
-	return diff, err == nil, err
+	return PRDiff{}, false, nil
 }
 
 func (a *Adapter) inspectDiff(ctx context.Context, spec StorySpec, pr PullRequest, space deliverable.Workspace, headSHA string, ev *GateEvidence) (PRDiff, error) {

@@ -222,7 +222,7 @@ func NewPoller(cfg PollerConfig) (*Poller, error) {
 		}
 		o, r, err := SplitGitHubRepo(baselineHashRepo)
 		if err != nil {
-			return nil, fmt.Errorf("%w: baseline_hash_repo: %v", ErrInvalidConfig, err)
+			return nil, fmt.Errorf("%w: baseline_hash_repo: %w", ErrInvalidConfig, err)
 		}
 		baselineHashRepo = o + "/" + r
 		if _, ok := cleanRepoRelPath(baselineHashPath); !ok {
@@ -253,7 +253,7 @@ func NewPoller(cfg PollerConfig) (*Poller, error) {
 	for i, rc := range cfg.Repositories {
 		owner, repo, err := SplitGitHubRepo(rc.Repository)
 		if err != nil {
-			return nil, fmt.Errorf("%w: repositories[%d]: %v", ErrInvalidConfig, i, err)
+			return nil, fmt.Errorf("%w: repositories[%d]: %w", ErrInvalidConfig, i, err)
 		}
 		key := owner + "/" + repo
 		if _, dup := repos[key]; dup {

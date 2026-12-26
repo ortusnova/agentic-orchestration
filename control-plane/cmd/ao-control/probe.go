@@ -87,8 +87,14 @@ func runProbe(args []string, stdout, stderr io.Writer) error {
 	}
 
 	// Probes check the target directly regardless of HTTP_PROXY env vars.
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.Proxy = nil
+	tr := &http.Transport{
+		Proxy:                 nil,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          10,
+		IdleConnTimeout:       30 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
 	resp, err := (&http.Client{Transport: tr}).Do(req) // #nosec G704 -- explicit operator CLI health probe
 	if err != nil {
 		return err

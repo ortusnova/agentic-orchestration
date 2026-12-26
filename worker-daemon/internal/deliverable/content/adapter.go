@@ -266,13 +266,17 @@ func (a *Adapter) VerifyGate(ctx context.Context, ws deliverable.WorkstreamConte
 		}, nil
 	}
 
-	expectedEntries, err := decodeDraftEntries(session)
-	if err != nil {
+	var integrityReason string
+	expectedEntries, decodeErr := decodeDraftEntries(session)
+	if decodeErr != nil {
+		integrityReason = decodeErr.Error()
+	}
+	if integrityReason != "" {
 		return deliverable.GateResult{
 			Passed:        false,
 			NeedsHuman:    false,
 			GateName:      GatePublishIntegrity,
-			VerdictReason: err.Error(),
+			VerdictReason: integrityReason,
 			Evidence:      evidence,
 		}, nil
 	}

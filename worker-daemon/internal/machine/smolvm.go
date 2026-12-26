@@ -405,14 +405,14 @@ func (s *Smolvm) waitReady(ctx context.Context, m *smolvmMachine) error {
 		if err == nil && code == 0 {
 			return nil
 		}
-		last = fmt.Errorf("exit %d: %v", code, err)
+		last = fmt.Errorf("exit %d: %w", code, err)
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-time.After(wait):
 		}
 	}
-	return fmt.Errorf("smolvm: machine %s does not run socat, which its pack needs: %v", m.name, last)
+	return fmt.Errorf("smolvm: machine %s does not run socat, which its pack needs: %w", m.name, last)
 }
 
 type smolvmMachine struct {
@@ -508,12 +508,11 @@ func dirDiskUsage(root string) uint64 {
 	}
 	var total uint64
 	_ = filepath.WalkDir(root, func(_ string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
-			return nil
-		}
-		if info, ierr := d.Info(); ierr == nil {
-			if size := info.Size(); size > 0 {
-				total += uint64(size)
+		if err == nil && !d.IsDir() {
+			if info, ierr := d.Info(); ierr == nil {
+				if size := info.Size(); size > 0 {
+					total += uint64(size)
+				}
 			}
 		}
 		return nil

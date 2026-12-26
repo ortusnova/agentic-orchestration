@@ -270,7 +270,7 @@ func probeWorkstreamGoalApproveEngineeringPR(ctx context.Context, r *Runner, _ F
 	_, _, _, _ = r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/forge/sync", approver, nil, map[string]any{})
 	gs, _, rawG, gerr := r.doJSON(ctx, http.MethodGet, r.cfg.ControlURL+"/api/v1/stories/"+url.PathEscape(storyID), approver, nil, nil)
 	if gerr != nil || gs != http.StatusOK {
-		return ProbeResult{}, fmt.Errorf("verify story after forge_sync (HTTP %d): %v %s", gs, gerr, truncateStr(string(rawG), 200))
+		return ProbeResult{}, fmt.Errorf("verify story after forge_sync (HTTP %d): %w %s", gs, gerr, truncateStr(string(rawG), 200))
 	}
 
 	return ProbeResult{
@@ -324,20 +324,19 @@ func probeWorkstreamResearchSpikeHydration(ctx context.Context, r *Runner, _ Flo
 
 	err = pollUntil(ctx, 2*time.Second, func(pctx context.Context) (bool, error) {
 		gst, gdoc, _, gerr := r.doJSON(pctx, http.MethodGet, r.cfg.ControlURL+"/api/v1/remote-tasks/"+url.PathEscape(taskID), actor, nil, nil)
-		if gerr != nil || gst != http.StatusOK {
-			return false, nil
-		}
-		target := gdoc
-		if inner, ok := gdoc["task"].(map[string]any); ok {
-			target = inner
-		}
-		curStatus := strings.ToLower(asString(target["status"]))
-		switch curStatus {
-		case "completed", "succeeded":
-			terminalDoc = target
-			return true, nil
-		case "failed", "cancelled":
-			return false, fmt.Errorf("research-spike task %s ended with status %q (error=%s)", taskID, curStatus, asString(target["error"]))
+		if gerr == nil && gst == http.StatusOK {
+			target := gdoc
+			if inner, ok := gdoc["task"].(map[string]any); ok {
+				target = inner
+			}
+			curStatus := strings.ToLower(asString(target["status"]))
+			switch curStatus {
+			case "completed", "succeeded":
+				terminalDoc = target
+				return true, nil
+			case "failed", "cancelled":
+				return false, fmt.Errorf("research-spike task %s ended with status %q (error=%s)", taskID, curStatus, asString(target["error"]))
+			}
 		}
 		return false, nil
 	})

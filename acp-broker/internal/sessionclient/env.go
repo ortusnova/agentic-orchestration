@@ -17,11 +17,11 @@ const (
 	EnvTenantID            = "AO_TENANT_ID"
 	EnvTraceParent         = "TRACEPARENT"
 	EnvTraceParentAlias    = "AO_TRACEPARENT"
-	EnvOTLPBearerToken     = "AO_OTLP_BEARER_TOKEN"      //nolint:gosec // a variable name, not a credential
-	EnvOTLPBearerTokenFile = "AO_OTLP_BEARER_TOKEN_FILE" //nolint:gosec // a variable name, not a credential
+	EnvOTLPBearerToken     = "AO_OTLP_BEARER_TOKEN"      //nolint:gosec // G101: a variable name, not a credential
+	EnvOTLPBearerTokenFile = "AO_OTLP_BEARER_TOKEN_FILE" //nolint:gosec // G101: a variable name, not a credential
 	EnvSessionPurpose      = "AO_SESSION_PURPOSE"
-	EnvSessionToken        = "AO_SESSION_TOKEN" //nolint:gosec // a variable name, not a credential
-	EnvControlToken        = "AO_CONTROL_TOKEN" //nolint:gosec // a variable name, not a credential
+	EnvSessionToken        = "AO_SESSION_TOKEN"
+	EnvControlToken        = "AO_CONTROL_TOKEN"
 	EnvRule                = "AO_RULE"
 	EnvChainID             = "AO_CHAIN_ID"
 	EnvAttempt             = "AO_ATTEMPT"
@@ -35,7 +35,7 @@ const (
 	EnvDeployEnvAlias      = "DEPLOY_ENV"
 	EnvTenantIDAlias       = "TENANT_ID"
 	EnvSessionPurposeAlias = "SESSION_PURPOSE"
-	EnvSessionTokenAlias   = "SESSION_TOKEN" //nolint:gosec // a variable name, not a credential
+	EnvSessionTokenAlias   = "SESSION_TOKEN"
 	EnvRuleAlias           = "SESSION_RULE"
 	EnvChainIDAlias        = "SESSION_CHAIN_ID"
 	EnvAttemptAlias        = "SESSION_ATTEMPT"
@@ -51,7 +51,7 @@ const (
 const (
 	PurposeWork            = "work"
 	PurposeInteractive     = "interactive"
-	PurposeCredentialCheck = "credential-check" //nolint:gosec // a purpose label, not a credential
+	PurposeCredentialCheck = "credential-check" //nolint:gosec // G101: a purpose label, not a credential
 )
 
 // Session is what the broker learns about its supervised session from the

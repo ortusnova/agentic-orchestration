@@ -2,6 +2,7 @@ package apihttp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -288,7 +289,7 @@ func (d *canonicalHatchetTaskDispatcher) GetTaskStatus(ctx context.Context, _, w
 	}
 	st, err := d.client.GetRunStatus(ctx, workflowRunID)
 	if err != nil {
-		if he, ok := err.(*orchestrator.HTTPError); ok && he.StatusCode == http.StatusNotFound {
+		if he, ok := errors.AsType[*orchestrator.HTTPError](err); ok && he.StatusCode == http.StatusNotFound {
 			return TaskLiveStatus{}, nil
 		}
 		return TaskLiveStatus{}, err

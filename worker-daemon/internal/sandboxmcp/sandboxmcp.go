@@ -1070,15 +1070,15 @@ func (l *limitedWriter) cutLines(p []byte) []byte {
 func toolDescriptors() []map[string]any {
 	str := func(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
 	tool := func(name, desc string, props map[string]any, required ...string) map[string]any {
-		t := map[string]any{
+		schema := map[string]any{"type": "object", "properties": props}
+		if len(required) > 0 {
+			schema["required"] = required
+		}
+		return map[string]any{
 			"name":        name,
 			"description": desc,
-			"inputSchema": map[string]any{"type": "object", "properties": props},
+			"inputSchema": schema,
 		}
-		if len(required) > 0 {
-			t["inputSchema"].(map[string]any)["required"] = required
-		}
-		return t
 	}
 	return []map[string]any{
 		tool(ToolReadFile, "Read a UTF-8 file in the job's workspace ("+machine.GuestWorkspace+").",

@@ -30,7 +30,7 @@ func V2At(path string) bool {
 	}
 	// st.Type is int32 on some platforms and int64 on others; compare
 	// the low 32 bits, which is where the magic number lives.
-	return uint32(st.Type)&0xffffffff == cgroup2fs //nolint:gosec,unconvert // the magic number is a 32-bit field
+	return uint32(st.Type)&0xffffffff == cgroup2fs //nolint:gosec // G115: the magic number is a 32-bit field
 }
 
 // Settings are the knobs a sandbox slice is given, so that the host's

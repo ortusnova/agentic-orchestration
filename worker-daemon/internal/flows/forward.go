@@ -346,7 +346,7 @@ func (l *LLM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		base := httpScheme(a.URL)
-		tr := http.DefaultTransport
+		var tr http.RoundTripper = defaultFlowsTransport
 		if l.Job.HTTP != nil && l.Job.HTTP.Transport != nil {
 			tr = l.Job.HTTP.Transport
 		}

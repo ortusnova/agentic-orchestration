@@ -104,7 +104,7 @@ func (t *openObserveGuardTransport) RoundTrip(req *http.Request) (*http.Response
 	}
 	base := t.base
 	if base == nil {
-		base = http.DefaultTransport
+		base = defaultROTransport
 	}
 	return base.RoundTrip(req)
 }
@@ -522,7 +522,7 @@ func (c *openObserveClient) enforcePromQLTenantPredicate(query, tenantID string)
 	}
 	tokens, err := tokenizePromQL(query)
 	if err != nil {
-		return "", fmt.Errorf("%w: invalid PromQL in multi-tenant mode: %v", ErrForbidden, err)
+		return "", fmt.Errorf("%w: invalid PromQL in multi-tenant mode: %w", ErrForbidden, err)
 	}
 	if len(tokens) == 0 {
 		return "", fmt.Errorf("%w: empty PromQL query", ErrBadArgs)
@@ -636,6 +636,8 @@ func (c *openObserveClient) enforcePromQLTenantPredicate(query, tenantID string)
 				end:   tok.end,
 				text:  tok.raw + "{" + matcherText + "}",
 			})
+		case promTokString, promTokNumber, promTokComma, promTokOp:
+			// Non-selector tokens do not require tenant matcher injection.
 		}
 	}
 	if parenDepth != 0 {

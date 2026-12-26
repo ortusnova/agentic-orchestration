@@ -965,6 +965,8 @@ func classifyChange(
 			if !slices.Contains(parkedStatuses, st) {
 				parkedStatuses = append(parkedStatuses, st)
 			}
+		case GoalStatusDone:
+			// Completed goals do not keep a change directory active.
 		}
 	}
 

@@ -643,7 +643,7 @@ func (g *Gate) tryGatewayTargetsWithTrace(w http.ResponseWriter, r *http.Request
 		}
 		// Every path below closes resp's body: the failover paths reap it,
 		// the served path streams it to the worker.
-		resp, err := g.dialGatewayTarget(r.Context(), r, be, outURL, encoded, outboundTP) //nolint:bodyclose
+		resp, err := g.dialGatewayTarget(r.Context(), r, be, outURL, encoded, outboundTP) //nolint:bodyclose // every branch below closes resp.Body (failover reaps it, served path streams and closes it)
 		if err != nil {
 			if errors.Is(err, errClientCanceled) || r.Context().Err() != nil {
 				if probing {
@@ -1348,66 +1348,62 @@ func truncateMatryoshkaEmbeddings(body []byte, dims int, allowed []int) ([]byte,
 		return body, nil
 	}
 	var root map[string]json.RawMessage
-	if err := json.Unmarshal(body, &root); err != nil {
-		return body, nil
-	}
-	rawData, ok := root["data"]
-	if !ok {
-		return body, nil
-	}
-	var items []map[string]json.RawMessage
-	if err := json.Unmarshal(rawData, &items); err != nil || len(items) == 0 {
-		return body, nil
-	}
-	modified := false
-	for i, item := range items {
-		rawVec, ok := item["embedding"]
+	if json.Unmarshal(body, &root) == nil {
+		rawData, ok := root["data"]
 		if !ok {
-			continue
-		}
-		var vec []float64
-		if err := json.Unmarshal(rawVec, &vec); err != nil || len(vec) <= dims {
-			continue
-		}
-		if !slices.Contains(allowed, dims) {
-			msg := fmt.Sprintf("requested dimensions=%d does not match upstream embedding dimension %d; backend does not allow Matryoshka truncation to %d", dims, len(vec), dims)
-			if len(allowed) > 0 {
-				msg = fmt.Sprintf("requested dimensions=%d is not in allowed matryoshka_dimensions %v (upstream returned %d)", dims, allowed, len(vec))
-			}
-			return nil, &GatewayError{
-				Status:  http.StatusBadRequest,
-				Type:    "invalid_request_error",
-				Message: msg,
-			}
-		}
-		truncated := vec[:dims]
-		var sumSq float64
-		for _, v := range truncated {
-			sumSq += v * v
-		}
-		if norm := math.Sqrt(sumSq); norm > 0 {
-			for j := range truncated {
-				truncated[j] /= norm
-			}
-		}
-		encoded, err := json.Marshal(truncated)
-		if err != nil {
 			return body, nil
 		}
-		items[i]["embedding"] = encoded
-		modified = true
+		var items []map[string]json.RawMessage
+		if json.Unmarshal(rawData, &items) == nil && len(items) > 0 {
+			modified := false
+			for i, item := range items {
+				rawVec, ok := item["embedding"]
+				if !ok {
+					continue
+				}
+				var vec []float64
+				if json.Unmarshal(rawVec, &vec) != nil || len(vec) <= dims {
+					continue
+				}
+				if !slices.Contains(allowed, dims) {
+					msg := fmt.Sprintf("requested dimensions=%d does not match upstream embedding dimension %d; backend does not allow Matryoshka truncation to %d", dims, len(vec), dims)
+					if len(allowed) > 0 {
+						msg = fmt.Sprintf("requested dimensions=%d is not in allowed matryoshka_dimensions %v (upstream returned %d)", dims, allowed, len(vec))
+					}
+					return nil, &GatewayError{
+						Status:  http.StatusBadRequest,
+						Type:    "invalid_request_error",
+						Message: msg,
+					}
+				}
+				truncated := vec[:dims]
+				var sumSq float64
+				for _, v := range truncated {
+					sumSq += v * v
+				}
+				if norm := math.Sqrt(sumSq); norm > 0 {
+					for j := range truncated {
+						truncated[j] /= norm
+					}
+				}
+				encoded, marshalErr := json.Marshal(truncated)
+				if marshalErr != nil {
+					// Best-effort fallback: leave the original response untouched if re-encoding fails.
+					modified = false
+					break
+				}
+				items[i]["embedding"] = encoded
+				modified = true
+			}
+			if modified {
+				if encodedData, marshalErr := json.Marshal(items); marshalErr == nil {
+					root["data"] = encodedData
+					if out, outErr := json.Marshal(root); outErr == nil {
+						return out, nil
+					}
+				}
+			}
+		}
 	}
-	if !modified {
-		return body, nil
-	}
-	encodedData, err := json.Marshal(items)
-	if err != nil {
-		return body, nil
-	}
-	root["data"] = encodedData
-	out, err := json.Marshal(root)
-	if err != nil {
-		return body, nil
-	}
-	return out, nil
+	return body, nil
 }

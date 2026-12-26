@@ -157,8 +157,10 @@ func (w *Worker) consumeActionStream(workerCtx, attemptCtx context.Context, clie
 }
 
 func (w *Worker) endOfStream(listenCtx context.Context, resetFired *atomic.Bool, err error) error {
-	if listenCtx.Err() != nil {
+	select {
+	case <-listenCtx.Done():
 		return nil
+	default:
 	}
 	if resetFired != nil && resetFired.Load() {
 		return errListenReset
@@ -274,7 +276,7 @@ func (w *Worker) runStep(workerCtx, stepCtx context.Context, client dispatcher.D
 		// it never runs here, and Hatchet must not offer it to this worker
 		// again.
 		log.Warn("not running a step whose payload cannot be read", slog.String("error", err.Error()))
-		refused := fmt.Errorf("%w: task run %s: %v", ErrStepRefused, a.GetTaskRunExternalId(), err)
+		refused := fmt.Errorf("%w: task run %s: %w", ErrStepRefused, a.GetTaskRunExternalId(), err)
 		w.sendFailed(workerCtx, client, a, failurePayload(ErrorKindRefused, "", "", refused), ErrorKindRefused, nil)
 		return
 	}

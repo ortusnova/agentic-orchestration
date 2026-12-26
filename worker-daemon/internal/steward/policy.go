@@ -284,7 +284,7 @@ func ValidateMutablePlanningPath(relPath string) error {
 	}
 	pat, _, matched, err := workclass.MatchAnyProtectedPath(planningStoreImmutableGlobs, raw)
 	if err != nil {
-		return fmt.Errorf("%w: %v", ErrProtectedPathMutation, err)
+		return fmt.Errorf("%w: %w", ErrProtectedPathMutation, err)
 	}
 	if matched {
 		return fmt.Errorf("%w: %q matches protected pattern %q", ErrProtectedPathMutation, relPath, pat)

@@ -49,7 +49,7 @@ func WorkflowDefinition(deployEnv, pack, baseline, compatHash string) (*v1.Creat
 	}
 	req := StepRequirements(env, pack, baseline, compatHash)
 	if err := req.Validate(); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidInput, err)
 	}
 
 	maxRuns := int32(1)

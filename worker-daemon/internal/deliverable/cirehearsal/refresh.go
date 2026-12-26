@@ -432,7 +432,7 @@ func RefreshWorkflowDefinition(deployEnv string) (*v1.CreateWorkflowVersionReque
 		Backend:   hatchet.BackendSmolvm,
 	}
 	if err := req.Validate(); err != nil {
-		return nil, fmt.Errorf("%w: %v", ErrInvalidInput, err)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidInput, err)
 	}
 	// Remove pressure_gate_open=true hard requirement? Keep it so Hatchet does
 	// not schedule heavy 28 GiB baseline rebuilds onto a critically stalled host.

@@ -59,7 +59,7 @@ func (b *Builder) sweepDirs(parent, pattern string) {
 	}
 	boot := host.BootID()
 	for _, dir := range matches {
-		data, err := os.ReadFile(filepath.Join(dir, ownerFile)) //nolint:gosec // a directory name this tool chose
+		data, err := os.ReadFile(filepath.Join(dir, ownerFile)) //nolint:gosec // G304: a directory name this tool chose
 		if err != nil {
 			continue
 		}

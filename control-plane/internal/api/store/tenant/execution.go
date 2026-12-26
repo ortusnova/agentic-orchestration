@@ -436,17 +436,16 @@ func (r *ExecutionRepo) ReconcileBacklogItems(ctx context.Context, project strin
 	if err != nil {
 		return ReconcileResult{}, fmt.Errorf("query existing backlog items: %w", err)
 	}
+	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		var id string
 		var pr prevRow
 		if scanErr := rows.Scan(&id, &pr.status, &pr.createdAt); scanErr != nil {
-			_ = rows.Close()
 			return ReconcileResult{}, fmt.Errorf("scan existing backlog item: %w", scanErr)
 		}
 		existing[id] = pr
 	}
 	if err := rows.Err(); err != nil {
-		_ = rows.Close()
 		return ReconcileResult{}, err
 	}
 	_ = rows.Close()

@@ -38,13 +38,13 @@ type packBuilder interface {
 
 func run(ctx context.Context, args []string, stdout, stderr io.Writer, b packBuilder) int {
 	if len(args) == 0 || args[0] != "build" {
-		fmt.Fprintln(stderr, usage)
+		_, _ = fmt.Fprintln(stderr, usage)
 		return 2
 	}
 	fs := flag.NewFlagSet("build", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	fs.Usage = func() {
-		fmt.Fprintln(stderr, usage)
+		_, _ = fmt.Fprintln(stderr, usage)
 		fs.PrintDefaults()
 	}
 	var opts build.Options
@@ -66,11 +66,11 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer, b packBui
 
 	report, err := b.Build(ctx, opts)
 	if err != nil {
-		fmt.Fprintf(stderr, "smol-builder: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "smol-builder: %v\n", err)
 		return 1
 	}
 	if err := json.NewEncoder(stdout).Encode(report); err != nil {
-		fmt.Fprintf(stderr, "smol-builder: %v\n", err)
+		_, _ = fmt.Fprintf(stderr, "smol-builder: %v\n", err)
 		return 1
 	}
 	return 0

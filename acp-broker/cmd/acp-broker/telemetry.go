@@ -61,7 +61,7 @@ func telemetryFromFlags(f brokerFlags) (*telemetryConfig, error) {
 		}
 	}
 	if cfg.bearerToken == "" && cfg.bearerTokenFile != "" {
-		raw, err := os.ReadFile(cfg.bearerTokenFile) //nolint:gosec // operator-configured OTLP bearer token file
+		raw, err := os.ReadFile(cfg.bearerTokenFile) //nolint:gosec // G304: operator-configured OTLP bearer token file
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", sessionclient.EnvOTLPBearerTokenFile, err)
 		}
@@ -73,7 +73,7 @@ func telemetryFromFlags(f brokerFlags) (*telemetryConfig, error) {
 // readHeaders reads one "Name: value" header per line. Blank lines and
 // lines starting with "#" are skipped.
 func readHeaders(path string) (http.Header, error) {
-	file, err := os.Open(path) //nolint:gosec // the operator names the file
+	file, err := os.Open(path) //nolint:gosec // G304: the operator names the file
 	if err != nil {
 		return nil, err
 	}

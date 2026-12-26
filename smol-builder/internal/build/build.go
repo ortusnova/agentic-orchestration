@@ -155,7 +155,7 @@ func New(log io.Writer) *Builder {
 
 func (b *Builder) logf(format string, args ...any) {
 	if b.Log != nil {
-		fmt.Fprintf(b.Log, "smol-builder: "+format+"\n", args...)
+		_, _ = fmt.Fprintf(b.Log, "smol-builder: "+format+"\n", args...)
 	}
 }
 
@@ -343,7 +343,7 @@ func (b *Builder) buildStep(ctx context.Context, eng engine, step stack.Step, ba
 
 // hashFile returns the file's SHA-256 and size after flushing it to disk.
 func hashFile(path string) (string, int64, error) {
-	f, err := os.Open(path) //nolint:gosec // the pack this build just wrote
+	f, err := os.Open(path) //nolint:gosec // G304: the pack this build just wrote
 	if err != nil {
 		return "", 0, err
 	}

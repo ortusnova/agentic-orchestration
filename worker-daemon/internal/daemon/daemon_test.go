@@ -496,13 +496,11 @@ func readTree(t *testing.T, dir string) string {
 	t.Helper()
 	var b strings.Builder
 	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || !d.Type().IsRegular() {
-			return nil
-		}
-		data, err := os.ReadFile(p)
-		if err == nil {
-			b.WriteString(p + "\n")
-			b.Write(data)
+		if err == nil && d.Type().IsRegular() {
+			if data, readErr := os.ReadFile(p); readErr == nil {
+				b.WriteString(p + "\n")
+				b.Write(data)
+			}
 		}
 		return nil
 	})

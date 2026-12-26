@@ -224,6 +224,9 @@ func checkDuplicateYAMLKeys(node *yaml.Node, path string) error {
 				return err
 			}
 		}
+	case yaml.ScalarNode, yaml.AliasNode, yaml.StreamNode:
+		// Scalars, aliases, and stream markers cannot carry duplicate mapping keys.
+	default:
 	}
 	return nil
 }

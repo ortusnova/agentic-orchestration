@@ -144,15 +144,15 @@ func probeInteractiveACPSessionAndProxy(ctx context.Context, r *Runner, _ FlowSp
 	// 5. Checkpoint, stop, and delete the interactive session.
 	ckSt, _, ckRaw, ckErr := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID)+"/checkpoint", actor, nil, map[string]any{"hibernate": false})
 	if ckErr != nil || (ckSt != http.StatusOK && ckSt != http.StatusCreated) {
-		return ProbeResult{}, fmt.Errorf("checkpoint session %s failed (HTTP %d): %v %s", sessionID, ckSt, ckErr, truncateStr(string(ckRaw), 200))
+		return ProbeResult{}, fmt.Errorf("checkpoint session %s failed (HTTP %d): %w %s", sessionID, ckSt, ckErr, truncateStr(string(ckRaw), 200))
 	}
 	stopSt, _, stopRaw, stopErr := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID)+"/stop", actor, nil, map[string]any{"reason": "e2e complete"})
 	if stopErr != nil || stopSt != http.StatusOK {
-		return ProbeResult{}, fmt.Errorf("stop session %s failed (HTTP %d): %v %s", sessionID, stopSt, stopErr, truncateStr(string(stopRaw), 200))
+		return ProbeResult{}, fmt.Errorf("stop session %s failed (HTTP %d): %w %s", sessionID, stopSt, stopErr, truncateStr(string(stopRaw), 200))
 	}
 	delSt, _, delRaw, delErr := r.doJSON(ctx, http.MethodDelete, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID), actor, nil, nil)
 	if delErr != nil || (delSt != http.StatusOK && delSt != http.StatusNoContent) {
-		return ProbeResult{}, fmt.Errorf("delete session %s failed (HTTP %d): %v %s", sessionID, delSt, delErr, truncateStr(string(delRaw), 200))
+		return ProbeResult{}, fmt.Errorf("delete session %s failed (HTTP %d): %w %s", sessionID, delSt, delErr, truncateStr(string(delRaw), 200))
 	}
 	deleted = true
 
@@ -372,7 +372,7 @@ func probeEgressProviderFailover429(ctx context.Context, r *Runner, _ FlowSpec) 
 	// Confirm egress/ACP status endpoint remains healthy and fake-llm saw the failover traffic.
 	uSt, _, uRaw, uErr := r.doJSON(ctx, http.MethodGet, r.cfg.ControlURL+"/api/egress/usage", actor, nil, nil)
 	if uErr != nil || uSt != http.StatusOK {
-		return ProbeResult{}, fmt.Errorf("GET /api/egress/usage after failover failed (HTTP %d): %v %s", uSt, uErr, truncateStr(string(uRaw), 200))
+		return ProbeResult{}, fmt.Errorf("GET /api/egress/usage after failover failed (HTTP %d): %w %s", uSt, uErr, truncateStr(string(uRaw), 200))
 	}
 
 	llmDelta := 0

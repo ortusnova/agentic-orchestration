@@ -408,11 +408,10 @@ func (m *Machine) Delete(ctx context.Context) error {
 	wsRoot := filepath.Join(m.root, "workspace")
 	if r, err := os.OpenRoot(wsRoot); err == nil {
 		_ = filepath.WalkDir(wsRoot, func(p string, d os.DirEntry, werr error) error {
-			if werr != nil || !d.IsDir() || p == wsRoot {
-				return nil
-			}
-			if rel, rerr := filepath.Rel(wsRoot, p); rerr == nil && rel != "." {
-				_ = r.Chmod(rel, 0o750) // #nosec G302 -- test workspace directory needs rwx for traversal and cleanup
+			if werr == nil && d.IsDir() && p != wsRoot {
+				if rel, rerr := filepath.Rel(wsRoot, p); rerr == nil && rel != "." {
+					_ = r.Chmod(rel, 0o750) // #nosec G302 -- test workspace directory needs rwx for traversal and cleanup
+				}
 			}
 			return nil
 		})

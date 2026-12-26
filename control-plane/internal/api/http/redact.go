@@ -533,6 +533,8 @@ func writeRedactedDomainError(w http.ResponseWriter, err error, redactor *Secret
 			status = http.StatusNotFound
 		case domain.ErrCodeConflict, domain.ErrCodeInvalidTransition, domain.ErrCodeImmutableAudit:
 			status = http.StatusConflict
+		case domain.ErrCodeFailedPrecondition:
+			status = http.StatusPreconditionFailed
 		case domain.ErrCodeStoreClosed:
 			status = http.StatusServiceUnavailable
 		}

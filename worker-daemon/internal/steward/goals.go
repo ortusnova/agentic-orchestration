@@ -150,7 +150,7 @@ var (
 func ParseGoalsYAML(data []byte) (GoalsDocument, error) {
 	root, err := parseYAML(data)
 	if err != nil {
-		return GoalsDocument{}, fmt.Errorf("%w: %v", ErrInvalidGoalsYAML, err)
+		return GoalsDocument{}, fmt.Errorf("%w: %w", ErrInvalidGoalsYAML, err)
 	}
 	if root.kind != yamlMapping {
 		return GoalsDocument{}, fmt.Errorf("%w: root document must be a mapping", ErrInvalidGoalsYAML)
@@ -165,7 +165,7 @@ func ParseGoalsYAML(data []byte) (GoalsDocument, error) {
 		case "schema_version":
 			v, err := node.asInt("schema_version")
 			if err != nil {
-				return GoalsDocument{}, fmt.Errorf("%w: %v", ErrInvalidGoalsYAML, err)
+				return GoalsDocument{}, fmt.Errorf("%w: %w", ErrInvalidGoalsYAML, err)
 			}
 			doc.SchemaVersion = v
 			sawSchema = true
@@ -173,14 +173,14 @@ func ParseGoalsYAML(data []byte) (GoalsDocument, error) {
 			if node.kind == yamlMapping {
 				meta, err := decodeNodeMetadata(node)
 				if err != nil {
-					return GoalsDocument{}, fmt.Errorf("%w: %v", ErrInvalidGoalsYAML, err)
+					return GoalsDocument{}, fmt.Errorf("%w: %w", ErrInvalidGoalsYAML, err)
 				}
 				doc.Node = meta.ID
 				doc.NodeMeta = &meta
 			} else {
 				v, err := node.asString("node")
 				if err != nil {
-					return GoalsDocument{}, fmt.Errorf("%w: %v", ErrInvalidGoalsYAML, err)
+					return GoalsDocument{}, fmt.Errorf("%w: %w", ErrInvalidGoalsYAML, err)
 				}
 				doc.Node = strings.TrimSpace(v)
 			}
@@ -188,13 +188,13 @@ func ParseGoalsYAML(data []byte) (GoalsDocument, error) {
 		case "autonomy_defaults":
 			defaults, err := decodeAutonomyDefaults(node)
 			if err != nil {
-				return GoalsDocument{}, fmt.Errorf("%w: %v", ErrInvalidGoalsYAML, err)
+				return GoalsDocument{}, fmt.Errorf("%w: %w", ErrInvalidGoalsYAML, err)
 			}
 			doc.AutonomyDefaults = defaults
 		case "goals":
 			goals, err := decodeGoals(node)
 			if err != nil {
-				return GoalsDocument{}, fmt.Errorf("%w: %v", ErrInvalidGoalsYAML, err)
+				return GoalsDocument{}, fmt.Errorf("%w: %w", ErrInvalidGoalsYAML, err)
 			}
 			doc.Goals = goals
 			sawGoals = true
@@ -480,7 +480,7 @@ func (d GoalsDocument) Validate() error {
 		return fmt.Errorf("%w: invalid node %q", ErrInvalidGoalsYAML, d.Node)
 	}
 	if err := d.AutonomyDefaults.Validate(); err != nil {
-		return fmt.Errorf("%w: %v", ErrInvalidGoalsYAML, err)
+		return fmt.Errorf("%w: %w", ErrInvalidGoalsYAML, err)
 	}
 
 	seenIDs := make(map[string]struct{}, len(d.Goals))

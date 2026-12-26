@@ -937,16 +937,12 @@ func restoreWritable(rootDir string) error {
 	defer func() { _ = root.Close() }()
 
 	return fs.WalkDir(root.FS(), ".", func(rel string, d fs.DirEntry, err error) error {
-		if err != nil || rel == "." {
-			return nil
-		}
-		if d.Type()&os.ModeSymlink != 0 {
-			return nil
-		}
-		if d.IsDir() {
-			_ = root.Chmod(rel, 0o700)
-		} else {
-			_ = root.Chmod(rel, 0o600)
+		if err == nil && rel != "." && d.Type()&os.ModeSymlink == 0 {
+			if d.IsDir() {
+				_ = root.Chmod(rel, 0o700)
+			} else {
+				_ = root.Chmod(rel, 0o600)
+			}
 		}
 		return nil
 	})

@@ -1020,26 +1020,24 @@ func scanHydratedFiles(dir string, prev map[string][sha256.Size]byte) (map[strin
 		if strings.HasSuffix(base, ".tmp") || strings.HasSuffix(base, ".lock") {
 			return nil
 		}
-		relSlash, err := sanitizeRelativeCredPath(filepath.ToSlash(rel))
-		if err != nil {
-			return nil
+		if relSlash, sanitizeErr := sanitizeRelativeCredPath(filepath.ToSlash(rel)); sanitizeErr == nil {
+			if len(files) >= maxHydratedFilesPerCred {
+				return fmt.Errorf("acp-gateway openbao: hydrated directory exceeds %d files", maxHydratedFilesPerCred)
+			}
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			if info.Size() > maxHydratedFileBytes {
+				return fmt.Errorf("acp-gateway openbao: credential file %q exceeds %d bytes", relSlash, maxHydratedFileBytes)
+			}
+			data, err := root.ReadFile(relSlash)
+			if err != nil {
+				return err
+			}
+			files[relSlash] = data
+			hashes[relSlash] = sha256.Sum256(data)
 		}
-		if len(files) >= maxHydratedFilesPerCred {
-			return fmt.Errorf("acp-gateway openbao: hydrated directory exceeds %d files", maxHydratedFilesPerCred)
-		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		if info.Size() > maxHydratedFileBytes {
-			return fmt.Errorf("acp-gateway openbao: credential file %q exceeds %d bytes", relSlash, maxHydratedFileBytes)
-		}
-		data, err := root.ReadFile(relSlash)
-		if err != nil {
-			return err
-		}
-		files[relSlash] = data
-		hashes[relSlash] = sha256.Sum256(data)
 		return nil
 	})
 	if err != nil {

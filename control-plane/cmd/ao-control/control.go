@@ -1129,19 +1129,17 @@ func buildInteractivePromptRunner(
 					return recErr
 				}
 				now := time.Now().UTC()
-				windows, wErr := repos.Metering.ListQuotaWindows(ctx, store.QuotaWindowFilter{})
-				if wErr != nil {
-					return nil
-				}
-				for _, qw := range windows {
-					if !qw.WindowEnd.IsZero() && now.After(qw.WindowEnd) {
-						continue
-					}
-					if (qw.Scope == "tenant" && (qw.ScopeID == "" || qw.ScopeID == tenantIDStr)) ||
-						(qw.Scope == "workstream" && sess.WorkstreamID != "" && qw.ScopeID == sess.WorkstreamID) ||
-						(qw.Scope == "session" && qw.ScopeID == sess.ID) {
-						qw.SpentTokens += totalTok
-						_, _ = repos.Metering.UpsertQuotaWindow(ctx, qw)
+				if windows, wErr := repos.Metering.ListQuotaWindows(ctx, store.QuotaWindowFilter{}); wErr == nil {
+					for _, qw := range windows {
+						if !qw.WindowEnd.IsZero() && now.After(qw.WindowEnd) {
+							continue
+						}
+						if (qw.Scope == "tenant" && (qw.ScopeID == "" || qw.ScopeID == tenantIDStr)) ||
+							(qw.Scope == "workstream" && sess.WorkstreamID != "" && qw.ScopeID == sess.WorkstreamID) ||
+							(qw.Scope == "session" && qw.ScopeID == sess.ID) {
+							qw.SpentTokens += totalTok
+							_, _ = repos.Metering.UpsertQuotaWindow(ctx, qw)
+						}
 					}
 				}
 				return nil
@@ -1246,11 +1244,13 @@ func specStoreGitToken(cfg Config, specRepoURL string) (string, error) {
 	if rawURL == "" || strings.HasPrefix(rawURL, "/") {
 		return "", nil
 	}
-	parsedRepo, err := url.Parse(rawURL)
-	if err != nil || parsedRepo.Hostname() == "" {
+	var repoHost string
+	if parsedRepo, parseErr := url.Parse(rawURL); parseErr == nil {
+		repoHost = strings.ToLower(parsedRepo.Hostname())
+	}
+	if repoHost == "" {
 		return "", nil
 	}
-	repoHost := strings.ToLower(parsedRepo.Hostname())
 	forgeKind := strings.ToLower(strings.TrimSpace(cfg.ForgeKind))
 	forgeHost := ""
 	if strings.TrimSpace(cfg.ForgeURL) != "" {
@@ -1778,21 +1778,20 @@ func buildROMCPRouter(
 	if roCfg.FactoryState.TenantRepoAllowFn == nil && st != nil {
 		roCfg.FactoryState.TenantRepoAllowFn = func(ctx context.Context, tenantID, repo string) (bool, error) {
 			tid := domain.TenantID(tenantID).Normalized()
-			if err := tid.Validate(); err != nil {
-				return false, nil
-			}
-			var repos []domain.RepositoryRecord
-			if err := st.Read(ctx, tid, func(r store.Repos) error {
-				var lerr error
-				repos, lerr = r.Catalog.ListRepositories(ctx, store.RepositoryFilter{})
-				return lerr
-			}); err != nil {
-				return false, err
-			}
-			want := strings.ToLower(strings.TrimSpace(repo))
-			for _, rec := range repos {
-				if strings.ToLower(strings.TrimSpace(rec.Slug)) == want {
-					return true, nil
+			if tid.Validate() == nil {
+				var repos []domain.RepositoryRecord
+				if err := st.Read(ctx, tid, func(r store.Repos) error {
+					var lerr error
+					repos, lerr = r.Catalog.ListRepositories(ctx, store.RepositoryFilter{})
+					return lerr
+				}); err != nil {
+					return false, err
+				}
+				want := strings.ToLower(strings.TrimSpace(repo))
+				for _, rec := range repos {
+					if strings.ToLower(strings.TrimSpace(rec.Slug)) == want {
+						return true, nil
+					}
 				}
 			}
 			return false, nil

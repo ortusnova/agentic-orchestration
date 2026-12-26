@@ -572,6 +572,8 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 			res.HibernatedAt = &now
 		case LeaseStateStopped:
 			res.StoppedAt = &now
+		case LeaseStateRunning, LeaseStateFailed:
+			// Running/failed states do not populate hibernated or stopped timestamps.
 		}
 		if m.callbacks != nil {
 			m.callbacks.OnLeaseEnded(stopCtx, res)

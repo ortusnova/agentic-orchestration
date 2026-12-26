@@ -234,6 +234,8 @@ func (e Encoder) value(a attr) string {
 			return truncateBytes(s, limit) + truncatedMarker
 		}
 		return s
+	case kindString, kindInt, kindBool:
+		return e.clean(a.s, false)
 	}
 	return e.clean(a.s, false)
 }

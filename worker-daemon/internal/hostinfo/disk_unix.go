@@ -18,7 +18,7 @@ func diskSpace(path string) (total, available uint64, err error) {
 	if st.Bsize <= 0 {
 		return 0, 0, fmt.Errorf("hostinfo: disk at %s: invalid block size %d", path, st.Bsize)
 	}
-	bsize := uint64(st.Bsize) //nolint:gosec,unconvert // checked > 0 above; signedness differs by OS
+	bsize := uint64(st.Bsize)
 	bavail := st.Bavail
 	if bavail > math.MaxInt64 { // guard wrapped negative f_bavail from filesystems below root reserve
 		bavail = 0

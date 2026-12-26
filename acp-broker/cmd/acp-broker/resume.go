@@ -311,7 +311,7 @@ func buildResumeHTTPClient(caPath, certPath, keyPath string) (*http.Client, erro
 
 // loadCertPool reads PEM certificates into a pool.
 func loadCertPool(path string) (*x509.CertPool, error) {
-	pemData, err := os.ReadFile(path) //nolint:gosec // the operator names the CA file
+	pemData, err := os.ReadFile(path) //nolint:gosec // G304: the operator names the CA file
 	if err != nil {
 		return nil, err
 	}

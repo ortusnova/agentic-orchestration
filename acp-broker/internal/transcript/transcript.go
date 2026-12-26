@@ -477,7 +477,7 @@ func (h *HTTPStore) do(ctx context.Context, method, endpoint string, body any, o
 		}
 		return nil
 	}
-	resp, err := client.Do(req) //nolint:gosec // the operator names the transcript store URL
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}

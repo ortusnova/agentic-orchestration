@@ -284,6 +284,8 @@ func (r *SessionRepo) UpdateSession(ctx context.Context, sessionID string, patch
 	case domain.SessionStatusStopped:
 		t := now
 		stoppedAt = &t
+	case domain.SessionStatusCreating, domain.SessionStatusResuming, domain.SessionStatusFailed:
+		// Preserve existing hibernated/stopped timestamps for other transitions.
 	}
 
 	nextIdle := existing.IdleTimeoutSeconds

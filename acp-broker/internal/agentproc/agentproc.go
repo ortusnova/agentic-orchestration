@@ -43,7 +43,7 @@ func Start(ctx context.Context, argv, env []string, stopGrace time.Duration) (*P
 	if len(argv) == 0 {
 		return nil, errors.New("agentproc: no command")
 	}
-	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...) //nolint:gosec // the operator names the agent command
+	cmd := exec.CommandContext(ctx, argv[0], argv[1:]...) //nolint:gosec // G204: the operator names the agent command
 	cmd.Env = env
 	p := &Process{cmd: cmd, done: make(chan struct{})}
 	newGroup(cmd)

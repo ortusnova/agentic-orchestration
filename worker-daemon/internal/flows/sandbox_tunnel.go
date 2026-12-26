@@ -856,8 +856,24 @@ func (j *Job) httpClient() *http.Client {
 	if j.HTTP != nil {
 		return j.HTTP
 	}
-	return http.DefaultClient
+	return defaultFlowsHTTPClient
 }
+
+var (
+	defaultFlowsTransport = &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+	defaultFlowsHTTPClient = &http.Client{Transport: defaultFlowsTransport}
+)
 
 func (j *Job) resolveTunnelTarget(preferredFlow, explicitURL string, allowEgressFallback bool) (*url.URL, string, error) {
 	_, access, hasFlow := j.SandboxFlow(preferredFlow)

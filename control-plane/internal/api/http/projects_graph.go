@@ -873,6 +873,7 @@ func enrichStoryNode(
 	switch st.Status {
 	case domain.StoryStatusApproved, domain.StoryStatusQueued, domain.StoryStatusRunning, domain.StoryStatusDelivered:
 		approval = "approved"
+	case domain.StoryStatusDraft, domain.StoryStatusRejected, domain.StoryStatusCanceled:
 	}
 	node.Approval = &approval
 

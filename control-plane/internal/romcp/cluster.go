@@ -65,7 +65,7 @@ func (t *k8sGuardTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	}
 	base := t.base
 	if base == nil {
-		base = http.DefaultTransport
+		base = defaultROTransport
 	}
 	return base.RoundTrip(req)
 }
@@ -236,7 +236,7 @@ func NewClusterServer(cfg ClusterConfig) (*Server, error) {
 		if !pool.AppendCertsFromPEM(pemBytes) {
 			return nil, fmt.Errorf("kubernetes ca_file %q: no valid PEM certificates", cfg.CAFile)
 		}
-		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr := newDefaultTransport()
 		tr.TLSClientConfig = &tls.Config{
 			MinVersion: tls.VersionTLS12,
 			RootCAs:    pool,

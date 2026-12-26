@@ -1057,6 +1057,8 @@ func typedErrorFromSpawnDecision(dec workclass.Decision, depth, activeRuns, open
 	case workclass.ReasonUnknownWorkClass:
 		code = ErrCodeUnknownWorkClass
 		status = http.StatusForbidden
+	default:
+		// All other denial reasons map to ErrCodeInvalidRequest / 403.
 	}
 	return &TypedError{
 		Code:         code,

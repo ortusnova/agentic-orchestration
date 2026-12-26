@@ -543,8 +543,9 @@ func retryable(code codes.Code) bool {
 	case codes.OK, codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted,
 		codes.Aborted, codes.Internal, codes.Unknown:
 		return true
+	default:
+		return false
 	}
-	return false
 }
 
 // register one time: advertises actions, slots, capability and sticky

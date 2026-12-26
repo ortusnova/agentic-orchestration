@@ -297,41 +297,41 @@ func unwrapMCPJSONRPCResult(respBody []byte) (json.RawMessage, error) {
 			Message string `json:"message"`
 		} `json:"error"`
 	}
-	if err := json.Unmarshal(respBody, &rpc); err != nil {
-		return json.RawMessage(respBody), nil
-	}
-	if rpc.Error != nil {
-		return nil, fmt.Errorf("mcp error %d: %s", rpc.Error.Code, rpc.Error.Message)
-	}
-	if len(bytes.TrimSpace(rpc.Result)) == 0 {
-		return json.RawMessage("{}"), nil
-	}
-	var toolRes struct {
-		IsError           bool            `json:"isError,omitempty"`
-		StructuredContent json.RawMessage `json:"structuredContent,omitempty"`
-		Content           []struct {
-			Type string `json:"type"`
-			Text string `json:"text,omitempty"`
-		} `json:"content,omitempty"`
-	}
-	if err := json.Unmarshal(rpc.Result, &toolRes); err == nil {
-		if toolRes.IsError {
-			msg := "tool reported error"
-			if len(toolRes.Content) > 0 && strings.TrimSpace(toolRes.Content[0].Text) != "" {
-				msg = strings.TrimSpace(toolRes.Content[0].Text)
+	if json.Unmarshal(respBody, &rpc) == nil {
+		if rpc.Error != nil {
+			return nil, fmt.Errorf("mcp error %d: %s", rpc.Error.Code, rpc.Error.Message)
+		}
+		if len(bytes.TrimSpace(rpc.Result)) == 0 {
+			return json.RawMessage("{}"), nil
+		}
+		var toolRes struct {
+			IsError           bool            `json:"isError,omitempty"`
+			StructuredContent json.RawMessage `json:"structuredContent,omitempty"`
+			Content           []struct {
+				Type string `json:"type"`
+				Text string `json:"text,omitempty"`
+			} `json:"content,omitempty"`
+		}
+		if err := json.Unmarshal(rpc.Result, &toolRes); err == nil {
+			if toolRes.IsError {
+				msg := "tool reported error"
+				if len(toolRes.Content) > 0 && strings.TrimSpace(toolRes.Content[0].Text) != "" {
+					msg = strings.TrimSpace(toolRes.Content[0].Text)
+				}
+				return nil, errors.New(msg)
 			}
-			return nil, errors.New(msg)
-		}
-		if len(bytes.TrimSpace(toolRes.StructuredContent)) > 0 {
-			return toolRes.StructuredContent, nil
-		}
-		for _, block := range toolRes.Content {
-			if txt := strings.TrimSpace(block.Text); txt != "" && json.Valid([]byte(txt)) {
-				return json.RawMessage(txt), nil
+			if len(bytes.TrimSpace(toolRes.StructuredContent)) > 0 {
+				return toolRes.StructuredContent, nil
+			}
+			for _, block := range toolRes.Content {
+				if txt := strings.TrimSpace(block.Text); txt != "" && json.Valid([]byte(txt)) {
+					return json.RawMessage(txt), nil
+				}
 			}
 		}
+		return rpc.Result, nil
 	}
-	return rpc.Result, nil
+	return json.RawMessage(respBody), nil
 }
 
 // GitPlanningStore implements PlanningStore and PlanningStoreWriter over any

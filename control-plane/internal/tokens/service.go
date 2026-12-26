@@ -300,7 +300,7 @@ func (s *Service) resolveTenantID(raw string) (string, error) {
 		tid = domain.TenantID(s.defaultTenantID)
 	}
 	if err := tid.Validate(); err != nil {
-		return "", fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+		return "", fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 	}
 	return string(tid), nil
 }

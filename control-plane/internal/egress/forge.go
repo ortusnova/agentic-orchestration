@@ -806,7 +806,12 @@ func (f *forge) startNono(a *attemptNono, profile string) (string, func(), error
 	if err != nil {
 		return "", nil, err
 	}
-	port := l.Addr().(*net.TCPAddr).Port
+	tcpAddr, ok := l.Addr().(*net.TCPAddr)
+	if !ok {
+		_ = l.Close()
+		return "", nil, fmt.Errorf("unexpected listener address type %T", l.Addr())
+	}
+	port := tcpAddr.Port
 	_ = l.Close()
 	home := filepath.Join(a.dir, "home")
 	cmd := exec.CommandContext(ctx, f.cfg.Nono, "--silent", "proxy", "-v", "--listen", "127.0.0.1", "--port", strconv.Itoa(port), // #nosec G204 -- the configuration names nono

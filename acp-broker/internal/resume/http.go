@@ -130,7 +130,7 @@ func (h *HTTPSnapshotStore) fetch(req *http.Request) (*http.Response, error) {
 		}
 		return nil
 	}
-	return client.Do(req) //nolint:gosec // the operator names the snapshot store's URL
+	return client.Do(req)
 }
 
 // Put uploads snap with its Git bundle and optional dirty diff patch, and

@@ -186,7 +186,7 @@ func probeWorkclassGovernedBoundaryAndUpstream(ctx context.Context, r *Runner, _
 			"reason": "e2e protected-path escalation check",
 		})
 		if aerr != nil || ast != http.StatusOK {
-			return ProbeResult{}, fmt.Errorf("approve protected-path story %s failed (HTTP %d): %v %s", storyID, ast, aerr, truncateStr(string(araw), 200))
+			return ProbeResult{}, fmt.Errorf("approve protected-path story %s failed (HTTP %d): %w %s", storyID, ast, aerr, truncateStr(string(araw), 200))
 		}
 		if ctrl, cerr := r.ResolveActor(ctx, "control"); cerr == nil && ctrl != nil {
 			_, _, _, _ = r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/dispatcher/tick", ctrl, nil, map[string]any{})
@@ -199,23 +199,22 @@ func probeWorkclassGovernedBoundaryAndUpstream(ctx context.Context, r *Runner, _
 			hURL := fmt.Sprintf("%s/api/v1/stable/tenants/%s/workflow-runs?only_tasks=false&limit=25&since=%s",
 				r.cfg.HatchetURL, url.PathEscape(r.cfg.HatchetTenant), url.QueryEscape(since))
 			hst, hdoc, _, herr := r.doJSON(pctx, http.MethodGet, hURL, hActor, nil, nil)
-			if herr != nil || hst != http.StatusOK {
-				return false, nil
-			}
-			for _, row := range toMapList(hdoc["rows"]) {
-				meta, _ := row["additionalMetadata"].(map[string]any)
-				if asString(meta["story_id"]) != storyID {
-					continue
-				}
-				if rmeta, ok := row["metadata"].(map[string]any); ok {
-					escalatedRunID = asString(rmeta["id"])
-				}
-				switch strings.ToUpper(asString(row["status"])) {
-				case "COMPLETED", "SUCCEEDED":
-					return false, fmt.Errorf("protected-path story %s unexpectedly shipped (run=%s) instead of escalating to arch-boundary", storyID, escalatedRunID)
-				case "FAILED":
-					runErrMsg = asString(row["errorMessage"])
-					return true, nil
+			if herr == nil && hst == http.StatusOK {
+				for _, row := range toMapList(hdoc["rows"]) {
+					meta, _ := row["additionalMetadata"].(map[string]any)
+					if asString(meta["story_id"]) != storyID {
+						continue
+					}
+					if rmeta, ok := row["metadata"].(map[string]any); ok {
+						escalatedRunID = asString(rmeta["id"])
+					}
+					switch strings.ToUpper(asString(row["status"])) {
+					case "COMPLETED", "SUCCEEDED":
+						return false, fmt.Errorf("protected-path story %s unexpectedly shipped (run=%s) instead of escalating to arch-boundary", storyID, escalatedRunID)
+					case "FAILED":
+						runErrMsg = asString(row["errorMessage"])
+						return true, nil
+					}
 				}
 			}
 			return false, nil

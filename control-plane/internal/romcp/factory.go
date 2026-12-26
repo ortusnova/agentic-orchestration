@@ -150,7 +150,7 @@ func (t *factoryReadOnlyTransport) RoundTrip(req *http.Request) (*http.Response,
 	}
 	base := t.base
 	if base == nil {
-		base = http.DefaultTransport
+		base = defaultROTransport
 	}
 	return base.RoundTrip(req)
 }

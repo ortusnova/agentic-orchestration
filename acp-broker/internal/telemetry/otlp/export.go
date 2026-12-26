@@ -294,7 +294,7 @@ func (e *Exporter) bearerToken() string {
 		return tok
 	}
 	if path := strings.TrimSpace(e.cfg.BearerTokenFile); path != "" {
-		b, err := os.ReadFile(path) //nolint:gosec // operator-configured OTLP bearer token file
+		b, err := os.ReadFile(path) //nolint:gosec // G304: operator-configured OTLP bearer token file
 		if err == nil {
 			return strings.TrimSpace(string(b))
 		}

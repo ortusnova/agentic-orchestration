@@ -85,7 +85,7 @@ func (h *HTTP) login(w http.ResponseWriter, r *http.Request) {
 	id, expires := h.sessions.issue(h.cfg.CookieTTL)
 	// Secure follows the public URL: a plain-HTTP listener on loopback or
 	// a private network still needs the cookie to work.
-	http.SetCookie(w, &http.Cookie{ //nolint:gosec // Secure is set whenever the public URL is https
+	http.SetCookie(w, &http.Cookie{ //nolint:gosec // G124: Secure is set whenever the public URL is https
 		Name:     cookieName,
 		Value:    id,
 		Path:     "/",
@@ -102,7 +102,7 @@ func (h *HTTP) login(w http.ResponseWriter, r *http.Request) {
 // the cookie.
 func (h *HTTP) logout(w http.ResponseWriter, r *http.Request) {
 	h.sessions.revoke(r)
-	http.SetCookie(w, &http.Cookie{ //nolint:gosec // clears the cookie set by login
+	http.SetCookie(w, &http.Cookie{ //nolint:gosec // G124: clears the cookie set by login
 		Name:     cookieName,
 		Value:    "",
 		Path:     "/",

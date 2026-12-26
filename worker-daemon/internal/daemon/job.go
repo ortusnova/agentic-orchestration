@@ -1517,7 +1517,7 @@ func pumpStdin(c *stdio.Conn, w *io.PipeWriter, wg *sync.WaitGroup, files, works
 		}
 		go fn()
 	}
-	for {
+	for pipeOpen := true; pipeOpen; {
 		typ, payload, err := c.ReadFrame()
 		switch {
 		case errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed):
@@ -1539,10 +1539,12 @@ func pumpStdin(c *stdio.Conn, w *io.PipeWriter, wg *sync.WaitGroup, files, works
 		case typ != stdio.Stdin:
 			return true, fmt.Errorf("unexpected stdio frame type %q from the control plane", typ)
 		}
-		if _, err := w.Write(payload); err != nil {
-			return true, nil
+		if _, writeErr := w.Write(payload); writeErr != nil {
+			// The agent closed its stdin pipe; stop pumping cleanly.
+			pipeOpen = false
 		}
 	}
+	return true, nil
 }
 
 // lenient drops what its writer refuses, so that the loss of standard
