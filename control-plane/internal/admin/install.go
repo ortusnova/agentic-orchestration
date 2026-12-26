@@ -34,7 +34,9 @@ func RunInstall(ctx context.Context, args []string, stdout, stderr io.Writer) er
 	fs := flag.NewFlagSet("ao-control install", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 
-	dbURL := fs.String("db-url", strings.TrimSpace(os.Getenv("AO_DB_URL")), "PostgreSQL connection URL (env: AO_DB_URL)")
+	defaultDBURL := firstNonEmpty(os.Getenv("AO_DATABASE_URL"), os.Getenv("DATABASE_URL"), os.Getenv("AO_DB_URL"))
+	databaseURL := fs.String("database-url", defaultDBURL, "PostgreSQL or sqlite:/// database URL (env: AO_DATABASE_URL, DATABASE_URL, AO_DB_URL)")
+	dbURLAlias := fs.String("db-url", "", "alias for -database-url")
 	sqlitePath := fs.String("sqlite-path", strings.TrimSpace(os.Getenv("AO_SQLITE_PATH")), "SQLite database path (env: AO_SQLITE_PATH)")
 	tenantID := fs.String("tenant-id", firstNonEmpty(os.Getenv("AO_INSTALL_TENANT_ID"), "platform"), "superadmin platform tenant ID (env: AO_INSTALL_TENANT_ID)")
 	tenantSlug := fs.String("tenant-slug", strings.TrimSpace(os.Getenv("AO_INSTALL_TENANT_SLUG")), "superadmin platform tenant slug (defaults to -tenant-id)")
@@ -52,10 +54,16 @@ func RunInstall(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
 	}
 
+	resolvedDBURL := firstNonEmpty(*dbURLAlias, *databaseURL)
+	resolvedSQLite := strings.TrimSpace(*sqlitePath)
+	if resolvedDBURL == "" && (resolvedSQLite == "" || resolvedSQLite == ":memory:") {
+		return domain.NewError(domain.ErrCodeValidation, "ao-control install requires -database-url (AO_DATABASE_URL / DATABASE_URL) or a persistent -sqlite-path (AO_SQLITE_PATH)")
+	}
+
 	st, err := store.Open(ctx, store.Config{
-		DatabaseURL:         strings.TrimSpace(*dbURL),
-		SQLitePath:          strings.TrimSpace(*sqlitePath),
-		ConnectRetryTimeout: 30 * time.Second,
+		DatabaseURL:         resolvedDBURL,
+		SQLitePath:          resolvedSQLite,
+		ConnectRetryTimeout: 90 * time.Second,
 	})
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)

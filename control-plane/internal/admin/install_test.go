@@ -89,3 +89,35 @@ func TestRunInstall_PreHTTPPlatformAdminAndFailClosedVerify(t *testing.T) {
 		t.Fatalf("VerifyBootstrapped(installed) = (%+v, %v), want active platform admin tenant", boot, err)
 	}
 }
+
+func TestRunInstall_DatabaseURLEnvAndFailClosedWithoutPersistence(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("AO_DATABASE_URL", "")
+	t.Setenv("DATABASE_URL", "")
+	t.Setenv("AO_DB_URL", "")
+	t.Setenv("AO_SQLITE_PATH", "")
+
+	// Missing both database URL and sqlite path MUST fail closed instead of
+	// silently installing into an ephemeral :memory: SQLite database.
+	var stdout, stderr bytes.Buffer
+	if err := admin.RunInstall(ctx, []string{"-tenant-id", "tenant-a"}, &stdout, &stderr); !domain.IsCode(err, domain.ErrCodeValidation) {
+		t.Fatalf("RunInstall without DB config err = %v, want ErrCodeValidation", err)
+	}
+
+	// AO_DATABASE_URL (matching ao-control's canonical env var) installs cleanly.
+	dbPath := filepath.Join(t.TempDir(), "env-url.db")
+	t.Setenv("AO_DATABASE_URL", "sqlite:///"+dbPath)
+	if err := admin.RunInstall(ctx, []string{"-if-not-exists", "-tenant-id", "tenant-a", "-tenant-name", "Tenant A"}, &stdout, &stderr); err != nil {
+		t.Fatalf("RunInstall via AO_DATABASE_URL: %v (stderr=%s)", err, stderr.String())
+	}
+
+	st, err := store.Open(ctx, store.Config{SQLitePath: dbPath})
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	boot, err := admin.VerifyBootstrapped(ctx, st)
+	if err != nil || boot.ID != "tenant-a" || !boot.IsPlatformAdmin {
+		t.Fatalf("VerifyBootstrapped after AO_DATABASE_URL install = (%+v, %v), want tenant-a platform admin", boot, err)
+	}
+}
