@@ -3,10 +3,11 @@
 # review. Autonomous agents must not self-approve changes to these paths.
 
 # Architecture constitution, AEL model, pinfile (.ael/ael.pins),
-# pinned Opengrep AST rules, and pinned Godog behavioral acceptance specs
+# pinned Go AST architecture checks, linter boundary config, and behavioral acceptance specs
 /PRODUCT.md @briancappello
 /.ael/ @briancappello
-/.opengrep/ @briancappello
+/control-plane/.golangci.yml @briancappello
+/control-plane/internal/archtest/ @briancappello
 /control-plane/features/ @briancappello
 
 # Repository governance, CI gates, and enforcement scripts

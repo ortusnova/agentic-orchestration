@@ -437,6 +437,59 @@ func (q QuotaWindow) IsExceeded() bool {
 	return false
 }
 
+// QuotaEvaluation summarizes the tightest active QuotaWindow ceilings and
+// fail-closed block status for a (tenant, workstream, job) execution scope.
+type QuotaEvaluation struct {
+	Blocked     bool
+	StopReason  string
+	LimitUSD    float64
+	SpentUSD    float64
+	LimitTokens int64
+	SpentTokens int64
+}
+
+// EvaluateQuotaWindows evaluates all active QuotaWindows matching tenantID,
+// workstreamID, or job at timestamp now, returning the tightest remaining
+// ceilings and fail-closed block status.
+func EvaluateQuotaWindows(windows []QuotaWindow, tenantID TenantID, workstreamID, job string, now time.Time) QuotaEvaluation {
+	var out QuotaEvaluation
+	tid := string(tenantID.Normalized())
+	for _, qw := range windows {
+		if !qw.WindowEnd.IsZero() && now.After(qw.WindowEnd) {
+			continue
+		}
+		matches := false
+		switch strings.ToLower(strings.TrimSpace(qw.Scope)) {
+		case "tenant":
+			matches = qw.ScopeID == "" || qw.ScopeID == tid
+		case "workstream":
+			matches = workstreamID != "" && qw.ScopeID == workstreamID
+		case "job":
+			matches = job != "" && qw.ScopeID == job
+		}
+		if !matches {
+			continue
+		}
+		if qw.IsExceeded() {
+			out.Blocked = true
+			out.StopReason = "quota_window_exceeded"
+		}
+		if qw.LimitUSD > 0 && (out.LimitUSD == 0 || qw.LimitUSD-qw.SpentUSD < out.LimitUSD-out.SpentUSD) {
+			out.LimitUSD = qw.LimitUSD
+			if qw.SpentUSD > out.SpentUSD {
+				out.SpentUSD = qw.SpentUSD
+			}
+		}
+		if qw.LimitTokens > 0 && (out.LimitTokens == 0 || qw.LimitTokens-qw.SpentTokens < out.LimitTokens-out.SpentTokens) {
+			out.LimitTokens = qw.LimitTokens
+			if qw.SpentTokens > out.SpentTokens {
+				out.SpentTokens = qw.SpentTokens
+			}
+		}
+	}
+	return out
+}
+
 // Validate enforces fail-closed invariants on a QuotaWindow.
 func (q QuotaWindow) Validate() error {
 	if !IsValidQuotaScope(q.Scope) {

@@ -5,7 +5,7 @@ GO_LIBS := pkg/workclass pkg/openspec
 GO_MODULES := acp-broker smol-builder worker-daemon
 COMPONENTS := $(GO_LIBS) workbench org-context control-plane $(GO_MODULES)
 
-.PHONY: help test lint ael-check ael-check-arch ael-hooks check-latest licenses no-placeholder no-personal-hostnames opengrep features specs dist dev-up dev-down dev-reload dev-reset dev-status dev-logs e2e
+.PHONY: help test lint ael-check ael-check-arch ael-hooks check-latest licenses no-placeholder no-personal-hostnames arch-test features specs dist dev-up dev-down dev-reload dev-reset dev-status dev-logs e2e
 
 help: ## Show the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-15s %s\n", $$1, $$2}'
@@ -17,7 +17,7 @@ test: ## Run every component's tests and the deploy kit's
 	@echo "== ael-gates: test"; python3 .github/scripts/test_ael_gates.py
 	@echo "== ratchet-guard: test"; python3 .github/scripts/test_ratchet_guard.py
 
-lint: licenses no-placeholder no-personal-hostnames opengrep specs ael-check ## Lint every component, check licenses, placeholders, hostnames, Opengrep AST rules, specs, and AEL architecture gates
+lint: licenses no-placeholder no-personal-hostnames arch-test specs ael-check ## Lint every component, check licenses, placeholders, hostnames, typed Go AST architecture rules, specs, and AEL architecture gates
 	@set -e; for c in $(COMPONENTS); do echo "== $$c: lint"; $(MAKE) -s -C $$c lint; done
 	@echo "== deploy: lint"; $(MAKE) -s -C deploy lint
 
@@ -35,15 +35,8 @@ no-placeholder: ## Fail if a tracked file spells smolvm's credential-placeholder
 no-personal-hostnames: ## Fail if a tracked source, config, or test file leaks personal hostnames, domains, or usernames
 	@python3 .github/scripts/check-no-personal-hostnames.py
 
-opengrep: ## Run pinned Opengrep AST architecture rules and rule self-tests
-	@set -eu; \
-	if ! command -v opengrep > /dev/null 2>&1; then \
-	  echo "opengrep: 'opengrep' binary not found on PATH. Install the pinned Opengrep release from .github/workflows/architecture.yml" >&2; \
-	  exit 1; \
-	fi; \
-	opengrep test .opengrep; \
-	opengrep scan --config .opengrep/architecture.yaml --error control-plane/; \
-	echo "opengrep: ok"
+arch-test: ## Run typed Go AST architecture tests (dead-end resource detector, layer/transport boundaries, HTTP auth coverage)
+	@cd control-plane && go test -race -count=1 ./internal/archtest/...
 
 features: ## Run Godog executable behavioral acceptance specs against real control-plane and ao CLI components
 	@cd control-plane && go test -race -count=1 ./features/...

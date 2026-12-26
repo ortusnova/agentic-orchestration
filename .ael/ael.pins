@@ -20,9 +20,6 @@
     },
     "invariant.always_multitenant_single_config_plane": {
       "verifier_files": {
-        ".opengrep/architecture.yaml": {
-          "content_hash": "1a4d020c1948838458a8597fb9bd7ad55ccf1fb73868d50cbba840139019322a"
-        },
         "control-plane/features/ao_config.feature": {
           "content_hash": "efc1b8df42870d2e6fdef7050f41bdfaa3607b9cdcc9f53ff82a8cd28fe25301"
         }
@@ -37,6 +34,11 @@
           "file": "control-plane/internal/aocli/config_test.go",
           "signature_hash": "825719f5605d0338e29ec9b6c10cef8c7b5b80fb0a4b13905efe8bf6b6c1dc15",
           "body_hash": "0f2ab2625f48205f8c673febc54544d4629fc9653fe2828261e2c4ec480da335"
+        },
+        "control-plane::internal::archtest::arch_test::TestArch_PersistenceAndTransportBoundaries": {
+          "file": "control-plane/internal/archtest/arch_test.go",
+          "signature_hash": "b802645e164c490a71d60d2ed0d0cef7266b042f41bc75e43b629b4af41c2491",
+          "body_hash": "6342d6385c3d36dbdef81dda5763e2b78934d68c60c8b10a723161a68db3eab9"
         }
       }
     },
@@ -69,9 +71,11 @@
       }
     },
     "invariant.injectable_core_services": {
-      "verifier_files": {
-        ".opengrep/architecture.yaml": {
-          "content_hash": "1a4d020c1948838458a8597fb9bd7ad55ccf1fb73868d50cbba840139019322a"
+      "verifier_symbols": {
+        "control-plane::internal::archtest::arch_test::TestArch_PersistenceAndTransportBoundaries": {
+          "file": "control-plane/internal/archtest/arch_test.go",
+          "signature_hash": "b802645e164c490a71d60d2ed0d0cef7266b042f41bc75e43b629b4af41c2491",
+          "body_hash": "6342d6385c3d36dbdef81dda5763e2b78934d68c60c8b10a723161a68db3eab9"
         }
       }
     },
@@ -91,15 +95,15 @@
           "file": "control-plane/internal/api/http/stories_test.go",
           "signature_hash": "76123e350ebdd90042fcf6060f6625e3cfa39764f2ee10cdd8d5a01313ea2a93",
           "body_hash": "c83cfe6a5407f20114dceaf0b6ade19250333ca03b07201b571d8188b7ccfcd4"
+        },
+        "control-plane::internal::archtest::arch_test::TestArch_HTTPRoutesAuthCoverage": {
+          "file": "control-plane/internal/archtest/arch_test.go",
+          "signature_hash": "059b0ce14c5b07638cb9c4b49a9ea65975105394451c853601ce0f77ad053ce3",
+          "body_hash": "6c1e8c0493fd52413bbec10db11ca653544ce638f1c3d3b978c259b9816ddc94"
         }
       }
     },
     "invariant.tenant_data_isolation": {
-      "verifier_files": {
-        ".opengrep/architecture.yaml": {
-          "content_hash": "1a4d020c1948838458a8597fb9bd7ad55ccf1fb73868d50cbba840139019322a"
-        }
-      },
       "verifier_symbols": {
         "control-plane::internal::api::store::postgres_rls_all_tables_test::TestPostgresRLSAll24TenantTablesAndImmutability": {
           "file": "control-plane/internal/api/store/postgres_rls_all_tables_test.go",
@@ -110,6 +114,11 @@
           "file": "control-plane/internal/api/store/store_test.go",
           "signature_hash": "b26ac0f263471e37dc21741566ab30f18318a669c8784d88e12224cc4bdabba3",
           "body_hash": "f274543783de2fd00f267a03463b2a868d505d46974e67d3a7e3b038caef87a6"
+        },
+        "control-plane::internal::archtest::arch_test::TestArch_PersistenceAndTransportBoundaries": {
+          "file": "control-plane/internal/archtest/arch_test.go",
+          "signature_hash": "b802645e164c490a71d60d2ed0d0cef7266b042f41bc75e43b629b4af41c2491",
+          "body_hash": "6342d6385c3d36dbdef81dda5763e2b78934d68c60c8b10a723161a68db3eab9"
         }
       }
     },
@@ -158,10 +167,10 @@
     "invariant.write_to_effect_control_plane_wiring": {
       "verifier_files": {
         "control-plane/features/steps_harness_test.go": {
-          "content_hash": "72fb0acc89d1beaa8a4ee1413cbb3d4337bf6094f874bc563a5a89ae7cf36c5f"
+          "content_hash": "f31c9c36da7f1818da1214d49aaa182bba5cc1254d0bceea52f078c866e4399d"
         },
         "control-plane/features/write_to_effect_catalog.feature": {
-          "content_hash": "67b3b107ff107a28f6a3e8ac89a3166e9156ae83076907e77a89bf8774cca156"
+          "content_hash": "3a2732e4806b84ec281c42132dfffc7589989edaa9f82a45fa2825201b59bbe5"
         }
       },
       "verifier_symbols": {
@@ -174,6 +183,11 @@
           "file": "control-plane/features/godog_test.go",
           "signature_hash": "1517ae6f00e9619f2859851d014f0b86cf2965331afbac5c316233a730b6d2a6",
           "body_hash": "1bd32867d8d31c4c397378fb4d8053ca87e5639c39d7e66716f0bf467c066028"
+        },
+        "control-plane::internal::archtest::arch_test::TestArch_WriteToEffectNoDeadEndCatalogResources": {
+          "file": "control-plane/internal/archtest/arch_test.go",
+          "signature_hash": "e7139386c90ab5897add57596a35a5a45ab0281fe62f978e32ea12873238b2b5",
+          "body_hash": "3a8ab1ffc95c8a1ecedf895d4dc0f1bfb14a12c12a0b727a295e95773007a61e"
         }
       }
     },
@@ -182,6 +196,26 @@
         "control-plane::internal::acpgateway::gateway::Gateway::ServeHTTP": {
           "file": "control-plane/internal/acpgateway/gateway.go",
           "signature_hash": "39e01dd62af9ea9ee497b63f647563427e9fd3d114013c982fe87f881a4df407"
+        }
+      }
+    },
+    "component.api_store_system": {
+      "signatures": {
+        "control-plane::internal::api::store::store::Store::WithTx": {
+          "file": "control-plane/internal/api/store/store.go",
+          "signature_hash": "41bb2ee86e4bd24da731b3cf9fbe1c99247d14a213f80785a1a0ad81db86e3e0"
+        },
+        "control-plane::internal::api::store::system::repos::DBTX": {
+          "file": "control-plane/internal/api/store/system/repos.go",
+          "signature_hash": "512a5c085052d04ce921183dc592424eb0bf768d7ddcc3dc4971e0b228a932c4"
+        }
+      }
+    },
+    "component.api_store_tenant": {
+      "signatures": {
+        "control-plane::internal::api::store::tenant::repos::DBTX": {
+          "file": "control-plane/internal/api/store/tenant/repos.go",
+          "signature_hash": "512a5c085052d04ce921183dc592424eb0bf768d7ddcc3dc4971e0b228a932c4"
         }
       }
     },

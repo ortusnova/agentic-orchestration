@@ -3,3 +3,4 @@
 # in .ael/system.k.
 go.yaml.in/yaml/v4
 github.com/cucumber/godog
+golang.org/x/tools

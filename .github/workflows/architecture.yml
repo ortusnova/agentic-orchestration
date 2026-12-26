@@ -24,8 +24,6 @@ concurrency:
 env:
   AEL_VERSION: ortusnova-v0.3.0.1
   AEL_SHA256_LINUX_AMD64: 1695f7b86b8e57f71f1cd5b7f7f1f1d3402179817869eb389c0d52460bcbfe86
-  OPENGREP_VERSION: v2.2.0
-  OPENGREP_SHA256_LINUX_AMD64: c5c4eaa125fb86348107e90faedee4fb8dfcd69b02eede3d035a7dd798e73a74
 
 jobs:
   ael:
@@ -57,19 +55,6 @@ jobs:
           chmod 0755 "$HOME/.local/bin/ael"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/ael" --version
-
-      - name: Install pinned opengrep binary
-        run: |
-          set -euo pipefail
-          bin="/tmp/opengrep-${OPENGREP_VERSION}-linux-x86"
-          curl -fsSL \
-            "https://github.com/opengrep/opengrep/releases/download/${OPENGREP_VERSION}/opengrep_linux_x86" \
-            -o "$bin"
-          echo "${OPENGREP_SHA256_LINUX_AMD64}  ${bin}" | sha256sum -c -
-          mkdir -p "$HOME/.local/bin"
-          install -m 0755 "$bin" "$HOME/.local/bin/opengrep"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          "$HOME/.local/bin/opengrep" --version
 
       - name: Run AEL architecture check, diff gate, vet, and diff coverage
         env:
@@ -146,8 +131,8 @@ jobs:
             ael --no-daemon vet --git-window 0 --limit 0 --fail-on all
           fi
 
-      - name: Run Opengrep AST architecture rules
-        run: make opengrep
+      - name: Run typed Go AST architecture checks
+        run: make arch-test
 
       - name: Run Godog behavioral acceptance features
         run: make features

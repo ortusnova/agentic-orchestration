@@ -225,37 +225,21 @@ func applyQuotaWindowsToBudget(ctx context.Context, st *store.Store, tenantID do
 	}); err != nil {
 		return err
 	}
-	for _, qw := range windows {
-		if !qw.WindowEnd.IsZero() && now.After(qw.WindowEnd) {
-			continue
+	eval := domain.EvaluateQuotaWindows(windows, tenantID, workstreamID, job, now)
+	if eval.Blocked {
+		snap.Blocked = true
+		snap.StopReason = eval.StopReason
+	}
+	if eval.LimitUSD > 0 && (snap.LimitUSD == 0 || eval.LimitUSD-eval.SpentUSD < snap.LimitUSD-snap.SpentUSD) {
+		snap.LimitUSD = eval.LimitUSD
+		if eval.SpentUSD > snap.SpentUSD {
+			snap.SpentUSD = eval.SpentUSD
 		}
-		matches := false
-		switch strings.ToLower(strings.TrimSpace(qw.Scope)) {
-		case "tenant":
-			matches = qw.ScopeID == "" || qw.ScopeID == string(tenantID)
-		case "workstream":
-			matches = workstreamID != "" && qw.ScopeID == workstreamID
-		case "job":
-			matches = job != "" && qw.ScopeID == job
-		}
-		if !matches {
-			continue
-		}
-		if qw.IsExceeded() {
-			snap.Blocked = true
-			snap.StopReason = "quota_window_exceeded"
-		}
-		if qw.LimitUSD > 0 && (snap.LimitUSD == 0 || qw.LimitUSD-qw.SpentUSD < snap.LimitUSD-snap.SpentUSD) {
-			snap.LimitUSD = qw.LimitUSD
-			if qw.SpentUSD > snap.SpentUSD {
-				snap.SpentUSD = qw.SpentUSD
-			}
-		}
-		if qw.LimitTokens > 0 && (snap.LimitTokens == 0 || qw.LimitTokens-qw.SpentTokens < snap.LimitTokens-snap.TotalTokens) {
-			snap.LimitTokens = qw.LimitTokens
-			if qw.SpentTokens > snap.TotalTokens {
-				snap.TotalTokens = qw.SpentTokens
-			}
+	}
+	if eval.LimitTokens > 0 && (snap.LimitTokens == 0 || eval.LimitTokens-eval.SpentTokens < snap.LimitTokens-snap.TotalTokens) {
+		snap.LimitTokens = eval.LimitTokens
+		if eval.SpentTokens > snap.TotalTokens {
+			snap.TotalTokens = eval.SpentTokens
 		}
 	}
 	if snap.LimitUSD > 0 {

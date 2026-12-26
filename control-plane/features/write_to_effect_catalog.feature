@@ -14,16 +14,15 @@ Feature: Write-to-Effect control-plane catalog wiring and multi-tenant isolation
     And ForgeSync runs a live tenant-catalog poll for tenant "tenant-a"
     Then ForgeSync polls repository "acme/app-a"
     And ForgeSync does not poll repository "beta/app-b"
+    And listing projects via the Control API for tenant "tenant-a" includes "core-a"
+    And listing projects via the Control API for tenant "tenant-b" does not include "core-a"
 
   Scenario: WorkClass overlay configured via Control API changes live policy evaluation for that tenant only
     When tenant "tenant-a" configures WorkClass "autonomous-feature" with extra protected path "secrets-a/**" via the Control API
     Then live WorkClass policy evaluation for tenant "tenant-a" blocks diff path "secrets-a/key.pem" on "autonomous-feature"
     And live WorkClass policy evaluation for tenant "tenant-b" allows diff path "secrets-a/key.pem" on "autonomous-feature"
 
-  Scenario: Projects and quotas configured via Control API are strictly isolated per tenant
-    When tenant "tenant-a" creates project "alpha-proj" via the Control API
-    And tenant "tenant-a" sets a monthly quota of 42.5 USD via the Control API
-    Then listing projects via the Control API for tenant "tenant-a" includes "alpha-proj"
-    And listing projects via the Control API for tenant "tenant-b" does not include "alpha-proj"
-    And tenant "tenant-a" has a persisted monthly quota of 42.5 USD
-    And tenant "tenant-b" has no persisted quotas
+  Scenario: Quota configured via Control API blocks live workstream spawn admission for that tenant only
+    When tenant "tenant-a" sets an exhausted monthly quota of 42.5 USD via the Control API
+    Then live workstream spawn admission for tenant "tenant-a" is blocked with reason "quota_window_exceeded"
+    And live workstream spawn admission for tenant "tenant-b" is allowed

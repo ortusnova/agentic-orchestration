@@ -617,8 +617,8 @@ ael.Decision("multi_tenant_uow_store") {
 
 ael.Decision("pre_http_superadmin_tenant_install") {
     title = "Pre-HTTP Superadmin Platform Tenant Install via Injected Core Services"
-    statement = "Onboarding the initial superadmin platform tenant uses a pre-network server command (`ao-control install`) wired directly to DI-injectable core services (zero HTTP calls) to atomically create the sole immutable `is_platform_admin=true` tenant (enforced by a DB partial unique index and immutability trigger) and initial admin identity binding before HTTP is ever exposed; `ao-control` fails closed on HTTP startup if no superadmin platform tenant exists."
-    rationale = "Prevents unauthenticated first-caller hijack on fresh deployments, keeps first-tenant onboarding data out of SQL migrations (while leaving migrations free for legitimate schema changes, backfills, and data manipulations), and ensures single-org self-hosted installs use the exact same always-multi-tenant model as multi-org deployments."
+    statement = "Onboarding the initial superadmin platform tenant uses a pre-network server command (`ao-control install`) housed in its own transport-free package (`control-plane/internal/admin`, AEL module `ao_admin`, forbidding `net/http` and `api_http`) wired directly to DI-injectable core services (`control-plane/internal/api/service`, AEL module `api_service`, forbidding `net/http` and `api_http`) to atomically create the sole immutable `is_platform_admin=true` tenant (enforced by a DB partial unique index and immutability trigger) and initial admin identity binding before HTTP is ever exposed; `ao-control` fails closed on HTTP startup if no superadmin platform tenant exists."
+    rationale = "Separating `internal/admin` and `internal/api/service` into dedicated packages lets Go's compiler, AEL `forbids`, and `depguard` mechanically guarantee zero HTTP client/transport coupling; prevents unauthenticated first-caller hijack on fresh deployments; keeps first-tenant onboarding data out of SQL migrations (while leaving migrations free for legitimate schema changes, backfills, and data manipulations); and ensures single-org self-hosted installs use the exact same always-multi-tenant model as multi-org deployments."
     governs = [
         ref.component("ao_control_cli"),
         ref.component("api_http"),
@@ -627,6 +627,7 @@ ael.Decision("pre_http_superadmin_tenant_install") {
     ]
     rejected_alternatives = {
         business_logic_in_http_handlers = "Embedding tenant/catalog/onboarding transactions directly in net/http handlers forces admin/install CLIs to duplicate logic or make HTTP calls."
+        install_in_http_or_main_only = "Placing install logic directly inside `cmd/ao-control` alongside HTTP servers instead of a dedicated transport-free `internal/admin` package weakens package-level `net/http` isolation."
         http_based_first_tenant_install = "Creating the first superadmin tenant over live HTTP introduces an unauthenticated first-caller hijack race before the database is initialized."
         seed_first_tenant_in_migration = "Migrations may legitimately perform data manipulations or reference backfills, but onboarding the first tenant is installation-specific identity/config data that belongs in `ao-control install`, not in a SQL migration."
         single_tenant_mode_flag = "Maintaining a MultiTenant bool flag breeds divergent if !MultiTenant auth and static-flag bypasses; a single-org install is simply a multi-tenant deployment with one superadmin platform tenant."
@@ -639,6 +640,7 @@ ael.Decision("pre_http_superadmin_tenant_install") {
 
 impl.Bind(ref.component("cnpg")) {
     packages = [
+        "database/sql",
         "github.com/jackc/pgx/v5",
         "modernc.org/sqlite",
     ]
@@ -732,8 +734,7 @@ impl.Bind(ref.component("repo_tooling")) {
         impl.glob("deploy/**"),
         impl.glob("e2e/*.yaml"),
         impl.glob(".github/**"),
-        impl.glob(".opengrep/*.yaml"),
-        impl.glob(".opengrep/*.go"),
+        impl.glob("control-plane/internal/archtest/*.go"),
         impl.glob("control-plane/features/*.feature"),
         impl.glob("control-plane/features/*.go"),
     ]
@@ -764,6 +765,7 @@ impl.Bind(ref.invariant("rbac_approvals_authoritative")) {
         impl.symbol("TestAuthentikForwardAuthAndUntrustedPeerSpoofing"),
         impl.symbol("TestStories_CRUDAndRBACApprovalAudit"),
         impl.symbol("TestAOGateDecisionRBACDualAuditAndHITLSettle"),
+        impl.symbol("TestArch_HTTPRoutesAuthCoverage", file="control-plane/internal/archtest/arch_test.go", purpose="Typed Go AST audit ensuring every HTTP route in api_http is wrapped in Authenticator middleware or explicitly allowlisted"),
     ]
 }
 
@@ -771,7 +773,7 @@ impl.Bind(ref.invariant("tenant_data_isolation")) {
     verified_by = [
         impl.symbol("TestCrossTenantIsolation"),
         impl.symbol("TestPostgresRLSAll24TenantTablesAndImmutability"),
-        impl.file(".opengrep/architecture.yaml", purpose="Opengrep AST rules ao-no-tx-lifecycle-in-repos and ao-no-direct-sql-open-outside-store"),
+        impl.symbol("TestArch_PersistenceAndTransportBoundaries", file="control-plane/internal/archtest/arch_test.go", purpose="Typed Go AST audit enforcing narrow DBTX, zero repo tx lifecycle, and SQL pool opening strictly inside internal/api/store"),
     ]
 }
 
@@ -790,8 +792,9 @@ impl.Bind(ref.invariant("tenant_scoped_provider_routing_and_credentials")) {
 impl.Bind(ref.invariant("write_to_effect_control_plane_wiring")) {
     verified_by = [
         impl.symbol("TestWorkClassConfigFlagInvalidOverlayFailsClosed"),
+        impl.symbol("TestArch_WriteToEffectNoDeadEndCatalogResources", file="control-plane/internal/archtest/arch_test.go", purpose="Typed Go AST audit verifying every Control API catalog/metering/flow resource has a live non-CRUD runtime consumer"),
         impl.file("control-plane/features/write_to_effect_catalog.feature", purpose="Executable two-tenant Gherkin acceptance scenarios proving Control API catalog/workclass/quota writes alter live runtime behavior"),
-        impl.file("control-plane/features/steps_harness_test.go", purpose="Real-store, real-HTTP, real-ForgeSync, and real-WorkClassEvaluator Godog step harness (zero core mocks)"),
+        impl.file("control-plane/features/steps_harness_test.go", purpose="Real-store, real-HTTP, real-ForgeSync, real-WorkClassEvaluator, and real-Spawner Godog step harness"),
         impl.symbol("TestControlPlaneBehavioralFeatures", file="control-plane/features/godog_test.go", purpose="Strict Godog behavioral test runner (Strict: true)"),
     ]
     unverified = [
@@ -803,18 +806,18 @@ impl.Bind(ref.invariant("write_to_effect_control_plane_wiring")) {
 
 impl.Bind(ref.invariant("injectable_core_services")) {
     verified_by = [
-        impl.file(".opengrep/architecture.yaml", purpose="Opengrep AST rules ao-no-http-in-core-services and ao-no-http-calls-in-server-install-cli"),
+        impl.symbol("TestArch_PersistenceAndTransportBoundaries", file="control-plane/internal/archtest/arch_test.go", purpose="Typed Go AST audit forbidding net/http and api/http imports or references in internal/api/service and internal/admin"),
     ]
     unverified = [
         impl.Gap {
-            reason = "Stage 2: extract injectable control-plane/internal/api/service (TenantService, CatalogService, OnboardingService) shared by thin api_http controllers and in-process ao-control install/admin commands, remove first-tenant INSERT seed from 005_multi_tenant.sql, add is_platform_admin partial unique index + immutability trigger, and enforce fail-closed HTTP startup when unbootstrapped."
+            reason = "Stage 2: extract injectable control-plane/internal/api/service (api_service) and pre-HTTP control-plane/internal/admin (ao_admin), migrate api_http handlers to api_service (forbidding direct api_http -> api_store_* imports), remove first-tenant INSERT seed from 005_multi_tenant.sql, add is_platform_admin partial unique index + immutability trigger, and enforce fail-closed HTTP startup when unbootstrapped."
         }
     ]
 }
 
 impl.Bind(ref.invariant("always_multitenant_single_config_plane")) {
     verified_by = [
-        impl.file(".opengrep/architecture.yaml", purpose="Opengrep AST rule ao-no-single-tenant-forgerepos-bypass"),
+        impl.symbol("TestArch_PersistenceAndTransportBoundaries", file="control-plane/internal/archtest/arch_test.go", purpose="Typed Go AST audit enforcing single-configuration-plane ForgeSync wiring (zero static ForgeRepos or MultiTenant gating)"),
         impl.file("control-plane/features/ao_config.feature", purpose="Executable Gherkin scenarios for declarative $XDG_CONFIG_HOME/ao/config.yml defaults and override precedence"),
         impl.symbol("TestControlPlaneBehavioralFeatures", file="control-plane/features/godog_test.go", purpose="Strict Godog behavioral test runner"),
         impl.symbol("TestLoadClientConfig_XDGAndPrecedence"),

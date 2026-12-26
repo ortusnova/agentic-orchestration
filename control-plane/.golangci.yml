@@ -5,15 +5,54 @@ linters:
   enable:
     - bodyclose
     - copyloopvar
+    - depguard
     - errcheck
     - gosec
     - misspell
     - modernize
     - noctx
+    - nolintlint
     - sloglint
     - unconvert
     - unparam
   settings:
+    depguard:
+      rules:
+        core-services-no-http:
+          files:
+            - "**/internal/api/service/*.go"
+            - "**/internal/api/service/**/*.go"
+            - "!$test"
+          deny:
+            - pkg: "net/http"
+              desc: "Core domain services (PRODUCT.md Invariant #3) must stay transport-agnostic (no net/http)."
+            - pkg: "github.com/ortusnova/agentic-orchestration/control-plane/internal/api/http"
+              desc: "Core domain services must never depend on HTTP transport controllers."
+        admin-cli-no-http:
+          files:
+            - "**/internal/admin/*.go"
+            - "**/internal/admin/**/*.go"
+            - "!$test"
+          deny:
+            - pkg: "net/http"
+              desc: "Pre-HTTP server admin/install commands must call injected core services in-process (no net/http)."
+            - pkg: "github.com/ortusnova/agentic-orchestration/control-plane/internal/api/http"
+              desc: "Pre-HTTP server admin/install commands must not depend on HTTP transport controllers."
+        no-sql-outside-store:
+          files:
+            - "**/*.go"
+            - "!**/internal/api/store/*.go"
+            - "!**/internal/api/store/**/*.go"
+            - "!$test"
+          deny:
+            - pkg: "database/sql"
+              desc: "Only control-plane/internal/api/store/ may import database/sql (PRODUCT.md Invariant #8)."
+            - pkg: "github.com/jackc/pgx/v5"
+              desc: "Only control-plane/internal/api/store/ may import pgx SQL drivers (PRODUCT.md Invariant #8)."
+            - pkg: "modernc.org/sqlite"
+              desc: "Only control-plane/internal/api/store/ may import sqlite SQL drivers (PRODUCT.md Invariant #8)."
+    nolintlint:
+      require-specific: true
     govet:
       enable:
         - unusedwrite

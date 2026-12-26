@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/cucumber/godog"
 
@@ -21,12 +22,47 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
 	tenantstore "github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/tenant"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/workstream"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
+type recordingSubmitter struct{}
+
+func (recordingSubmitter) SubmitWorkstream(_ context.Context, sub workstream.ChildWorkstreamSubmission) (workstream.SpawnReceipt, error) {
+	return workstream.SpawnReceipt{WorkflowRunID: "run-" + sub.WorkstreamID}, nil
+}
+
+type storeQuotaBudgetProvider struct {
+	st *store.Store
+}
+
+func (p storeQuotaBudgetProvider) WorkstreamBudget(ctx context.Context, workstreamID, job string) (workstream.BudgetSnapshot, error) {
+	tid := domain.TenantID(workstream.TenantIDFromContext(ctx)).Normalized()
+	out := workstream.BudgetSnapshot{WorkstreamID: workstreamID}
+	var windows []domain.QuotaWindow
+	if err := p.st.Read(ctx, tid, func(repos store.Repos) error {
+		var listErr error
+		windows, listErr = repos.Metering.ListQuotaWindows(ctx, tenantstore.QuotaWindowFilter{})
+		return listErr
+	}); err != nil {
+		return workstream.BudgetSnapshot{}, err
+	}
+	eval := domain.EvaluateQuotaWindows(windows, tid, workstreamID, job, time.Now().UTC())
+	out.Blocked = eval.Blocked
+	out.StopReason = eval.StopReason
+	out.LimitUSD = eval.LimitUSD
+	out.SpentUSD = eval.SpentUSD
+	out.LimitTokens = eval.LimitTokens
+	out.TotalTokens = eval.SpentTokens
+	if out.LimitUSD > 0 {
+		out.RemainingUSD = max(0, out.LimitUSD-out.SpentUSD)
+	}
+	return out, nil
+}
+
 // realHarness wires real store.Store, real apihttp.Authenticator, real
 // apihttp.RegisterCatalogRoutes, real apihttp.ForgeSyncService, real
-// apihttp.TenantWorkClassResolver, and real aocli.Run (zero core mocks).
+// apihttp.TenantWorkClassResolver, real workstream.Spawner, and real aocli.Run.
 type realHarness struct {
 	tmpDir      string
 	st          *store.Store
@@ -34,6 +70,7 @@ type realHarness struct {
 	forgeSrv    *httptest.Server
 	forgeSync   *apihttp.ForgeSyncService
 	wcResolver  *apihttp.TenantWorkClassResolver
+	spawner     *workstream.Spawner
 	tokens      map[string]string
 	projectIDs  map[string]string // "tenant:slug" -> id
 	polledMu    sync.Mutex
@@ -131,6 +168,15 @@ func (h *realHarness) setupMultiTenantControlPlane(ctx context.Context, tA, tB s
 		RequireMFA:       false,
 	})
 	h.wcResolver = apihttp.NewTenantWorkClassResolver(h.st, baseCat)
+	h.spawner = workstream.NewSpawner(workstream.SpawnerConfig{
+		Policy: workclass.NewPolicyEvaluator(baseCat),
+		WorkClassResolver: func(ctx context.Context, tenantID string) (*workclass.Catalog, error) {
+			return h.wcResolver.ResolveCatalog(ctx, domain.TenantID(tenantID))
+		},
+		Budget:      storeQuotaBudgetProvider{st: h.st},
+		Submitter:   recordingSubmitter{},
+		MultiTenant: true,
+	})
 
 	// Real HTTP fake GitHub server recording which owner/repo paths ForgeSyncService actually polls.
 	h.forgeSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -306,18 +352,62 @@ func (h *realHarness) assertWorkClassAllowsPath(ctx context.Context, tenant, dif
 	return nil
 }
 
-func (h *realHarness) tenantSetsMonthlyQuota(tenant string, limitUSD float64) error {
+func (h *realHarness) tenantSetsExhaustedMonthlyQuota(tenant string, limitUSD float64) error {
 	code, doc, err := h.apiCall(http.MethodPut, "/api/v1/metering/quotas", tenant, map[string]any{
 		"scope":     "tenant",
 		"scope_id":  tenant,
 		"period":    "monthly",
 		"limit_usd": limitUSD,
+		"spent_usd": limitUSD,
 	})
 	if err != nil {
 		return err
 	}
 	if code != http.StatusCreated && code != http.StatusOK {
 		return fmt.Errorf("set quota for %s: HTTP %d (%v)", tenant, code, doc)
+	}
+	return nil
+}
+
+func (h *realHarness) spawnForTenant(ctx context.Context, tenant string) (workstream.SpawnWorkstreamResponse, *workstream.TypedError) {
+	caller := workstream.CallerIdentity{
+		TenantID:     tenant,
+		Worker:       "worker-1",
+		Job:          "job-1",
+		WorkstreamID: "ws-parent-" + tenant,
+		WorkClass:    workclass.PresetPlannerSteward,
+		SpawnDepth:   0,
+	}
+	req := workstream.SpawnWorkstreamRequest{
+		WorkClass:    workclass.PresetAutonomousFeature,
+		Title:        "Quota enforcement check",
+		EstimatedUSD: 1.0,
+	}
+	return h.spawner.Spawn(ctx, caller, req)
+}
+
+func (h *realHarness) assertWorkstreamSpawnBlockedByQuota(ctx context.Context, tenant, wantReason string) error {
+	resp, typedErr := h.spawnForTenant(ctx, tenant)
+	if typedErr == nil {
+		return fmt.Errorf("expected workstream spawn for %s to be blocked with reason %q, but it succeeded (%+v)", tenant, wantReason, resp)
+	}
+	if typedErr.Code != workstream.ErrCodeBudgetExceeded {
+		return fmt.Errorf("expected error code %q for %s, got %q (%s)", workstream.ErrCodeBudgetExceeded, tenant, typedErr.Code, typedErr.Message)
+	}
+	gotReason, _ := typedErr.Details["stop_reason"].(string)
+	if gotReason != wantReason {
+		return fmt.Errorf("expected stop_reason %q for %s, got %q (details=%v)", wantReason, tenant, gotReason, typedErr.Details)
+	}
+	return nil
+}
+
+func (h *realHarness) assertWorkstreamSpawnAllowed(ctx context.Context, tenant string) error {
+	resp, typedErr := h.spawnForTenant(ctx, tenant)
+	if typedErr != nil {
+		return fmt.Errorf("expected workstream spawn for %s to succeed, got %s: %s", tenant, typedErr.Code, typedErr.Message)
+	}
+	if resp.WorkflowRunID == "" {
+		return fmt.Errorf("expected non-empty workflow_run_id for %s, got %+v", tenant, resp)
 	}
 	return nil
 }
@@ -341,38 +431,6 @@ func (h *realHarness) assertListProjectsContains(tenant, slug string, wantPresen
 	}
 	if found != wantPresent {
 		return fmt.Errorf("tenant %s projects contains %q = %v, want %v (all=%v)", tenant, slug, found, wantPresent, rawList)
-	}
-	return nil
-}
-
-func (h *realHarness) assertTenantQuota(ctx context.Context, tenant string, wantUSD float64) error {
-	var quotas []domain.QuotaWindow
-	if err := h.st.Read(ctx, domain.TenantID(tenant), func(repos store.Repos) error {
-		var err error
-		quotas, err = repos.Metering.ListQuotaWindows(ctx, tenantstore.QuotaWindowFilter{})
-		return err
-	}); err != nil {
-		return err
-	}
-	for _, q := range quotas {
-		if q.Period == "monthly" && q.LimitUSD == wantUSD {
-			return nil
-		}
-	}
-	return fmt.Errorf("tenant %s missing monthly quota %.2f USD (got %+v)", tenant, wantUSD, quotas)
-}
-
-func (h *realHarness) assertTenantHasNoQuotas(ctx context.Context, tenant string) error {
-	var quotas []domain.QuotaWindow
-	if err := h.st.Read(ctx, domain.TenantID(tenant), func(repos store.Repos) error {
-		var err error
-		quotas, err = repos.Metering.ListQuotaWindows(ctx, tenantstore.QuotaWindowFilter{})
-		return err
-	}); err != nil {
-		return err
-	}
-	if len(quotas) != 0 {
-		return fmt.Errorf("expected tenant %s to have 0 quotas, got %+v", tenant, quotas)
 	}
 	return nil
 }
@@ -465,15 +523,15 @@ func InitializeScenario(sc *godog.ScenarioContext) {
 	sc.Step(`^tenant "([^"]*)" configures WorkClass "([^"]*)" with extra protected path "([^"]*)" via the Control API$`, h.tenantConfiguresWorkClassProtectedPath)
 	sc.Step(`^live WorkClass policy evaluation for tenant "([^"]*)" blocks diff path "([^"]*)" on "([^"]*)"$`, h.assertWorkClassBlocksPath)
 	sc.Step(`^live WorkClass policy evaluation for tenant "([^"]*)" allows diff path "([^"]*)" on "([^"]*)"$`, h.assertWorkClassAllowsPath)
-	sc.Step(`^tenant "([^"]*)" sets a monthly quota of ([0-9.]+) USD via the Control API$`, h.tenantSetsMonthlyQuota)
+	sc.Step(`^tenant "([^"]*)" sets an exhausted monthly quota of ([0-9.]+) USD via the Control API$`, h.tenantSetsExhaustedMonthlyQuota)
 	sc.Step(`^listing projects via the Control API for tenant "([^"]*)" includes "([^"]*)"$`, func(tenant, slug string) error {
 		return h.assertListProjectsContains(tenant, slug, true)
 	})
 	sc.Step(`^listing projects via the Control API for tenant "([^"]*)" does not include "([^"]*)"$`, func(tenant, slug string) error {
 		return h.assertListProjectsContains(tenant, slug, false)
 	})
-	sc.Step(`^tenant "([^"]*)" has a persisted monthly quota of ([0-9.]+) USD$`, h.assertTenantQuota)
-	sc.Step(`^tenant "([^"]*)" has no persisted quotas$`, h.assertTenantHasNoQuotas)
+	sc.Step(`^live workstream spawn admission for tenant "([^"]*)" is blocked with reason "([^"]*)"$`, h.assertWorkstreamSpawnBlockedByQuota)
+	sc.Step(`^live workstream spawn admission for tenant "([^"]*)" is allowed$`, h.assertWorkstreamSpawnAllowed)
 
 	sc.Step(`^an XDG ao config\.yml with control_plane_url "([^"]*)", tenant "([^"]*)", and telemetry listen "([^"]*)"$`, h.givenXDGConfig)
 	sc.Step(`^I run "([^"]*)" with no URL or tenant flags$`, func(ctx context.Context, cmdLine string) error {

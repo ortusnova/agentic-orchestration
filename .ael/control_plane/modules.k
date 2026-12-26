@@ -22,6 +22,7 @@ ext.Module("billing") {
         ael.Forbid(ref.component("channel_adapters")) { reason = "Billing leaf package never imports external chat adapters." }
         ael.Forbid(ref.component("attempt_tokens")) { reason = "Billing leaf package never imports attempt token services." }
         ael.Forbid(ref.component("bundle_store")) { reason = "Billing leaf package never imports bundle storage." }
+        ael.Forbid(ref.component("cnpg")) { reason = "Billing leaf package never imports database/sql or SQL drivers." }
     ]
 }
 
@@ -225,6 +226,7 @@ ext.Module("bundle_store") {
         ael.Forbid(ref.component("channel_adapters")) { reason = "Bundle store never imports external chat adapters." }
         ael.Forbid(ref.component("attempt_tokens")) { reason = "Bundle store stays decoupled from token service internals." }
         ael.Forbid(ref.component("web_ui")) { reason = "Bundle store never imports embedded SPA handlers." }
+        ael.Forbid(ref.component("cnpg")) { reason = "Bundle store never imports database/sql or SQL drivers." }
     ]
 }
 
@@ -244,6 +246,7 @@ ext.Module("ci_rehearsal") {
         ael.Forbid(ref.component("acp_gateway")) { reason = "CI rehearsal control module never imports ACP gateway internals." }
         ael.Forbid(ref.component("romcp")) { reason = "CI rehearsal control module never imports read-only observability MCPs." }
         ael.Forbid(ref.component("channel_adapters")) { reason = "CI rehearsal control module never imports external chat adapters." }
+        ael.Forbid(ref.component("cnpg")) { reason = "CI rehearsal control module never imports database/sql or SQL drivers." }
     ]
 }
 
@@ -264,6 +267,7 @@ ext.Module("files_policy") {
         ael.Forbid(ref.component("romcp")) { reason = "Files policy never imports read-only observability MCPs." }
         ael.Forbid(ref.component("channel_adapters")) { reason = "Files policy never imports external chat adapters." }
         ael.Forbid(ref.component("bundle_store")) { reason = "Files policy stays decoupled from bundle storage internals." }
+        ael.Forbid(ref.component("cnpg")) { reason = "Files policy never imports database/sql or SQL drivers." }
     ]
 }
 
@@ -291,6 +295,7 @@ ext.Module("story_dispatcher") {
         ael.Forbid(ref.component("channel_adapters")) { reason = "Story dispatcher never depends on optional external chat adapters." }
         ael.Forbid(ref.component("bundle_store")) { reason = "Story dispatcher stays decoupled from bundle storage internals." }
         ael.Forbid(ref.component("web_ui")) { reason = "Story dispatcher never imports embedded SPA handlers." }
+        ael.Forbid(ref.component("cnpg")) { reason = "Story dispatcher never imports database/sql or SQL drivers." }
     ]
 }
 
@@ -310,6 +315,7 @@ ext.Module("web_ui") {
         ael.Forbid(ref.component("attempt_tokens")) { reason = "Embedded UI handler never imports attempt token services." }
         ael.Forbid(ref.component("bundle_store")) { reason = "Embedded UI handler never imports bundle storage." }
         ael.Forbid(ref.component("story_dispatcher")) { reason = "Embedded UI handler never imports story dispatchers." }
+        ael.Forbid(ref.component("cnpg")) { reason = "Embedded UI handler never imports database/sql or SQL drivers." }
     ]
 }
 ext.Module("cp_egress") {
@@ -339,6 +345,7 @@ ext.Module("cp_egress") {
         ael.Forbid(ref.component("api_store_system")) { reason = "Isolated egress role never imports system SQL persistence (Invariant 11)." }
         ael.Forbid(ref.component("api_http")) { reason = "Isolated egress role never imports control HTTP/UI handlers (Invariant 11)." }
         ael.Forbid(ref.component("hatchet")) { reason = "Isolated egress role never connects directly to the durable orchestrator (Invariant 11)." }
+        ael.Forbid(ref.component("cnpg")) { reason = "Isolated egress role never imports database/sql or SQL drivers (Invariant 11)." }
     ]
 }
 
@@ -368,6 +375,7 @@ ext.Module("acp_gateway") {
         ael.Forbid(ref.component("api_store_system")) { reason = "Isolated ACP role never imports system SQL persistence (Invariant 11)." }
         ael.Forbid(ref.component("api_http")) { reason = "Isolated ACP role never imports control HTTP/UI handlers (Invariant 11)." }
         ael.Forbid(ref.component("hatchet")) { reason = "Isolated ACP role never connects directly to the durable orchestrator (Invariant 11)." }
+        ael.Forbid(ref.component("cnpg")) { reason = "Isolated ACP role never imports database/sql or SQL drivers (Invariant 11)." }
     ]
 }
 
@@ -388,6 +396,7 @@ ext.Module("workstream_dispatch") {
         ael.Forbid(ref.component("acp_gateway")) { reason = "Workstream dispatcher stays decoupled from ACP gateway transport." }
         ael.Forbid(ref.component("channel_adapters")) { reason = "Core dispatch never depends on optional external chat adapters." }
         ael.Forbid(ref.component("web_ui")) { reason = "Workstream dispatcher never imports embedded SPA handlers." }
+        ael.Forbid(ref.component("cnpg")) { reason = "Workstream dispatcher never imports database/sql or SQL drivers." }
     ]
 }
 
@@ -406,6 +415,7 @@ ext.Module("romcp") {
         ael.Forbid(ref.component("workstream_dispatch")) { reason = "Read-only MCP handlers never dispatch workstreams." }
         ael.Forbid(ref.component("channel_adapters")) { reason = "Read-only MCP handlers never depend on optional chat adapters." }
         ael.Forbid(ref.component("web_ui")) { reason = "Read-only MCP handlers never import embedded SPA handlers." }
+        ael.Forbid(ref.component("cnpg")) { reason = "Read-only MCP handlers never import database/sql or SQL drivers." }
     ]
 }
 
@@ -424,6 +434,7 @@ ext.Module("channel_adapters") {
         ael.Forbid(ref.component("acp_gateway")) { reason = "Channel adapters never import ACP gateway internals." }
         ael.Forbid(ref.component("romcp")) { reason = "Channel adapters never import read-only MCP internals." }
         ael.Forbid(ref.component("web_ui")) { reason = "Channel adapters never import embedded SPA handlers." }
+        ael.Forbid(ref.component("cnpg")) { reason = "Channel adapters never import database/sql or SQL drivers." }
     ]
 }
 
@@ -513,12 +524,19 @@ impl.Bind(ref.component("api_store_tenant")) {
         impl.glob("control-plane/internal/api/store/migrations/postgres/*.sql"),
         impl.glob("control-plane/internal/api/store/migrations/sqlite/*.sql"),
     ]
+    code = [
+        impl.symbol("DBTX", file="control-plane/internal/api/store/tenant/repos.go"),
+    ]
 }
 
 impl.Bind(ref.component("api_store_system")) {
     owns = [
         impl.glob("control-plane/internal/api/store/*.go"),
         impl.glob("control-plane/internal/api/store/system/*.go"),
+    ]
+    code = [
+        impl.symbol("DBTX", file="control-plane/internal/api/store/system/repos.go"),
+        impl.symbol("Store::WithTx", file="control-plane/internal/api/store/store.go"),
     ]
 }
 
