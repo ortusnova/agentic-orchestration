@@ -6,6 +6,8 @@
 name: Architecture (AEL)
 
 on:
+  push:
+    branches: [main]
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]
   pull_request_review:
@@ -24,6 +26,7 @@ concurrency:
 env:
   AEL_VERSION: ortusnova-v0.3.0.1
   AEL_SHA256_LINUX_AMD64: 1695f7b86b8e57f71f1cd5b7f7f1f1d3402179817869eb389c0d52460bcbfe86
+  ACTIONLINT_VERSION: v1.7.7
 
 jobs:
   ael:
@@ -139,6 +142,13 @@ jobs:
 
       - name: Check deployment-agnostic personal hostname ratchet
         run: python3 .github/scripts/check-no-personal-hostnames.py
+
+      - name: Lint GitHub Actions workflows with actionlint
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          GOBIN="$HOME/.local/bin" GOWORK=off go install "github.com/rhysd/actionlint/cmd/actionlint@${ACTIONLINT_VERSION}"
+          "$HOME/.local/bin/actionlint"
 
       - name: Run monotonic ratchet & base-branch CODEOWNERS guard
         env:

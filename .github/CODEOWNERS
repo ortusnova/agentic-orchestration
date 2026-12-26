@@ -2,11 +2,26 @@
 # and AEL-locked security/safety verifiers require explicit human architect
 # review. Autonomous agents must not self-approve changes to these paths.
 
-# Architecture constitution, AEL model, pinfile (.ael/ael.pins),
-# pinned Go AST architecture checks, linter boundary config, and behavioral acceptance specs
+# Architecture constitution, agent contracts, AEL model, pinfile (.ael/ael.pins),
+# pinned Go AST architecture checks, linter boundary configs, root Makefile,
+# and behavioral acceptance specs
 /PRODUCT.md @briancappello
+/AGENTS.md @briancappello
+/Makefile @briancappello
+/docs/REVIEW_BASELINE.md @briancappello
+/docs/architecture-review-and-cleanup-plan.md @briancappello
 /.ael/ @briancappello
+/acp-broker/.golangci.yml @briancappello
 /control-plane/.golangci.yml @briancappello
+/deploy/envfile/.golangci.yml @briancappello
+/deploy/kind/fixtures/fake-git/.golangci.yml @briancappello
+/deploy/kind/fixtures/fake-llm/.golangci.yml @briancappello
+/deploy/workflow/.golangci.yml @briancappello
+/org-context/.golangci.yml @briancappello
+/pkg/openspec/.golangci.yml @briancappello
+/pkg/workclass/.golangci.yml @briancappello
+/smol-builder/.golangci.yml @briancappello
+/worker-daemon/.golangci.yml @briancappello
 /control-plane/internal/archtest/ @briancappello
 /control-plane/features/ @briancappello
 
@@ -27,9 +42,13 @@
 
 # AEL-pinned security & safety verifier tests
 /control-plane/cmd/ao-control/main_test.go @briancappello
+/control-plane/cmd/ao-control/multi_tenant_test.go @briancappello
 /control-plane/internal/acpgateway/multitenant_isolation_test.go @briancappello
+/control-plane/internal/admin/install_test.go @briancappello
+/control-plane/internal/cirehearsal/cirehearsal_test.go @briancappello
 /control-plane/internal/dispatcher/dispatcher_test.go @briancappello
 /control-plane/internal/egress/egress_test.go @briancappello
+/control-plane/internal/egress/security_multitenant_test.go @briancappello
 /control-plane/internal/workstream/spawn_test.go @briancappello
 /control-plane/internal/api/domain/boundary_proposal_contract_test.go @briancappello
 /control-plane/internal/api/http/auth_test.go @briancappello
@@ -40,5 +59,7 @@
 /control-plane/internal/api/store/store_test.go @briancappello
 /control-plane/internal/api/store/postgres_rls_all_tables_test.go @briancappello
 /control-plane/internal/aocli/boundary_proposals_contract_test.go @briancappello
+/control-plane/internal/aocli/config_test.go @briancappello
 /worker-daemon/internal/daemon/adaptive_test.go @briancappello
+/worker-daemon/internal/deliverable/cirehearsal/cirehearsal_test.go @briancappello
 /worker-daemon/internal/deliverable/engineering/workclass_test.go @briancappello

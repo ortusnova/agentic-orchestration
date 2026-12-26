@@ -61,6 +61,12 @@ CHECKED_SUFFIXES = (
     ".mjs",
     ".sql",
     ".md",
+    ".k",
+    ".feature",
+    ".txt",
+    ".conf",
+    ".env",
+    ".Dockerfile",
 )
 
 CHECKED_NAME_PREFIXES = (

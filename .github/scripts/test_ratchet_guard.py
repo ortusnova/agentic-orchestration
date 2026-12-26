@@ -143,17 +143,70 @@ class CodeownersParsingTests(unittest.TestCase):
         rules = RG.parse_codeowners(co_path.read_text(encoding="utf-8"))
         for protected in (
             ".ael/system.k",
+            "PRODUCT.md",
+            "AGENTS.md",
+            "Makefile",
+            "docs/REVIEW_BASELINE.md",
+            "docs/architecture-review-and-cleanup-plan.md",
+            "acp-broker/.golangci.yml",
+            "control-plane/.golangci.yml",
+            "deploy/envfile/.golangci.yml",
+            "deploy/kind/fixtures/fake-git/.golangci.yml",
+            "deploy/kind/fixtures/fake-llm/.golangci.yml",
+            "deploy/workflow/.golangci.yml",
+            "org-context/.golangci.yml",
+            "pkg/openspec/.golangci.yml",
+            "pkg/workclass/.golangci.yml",
+            "smol-builder/.golangci.yml",
+            "worker-daemon/.golangci.yml",
+            "control-plane/internal/archtest/arch_test.go",
+            "control-plane/features/write_to_effect_catalog.feature",
             ".github/CODEOWNERS",
             ".github/workflows/architecture.yml",
             ".github/workflows/ci.yml",
             ".github/workflows/e2e-kind.yml",
             ".github/scripts/ratchet-guard.py",
             "pkg/workclass/policy.go",
+            "control-plane/cmd/ao-control/multi_tenant_test.go",
+            "control-plane/internal/admin/install_test.go",
+            "control-plane/internal/aocli/config_test.go",
+            "control-plane/internal/cirehearsal/cirehearsal_test.go",
+            "control-plane/internal/egress/security_multitenant_test.go",
+            "worker-daemon/internal/deliverable/cirehearsal/cirehearsal_test.go",
         ):
             self.assertTrue(
                 RG.owners_for_path(rules, protected),
                 f"expected CODEOWNERS protection for {protected}",
             )
+
+    def test_default_protected_patterns_cover_repo_governance_and_drop_stale_paths(self) -> None:
+        for stale in (
+            "/scripts/vmhost/ratchet-guard.py",
+            "/scripts/vmhost/check-rehearsal-budgets.py",
+            "/scripts/vmhost/hatchet-ci-rehearsal.sh",
+            "/tests/test_no_github_actions.py",
+        ):
+            self.assertNotIn(stale, RG.DEFAULT_PROTECTED_PATTERNS)
+
+        for protected in (
+            "Makefile",
+            "AGENTS.md",
+            "PRODUCT.md",
+            "docs/REVIEW_BASELINE.md",
+            "control-plane/internal/archtest/arch_test.go",
+            "control-plane/features/write_to_effect_catalog.feature",
+            "control-plane/.golangci.yml",
+            "deploy/kind/fixtures/fake-git/.golangci.yml",
+            "worker-daemon/.golangci.yml",
+            ".ael/ontology.k",
+        ):
+            self.assertTrue(
+                RG.is_default_protected_path(protected),
+                f"expected DEFAULT_PROTECTED_PATTERNS to protect {protected}",
+            )
+
+        self.assertFalse(RG.is_default_protected_path("README.md"))
+        self.assertFalse(RG.is_default_protected_path("control-plane/internal/api/http/foo.go"))
 
 
 class RatchetGuardEvaluationTests(unittest.TestCase):

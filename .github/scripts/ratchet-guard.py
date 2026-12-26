@@ -63,16 +63,19 @@ DISALLOWED_ROLES = frozenset({"read", "triage", "none"})
 # exists on the base branch.
 DEFAULT_PROTECTED_PATTERNS: tuple[str, ...] = (
     "/.ael/",
+    "/PRODUCT.md",
+    "/AGENTS.md",
+    "/Makefile",
+    "/docs/REVIEW_BASELINE.md",
+    "/control-plane/internal/archtest/",
+    "/control-plane/features/",
+    ".golangci.yml",
     "/pkg/workclass/",
     "/.github/CODEOWNERS",
     "/.github/workflows/architecture.yml",
     "/.github/workflows/ci.yml",
     "/.github/workflows/e2e-kind.yml",
     "/.github/scripts/",
-    "/scripts/vmhost/ratchet-guard.py",
-    "/scripts/vmhost/check-rehearsal-budgets.py",
-    "/scripts/vmhost/hatchet-ci-rehearsal.sh",
-    "/tests/test_no_github_actions.py",
 )
 
 # Metadata keys in JSON budget files that do not alter numeric enforcement.

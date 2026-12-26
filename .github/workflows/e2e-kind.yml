@@ -70,6 +70,10 @@ jobs:
             workbench/ \
             org-context/ \
             deploy/kind/ \
+            deploy/envfile/ \
+            deploy/workflow/ \
+            deploy/nono-version.sh \
+            deploy/test-egress-live.sh \
             e2e/ \
             .github/workflows/e2e-kind.yml)"
           if [ -n "$changed" ]; then

@@ -5,7 +5,7 @@ GO_LIBS := pkg/workclass pkg/openspec
 GO_MODULES := acp-broker smol-builder worker-daemon
 COMPONENTS := $(GO_LIBS) workbench org-context control-plane $(GO_MODULES)
 
-.PHONY: help test lint ael-check ael-check-arch ael-hooks check-latest licenses no-placeholder no-personal-hostnames arch-test features specs dist dev-up dev-down dev-reload dev-reset dev-status dev-logs e2e
+.PHONY: help test lint golangci-parity ael-check ael-check-arch ael-hooks check-latest licenses no-placeholder no-personal-hostnames arch-test features specs dist dev-up dev-down dev-reload dev-reset dev-status dev-logs e2e
 
 help: ## Show the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-15s %s\n", $$1, $$2}'
@@ -34,6 +34,9 @@ no-placeholder: ## Fail if a tracked file spells smolvm's credential-placeholder
 
 no-personal-hostnames: ## Fail if a tracked source, config, or test file leaks personal hostnames, domains, or usernames
 	@python3 .github/scripts/check-no-personal-hostnames.py
+
+golangci-parity: ## Verify all 11 Go modules keep unified strict .golangci.yml settings
+	@python3 .github/scripts/check-golangci-parity.py
 
 arch-test: ## Run typed Go AST architecture tests (dead-end resource detector, layer/transport boundaries, HTTP auth coverage)
 	@cd control-plane && go test -race -count=1 ./internal/archtest/...
@@ -72,6 +75,10 @@ ael-check: ## Enforce AEL architecture check, native vet --fail-on all, and diff
 	  elif git rev-parse --verify main > /dev/null 2>&1; then \
 	    base="$$(git merge-base main HEAD 2>/dev/null || true)"; \
 	  fi; \
+	fi; \
+	if [ -z "$$base" ] && [ "$(AEL_ALLOW_EMPTY_BASE)" != "1" ]; then \
+	  echo "ael-check: unable to resolve git base (origin/main or main merge-base); fetch main, set AEL_BASE=<sha>, or pass AEL_ALLOW_EMPTY_BASE=1 explicitly" >&2; \
+	  exit 1; \
 	fi; \
 	check_flags="--no-daemon check --strict"; \
 	if [ "$(AEL_ALLOW_SPEC_EDIT)" = "1" ]; then \

@@ -109,6 +109,7 @@ JOB_SPECS: dict[str, dict[str, object]] = {
             "workbench/frontend",
             "org-context",
             "worker-daemon",
+            "acp-broker",
             "deploy/test-egress-live.sh",
             "deploy/nono-version.sh",
             "Makefile",
@@ -120,9 +121,33 @@ JOB_SPECS: dict[str, dict[str, object]] = {
     },
 }
 
+E2E_KIND_PATHS: list[str] = [
+    "Makefile",
+    "go.work",
+    "go.work.sum",
+    "pkg",
+    "control-plane",
+    "worker-daemon",
+    "acp-broker",
+    "workbench",
+    "org-context",
+    "deploy/kind",
+    "deploy/envfile",
+    "deploy/workflow",
+    "deploy/nono-version.sh",
+    "deploy/test-egress-live.sh",
+    "e2e",
+    ".github/workflows/e2e-kind.yml",
+]
+
 CHECK_NAME_TO_KEY = {
     spec["check_name"]: key for key, spec in JOB_SPECS.items()
 }
+
+
+def e2e_kind_should_run(changed_files: list[str]) -> bool:
+    """Return True when any changed file triggers the Portable E2E (kind) workflow."""
+    return any(path_matches(f, E2E_KIND_PATHS) for f in changed_files)
 
 
 def path_matches(changed_file: str, dep_paths: list[str]) -> bool:

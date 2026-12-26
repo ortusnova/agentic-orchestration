@@ -4,6 +4,8 @@
 name: CI
 
 on:
+  push:
+    branches: [main]
   pull_request:
   workflow_dispatch:
 
@@ -167,6 +169,7 @@ jobs:
         env:
           AO_TEST_POSTGRES_URL: postgres://ao_app:ao_test_pass@127.0.0.1:5432/ao_control?sslmode=disable
           AO_TEST_POSTGRES_ADMIN_URL: postgres://postgres@127.0.0.1:5432/postgres?sslmode=disable
+          AO_REQUIRE_POSTGRES_TESTS: "1"
         run: make -C control-plane test
       - if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane'].run }}
         run: make -C control-plane lint LINTER=golangci-lint
@@ -262,6 +265,7 @@ jobs:
         if: ${{ fromJSON(needs.changes.outputs.plan)['org-context'].run }}
         env:
           ORG_CONTEXT_TEST_POSTGRES_URL: postgres://postgres@127.0.0.1:5432/org_context?sslmode=disable
+          AO_REQUIRE_POSTGRES_TESTS: "1"
         run: make -C org-context test
       - if: ${{ fromJSON(needs.changes.outputs.plan)['org-context'].run }}
         run: make -C org-context lint

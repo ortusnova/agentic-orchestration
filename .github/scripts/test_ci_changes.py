@@ -144,12 +144,12 @@ class TestCIChanges(unittest.TestCase):
     def test_fix_push_reuses_passing_run_for_unchanged_components(self) -> None:
         git(str(self.repo), "checkout", "-b", "pr/fix")
         write(self.repo / "control-plane" / "Makefile", "all:\n")
-        write(self.repo / "acp-broker" / "x.go", "package d // v1\n")
+        write(self.repo / "smol-builder" / "x.go", "package d // v1\n")
         git(str(self.repo), "add", "-A")
         git(str(self.repo), "commit", "-m", "c1")
         c1_sha = git(str(self.repo), "rev-parse", "HEAD")
 
-        write(self.repo / "acp-broker" / "x.go", "package d // v2\n")
+        write(self.repo / "smol-builder" / "x.go", "package d // v2\n")
         git(str(self.repo), "add", "-A")
         git(str(self.repo), "commit", "-m", "c2 fix lint")
         c2_sha = git(str(self.repo), "rev-parse", "HEAD")
@@ -184,7 +184,7 @@ class TestCIChanges(unittest.TestCase):
                             "conclusion": "success",
                         },
                         {
-                            "name": "Go (acp-broker)",
+                            "name": "Go (smol-builder)",
                             "status": "completed",
                             "conclusion": "failure",
                         },
@@ -204,11 +204,35 @@ class TestCIChanges(unittest.TestCase):
             head_repo="o/r",
             gh_api_fn=fake_api,
         )
-        self.assertTrue(plan["acp-broker"]["run"])
+        self.assertTrue(plan["smol-builder"]["run"])
         self.assertFalse(plan["control-plane-live"]["run"])
         self.assertIn("9001", str(plan["control-plane-live"]["reason"]))
         self.assertFalse(plan["control-plane"]["run"])
         self.assertIn("9001", str(plan["control-plane"]["reason"]))
+
+    def test_acp_broker_only_pr_triggers_acp_broker_and_control_plane_live(self) -> None:
+        git(str(self.repo), "checkout", "-b", "pr/acp-broker")
+        write(self.repo / "acp-broker" / "cmd" / "acp-broker" / "main.go", "package main\n")
+        git(str(self.repo), "add", "-A")
+        git(str(self.repo), "commit", "-m", "acp-broker change")
+        head_sha = git(str(self.repo), "rev-parse", "HEAD")
+
+        plan = ci_changes.build_plan(
+            repo_dir=str(self.repo),
+            event_name="pull_request",
+            base_sha=self.main_sha,
+            head_sha=head_sha,
+            gh_api_fn=lambda _: {"workflow_runs": []},
+        )
+        self.assertTrue(plan["acp-broker"]["run"])
+        self.assertTrue(plan["control-plane-live"]["run"])
+        self.assertFalse(plan["control-plane"]["run"])
+        self.assertFalse(plan["worker-daemon"]["run"])
+        self.assertFalse(plan["smol-builder"]["run"])
+        self.assertFalse(plan["org-context"]["run"])
+        self.assertFalse(plan["workbench"]["run"])
+        self.assertFalse(plan["deploy"]["run"])
+        self.assertFalse(plan["repo"]["run"])
 
     def test_ci_workflow_edit_invalidates_all_jobs(self) -> None:
         git(str(self.repo), "checkout", "-b", "pr/ci")
@@ -339,6 +363,37 @@ class TestCIChanges(unittest.TestCase):
                 self.assertFalse(plan["worker-daemon"]["run"])
                 self.assertFalse(plan["org-context"]["run"])
                 self.assertFalse(plan["workbench"]["run"])
+
+    def test_e2e_kind_triggers_and_workflow_parity(self) -> None:
+        for rel in (
+            "deploy/envfile/validate.go",
+            "deploy/workflow/check.go",
+            "deploy/nono-version.sh",
+            "deploy/test-egress-live.sh",
+            "acp-broker/cmd/acp-broker/main.go",
+            "deploy/kind/dev.sh",
+        ):
+            self.assertTrue(
+                ci_changes.e2e_kind_should_run([rel]),
+                f"expected {rel} to trigger e2e-kind",
+            )
+        self.assertFalse(ci_changes.e2e_kind_should_run(["README.md", "docs/README.md"]))
+
+        workflow_path = pathlib.Path(__file__).resolve().parents[1] / "workflows" / "e2e-kind.yml"
+        workflow_text = workflow_path.read_text(encoding="utf-8")
+        for expected in (
+            "deploy/kind/",
+            "deploy/envfile/",
+            "deploy/workflow/",
+            "deploy/nono-version.sh",
+            "deploy/test-egress-live.sh",
+            "acp-broker/",
+        ):
+            self.assertIn(
+                expected,
+                workflow_text,
+                f"expected {expected} in .github/workflows/e2e-kind.yml trigger paths",
+            )
 
 
 if __name__ == "__main__":
