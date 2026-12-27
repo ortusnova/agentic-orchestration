@@ -47,6 +47,11 @@ func (s Secret) IsEmpty() bool {
 	return s.value == ""
 }
 
+// IsZero reports whether s is empty, enabling encoding/json's omitzero tag.
+func (s Secret) IsZero() bool {
+	return s.value == ""
+}
+
 // Equal compares two secrets in constant time using SHA-256 digests so neither
 // secret content nor secret length leaks via timing side channels.
 func (s Secret) Equal(other Secret) bool {
@@ -70,8 +75,12 @@ func (s Secret) LogValue() slog.Value {
 	return slog.StringValue(Redacted)
 }
 
-// MarshalText implements encoding.TextMarshaler by returning Redacted.
+// MarshalText implements encoding.TextMarshaler by returning Redacted for
+// non-empty secrets and an empty byte slice when the secret is empty.
 func (s Secret) MarshalText() ([]byte, error) {
+	if s.value == "" {
+		return nil, nil
+	}
 	return []byte(Redacted), nil
 }
 
@@ -85,8 +94,13 @@ func (s *Secret) UnmarshalText(b []byte) error {
 	return nil
 }
 
-// MarshalJSON implements json.Marshaler by always encoding Redacted.
+// MarshalJSON implements json.Marshaler by encoding Redacted for non-empty
+// secrets and "" when the secret is empty (so unset optional secret fields
+// round-trip cleanly while populated secrets fail closed on unmarshal).
 func (s Secret) MarshalJSON() ([]byte, error) {
+	if s.value == "" {
+		return []byte(`""`), nil
+	}
 	return []byte(`"` + Redacted + `"`), nil
 }
 

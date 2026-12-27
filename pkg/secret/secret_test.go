@@ -107,7 +107,7 @@ func TestSecretUnmarshalJSONAndText(t *testing.T) {
 		t.Fatalf("failed UnmarshalJSON clobbered existing secret")
 	}
 
-	// Round-tripping MarshalJSON -> UnmarshalJSON fails closed.
+	// Round-tripping MarshalJSON -> UnmarshalJSON fails closed for non-empty secrets.
 	marshaled, err := json.Marshal(got)
 	if err != nil {
 		t.Fatalf("json.Marshal: %v", err)
@@ -115,6 +115,26 @@ func TestSecretUnmarshalJSONAndText(t *testing.T) {
 	var roundTrip cfg
 	if err := json.Unmarshal(marshaled, &roundTrip); !errors.Is(err, secret.ErrRedactedSentinel) {
 		t.Fatalf("round-trip UnmarshalJSON err = %v, want ErrRedactedSentinel", err)
+	}
+
+	// Empty secrets marshal as "" (and omit under omitzero) and round-trip cleanly.
+	var emptyCfg cfg
+	emptyJSON, err := json.Marshal(emptyCfg)
+	if err != nil {
+		t.Fatalf("json.Marshal empty: %v", err)
+	}
+	if string(emptyJSON) != `{"token":""}` {
+		t.Fatalf("empty JSON = %s, want {\"token\":\"\"}", emptyJSON)
+	}
+	var emptyRoundTrip cfg
+	if err := json.Unmarshal(emptyJSON, &emptyRoundTrip); err != nil {
+		t.Fatalf("empty round-trip UnmarshalJSON: %v", err)
+	}
+	if !emptyRoundTrip.Token.IsEmpty() || !emptyRoundTrip.Token.IsZero() {
+		t.Fatal("expected empty/zero Secret after empty round-trip")
+	}
+	if emptyText, err := (secret.Secret{}).MarshalText(); err != nil || len(emptyText) != 0 {
+		t.Fatalf("empty MarshalText = (%q, %v), want (\"\", nil)", emptyText, err)
 	}
 
 	// Invalid JSON type fails closed.
