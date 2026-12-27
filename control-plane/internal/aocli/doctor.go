@@ -53,7 +53,7 @@ func runDoctorCmd(ctx context.Context, args []string, g *globalFlags, opts Optio
 	}
 	proxyURL = firstNonEmpty(proxyURL, opts.Env("AO_TELEMETRY_PROXY_URL"), cfg.EffectiveTelemetryProxyURL())
 
-	client, _, rc := newClientFromFlags(g, opts)
+	client, _, rc := newClientFromFlags(ctx, g, opts)
 	if rc != ExitOK {
 		return rc
 	}

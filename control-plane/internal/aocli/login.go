@@ -367,11 +367,11 @@ func RunOIDCPKCELogin(ctx context.Context, opts LoginOptions) (Credentials, erro
 		go func() {
 			_ = srv.Serve(ln)
 		}()
-		defer func() {
-			shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer func(parentCtx context.Context) {
+			shutCtx, cancel := context.WithTimeout(context.WithoutCancel(parentCtx), 2*time.Second)
 			defer cancel()
 			_ = srv.Shutdown(shutCtx)
-		}()
+		}(ctx)
 	} else if redirectURI == "" {
 		redirectURI = "http://127.0.0.1:8799/callback"
 	}
@@ -540,9 +540,6 @@ func finalizeLoginTokens(
 // provider's token_endpoint, verifies any returned ID token fail-closed via
 // JWKS, and atomically persists the updated credentials to credsPath.
 func RefreshStoredCredentials(ctx context.Context, hc *http.Client, credsPath string, creds Credentials, nowFn func() time.Time) (Credentials, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if hc == nil {
 		hc = &http.Client{Timeout: DefaultTimeout}
 	}

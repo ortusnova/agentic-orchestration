@@ -406,7 +406,7 @@ func runGoalCmd(ctx context.Context, args []string, g *globalFlags, opts Options
 			_, _ = fmt.Fprintf(opts.Stderr, "ao: invalid --status %q\n", status)
 			return ExitUsage
 		}
-		client, project, code := newClientFromFlags(g, opts)
+		client, project, code := newClientFromFlags(ctx, g, opts)
 		if code != ExitOK {
 			return code
 		}
@@ -449,7 +449,7 @@ func runGoalCmd(ctx context.Context, args []string, g *globalFlags, opts Options
 			return ExitUsage
 		}
 		title := fs.Arg(0)
-		client, project, code := newClientFromFlags(g, opts)
+		client, project, code := newClientFromFlags(ctx, g, opts)
 		if code != ExitOK {
 			return code
 		}
@@ -487,7 +487,7 @@ func runGoalCmd(ctx context.Context, args []string, g *globalFlags, opts Options
 			return ExitUsage
 		}
 		goalID := fs.Arg(0)
-		client, _, code := newClientFromFlags(g, opts)
+		client, _, code := newClientFromFlags(ctx, g, opts)
 		if code != ExitOK {
 			return code
 		}
@@ -556,7 +556,7 @@ func runGoalCmd(ctx context.Context, args []string, g *globalFlags, opts Options
 			_, _ = fmt.Fprintln(opts.Stderr, "ao: reprioritize requires a numeric priority (positional or --priority)")
 			return ExitUsage
 		}
-		client, _, code := newClientFromFlags(g, opts)
+		client, _, code := newClientFromFlags(ctx, g, opts)
 		if code != ExitOK {
 			return code
 		}
@@ -620,7 +620,7 @@ func runInboxCmd(ctx context.Context, args []string, g *globalFlags, opts Option
 		return ExitUsage
 	}
 
-	client, project, code := newClientFromFlags(g, opts)
+	client, project, code := newClientFromFlags(ctx, g, opts)
 	if code != ExitOK {
 		return code
 	}
@@ -657,7 +657,7 @@ func runSpecPRsCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 		}
 		return ExitUsage
 	}
-	client, project, code := newClientFromFlags(g, opts)
+	client, project, code := newClientFromFlags(ctx, g, opts)
 	if code != ExitOK {
 		return code
 	}
@@ -721,7 +721,7 @@ func runUsageCmd(ctx context.Context, args []string, g *globalFlags, opts Option
 		}
 		return ExitUsage
 	}
-	client, project, code := newClientFromFlags(g, opts)
+	client, project, code := newClientFromFlags(ctx, g, opts)
 	if code != ExitOK {
 		return code
 	}
@@ -773,7 +773,7 @@ func runDecisionCmd(ctx context.Context, decision string, args []string, g *glob
 	}
 	targetID := fs.Arg(0)
 
-	client, _, code := newClientFromFlags(g, opts)
+	client, _, code := newClientFromFlags(ctx, g, opts)
 	if code != ExitOK {
 		return code
 	}
@@ -889,7 +889,7 @@ func runAttachCmd(ctx context.Context, args []string, g *globalFlags, opts Optio
 	}
 	targetID := fs.Arg(0)
 
-	client, project, code := newClientFromFlags(g, opts)
+	client, project, code := newClientFromFlags(ctx, g, opts)
 	if code != ExitOK {
 		return code
 	}
@@ -1030,7 +1030,7 @@ func runAttachCmd(ctx context.Context, args []string, g *globalFlags, opts Optio
 
 	if errors.Is(ctx.Err(), context.Canceled) {
 		if !readOnly {
-			intCtx, intCancel := context.WithTimeout(context.Background(), 3*time.Second)
+			intCtx, intCancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 			defer intCancel()
 			if _, err := sendCmd(intCtx, map[string]any{"op": "interrupt"}); err != nil {
 				_, _ = fmt.Fprintf(opts.Stderr, "[ao] detached (interrupt failed: %v)\n", err)
@@ -1114,7 +1114,7 @@ func runSessionCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 			}
 			parsedBindings = append(parsedBindings, pb)
 		}
-		client, _, code := newClientFromFlags(g, opts)
+		client, _, code := newClientFromFlags(ctx, g, opts)
 		if code != ExitOK {
 			return code
 		}
@@ -1166,7 +1166,7 @@ func runSessionCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 			}
 			return ExitUsage
 		}
-		client, _, code := newClientFromFlags(g, opts)
+		client, _, code := newClientFromFlags(ctx, g, opts)
 		if code != ExitOK {
 			return code
 		}
@@ -1196,7 +1196,7 @@ func runSessionCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 			_, _ = fmt.Fprintln(opts.Stderr, "ao: session get requires a session_id")
 			return ExitUsage
 		}
-		client, _, code := newClientFromFlags(g, opts)
+		client, _, code := newClientFromFlags(ctx, g, opts)
 		if code != ExitOK {
 			return code
 		}
@@ -1235,7 +1235,7 @@ func runSessionCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 			return ExitUsage
 		}
 		sid := fs.Arg(0)
-		client, _, code := newClientFromFlags(g, opts)
+		client, _, code := newClientFromFlags(ctx, g, opts)
 		if code != ExitOK {
 			return code
 		}
@@ -1272,7 +1272,7 @@ func runSessionCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 			return ExitUsage
 		}
 		sid := fs.Arg(0)
-		client, _, code := newClientFromFlags(g, opts)
+		client, _, code := newClientFromFlags(ctx, g, opts)
 		if code != ExitOK {
 			return code
 		}
@@ -1303,7 +1303,7 @@ func runSessionCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 			return ExitUsage
 		}
 		sid := fs.Arg(0)
-		client, _, code := newClientFromFlags(g, opts)
+		client, _, code := newClientFromFlags(ctx, g, opts)
 		if code != ExitOK {
 			return code
 		}
@@ -1352,7 +1352,7 @@ func runSessionCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 			return ExitUsage
 		}
 		sid := fs.Arg(0)
-		client, _, code := newClientFromFlags(g, opts)
+		client, _, code := newClientFromFlags(ctx, g, opts)
 		if code != ExitOK {
 			return code
 		}
@@ -1397,7 +1397,7 @@ func runSessionCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 			return ExitUsage
 		}
 		sid := fs.Arg(0)
-		client, _, code := newClientFromFlags(g, opts)
+		client, _, code := newClientFromFlags(ctx, g, opts)
 		if code != ExitOK {
 			return code
 		}
@@ -1477,7 +1477,7 @@ func runSessionCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 			}
 			return ExitUsage
 		}
-		client, _, code := newClientFromFlags(g, opts)
+		client, _, code := newClientFromFlags(ctx, g, opts)
 		if code != ExitOK {
 			return code
 		}
@@ -1565,7 +1565,7 @@ func runAuthCmd(ctx context.Context, args []string, g *globalFlags, opts Options
 				return ExitUsage
 			}
 		}
-		client, _, code := newClientFromFlags(g, opts)
+		client, _, code := newClientFromFlags(ctx, g, opts)
 		if code != ExitOK {
 			return code
 		}
@@ -1598,7 +1598,7 @@ func runAuthCmd(ctx context.Context, args []string, g *globalFlags, opts Options
 			return ExitUsage
 		}
 		provider := fs.Arg(0)
-		client, _, code := newClientFromFlags(g, opts)
+		client, _, code := newClientFromFlags(ctx, g, opts)
 		if code != ExitOK {
 			return code
 		}
@@ -1626,7 +1626,7 @@ func runAuthCmd(ctx context.Context, args []string, g *globalFlags, opts Options
 			}
 			return ExitUsage
 		}
-		client, _, code := newClientFromFlags(g, opts)
+		client, _, code := newClientFromFlags(ctx, g, opts)
 		if code != ExitOK {
 			return code
 		}

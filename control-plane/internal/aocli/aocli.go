@@ -257,12 +257,12 @@ func resolveClientAuth(ctx context.Context, g *globalFlags, opts Options) (resol
 	}, ExitOK
 }
 
-func newClientFromFlags(g *globalFlags, opts Options) (*ControlPlaneClient, string, int) {
+func newClientFromFlags(ctx context.Context, g *globalFlags, opts Options) (*ControlPlaneClient, string, int) {
 	cfg, _, _, rc := loadClientConfigOrReport(g, opts)
 	if rc != ExitOK {
 		return nil, "", rc
 	}
-	auth, rc := resolveClientAuth(context.Background(), g, opts)
+	auth, rc := resolveClientAuth(ctx, g, opts)
 	if rc != ExitOK {
 		return nil, "", rc
 	}

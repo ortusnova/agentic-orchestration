@@ -140,7 +140,7 @@ func runLaunchSandboxSession(
 	g *globalFlags,
 	opts Options,
 ) int {
-	client, _, rc := newClientFromFlags(g, opts)
+	client, _, rc := newClientFromFlags(ctx, g, opts)
 	if rc != ExitOK {
 		return rc
 	}
