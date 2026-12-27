@@ -2268,3 +2268,236 @@ func TestPiHTTP429And401FailoverClassification(t *testing.T) {
 		t.Fatalf("ClassifyFallback(429) = (%q, %v), want (%q, true)", cause, ok, StopQuotaExceeded)
 	}
 }
+
+func TestProbeFallback_ControlOnlyPreservesSandboxWithoutTrippingBreaker(t *testing.T) {
+	const (
+		controlToken = "ctrl-probe-fb-tok"
+		workerToken  = "worker-probe-fb-tok"
+		sandboxTok   = "sb-probe-fb-tok"
+	)
+
+	var sandboxCalls atomic.Int32
+	sandboxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":` + string(req.ID) + `,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"sandboxmcp","version":"1"}}}`))
+		case "tools/list":
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":` + string(req.ID) + `,"result":{"tools":[{"name":"read_file","description":"read","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"]}}]}}`))
+		case "tools/call":
+			sandboxCalls.Add(1)
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":` + string(req.ID) + `,"result":{"content":[{"type":"text","text":"sentinel-probe-fallback-42"}]}}`))
+		default:
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":` + string(req.ID) + `,"result":{}}`))
+		}
+	}))
+	defer sandboxSrv.Close()
+
+	var egressCalls atomic.Int32
+	fakeEgress := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		n := egressCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		if n == 1 {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"choices": []any{map[string]any{
+					"message": map[string]any{
+						"role": "assistant",
+						"tool_calls": []any{map[string]any{
+							"id":   "call_1",
+							"type": "function",
+							"function": map[string]any{
+								"name":      "sandbox__read_file",
+								"arguments": `{"path":"/workspace/.sentinel"}`,
+							},
+						}},
+					},
+					"finish_reason": "tool_calls",
+				}},
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"choices": []any{map[string]any{
+				"message":       map[string]any{"role": "assistant", "content": "sentinel-probe-fallback-42"},
+				"finish_reason": "stop",
+			}},
+		})
+	}))
+	defer fakeEgress.Close()
+
+	drivers := DefaultDrivers()
+	rawPolicy := fmt.Sprintf(`{
+		"default_policy": "build",
+		"agents": {
+			"agy": {
+				"provider": "agy",
+				"driver": "agy",
+				"models": ["gemini-4-neon-high"],
+				"fallback_provider": "deepinfra",
+				"fallback_model": "build"
+			},
+			"deepinfra": {
+				"provider": "deepinfra",
+				"driver": "pi-http",
+				"adapter": "pi-http",
+				"scope": "org",
+				"protocol": "openai-chat",
+				"egress_url": %q,
+				"models": ["build"]
+			}
+		},
+		"policies": {
+			"build": {"agent": "agy", "model": "gemini-4-neon-high", "fallback_harness": "pi-http", "fallback_provider": "deepinfra", "fallback_model": "build"}
+		}
+	}`, fakeEgress.URL+"/v1/llm")
+
+	pol, err := ParsePolicy([]byte(rawPolicy), drivers)
+	if err != nil {
+		t.Fatalf("ParsePolicy: %v", err)
+	}
+	gw, err := New(Config{
+		PolicyStore:             NewPolicyStore(pol, drivers),
+		Drivers:                 drivers,
+		ControlPlaneURL:         "http://127.0.0.1:1",
+		ControlToken:            controlToken,
+		WorkerToken:             workerToken,
+		AllowLoopbackSandboxURL: true,
+	}, nil)
+	if err != nil {
+		t.Fatalf("New Gateway: %v", err)
+	}
+	defer gw.Close()
+	gwSrv := httptest.NewServer(gw)
+	defer gwSrv.Close()
+
+	tunCtx, tunCancel := context.WithCancel(context.Background())
+	defer tunCancel()
+	tunMux, err := DialTunnel(tunCtx, gwSrv.URL+PathSandboxTunnel, http.Header{
+		"Authorization":       {"Bearer " + controlToken},
+		DefaultIdentityHeader: {"e2e-probe"},
+		HeaderDispatchID:      {"disp-probe-fb"},
+		HeaderJobID:           {"JOB-PROBE-FB"},
+		HeaderAttempt:         {"1"},
+		HeaderSandboxToken:    {sandboxTok},
+	}, nil)
+	if err != nil {
+		t.Fatalf("DialTunnel: %v", err)
+	}
+	defer func() { _ = tunMux.Close() }()
+	sandboxAddr := strings.TrimPrefix(sandboxSrv.URL, "http://")
+	go func() {
+		for {
+			stream, aerr := tunMux.AcceptStream(tunCtx)
+			if aerr != nil {
+				return
+			}
+			go func(s net.Conn) {
+				defer func() { _ = s.Close() }()
+				up, derr := (&net.Dialer{}).DialContext(tunCtx, "tcp", sandboxAddr)
+				if derr != nil {
+					return
+				}
+				defer func() { _ = up.Close() }()
+				pipeBidirectional(s, s, up, up)
+			}(stream)
+		}
+	}()
+
+	// 1. Worker token must be rejected 403 when attempting probe fallback.
+	_, err = DialSession(context.Background(), gwSrv.URL+PathACPSession, http.Header{
+		"Authorization":     {"Bearer " + workerToken},
+		HeaderDispatchID:    {"disp-probe-fb"},
+		HeaderJobID:         {"JOB-PROBE-FB"},
+		HeaderAttempt:       {"1"},
+		HeaderProvider:      {"agy"},
+		HeaderProbeFallback: {StopQuotaExceeded},
+	}, nil)
+	var refused *SessionRefusedError
+	if !errors.As(err, &refused) || refused.Status != http.StatusForbidden {
+		t.Fatalf("worker token probe fallback = %v, want 403", err)
+	}
+
+	// 2. Control token triggers gateway/fallback, detaches live sandbox, and leaves breaker closed.
+	conn1, err := DialSession(context.Background(), gwSrv.URL+PathACPSession, http.Header{
+		"Authorization":     {"Bearer " + controlToken},
+		HeaderDispatchID:    {"disp-probe-fb"},
+		HeaderJobID:         {"JOB-PROBE-FB"},
+		HeaderAttempt:       {"1"},
+		HeaderPolicy:        {"build"},
+		HeaderProvider:      {"agy"},
+		HeaderProbeFallback: {StopQuotaExceeded},
+	}, nil)
+	if err != nil {
+		t.Fatalf("DialSession 1 (probe fallback): %v", err)
+	}
+	if conn1.Headers.Get(HeaderFallbackProvider) != "deepinfra" || conn1.Headers.Get(HeaderFallbackAdapter) != AdapterTypePiHTTP {
+		t.Fatalf("unexpected fallback headers: %+v", conn1.Headers)
+	}
+	line, err := conn1.Reader.ReadString('\n')
+	_ = conn1.Close()
+	if err != nil {
+		t.Fatalf("read gateway/fallback: %v", err)
+	}
+	for _, want := range []string{`"gateway/fallback"`, `"quota_exceeded"`, `"fallback_provider":"deepinfra"`, `"sandbox_preserved":true`, `"probe":true`} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("gateway/fallback missing %s: %s", want, line)
+		}
+	}
+	if st := gw.breaker.Status(); st.State != BreakerStateClosed {
+		t.Fatalf("probe fallback tripped global breaker: %+v", st)
+	}
+
+	// 3. Reconnect with pi-http (deepinfra) against the EXACT SAME preserved sandbox tunnel.
+	conn2, err := DialSession(context.Background(), gwSrv.URL+PathACPSession, http.Header{
+		"Authorization":    {"Bearer " + controlToken},
+		HeaderDispatchID:   {"disp-probe-fb"},
+		HeaderJobID:        {"JOB-PROBE-FB"},
+		HeaderAttempt:      {"1"},
+		HeaderProvider:     {"deepinfra"},
+		HeaderModelRequest: {"build"},
+	}, nil)
+	if err != nil {
+		t.Fatalf("DialSession 2 (pi-http fallback): %v", err)
+	}
+	defer func() { _ = conn2.Close() }()
+	writeRPC := func(v any) {
+		b, _ := json.Marshal(v)
+		_, _ = conn2.Conn.Write(append(b, '\n'))
+	}
+	readUntil := func(match func(string) bool) string {
+		var sb strings.Builder
+		for {
+			l, rerr := conn2.Reader.ReadString('\n')
+			if rerr != nil {
+				t.Fatalf("read conn2: %v (collected: %s)", rerr, sb.String())
+			}
+			sb.WriteString(l)
+			if match(l) {
+				return sb.String()
+			}
+		}
+	}
+	writeRPC(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": map[string]any{"protocolVersion": 1}})
+	readUntil(func(s string) bool { return strings.Contains(s, `"id":1`) })
+	writeRPC(map[string]any{"jsonrpc": "2.0", "id": 2, "method": "session/new", "params": map[string]any{"cwd": GuestWorkspace, "handoffPrompt": "Handoff from agy to deepinfra"}})
+	newOut := readUntil(func(s string) bool { return strings.Contains(s, `"id":2`) })
+	var np struct {
+		Result struct {
+			SessionID string `json:"sessionId"`
+		} `json:"result"`
+	}
+	_ = json.Unmarshal([]byte(newOut), &np)
+	writeRPC(map[string]any{"jsonrpc": "2.0", "id": 3, "method": "session/prompt", "params": map[string]any{"sessionId": np.Result.SessionID, "text": "read /workspace/.sentinel"}})
+	out := readUntil(func(s string) bool { return strings.Contains(s, `"id":3`) })
+	if !strings.Contains(out, "sentinel-probe-fallback-42") {
+		t.Fatalf("fallback pi-http turn output missing sentinel: %s", out)
+	}
+	if sandboxCalls.Load() < 1 {
+		t.Fatalf("expected sandboxmcp tool call over preserved tunnel, got %d", sandboxCalls.Load())
+	}
+}
