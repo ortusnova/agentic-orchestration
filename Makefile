@@ -3,9 +3,10 @@
 
 GO_LIBS := pkg/httpx pkg/secret pkg/workclass pkg/openspec
 GO_MODULES := acp-broker smol-builder worker-daemon
-COMPONENTS := $(GO_LIBS) workbench org-context control-plane $(GO_MODULES)
+ARCHLINT_MODULES := $(GO_LIBS) control-plane $(GO_MODULES) org-context deploy/envfile deploy/workflow tools/archlint
+COMPONENTS := $(GO_LIBS) workbench org-context control-plane $(GO_MODULES) tools/archlint
 
-.PHONY: help test lint ael-check ael-check-arch ael-hooks check-latest licenses no-placeholder no-personal-hostnames no-retired-names golangci-parity arch-test features specs dist dev-up dev-down dev-reload dev-reset dev-status dev-logs e2e
+.PHONY: help test lint ael-check ael-check-arch ael-hooks check-latest licenses no-placeholder no-personal-hostnames no-retired-names golangci-parity arch-lint arch-test features specs dist dev-up dev-down dev-reload dev-reset dev-status dev-logs e2e
 
 help: ## Show the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-15s %s\n", $$1, $$2}'
@@ -19,7 +20,7 @@ test: ## Run every component's tests and the deploy kit's
 	@echo "== ael-gates: test"; python3 .github/scripts/test_ael_gates.py
 	@echo "== ratchet-guard: test"; python3 .github/scripts/test_ratchet_guard.py
 
-lint: licenses no-placeholder no-personal-hostnames no-retired-names golangci-parity arch-test specs ael-check ## Lint every component, check licenses, placeholders, hostnames, retired names, golangci parity, typed Go AST architecture rules, specs, and AEL architecture gates
+lint: licenses no-placeholder no-personal-hostnames no-retired-names golangci-parity arch-lint arch-test specs ael-check ## Lint every component, check licenses, placeholders, hostnames, retired names, golangci parity, cross-module go/analysis archlint rules, typed Go AST architecture rules, specs, and AEL architecture gates
 	@set -e; for c in $(COMPONENTS); do echo "== $$c: lint"; $(MAKE) -s -C $$c lint; done
 	@echo "== deploy: lint"; $(MAKE) -s -C deploy lint
 
@@ -42,6 +43,16 @@ no-retired-names: ## Fail if any tracked path or content references retired orch
 
 golangci-parity: ## Fail if any Go module lacks .golangci.yml or drifts from the canonical strict linter baseline
 	@python3 .github/scripts/check-golangci-parity.py
+
+arch-lint: ## Run cross-module go/analysis architectural analyzers (pass ARCHLINT_FLAGS=-fix to apply SuggestedFixes)
+	@set -eu; \
+	$(MAKE) -s -C tools/archlint build; \
+	bin="$$(pwd)/tools/archlint/bin/archlint"; \
+	for m in $(ARCHLINT_MODULES); do \
+	  echo "== $$m: arch-lint"; \
+	  (cd "$$m" && "$$bin" $(ARCHLINT_FLAGS) ./...); \
+	done; \
+	echo "arch-lint: ok"
 
 arch-test: ## Run typed Go AST architecture tests (dead-end resource detector, layer/transport boundaries, HTTP auth coverage)
 	@cd control-plane && go test -race -count=1 ./internal/archtest/...

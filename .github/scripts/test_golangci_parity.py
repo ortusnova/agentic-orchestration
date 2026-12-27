@@ -36,7 +36,7 @@ class CheckGolangciParityTests(unittest.TestCase):
 
     def test_real_repo_passes_parity(self) -> None:
         modules = PARITY.discover_go_modules(REPO_ROOT)
-        self.assertEqual(len(modules), 13, f"unexpected modules: {modules}")
+        self.assertEqual(len(modules), 14, f"unexpected modules: {modules}")
         for mod in modules:
             errors = PARITY.check_module_config(REPO_ROOT, mod)
             self.assertEqual(errors, [], f"{mod} failed parity: {errors}")

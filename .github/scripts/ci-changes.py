@@ -107,6 +107,7 @@ JOB_SPECS: dict[str, dict[str, object]] = {
             "workbench/LICENSE",
             "worker-daemon/LICENSE",
             "org-context/LICENSE",
+            "tools/archlint/LICENSE",
             "specs",
             "Makefile",
             ".nvmrc",

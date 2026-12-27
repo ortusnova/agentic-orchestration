@@ -134,6 +134,11 @@ jobs:
             ael --no-daemon vet --git-window 0 --limit 0 --fail-on all
           fi
 
+      - name: Run cross-module go/analysis archlint tests and checks
+        run: |
+          make -C tools/archlint test
+          make arch-lint
+
       - name: Run typed Go AST architecture checks
         run: make arch-test
 
