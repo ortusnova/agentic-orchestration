@@ -119,12 +119,39 @@ func (c *Config) ApplyEnv(getenv func(string) string) (enabled bool, err error) 
 	setIfEmpty(&c.OpenObserve.TokenFile, "CP_OPENOBSERVE_TOKEN_FILE")
 	setIfEmpty(&c.OpenObserve.Username, "CP_OPENOBSERVE_USER")
 	setIfEmpty(&c.OpenObserve.PasswordFile, "CP_OPENOBSERVE_PASSWORD_FILE")
+	if len(c.OpenObserve.TenantOrgs) == 0 {
+		if raw := strings.TrimSpace(getenv("CP_OPENOBSERVE_TENANT_ORGS")); raw != "" {
+			parsed, parseErr := parseTenantListMapEnv("CP_OPENOBSERVE_TENANT_ORGS", raw)
+			if parseErr != nil {
+				return enabled, parseErr
+			}
+			c.OpenObserve.TenantOrgs = parsed
+		}
+	}
+	if !c.OpenObserve.EnforceTenantFilter {
+		if v := strings.TrimSpace(getenv("CP_OPENOBSERVE_ENFORCE_TENANT_FILTER")); v != "" {
+			b, parseErr := strconv.ParseBool(v)
+			if parseErr != nil {
+				return enabled, fmt.Errorf("CP_OPENOBSERVE_ENFORCE_TENANT_FILTER=%q: %w", v, parseErr)
+			}
+			c.OpenObserve.EnforceTenantFilter = b
+		}
+	}
 
 	// Kubernetes cluster-ro
 	setIfEmpty(&c.Cluster.APIServerURL, "CP_K8S_API_URL")
 	setIfEmpty(&c.Cluster.TokenFile, "CP_K8S_TOKEN_FILE")
 	setIfEmpty(&c.Cluster.CAFile, "CP_K8S_CA_FILE")
 	setIfEmpty(&c.Cluster.DefaultNamespace, "CP_K8S_DEFAULT_NAMESPACE")
+	if len(c.Cluster.TenantNamespaces) == 0 {
+		if raw := strings.TrimSpace(getenv("CP_K8S_TENANT_NAMESPACES")); raw != "" {
+			parsed, parseErr := parseTenantListMapEnv("CP_K8S_TENANT_NAMESPACES", raw)
+			if parseErr != nil {
+				return enabled, parseErr
+			}
+			c.Cluster.TenantNamespaces = parsed
+		}
+	}
 
 	// Factory state
 	setIfEmpty(&c.FactoryState.PlanningStore, "CP_PLANNING_STORE")
@@ -144,6 +171,63 @@ func (c *Config) ApplyEnv(getenv func(string) string) (enabled bool, err error) 
 	setIfEmpty(&c.FactoryState.EgressUsageTokenFile, "CP_EGRESS_USAGE_TOKEN_FILE")
 
 	return enabled, nil
+}
+
+// parseTenantListMapEnv parses a tenant-to-values mapping from either a JSON
+// object (`{"default":["homelab","observability"]}`) or semicolon-delimited
+// `tenant=v1,v2;tenant2=v3` syntax.
+func parseTenantListMapEnv(envKey, raw string) (map[string][]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	if strings.HasPrefix(trimmed, "{") {
+		var parsed map[string][]string
+		if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
+			return nil, fmt.Errorf("%s: invalid JSON map: %w", envKey, err)
+		}
+		out := make(map[string][]string, len(parsed))
+		for tid, vals := range parsed {
+			cleanTID := strings.TrimSpace(tid)
+			if cleanTID == "" {
+				return nil, fmt.Errorf("%s: empty tenant key", envKey)
+			}
+			var cleaned []string
+			for _, v := range vals {
+				if sv := strings.TrimSpace(v); sv != "" {
+					cleaned = append(cleaned, sv)
+				}
+			}
+			if len(cleaned) == 0 {
+				return nil, fmt.Errorf("%s: tenant %q has empty value list", envKey, cleanTID)
+			}
+			out[cleanTID] = cleaned
+		}
+		return out, nil
+	}
+	out := make(map[string][]string)
+	for entry := range strings.SplitSeq(trimmed, ";") {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		tid, valsCSV, ok := strings.Cut(entry, "=")
+		tid = strings.TrimSpace(tid)
+		if !ok || tid == "" {
+			return nil, fmt.Errorf("%s: entry %q must be in tenant=val1,val2 format", envKey, entry)
+		}
+		var vals []string
+		for v := range strings.SplitSeq(valsCSV, ",") {
+			if sv := strings.TrimSpace(v); sv != "" {
+				vals = append(vals, sv)
+			}
+		}
+		if len(vals) == 0 {
+			return nil, fmt.Errorf("%s: tenant %q has empty value list", envKey, tid)
+		}
+		out[tid] = vals
+	}
+	return out, nil
 }
 
 // Router mounts openobserve-ro, cluster-ro, and factory-state under a shared

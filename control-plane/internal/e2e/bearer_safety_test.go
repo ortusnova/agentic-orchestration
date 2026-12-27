@@ -500,8 +500,13 @@ func TestProbeContextOrgContextOperatorTokenAndDummyLLMPlumbing(t *testing.T) {
 	)
 	var egressStatus int
 	var egressCode string
+	var gotEgressTenant string
 
 	orgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/me" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"tenant_id": "default"})
+			return
+		}
 		if r.Header.Get("Authorization") != "Bearer "+opTok {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
@@ -525,6 +530,7 @@ func TestProbeContextOrgContextOperatorTokenAndDummyLLMPlumbing(t *testing.T) {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
+		gotEgressTenant = r.Header.Get("X-Tenant-ID")
 		w.WriteHeader(egressStatus)
 		if egressCode != "" {
 			_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{"code": egressCode, "message": "upstream"}})
@@ -557,6 +563,9 @@ func TestProbeContextOrgContextOperatorTokenAndDummyLLMPlumbing(t *testing.T) {
 	}
 	if !strings.Contains(res.Detail, "dummy-key mode") {
 		t.Fatalf("expected dummy-key note in detail, got %q", res.Detail)
+	}
+	if gotEgressTenant != "default" {
+		t.Fatalf("egress /v1/llm/embeddings X-Tenant-ID = %q, want default", gotEgressTenant)
 	}
 	if got, _ := res.Artifacts["egress_embeddings_plumbing_only"].(bool); !got {
 		t.Fatalf("expected egress_embeddings_plumbing_only=true, got %v", res.Artifacts)

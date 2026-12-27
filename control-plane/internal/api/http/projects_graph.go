@@ -431,11 +431,14 @@ func (r *ProjectRegistry) ResolveForTenant(ctx context.Context, tenantID domain.
 			for _, p := range dbProjects {
 				if trimmed == "" || p.Slug == trimmed || p.ID.String() == trimmed {
 					cfg := ProjectConfig{
-						Slug: p.Slug,
-						Name: p.Name,
+						Slug:      p.Slug,
+						Name:      p.Name,
+						StorePath: strings.TrimSpace(p.SpecStorePath),
 					}
 					if decl, ok := r.lookup(p.Slug); ok && decl.cfg.Slug == p.Slug {
-						cfg.StorePath = decl.cfg.StorePath
+						if cfg.StorePath == "" {
+							cfg.StorePath = decl.cfg.StorePath
+						}
 						cfg.Repository = decl.cfg.Repository
 					}
 					if cfg.Repository == "" {

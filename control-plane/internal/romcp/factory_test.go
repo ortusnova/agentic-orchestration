@@ -462,11 +462,14 @@ func TestConfigLoadAndApplyEnv(t *testing.T) {
 	}
 
 	env := map[string]string{
-		"CP_READONLY_MCP_ENABLE": "true",
-		"CP_ZOT_URL":             "http://zot.internal:5000",
-		"CP_HATCHET_URL":         "http://hatchet.internal:8080",
-		"CP_HATCHET_TENANT":      "t-prod",
-		"CP_OPENOBSERVE_ORG":     "should-not-override-existing",
+		"CP_READONLY_MCP_ENABLE":               "true",
+		"CP_ZOT_URL":                           "http://zot.internal:5000",
+		"CP_HATCHET_URL":                       "http://hatchet.internal:8080",
+		"CP_HATCHET_TENANT":                    "t-prod",
+		"CP_OPENOBSERVE_ORG":                   "should-not-override-existing",
+		"CP_OPENOBSERVE_TENANT_ORGS":           "default=prod,staging",
+		"CP_OPENOBSERVE_ENFORCE_TENANT_FILTER": "true",
+		"CP_K8S_TENANT_NAMESPACES":             `{"default":["homelab","observability"]}`,
 	}
 	enabled, err := cfg.ApplyEnv(func(k string) string { return env[k] })
 	if err != nil {
@@ -480,6 +483,12 @@ func TestConfigLoadAndApplyEnv(t *testing.T) {
 	}
 	if cfg.FactoryState.ZotURL != "http://zot.internal:5000" || cfg.FactoryState.HatchetTenant != "t-prod" {
 		t.Errorf("ApplyEnv did not populate unset fields: %+v", cfg.FactoryState)
+	}
+	if !cfg.OpenObserve.EnforceTenantFilter || len(cfg.OpenObserve.TenantOrgs["default"]) != 2 {
+		t.Errorf("ApplyEnv did not populate OpenObserve tenant scope: %+v", cfg.OpenObserve)
+	}
+	if got := cfg.Cluster.TenantNamespaces["default"]; len(got) != 2 || got[0] != "homelab" || got[1] != "observability" {
+		t.Errorf("ApplyEnv did not populate Cluster.TenantNamespaces: %+v", cfg.Cluster.TenantNamespaces)
 	}
 }
 
