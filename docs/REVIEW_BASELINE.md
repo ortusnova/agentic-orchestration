@@ -95,11 +95,13 @@ For every persisted catalog, routing, credential, quota, flow, or policy entity 
 
 Run these directly against the branch under review before issuing `VERDICT: APPROVE`:
 
-### Diff Anti-Bypass Scan
+### Quantitative Reviewer Scorecard & Diff Anti-Bypass Scan
 
 ```bash
-# Inspect added lines for common bypasses and footguns
-git diff origin/main...HEAD -- '*.go' | grep -E '^\+.*(//nolint|\b_\s*=|t\.Skip|MultiTenant|RequireTenant|DefaultTenantID|context\.WithoutCancel|http\.DefaultClient|http\.DefaultTransport|http\.Get\(|http\.Post\(|writeError\(.*err\.Error\(\))' || true
+# Run the deterministic reviewer metrics scorecard (combines archlint -json,
+# diff anti-bypass counters, governance/allowlist deltas, feature coverage,
+# and newly exported zero-caller internal symbols):
+make review-metrics
 ```
 
 ### Full CI-Equivalent Verification
@@ -116,7 +118,8 @@ make lint
 # make -C control-plane lint LINTER=golangci-lint
 # make -C worker-daemon lint LINTER=golangci-lint
 
-# 3. Typed Go AST architecture rules & Godog behavioral specs
+# 3. Cross-module go/analysis analyzers, typed Go AST architecture rules & Godog behavioral specs
+make arch-lint
 make arch-test
 make features
 
