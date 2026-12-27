@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 )
@@ -40,7 +41,7 @@ func TestResearchSpikeVerifyGateCompletesWithoutGitHubPR(t *testing.T) {
 
 	scm, err := NewEgressGitHubSCM(EgressGitHubConfig{
 		EgressProxyURL: egressSrv.URL,
-		BearerToken:    "should-not-be-called",
+		BearerToken:    secret.New("should-not-be-called"),
 	})
 	if err != nil {
 		t.Fatalf("NewEgressGitHubSCM: %v", err)

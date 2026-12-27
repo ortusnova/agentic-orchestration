@@ -13,13 +13,13 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/daemon"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/engineering"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/interactive"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine/fakemachine"
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/workspace"
 )
 

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 )
 
@@ -121,7 +122,7 @@ type RehearsalInput struct {
 	Baseline           string            `json:"baseline,omitempty"`
 	BaselineCompatHash string            `json:"baseline_compat_hash,omitempty"`
 	TargetOSLayerHash  string            `json:"target_os_layer_hash,omitempty"`
-	AttemptToken       string            `json:"attempt_token,omitempty"`
+	AttemptToken       secret.Secret     `json:"attempt_token,omitempty"`
 	EgressHosts        []string          `json:"egress_hosts,omitempty"`
 	ExtraEnv           map[string]string `json:"extra_env,omitempty"`
 	RehearsalCommand   []string          `json:"rehearsal_command,omitempty"`

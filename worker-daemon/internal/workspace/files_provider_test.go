@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/secret"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestParseFilesURIAndTraversalRefusal(t *testing.T) {
@@ -87,7 +87,7 @@ func TestScopedMaterializationZeroCredentialsInSandboxAndLogs(t *testing.T) {
 	provider, err := NewWebDAVProvider(WebDAVConfig{
 		BaseURL: dav.URL(),
 		Logger:  logger,
-		TokenSource: TokenFunc(func(_ context.Context, spec FilesSpec, mode Mode) (secret.Token, error) {
+		TokenSource: TokenFunc(func(_ context.Context, spec FilesSpec, mode Mode) (secret.Secret, error) {
 			if spec.Space != "bob" || spec.Subpath != "ortus-nova" || mode != ModeReadWrite {
 				t.Errorf("unexpected token request: spec=%+v mode=%s", spec, mode)
 			}
@@ -133,14 +133,14 @@ func TestScopedMaterializationZeroCredentialsInSandboxAndLogs(t *testing.T) {
 	if len(ws.SandboxEnv) != 0 {
 		t.Fatalf("expected empty SandboxEnv, got %v", ws.SandboxEnv)
 	}
-	if !ws.Binding.Token.Empty() {
+	if !ws.Binding.Token.IsEmpty() {
 		t.Fatalf("expected ws.Binding.Token to be cleared after materialize")
 	}
 	if strings.Contains(logBuf.String(), rawToken) {
 		t.Fatalf("raw WebDAV token leaked into logs: %s", logBuf.String())
 	}
-	if !strings.Contains(logBuf.String(), "[redacted]") {
-		t.Fatalf("expected secret.Token redacted placeholder in logs, got: %s", logBuf.String())
+	if !strings.Contains(logBuf.String(), secret.Redacted) {
+		t.Fatalf("expected secret.Secret redacted placeholder in logs, got: %s", logBuf.String())
 	}
 	walkErr := filepath.WalkDir(ws.LocalDir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {

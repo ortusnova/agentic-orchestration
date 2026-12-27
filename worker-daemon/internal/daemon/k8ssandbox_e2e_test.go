@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/daemon"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/fakecp"
@@ -641,7 +642,7 @@ func startK8sSandboxWorker(t *testing.T, cpURL string, cluster *fakeK8sCluster, 
 		ClientConfig: k8ssandbox.ClientConfig{
 			APIServer:   cluster.srv.URL,
 			CAData:      cluster.caPEM,
-			BearerToken: cluster.token,
+			BearerToken: secret.New(cluster.token),
 			Namespace:   ns,
 		},
 		Namespace:      ns,

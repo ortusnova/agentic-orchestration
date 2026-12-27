@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
@@ -62,9 +63,9 @@ func TestDefaultWebDAVProviderWiresControlPlaneTokenSource(t *testing.T) {
 			gotReq = req
 			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(cp.TokenMintResponse{
-				Token:     "webdav-scoped-tok-1",
-				ExpiresAt: time.Now().UTC().Add(15 * time.Minute),
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"token":      "webdav-scoped-tok-1",
+				"expires_at": time.Now().UTC().Add(15 * time.Minute),
 			})
 		default:
 			mu.Lock()
@@ -413,7 +414,7 @@ func TestFabricWiringAllFiveAdaptersAndACPGatewayFailsClosedWithoutMachineFactor
 	// 4. ACPGatewayExecutor MUST fail closed when MachineFactory == nil (no host OS execution fallback!).
 	exec := &engineering.ACPGatewayExecutor{
 		GatewayURL:   "https://acp.example",
-		ControlToken: "tok",
+		ControlToken: secret.New("tok"),
 		WorkerID:     "w1",
 	}
 	_, err = exec.RunSession(context.Background(), deliverable.WorkstreamContext{
@@ -445,9 +446,9 @@ func TestGitEgressTokenFuncIncludesScopedForgeRepoGrant(t *testing.T) {
 		gotReq = req
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(cp.TokenMintResponse{
-			Token:     "egress-forge-tok",
-			ExpiresAt: time.Now().UTC().Add(15 * time.Minute),
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"token":      "egress-forge-tok",
+			"expires_at": time.Now().UTC().Add(15 * time.Minute),
 		})
 	}))
 	defer cpSrv.Close()

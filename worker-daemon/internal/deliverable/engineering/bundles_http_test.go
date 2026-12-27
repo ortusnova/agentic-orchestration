@@ -15,6 +15,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 )
@@ -80,7 +81,7 @@ func TestControlPlaneBundles_SeedSiblingAndSnapshotRoundTrip(t *testing.T) {
 	defer srv.Close()
 
 	bundles := &ControlPlaneBundles{
-		Client: &cp.BundleClient{BaseURL: srv.URL, HTTP: srv.Client(), BearerToken: "worker-tok"},
+		Client: &cp.BundleClient{BaseURL: srv.URL, HTTP: srv.Client(), BearerToken: secret.New("worker-tok")},
 	}
 	ctx := context.Background()
 	ws := WorkstreamKey{WorkstreamID: "ws-9", RunID: "run-1", Branch: "feat/x"}

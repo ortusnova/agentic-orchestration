@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
@@ -24,7 +26,7 @@ const (
 // JobClient HTTP API (POST /v1/jobs, GET /v1/jobs/{id}, POST /v1/jobs/{id}/cancel).
 type HTTPJobClientConfig struct {
 	BaseURL          string
-	BearerToken      string
+	BearerToken      secret.Secret
 	HTTPClient       *http.Client
 	MaxResponseBytes int64
 }
@@ -61,7 +63,7 @@ type httpErrorEnvelope struct {
 // HTTPJobClient implements JobClient over a least-privilege HTTP/JSON API.
 type HTTPJobClient struct {
 	baseURL          string
-	bearerToken      string
+	bearerToken      secret.Secret
 	httpClient       *http.Client
 	maxResponseBytes int64
 }
@@ -103,7 +105,7 @@ func NewHTTPJobClient(cfg HTTPJobClientConfig) (*HTTPJobClient, error) {
 	baseURL := strings.TrimRight(parsed.String(), "/")
 	return &HTTPJobClient{
 		baseURL:          baseURL,
-		bearerToken:      strings.TrimSpace(cfg.BearerToken),
+		bearerToken:      secret.New(strings.TrimSpace(cfg.BearerToken.Expose())),
 		httpClient:       httpClient,
 		maxResponseBytes: maxBytes,
 	}, nil
@@ -199,8 +201,8 @@ func (c *HTTPJobClient) doJSON(ctx context.Context, operation, method, path stri
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if c.bearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.bearerToken)
+	if !c.bearerToken.IsEmpty() {
+		req.Header.Set("Authorization", "Bearer "+c.bearerToken.Expose())
 	}
 
 	resp, err := c.httpClient.Do(req) // #nosec G704 -- BaseURL is validated at construction and path segments are validated/escaped.

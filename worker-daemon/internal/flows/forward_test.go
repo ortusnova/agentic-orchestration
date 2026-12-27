@@ -23,8 +23,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/secret"
 )
 
 // connectProxy stands in for the egress flow behind the control plane's

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 	v1 "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/v1"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
@@ -77,7 +78,7 @@ type fakeTokenAcquirer struct {
 
 func (a *fakeTokenAcquirer) AcquireAttemptToken(_ context.Context, req AttemptTokenRequest) (AttemptToken, error) {
 	a.reqs = append(a.reqs, req)
-	return AttemptToken{Token: "ao_tok_rehearsal_test", ExpiresAt: time.Now().Add(time.Hour)}, nil
+	return AttemptToken{Token: secret.New("ao_tok_rehearsal_test"), ExpiresAt: time.Now().Add(time.Hour)}, nil
 }
 
 type fakeEgressResolver struct {

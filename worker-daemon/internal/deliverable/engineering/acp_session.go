@@ -26,6 +26,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/flows"
@@ -66,7 +67,7 @@ type ACPGatewayExecutor struct {
 	GatewayURL     string
 	SandboxURL     string
 	TokenFile      string
-	ControlToken   string // optional test override; production reads TokenFile
+	ControlToken   secret.Secret // optional test override; production reads TokenFile
 	TLS            *tls.Config
 	HTTPClient     *http.Client
 	IdentityHeader string
@@ -249,7 +250,7 @@ func (e *ACPGatewayExecutor) runFallback(ctx context.Context, m machine.Machine,
 }
 
 func (e *ACPGatewayExecutor) resolveControlToken() (string, error) {
-	if tok := strings.TrimSpace(e.ControlToken); tok != "" {
+	if tok := strings.TrimSpace(e.ControlToken.Expose()); tok != "" {
 		return tok, nil
 	}
 	if strings.TrimSpace(e.TokenFile) == "" {
@@ -339,7 +340,7 @@ func (e *ACPGatewayExecutor) startSandboxExposure(ctx context.Context, m machine
 
 	srv, err := sandboxmcp.New(sandboxmcp.Options{
 		Machine: m,
-		Token:   string(tokBytes),
+		Token:   secret.New(string(tokBytes)),
 	})
 	if err != nil {
 		return nil, err

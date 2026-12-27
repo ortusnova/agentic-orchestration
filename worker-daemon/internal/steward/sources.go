@@ -101,7 +101,7 @@ type SCMPRCreator interface {
 // with zero public internet egress and zero GitHub tokens.
 type HTTPPlanningStore struct {
 	BaseURL   string
-	Token     string
+	Token     secret.Secret
 	TokenFile string
 	HTTP      *http.Client
 	Timeout   time.Duration
@@ -133,7 +133,7 @@ func (s *HTTPPlanningStore) fetchSnapshot(ctx context.Context) (httpPlanningStor
 		return httpPlanningStoreSnapshot{}, err
 	}
 	req.Header.Set("Accept", "application/json")
-	tok, err := resolveBearerToken(s.Token, s.TokenFile)
+	tok, err := resolveBearerToken(s.Token.Expose(), s.TokenFile)
 	if err != nil {
 		return httpPlanningStoreSnapshot{}, fmt.Errorf("steward: read planning_store token_file: %w", err)
 	}
@@ -860,7 +860,7 @@ type FactoryStateReader interface {
 // read-only MCP (/mcp/ro/factory-state) endpoint.
 type HTTPFactoryStateClient struct {
 	BaseURL        string
-	Token          string
+	Token          secret.Secret
 	TokenFile      string
 	IdentityHeader string
 	WorkerID       string
@@ -884,7 +884,7 @@ func (c *HTTPFactoryStateClient) ReadFactoryState(ctx context.Context) (FactoryS
 	if client == nil {
 		client = &http.Client{Timeout: timeout}
 	}
-	tok, err := resolveBearerToken(c.Token, c.TokenFile)
+	tok, err := resolveBearerToken(c.Token.Expose(), c.TokenFile)
 	if err != nil {
 		return FactoryState{}, fmt.Errorf("steward: read factory-state token_file: %w", err)
 	}
@@ -1015,12 +1015,12 @@ type HTTPOpenObserveClient struct {
 	BaseURL        string
 	Org            string // default: "default"
 	Stream         string // default: "default"
-	Token          string
+	Token          secret.Secret
 	TokenFile      string
 	IdentityHeader string
 	WorkerID       string
 	Username       string
-	Password       string
+	Password       secret.Secret
 	HTTP           *http.Client
 	Timeout        time.Duration
 	Now            func() time.Time
@@ -1062,7 +1062,7 @@ func (c *HTTPOpenObserveClient) QueryTelemetry(ctx context.Context, window time.
 	if client == nil {
 		client = &http.Client{Timeout: timeout}
 	}
-	tok, err := resolveBearerToken(c.Token, c.TokenFile)
+	tok, err := resolveBearerToken(c.Token.Expose(), c.TokenFile)
 	if err != nil {
 		return ObservabilitySnapshot{}, fmt.Errorf("steward: read openobserve-ro token_file: %w", err)
 	}
@@ -1105,7 +1105,7 @@ func (c *HTTPOpenObserveClient) QueryTelemetry(ctx context.Context, window time.
 	if tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	} else if c.Username != "" {
-		creds := base64.StdEncoding.EncodeToString([]byte(c.Username + ":" + c.Password))
+		creds := base64.StdEncoding.EncodeToString([]byte(c.Username + ":" + c.Password.Expose()))
 		req.Header.Set("Authorization", "Basic "+creds)
 	}
 

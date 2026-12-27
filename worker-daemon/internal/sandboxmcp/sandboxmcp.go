@@ -35,6 +35,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
 )
 
@@ -90,7 +91,7 @@ type Options struct {
 	// Machine runs every tool call. It is required.
 	Machine machine.Machine
 	// Token is the job's bearer token. It is required.
-	Token string
+	Token secret.Secret
 	// MaxOutput, MaxReadFile, MaxWriteFile, MaxListFiles and
 	// CommandTimeout override the defaults when positive.
 	MaxOutput      int
@@ -124,7 +125,7 @@ func New(opts Options) (*Server, error) {
 	if opts.Machine == nil {
 		return nil, errors.New("sandboxmcp: no machine")
 	}
-	if opts.Token == "" {
+	if opts.Token.IsEmpty() {
 		return nil, errors.New("sandboxmcp: no token")
 	}
 	return newServer(opts), nil
@@ -144,7 +145,7 @@ func StartListen(ctx context.Context, network, addr string, opts Options) (*Serv
 	if opts.Machine == nil {
 		return nil, errors.New("sandboxmcp: no machine")
 	}
-	if opts.Token == "" {
+	if opts.Token.IsEmpty() {
 		return nil, errors.New("sandboxmcp: no token")
 	}
 	var lc net.ListenConfig
@@ -220,9 +221,9 @@ func newServer(opts Options) *Server {
 	if opts.CommandTimeout <= 0 {
 		opts.CommandTimeout = DefaultCommandTimeout
 	}
-	digest := sha256.Sum256([]byte(opts.Token))
+	digest := sha256.Sum256([]byte(opts.Token.Expose()))
 	// Never retain the plaintext bearer token in memory after hashing.
-	opts.Token = ""
+	opts.Token = secret.Secret{}
 	return &Server{
 		opts:        opts,
 		tokenDigest: digest,

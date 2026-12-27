@@ -23,9 +23,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/flows"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/secret"
 )
 
 func newTestMTLSPKI(t *testing.T, workerDNS string) (serverTLS, clientTLS *tls.Config) {
@@ -244,7 +244,7 @@ func TestDialSandboxTunnelMTLSAndHeaders(t *testing.T) {
 	const sandboxTok = "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
 	clientMux, err := fj.DialSandboxTunnel(ctx, flows.SandboxTunnelDialOptions{
 		DispatchID:   "disp-mtls-42",
-		SandboxToken: sandboxTok,
+		SandboxToken: secret.New(sandboxTok),
 		WorkerID:     "worker-p1",
 	})
 	if err != nil {
@@ -360,7 +360,7 @@ func TestRegisterAndDeregisterSandboxHTTP(t *testing.T) {
 	if err := fj.RegisterSandboxHTTP(ctx, flows.SandboxHTTPRegisterOptions{
 		DispatchID:   "gdisp-1",
 		EndpointURL:  "http://10.244.0.9:43210/mcp",
-		SandboxToken: "gvisor-tok-1",
+		SandboxToken: secret.New("gvisor-tok-1"),
 		TTLSeconds:   1800,
 	}); err != nil {
 		t.Fatalf("RegisterSandboxHTTP: %v", err)
@@ -369,7 +369,7 @@ func TestRegisterAndDeregisterSandboxHTTP(t *testing.T) {
 	if err := fj.RegisterSandboxHTTP(ctx, flows.SandboxHTTPRegisterOptions{
 		DispatchID:   "gdisp-1",
 		EndpointURL:  "http://10.244.0.9:43210/mcp",
-		SandboxToken: "gvisor-tok-1",
+		SandboxToken: secret.New("gvisor-tok-1"),
 	}); err == nil {
 		t.Fatal("expected 409 on duplicate registration")
 	} else if se, ok := errors.AsType[*flows.StatusError](err); !ok || se.Status != http.StatusConflict {
@@ -437,7 +437,7 @@ func TestSandboxEgressFallbackTunnelAndRegister(t *testing.T) {
 	mux, err := fj.DialSandboxTunnel(ctx, flows.SandboxTunnelDialOptions{
 		AllowEgressFallback: true,
 		DispatchID:          "disp-egr-1",
-		SandboxToken:        "sb-tok-1",
+		SandboxToken:        secret.New("sb-tok-1"),
 	})
 	if err != nil {
 		t.Fatalf("DialSandboxTunnel egress fallback: %v", err)

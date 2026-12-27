@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/secret"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // Version is the worker API protocol this daemon speaks.
@@ -444,8 +444,8 @@ func (p *EgressPort) UnmarshalJSON(b []byte) error {
 // FlowAccess is where a job reaches one flow, and the job token that
 // admits it.
 type FlowAccess struct {
-	URL   string       `json:"url"`
-	Token secret.Token `json:"token"`
+	URL   string        `json:"url"`
+	Token secret.Secret `json:"token"`
 }
 
 // Lease is when an offer's lease ends unless renewed.

@@ -18,7 +18,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/secret"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const gitScheme = "git"
@@ -288,7 +288,7 @@ func (p *GitProvider) Materialize(ctx context.Context, binding Binding, targetDi
 		} else if p.requireEgress && isRemoteHTTPURL(cloneURL) {
 			return nil, errors.New("workspace: git remote clone requires SeedBundleFetcher or EgressProxyURL (raw worker forge token bypass is forbidden)")
 		} else {
-			token = binding.Token.Reveal()
+			token = binding.Token.Expose()
 		}
 		if err := cloneGitRepo(ctx, cloneURL, spec.Ref, targetDir, token, proxyURL); err != nil {
 			return nil, err
@@ -311,7 +311,7 @@ func (p *GitProvider) Materialize(ctx context.Context, binding Binding, targetDi
 	normBinding.MountPath = mountPath
 	// Strip the token from the exported Binding copy so callers inspecting
 	// MaterializedWorkspace.Binding cannot accidentally leak it into a sandbox.
-	normBinding.Token = secret.Token{}
+	normBinding.Token = secret.Secret{}
 
 	return &MaterializedWorkspace{
 		Binding:       normBinding,
@@ -392,7 +392,7 @@ func (p *GitProvider) Cleanup(_ context.Context, ws *MaterializedWorkspace) erro
 	if ws == nil {
 		return nil
 	}
-	ws.token = secret.Token{}
+	ws.token = secret.Secret{}
 	if ws.LocalDir != "" {
 		if err := os.RemoveAll(ws.LocalDir); err != nil {
 			return fmt.Errorf("workspace: cleanup git dir: %w", err)

@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestNewHTTPJobClientValidation(t *testing.T) {
@@ -34,15 +36,15 @@ func TestNewHTTPJobClientValidation(t *testing.T) {
 		})
 	}
 
-	c, err := NewHTTPJobClient(HTTPJobClientConfig{BaseURL: "https://fabric.example///", BearerToken: "  tok-123  "})
+	c, err := NewHTTPJobClient(HTTPJobClientConfig{BaseURL: "https://fabric.example///", BearerToken: secret.New("  tok-123  ")})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if c.baseURL != "https://fabric.example" {
 		t.Fatalf("baseURL = %q, want %q", c.baseURL, "https://fabric.example")
 	}
-	if c.bearerToken != "tok-123" {
-		t.Fatalf("bearerToken = %q, want %q", c.bearerToken, "tok-123")
+	if c.bearerToken.Expose() != "tok-123" {
+		t.Fatalf("bearerToken = %q, want %q", c.bearerToken.Expose(), "tok-123")
 	}
 	if c.maxResponseBytes != DefaultMaxResponseBytes {
 		t.Fatalf("maxResponseBytes = %d, want %d", c.maxResponseBytes, DefaultMaxResponseBytes)
@@ -116,7 +118,7 @@ func TestHTTPJobClientSubmitStatusCancelLifecycle(t *testing.T) {
 
 	client, err := NewHTTPJobClient(HTTPJobClientConfig{
 		BaseURL:     srv.URL + "/",
-		BearerToken: "secret-attempt-token",
+		BearerToken: secret.New("secret-attempt-token"),
 		HTTPClient:  srv.Client(),
 	})
 	if err != nil {

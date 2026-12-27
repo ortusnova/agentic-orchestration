@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/daemon"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/fakecp"
@@ -433,7 +434,7 @@ func TestK8sSandboxEndToEndWithFakeK8sAPIServer(t *testing.T) {
 		ClientConfig: k8ssandbox.ClientConfig{
 			APIServer:   k8sSrv.URL,
 			CAData:      caPEM,
-			BearerToken: "e2e-sa-token",
+			BearerToken: secret.New("e2e-sa-token"),
 			Namespace:   "sandboxes",
 		},
 		Namespace:      "sandboxes",

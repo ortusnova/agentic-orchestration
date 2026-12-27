@@ -14,6 +14,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 type fakePlanningStore struct {
@@ -584,7 +586,7 @@ func TestHTTPClientsFactoryStateAndOpenObserveRO(t *testing.T) {
 	}))
 	defer fsSrv.Close()
 
-	fsClient := &HTTPFactoryStateClient{BaseURL: fsSrv.URL, Token: "fs-secret", HTTP: fsSrv.Client()}
+	fsClient := &HTTPFactoryStateClient{BaseURL: fsSrv.URL, Token: secret.New("fs-secret"), HTTP: fsSrv.Client()}
 	state, err := fsClient.ReadFactoryState(context.Background())
 	if err != nil {
 		t.Fatalf("HTTPFactoryStateClient failed: %v", err)
@@ -619,7 +621,7 @@ func TestHTTPClientsFactoryStateAndOpenObserveRO(t *testing.T) {
 		BaseURL: ooSrv.URL,
 		Org:     "prod",
 		Stream:  "factory",
-		Token:   "oo-ro-token",
+		Token:   secret.New("oo-ro-token"),
 		HTTP:    ooSrv.Client(),
 		Now:     func() time.Time { return now },
 	}

@@ -34,6 +34,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/status"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	dispatcher "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/dispatcher/contracts"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
@@ -304,7 +305,7 @@ func (k *fakeHatchetK8sAPI) backend(t *testing.T, workerID, ns, template string)
 		ClientConfig: k8ssandbox.ClientConfig{
 			APIServer:   k.srv.URL,
 			CAData:      k.caPEM,
-			BearerToken: k.token,
+			BearerToken: secret.New(k.token),
 			Namespace:   ns,
 		},
 		Namespace:    ns,

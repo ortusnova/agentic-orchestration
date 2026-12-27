@@ -17,8 +17,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/secret"
 )
 
 func buildMaliciousGitCheckpoint(t *testing.T, manifest gitCheckpointManifest, bundleBytes []byte) []byte {
@@ -162,7 +162,7 @@ func TestGitProviderMaterializeStripsBindingTokenAndEnforcesEgress(t *testing.T)
 	if err != nil {
 		t.Fatalf("Materialize: %v", err)
 	}
-	if !ws.Binding.Token.Empty() {
+	if !ws.Binding.Token.IsEmpty() {
 		t.Fatal("MaterializedWorkspace.Binding.Token MUST be stripped before returning")
 	}
 	for k, v := range ws.SandboxEnv {
@@ -201,7 +201,7 @@ func TestHTTPCheckpointStoreSecurityIntegrityLimitsAndErrors(t *testing.T) {
 		defer srv.Close()
 
 		store := &HTTPCheckpointStore{
-			Client: &cp.BundleClient{BaseURL: srv.URL, HTTP: srv.Client(), BearerToken: "tok"},
+			Client: &cp.BundleClient{BaseURL: srv.URL, HTTP: srv.Client(), BearerToken: secret.New("tok")},
 		}
 		if _, err := store.Get(context.Background(), "ckpt-badsum"); !errors.Is(err, cp.ErrBundleIntegrity) {
 			t.Fatalf("err = %v, want ErrBundleIntegrity", err)
@@ -217,7 +217,7 @@ func TestHTTPCheckpointStoreSecurityIntegrityLimitsAndErrors(t *testing.T) {
 		defer srv.Close()
 
 		store := &HTTPCheckpointStore{
-			Client:   &cp.BundleClient{BaseURL: srv.URL, HTTP: srv.Client(), BearerToken: "tok"},
+			Client:   &cp.BundleClient{BaseURL: srv.URL, HTTP: srv.Client(), BearerToken: secret.New("tok")},
 			MaxBytes: 8,
 		}
 		if _, err := store.Get(context.Background(), "ckpt-oversize"); err == nil || !strings.Contains(err.Error(), "exceeds") {
@@ -234,7 +234,7 @@ func TestHTTPCheckpointStoreSecurityIntegrityLimitsAndErrors(t *testing.T) {
 				http.Error(w, "denied", status)
 			}))
 			store := &HTTPCheckpointStore{
-				Client:   &cp.BundleClient{BaseURL: srv.URL, HTTP: srv.Client(), BearerToken: "tok"},
+				Client:   &cp.BundleClient{BaseURL: srv.URL, HTTP: srv.Client(), BearerToken: secret.New("tok")},
 				TenantID: "tenant-ckpt",
 			}
 			_, err := store.Get(context.Background(), "ckpt-err")
@@ -253,7 +253,7 @@ func TestHTTPCheckpointStoreSecurityIntegrityLimitsAndErrors(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
 		store := &HTTPCheckpointStore{
-			Client: &cp.BundleClient{BaseURL: "http://127.0.0.1:1", BearerToken: "tok"},
+			Client: &cp.BundleClient{BaseURL: "http://127.0.0.1:1", BearerToken: secret.New("tok")},
 		}
 		if _, err := store.Put(ctx, "k", payload); !errors.Is(err, context.Canceled) {
 			t.Fatalf("Put cancelled err = %v, want context.Canceled", err)

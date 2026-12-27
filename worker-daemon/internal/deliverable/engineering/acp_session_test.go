@@ -17,6 +17,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/flows"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
@@ -402,7 +403,7 @@ done
 		fb := &fakemachine.Backend{Dir: t.TempDir()}
 		exec := &ACPGatewayExecutor{
 			GatewayURL:      gw.srv.URL,
-			ControlToken:    "ctl-fb",
+			ControlToken:    secret.New("ctl-fb"),
 			WorkerID:        "worker-1",
 			SandboxMode:     protocol.SandboxTunnelModeHTTP,
 			ListenAddr:      "127.0.0.1:0",
@@ -443,7 +444,7 @@ done
 		fb := &fakemachine.Backend{Dir: t.TempDir()}
 		exec := &ACPGatewayExecutor{
 			GatewayURL:    gw.srv.URL,
-			ControlToken:  "ctl-503",
+			ControlToken:  secret.New("ctl-503"),
 			WorkerID:      "worker-1",
 			SandboxMode:   protocol.SandboxTunnelModeHTTP,
 			ListenAddr:    "127.0.0.1:0",
@@ -511,7 +512,7 @@ func TestACPGatewayExecutorIsolatedSandboxHydratesAndSyncsWorkspace(t *testing.T
 		baseSHA := strings.TrimSpace(git(t, space.RootDir, "rev-parse", "HEAD"))
 		exec := &ACPGatewayExecutor{
 			GatewayURL:     gw.srv.URL,
-			ControlToken:   "ctl-iso-ro",
+			ControlToken:   secret.New("ctl-iso-ro"),
 			WorkerID:       "agent-sandbox-worker",
 			SandboxMode:    protocol.SandboxTunnelModeHTTP,
 			ListenAddr:     "127.0.0.1:0",
@@ -547,7 +548,7 @@ func TestACPGatewayExecutorIsolatedSandboxHydratesAndSyncsWorkspace(t *testing.T
 		baseSHA := strings.TrimSpace(git(t, space.RootDir, "rev-parse", "HEAD"))
 		exec := &ACPGatewayExecutor{
 			GatewayURL:     gw.srv.URL,
-			ControlToken:   "ctl-iso-rw",
+			ControlToken:   secret.New("ctl-iso-rw"),
 			WorkerID:       "agent-sandbox-worker",
 			SandboxMode:    protocol.SandboxTunnelModeHTTP,
 			ListenAddr:     "127.0.0.1:0",
@@ -657,7 +658,7 @@ func TestACPGatewayExecutorForwardsSubagentProviderModelAndDelegation(t *testing
 			fb := &fakemachine.Backend{Dir: t.TempDir()}
 			exec := &ACPGatewayExecutor{
 				GatewayURL:   gw.srv.URL,
-				ControlToken: "test-control-token",
+				ControlToken: secret.New("test-control-token"),
 				SandboxMode:  "tunnel",
 				MachineFactory: func(ctx context.Context, _ deliverable.WorkstreamContext, _ StorySpec, _ deliverable.Workspace) (machine.Machine, func(), error) {
 					m, err := fb.Create(ctx, machine.Spec{Name: "subagent-" + tc.name})

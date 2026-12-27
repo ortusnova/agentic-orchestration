@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
@@ -966,7 +967,7 @@ func TestGate3EngineeringEndToEndCrossWorkerAndCutover(t *testing.T) {
 	seedData := githubAPI.createSeedBundle(t, branchName)
 	adminBundleClient := &cp.BundleClient{
 		BaseURL:     controlPlane.server.URL,
-		BearerToken: controlTok,
+		BearerToken: secret.New(controlTok),
 	}
 	if _, err := adminBundleClient.Put(context.Background(), cp.BundleNamespaceBundles, workstreamID+"/seed.bundle", seedData, "application/octet-stream"); err != nil {
 		t.Fatalf("upload seed bundle: %v", err)
@@ -998,7 +999,7 @@ func TestGate3EngineeringEndToEndCrossWorkerAndCutover(t *testing.T) {
 
 		bc := &cp.BundleClient{
 			BaseURL:        controlPlane.server.URL,
-			BearerToken:    attemptToken,
+			BearerToken:    secret.New(attemptToken),
 			IdentityHeader: "X-Worker-Identity",
 			WorkerID:       workerID,
 		}
@@ -1007,7 +1008,7 @@ func TestGate3EngineeringEndToEndCrossWorkerAndCutover(t *testing.T) {
 
 		scm, err := engineering.NewEgressGitHubSCM(engineering.EgressGitHubConfig{
 			EgressProxyURL: egressProxy.server.URL,
-			BearerToken:    attemptToken,
+			BearerToken:    secret.New(attemptToken),
 			WorkspaceRoot:  wsRoot,
 			API:            githubAPI.server.URL,
 			Timeout:        15 * time.Second,
@@ -1042,7 +1043,7 @@ func TestGate3EngineeringEndToEndCrossWorkerAndCutover(t *testing.T) {
 		}
 		reviewer := &engineering.GatewayAdversarialReviewer{
 			BaseURL:     controlPlane.server.URL,
-			BearerToken: attemptToken,
+			BearerToken: secret.New(attemptToken),
 		}
 		adapter := &engineering.Adapter{
 			Workspaces:  &engineering.GitWorkspaces{Root: wsRoot, Bundles: cpBundles},

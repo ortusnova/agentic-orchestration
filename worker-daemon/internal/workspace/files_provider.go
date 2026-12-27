@@ -18,8 +18,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/secret"
 )
 
 const (
@@ -36,14 +36,14 @@ const (
 // TokenSource mints or resolves a short-lived worker-held WebDAV bearer token
 // for a validated FilesSpec and Mode. Tokens remain strictly inside worker memory.
 type TokenSource interface {
-	TokenForBinding(ctx context.Context, spec FilesSpec, mode Mode) (secret.Token, error)
+	TokenForBinding(ctx context.Context, spec FilesSpec, mode Mode) (secret.Secret, error)
 }
 
 // TokenFunc adapts a plain function to TokenSource.
-type TokenFunc func(ctx context.Context, spec FilesSpec, mode Mode) (secret.Token, error)
+type TokenFunc func(ctx context.Context, spec FilesSpec, mode Mode) (secret.Secret, error)
 
 // TokenForBinding invokes f.
-func (f TokenFunc) TokenForBinding(ctx context.Context, spec FilesSpec, mode Mode) (secret.Token, error) {
+func (f TokenFunc) TokenForBinding(ctx context.Context, spec FilesSpec, mode Mode) (secret.Secret, error) {
 	return f(ctx, spec, mode)
 }
 
@@ -149,7 +149,7 @@ func (p *WebDAVProvider) Validate(binding Binding) error {
 	if _, err := p.effectiveMaxBytes(binding.MaxWorkspaceMB); err != nil {
 		return err
 	}
-	if binding.Token.Empty() && p.tokenSource == nil {
+	if binding.Token.IsEmpty() && p.tokenSource == nil {
 		return ErrMissingCredentials
 	}
 	return nil
@@ -201,12 +201,12 @@ func BindingMetaFromContext(ctx context.Context) BindingMeta {
 	return m
 }
 
-func (p *WebDAVProvider) resolveToken(ctx context.Context, binding Binding, spec FilesSpec, mode Mode) (secret.Token, error) {
-	if !binding.Token.Empty() {
+func (p *WebDAVProvider) resolveToken(ctx context.Context, binding Binding, spec FilesSpec, mode Mode) (secret.Secret, error) {
+	if !binding.Token.IsEmpty() {
 		return binding.Token, nil
 	}
 	if p.tokenSource == nil {
-		return secret.Token{}, ErrMissingCredentials
+		return secret.Secret{}, ErrMissingCredentials
 	}
 	if binding.TenantID != "" {
 		ctx = cp.WithTenantID(ctx, binding.TenantID)
@@ -217,10 +217,10 @@ func (p *WebDAVProvider) resolveToken(ctx context.Context, binding Binding, spec
 	})
 	tok, err := p.tokenSource.TokenForBinding(ctx, spec, mode)
 	if err != nil {
-		return secret.Token{}, fmt.Errorf("acquire WebDAV token: %w", err)
+		return secret.Secret{}, fmt.Errorf("acquire WebDAV token: %w", err)
 	}
-	if tok.Empty() {
-		return secret.Token{}, ErrMissingCredentials
+	if tok.IsEmpty() {
+		return secret.Secret{}, ErrMissingCredentials
 	}
 	return tok, nil
 }
@@ -434,7 +434,7 @@ func (p *WebDAVProvider) Materialize(
 	}
 	// Strip the token from the exported Binding copy so callers inspecting
 	// MaterializedWorkspace.Binding cannot accidentally pass it into a sandbox.
-	normBinding.Token = secret.Token{}
+	normBinding.Token = secret.Secret{}
 
 	p.logger.Info("materialized files:// workspace",
 		slog.String("uri", spec.CanonicalURI()),
@@ -442,7 +442,7 @@ func (p *WebDAVProvider) Materialize(
 		slog.Int("files", len(snapshots)),
 		slog.Int64("bytes", actualTotalBytes),
 		slog.String("session_id", binding.SessionID),
-		slog.Any("token", token), // secret.Token logs strictly as "[redacted]"
+		slog.Any("token", token), // secret.Secret logs strictly as "[redacted]"
 	)
 
 	return &MaterializedWorkspace{
@@ -505,7 +505,7 @@ func (p *WebDAVProvider) Checkpoint(
 	}
 
 	token := ws.token
-	if token.Empty() {
+	if token.IsEmpty() {
 		var tokErr error
 		token, tokErr = p.resolveToken(ctx, ws.Binding, ws.Scope, ModeReadWrite)
 		if tokErr != nil {
@@ -649,7 +649,7 @@ func (p *WebDAVProvider) Cleanup(_ context.Context, ws *MaterializedWorkspace) e
 	if ws == nil {
 		return nil
 	}
-	ws.token = secret.Token{}
+	ws.token = secret.Secret{}
 	if ws.LocalDir == "" {
 		return nil
 	}
@@ -662,7 +662,7 @@ func (p *WebDAVProvider) ensureRemoteParentDirs(
 	spec FilesSpec,
 	relPath string,
 	ensured map[string]bool,
-	token secret.Token,
+	token secret.Secret,
 ) error {
 	dir := path.Dir(relPath)
 	if dir == "." || dir == "" || ensured[dir] {
@@ -695,7 +695,7 @@ func (p *WebDAVProvider) writeConflictCopy(
 	baseETag string,
 	serverETag string,
 	ensuredDirs map[string]bool,
-	token secret.Token,
+	token secret.Secret,
 ) (ConflictNotice, error) {
 	now := p.clock().UTC()
 	ts := now.Format("20060102T150405Z")

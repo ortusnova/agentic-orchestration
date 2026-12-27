@@ -23,6 +23,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
@@ -37,7 +38,6 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/interactive"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/steward"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/workspace"
 )
@@ -786,7 +786,7 @@ func NewDefaultHatchetRuntimeWithBackend(cfg config.Config, backend machine.Back
 			if merr != nil {
 				return "", merr
 			}
-			return resp.Token, nil
+			return resp.Token.Expose(), nil
 		}
 	}
 
@@ -1604,7 +1604,7 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 			if merr != nil {
 				return "", merr
 			}
-			return resp.Token, nil
+			return resp.Token.Expose(), nil
 		}
 	}
 
@@ -1613,7 +1613,7 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 		workspace.NewScratchProvider(workspace.ScratchProviderConfig{Checkpoints: ckptStore}),
 	}
 	if strings.TrimSpace(webdavBase) != "" {
-		webdavTokenSource := workspace.TokenFunc(func(ctx context.Context, spec workspace.FilesSpec, mode workspace.Mode) (secret.Token, error) {
+		webdavTokenSource := workspace.TokenFunc(func(ctx context.Context, spec workspace.FilesSpec, mode workspace.Mode) (secret.Secret, error) {
 			meta := workspace.BindingMetaFromContext(ctx)
 			resp, merr := tokenMinter.Mint(ctx, cp.TokenMintRequest{
 				TenantID:    cmp.Or(cp.TenantIDFromContext(ctx), defaultTenantID),
@@ -1626,9 +1626,9 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 				TTLSeconds:  900,
 			})
 			if merr != nil {
-				return secret.Token{}, merr
+				return secret.Secret{}, merr
 			}
-			return secret.New(resp.Token), nil
+			return resp.Token, nil
 		})
 		webdavProv, err := workspace.NewWebDAVProvider(workspace.WebDAVConfig{
 			BaseURL:         webdavBase,
@@ -1689,7 +1689,7 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 				if merr != nil {
 					return "", merr
 				}
-				return resp.Token, nil
+				return resp.Token.Expose(), nil
 			},
 			Log: log,
 		})
@@ -1719,7 +1719,7 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 				if merr != nil {
 					return "", merr
 				}
-				return resp.Token, nil
+				return resp.Token.Expose(), nil
 			}
 		}
 		callbacks = interactive.NewControlPlaneCallbacks(cbCfg)
@@ -1834,6 +1834,6 @@ func newMintedTokenFunc(minter *cp.TokenMinter, defaultTenantID, workerID, flow,
 		if err != nil {
 			return "", err
 		}
-		return resp.Token, nil
+		return resp.Token.Expose(), nil
 	}
 }

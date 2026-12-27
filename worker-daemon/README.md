@@ -56,7 +56,6 @@ labels, placement, Deliverable Adapters, `ci-rehearsal`, and steward workflows.
 | `internal/hostinfo` | Host memory, disk, KVM, nested virtualization, cgroup v2, and Linux PSI sampler. |
 | `internal/cp` | Control-plane HTTP client and mTLS configuration. |
 | `internal/workspace` | Workspace seeding, Git bundle transport, and snapshot handoff helpers. |
-| `internal/secret` | Non-printing secret/token wrapper type. |
 
 ## License
 

@@ -10,6 +10,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestOTLPExporterForwardsViaControlPlaneWithBearerAuthTraceparentAndAttributes(t *testing.T) {
@@ -65,7 +67,7 @@ func TestOTLPExporterForwardsViaControlPlaneWithBearerAuthTraceparentAndAttribut
 	exp := &OTLPExporter{
 		ControlPlaneURL: srv.URL,
 		HTTP:            srv.Client(),
-		BearerToken:     "cp-telemetry-secret",
+		BearerToken:     secret.New("cp-telemetry-secret"),
 		IdentityHeader:  "X-Worker-ID",
 		WorkerID:        "worker-otel-1",
 		DeployEnv:       "prod",
@@ -154,7 +156,7 @@ func TestOTLPExporterFlushesOnCancelledContextAndScrubsSecrets(t *testing.T) {
 	const resolvedTok = "super-secret-worker-bearer-tok"
 	exp := &OTLPExporter{
 		ControlPlaneURL: srv.URL,
-		BearerToken:     resolvedTok,
+		BearerToken:     secret.New(resolvedTok),
 		HTTP:            srv.Client(),
 	}
 
@@ -180,7 +182,7 @@ func TestOTLPExporterFlushesOnCancelledContextAndScrubsSecrets(t *testing.T) {
 	if strings.Contains(payload, "inline-leaked-tok") {
 		t.Fatalf("inline Bearer secret leaked into OTLP payload: %s", payload)
 	}
-	if !strings.Contains(payload, "[redacted]") {
-		t.Fatalf("expected [redacted] marker in scrubbed payload: %s", payload)
+	if !strings.Contains(payload, secret.Redacted) {
+		t.Fatalf("expected %s marker in scrubbed payload: %s", secret.Redacted, payload)
 	}
 }

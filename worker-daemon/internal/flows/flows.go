@@ -23,15 +23,15 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/stdio"
 )
 
 // Access is where one flow is and the token that admits a job to it.
 type Access struct {
 	URL   *url.URL
-	Token secret.Token
+	Token secret.Secret
 }
 
 // Job holds a job's flows.
@@ -152,8 +152,8 @@ func (j *Job) request(ctx context.Context, flow, method, path string, body io.Re
 	if err != nil {
 		return nil, err
 	}
-	if !a.Token.Empty() {
-		req.Header.Set("Authorization", "Bearer "+a.Token.Reveal())
+	if !a.Token.IsEmpty() {
+		req.Header.Set("Authorization", "Bearer "+a.Token.Expose())
 	}
 	req.Header.Set(protocol.ProtocolHeader, strconv.Itoa(protocol.Version))
 	if contentType != "" {
@@ -381,8 +381,8 @@ func (j *Job) DialStdio(ctx context.Context) (*stdio.Conn, error) {
 	a := j.Flows[protocol.FlowStdio]
 	u := Join(httpScheme(a.URL), protocol.AttemptSuffix(j.ID, j.Attempt))
 	h := http.Header{}
-	if !a.Token.Empty() {
-		h.Set("Authorization", "Bearer "+a.Token.Reveal())
+	if !a.Token.IsEmpty() {
+		h.Set("Authorization", "Bearer "+a.Token.Expose())
 	}
 	h.Set(protocol.ProtocolHeader, strconv.Itoa(protocol.Version))
 	c, err := stdio.Dial(ctx, u.String(), h, j.TLS)

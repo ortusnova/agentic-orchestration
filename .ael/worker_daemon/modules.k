@@ -86,7 +86,6 @@ impl.Bind(ref.component("worker_protocol")) {
         impl.glob("worker-daemon/internal/config/*.go"),
         impl.glob("worker-daemon/internal/hostinfo/*.go"),
         impl.glob("worker-daemon/internal/hostinfo/cgroup/*.go"),
-        impl.glob("worker-daemon/internal/secret/*.go"),
         impl.glob("worker-daemon/internal/cp/*.go"),
     ]
 }

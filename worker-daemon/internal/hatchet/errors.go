@@ -6,12 +6,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 )
 
@@ -103,21 +103,17 @@ type StepErrorEvent struct {
 }
 
 var (
-	sensitive       = regexp.MustCompile(`(?i)(bearer\s+)[A-Za-z0-9._+/=-]+`)
-	githubTokenRE   = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b`)
-	urlUserinfoRE   = regexp.MustCompile(`(://)[^:@/\s]+:[^@/\s]+@`)
 	nullEscapeBytes = []byte(`\u0000`)
 	replEscapeBytes = []byte(`\ufffd`)
 )
 
-// Redact removes anything that looks like a bearer token, GitHub token, or
-// embedded URL credential from a message bound for the engine, and ensures
-// valid UTF-8 without control characters so Postgres JSONB accepts it.
+// Redact removes anything that looks like a bearer token, GitHub token, API
+// key, JWT, private key, or embedded URL credential from a message bound for
+// the engine via the shared pkg/secret redactor, and ensures valid UTF-8
+// without control characters so Postgres JSONB accepts it.
 func Redact(s string) string {
 	s = strings.ToValidUTF8(s, "\uFFFD")
-	s = sensitive.ReplaceAllString(s, "${1}[redacted]")
-	s = githubTokenRE.ReplaceAllString(s, "[redacted]")
-	s = urlUserinfoRE.ReplaceAllString(s, "${1}[redacted]@")
+	s = secret.Scrub(s)
 	s = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) && r != '\n' && r != '\t' {
 			return ' '

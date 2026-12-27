@@ -16,7 +16,7 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/secret"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
@@ -234,7 +234,7 @@ func (p *ScratchProvider) Cleanup(_ context.Context, ws *MaterializedWorkspace) 
 	if ws == nil {
 		return nil
 	}
-	ws.token = secret.Token{}
+	ws.token = secret.Secret{}
 	if ws.LocalDir != "" {
 		if err := os.RemoveAll(ws.LocalDir); err != nil {
 			return fmt.Errorf("workspace: cleanup scratch dir: %w", err)

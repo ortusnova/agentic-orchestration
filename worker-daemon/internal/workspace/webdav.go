@@ -13,7 +13,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/secret"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const propfindRequestBody = `<?xml version="1.0" encoding="utf-8"?>` +
@@ -66,7 +66,7 @@ func (e *PreconditionError) Unwrap() error {
 	return ErrPreconditionFailed
 }
 
-// WebDAVClient performs RFC 4918 WebDAV requests using a worker-held secret.Token.
+// WebDAVClient performs RFC 4918 WebDAV requests using a worker-held secret.Secret.
 type WebDAVClient struct {
 	baseURL    *url.URL
 	httpClient *http.Client
@@ -132,16 +132,16 @@ func (c *WebDAVClient) doRequest(
 	remotePath string,
 	body io.Reader,
 	headers map[string]string,
-	token secret.Token,
+	token secret.Secret,
 ) (*http.Response, error) {
-	if token.Empty() {
+	if token.IsEmpty() {
 		return nil, ErrMissingCredentials
 	}
 	req, err := http.NewRequestWithContext(ctx, method, c.buildURL(remotePath), body)
 	if err != nil {
 		return nil, sanitizeTokenErr(err, token)
 	}
-	req.Header.Set("Authorization", "Bearer "+token.Reveal())
+	req.Header.Set("Authorization", "Bearer "+token.Expose())
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
@@ -157,7 +157,7 @@ func (c *WebDAVClient) Propfind(
 	ctx context.Context,
 	remotePath string,
 	depth string,
-	token secret.Token,
+	token secret.Secret,
 ) ([]WebDAVEntry, error) {
 	if depth == "" {
 		depth = "1"
@@ -199,7 +199,7 @@ func (c *WebDAVClient) Get(
 	ctx context.Context,
 	remotePath string,
 	maxBytes int64,
-	token secret.Token,
+	token secret.Secret,
 ) ([]byte, string, error) {
 	resp, err := c.doRequest(ctx, http.MethodGet, remotePath, nil, nil, token)
 	if err != nil {
@@ -228,7 +228,7 @@ func (c *WebDAVClient) Get(
 }
 
 // Head fetches the current ETag of remotePath.
-func (c *WebDAVClient) Head(ctx context.Context, remotePath string, token secret.Token) (string, error) {
+func (c *WebDAVClient) Head(ctx context.Context, remotePath string, token secret.Secret) (string, error) {
 	resp, err := c.doRequest(ctx, http.MethodHead, remotePath, nil, nil, token)
 	if err != nil {
 		return "", fmt.Errorf("webdav HEAD %q: %w", remotePath, err)
@@ -242,7 +242,7 @@ func (c *WebDAVClient) Head(ctx context.Context, remotePath string, token secret
 
 // Mkcol ensures a WebDAV collection exists. 201 Created and 405 Method Not
 // Allowed (already exists) are treated as success.
-func (c *WebDAVClient) Mkcol(ctx context.Context, remotePath string, token secret.Token) error {
+func (c *WebDAVClient) Mkcol(ctx context.Context, remotePath string, token secret.Secret) error {
 	resp, err := c.doRequest(ctx, "MKCOL", remotePath, nil, nil, token)
 	if err != nil {
 		return fmt.Errorf("webdav MKCOL %q: %w", remotePath, err)
@@ -263,7 +263,7 @@ func (c *WebDAVClient) Put(
 	remotePath string,
 	data []byte,
 	opts PutOptions,
-	token secret.Token,
+	token secret.Secret,
 ) (PutResult, error) {
 	headers := make(map[string]string, 3)
 	if opts.ContentType != "" {
@@ -304,7 +304,7 @@ func (c *WebDAVClient) Delete(
 	ctx context.Context,
 	remotePath string,
 	ifMatchETag string,
-	token secret.Token,
+	token secret.Secret,
 ) error {
 	headers := map[string]string{}
 	if ifMatchETag != "" {
@@ -332,16 +332,16 @@ func (c *WebDAVClient) Delete(
 }
 
 // sanitizeTokenErr ensures the raw bearer token can never appear in returned error strings.
-func sanitizeTokenErr(err error, token secret.Token) error {
-	if err == nil || token.Empty() {
-		return err
+func sanitizeTokenErr(err error, token secret.Secret) error {
+	if err == nil {
+		return nil
 	}
-	raw := token.Reveal()
 	msg := err.Error()
-	if !strings.Contains(msg, raw) {
+	scrubbed := secret.Scrub(msg, token.Expose())
+	if scrubbed == msg {
 		return err
 	}
-	return errors.New(strings.ReplaceAll(msg, raw, "[redacted]"))
+	return errors.New(scrubbed)
 }
 
 // XML structs for RFC 4918 multistatus responses. Using local element names

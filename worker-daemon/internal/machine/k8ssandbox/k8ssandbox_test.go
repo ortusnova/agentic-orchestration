@@ -32,6 +32,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
 )
 
@@ -99,7 +100,7 @@ func (f *fakeK8sServer) clientConfig(ns string) ClientConfig {
 	return ClientConfig{
 		APIServer:   f.srv.URL,
 		CAData:      f.caPEM,
-		BearerToken: f.expectedToken,
+		BearerToken: secret.New(f.expectedToken),
 		Namespace:   ns,
 	}
 }
@@ -831,7 +832,7 @@ func TestInClusterAndKubeconfigTLSAuth(t *testing.T) {
 	}
 
 	// 2. Untrusted TLS CA fails closed (strict TLS verification).
-	badClient, err := NewClient(ClientConfig{APIServer: fake.srv.URL, BearerToken: "incluster-jwt-token"})
+	badClient, err := NewClient(ClientConfig{APIServer: fake.srv.URL, BearerToken: secret.New("incluster-jwt-token")})
 	if err != nil {
 		t.Fatal(err)
 	}

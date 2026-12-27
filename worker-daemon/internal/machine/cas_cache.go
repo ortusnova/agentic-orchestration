@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/fabric"
 )
 
@@ -410,7 +411,7 @@ type HTTPCacheConfig struct {
 	// Defaults to "http-cas".
 	Name string
 	// BearerToken optionally sets Authorization: Bearer <token> on requests.
-	BearerToken string
+	BearerToken secret.Secret
 	// TokenFunc optionally resolves a fresh bearer token per request (takes
 	// precedence over BearerToken).
 	TokenFunc func(ctx context.Context) (string, error)
@@ -427,7 +428,7 @@ type HTTPCacheConfig struct {
 type HTTPCache struct {
 	baseURL     string
 	name        string
-	bearerToken string
+	bearerToken secret.Secret
 	tokenFunc   func(ctx context.Context) (string, error)
 	maxBytes    int64
 	client      *http.Client
@@ -561,7 +562,7 @@ func (c *HTTPCache) applyAuth(ctx context.Context, req *http.Request) error {
 		}
 		return nil
 	}
-	if tok := strings.TrimSpace(c.bearerToken); tok != "" {
+	if tok := strings.TrimSpace(c.bearerToken.Expose()); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	return nil

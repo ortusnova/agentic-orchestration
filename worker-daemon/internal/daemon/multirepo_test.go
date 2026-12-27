@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/daemon"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/fakecp"
@@ -327,7 +328,7 @@ func TestMultiRepoK8sSandboxEndToEndWithFakeK8sAPI(t *testing.T) {
 		ClientConfig: k8ssandbox.ClientConfig{
 			APIServer:   k8sSrv.URL,
 			CAData:      caPEM,
-			BearerToken: "multi-k8s-token",
+			BearerToken: secret.New("multi-k8s-token"),
 			Namespace:   "sandboxes",
 		},
 		Namespace:    "sandboxes",
@@ -741,7 +742,7 @@ func TestMultiRepoCleanTeardownOnCancellation(t *testing.T) {
 		t.Fatal(err)
 	}
 	k8sBackend, err := k8ssandbox.New(k8ssandbox.Options{
-		ClientConfig: k8ssandbox.ClientConfig{APIServer: k8sSrv.URL, CAData: caPEM, BearerToken: "tok", Namespace: "sandboxes"},
+		ClientConfig: k8ssandbox.ClientConfig{APIServer: k8sSrv.URL, CAData: caPEM, BearerToken: secret.New("tok"), Namespace: "sandboxes"},
 		Namespace:    "sandboxes",
 		Template:     "gvisor-restricted",
 		WorkerID:     "k8s-cancel",

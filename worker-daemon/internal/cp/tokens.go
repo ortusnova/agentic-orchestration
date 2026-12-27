@@ -11,6 +11,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
@@ -112,8 +114,8 @@ type TokenMintRequest struct {
 
 // TokenMintResponse is the wire response from POST /api/v1/tokens/mint.
 type TokenMintResponse struct {
-	Token     string    `json:"token"`
-	ExpiresAt time.Time `json:"expires_at"`
+	Token     secret.Secret `json:"token"`
+	ExpiresAt time.Time     `json:"expires_at"`
 }
 
 // TokenMinter mints short-lived, scoped attempt/session tokens from
@@ -123,7 +125,7 @@ type TokenMinter struct {
 	BaseURL        string
 	HTTP           *http.Client
 	TokenFile      string
-	BearerToken    string
+	BearerToken    secret.Secret
 	TokenFunc      func(ctx context.Context) (string, error)
 	IdentityHeader string
 	WorkerID       string
@@ -190,10 +192,7 @@ func (m *TokenMinter) Mint(ctx context.Context, reqBody TokenMintRequest) (Token
 		return TokenMintResponse{}, fmt.Errorf("cp: read token mint response: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := strings.TrimSpace(string(body))
-		if ctrlTok != "" {
-			msg = strings.ReplaceAll(msg, ctrlTok, "[redacted]")
-		}
+		msg := secret.Scrub(strings.TrimSpace(string(body)), ctrlTok)
 		return TokenMintResponse{}, fmt.Errorf("cp: mint attempt token HTTP %d: %s", resp.StatusCode, msg)
 	}
 
@@ -201,10 +200,11 @@ func (m *TokenMinter) Mint(ctx context.Context, reqBody TokenMintRequest) (Token
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return TokenMintResponse{}, fmt.Errorf("cp: decode token mint response: %w", err)
 	}
-	parsed.Token = strings.TrimSpace(parsed.Token)
-	if parsed.Token == "" {
+	trimmed := strings.TrimSpace(parsed.Token.Expose())
+	if trimmed == "" {
 		return TokenMintResponse{}, errors.New("cp: token mint response contained empty token")
 	}
+	parsed.Token = secret.New(trimmed)
 	return parsed, nil
 }
 
@@ -232,7 +232,7 @@ func (m *TokenMinter) controlToken(ctx context.Context) (string, error) {
 		}
 		return tok, nil
 	}
-	if tok := strings.TrimSpace(m.BearerToken); tok != "" {
+	if tok := strings.TrimSpace(m.BearerToken.Expose()); tok != "" {
 		return tok, nil
 	}
 	return "", errors.New("control token is required")

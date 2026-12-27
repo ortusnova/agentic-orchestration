@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/workspace"
@@ -320,17 +321,17 @@ type LeaseResult struct {
 
 // LeaseStatus describes an active interactive sandbox lease hosted on this worker.
 type LeaseStatus struct {
-	SessionID     string     `json:"session_id"`
-	TenantID      string     `json:"tenant_id,omitempty"`
-	WorkstreamID  string     `json:"workstream_id,omitempty"`
-	Principal     string     `json:"principal,omitempty"`
-	State         LeaseState `json:"state"`
-	Backend       string     `json:"backend"`
-	SandboxID     string     `json:"sandbox_id"`
-	BrokerURL     string     `json:"broker_url,omitempty"`
-	ViewerToken   string     `json:"-"`
-	CheckpointRef string     `json:"checkpoint_ref,omitempty"`
-	LastActivity  time.Time  `json:"last_activity"`
+	SessionID     string        `json:"session_id"`
+	TenantID      string        `json:"tenant_id,omitempty"`
+	WorkstreamID  string        `json:"workstream_id,omitempty"`
+	Principal     string        `json:"principal,omitempty"`
+	State         LeaseState    `json:"state"`
+	Backend       string        `json:"backend"`
+	SandboxID     string        `json:"sandbox_id"`
+	BrokerURL     string        `json:"broker_url,omitempty"`
+	ViewerToken   secret.Secret `json:"-"`
+	CheckpointRef string        `json:"checkpoint_ref,omitempty"`
+	LastActivity  time.Time     `json:"last_activity"`
 }
 
 // ErrLeaseNotFound is returned when a control signal names an unknown session lease.

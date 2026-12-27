@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
@@ -38,7 +39,7 @@ type AttemptTokenRequest struct {
 
 // AttemptToken is an opaque attempt credential returned by control-plane.
 type AttemptToken struct {
-	Token     string
+	Token     secret.Secret
 	ExpiresAt time.Time
 }
 
@@ -311,7 +312,7 @@ func (r *Runner) Execute(ctx context.Context, in RehearsalInput) (out RehearsalR
 		return RehearsalResult{}, fmt.Errorf("%w: %w: %q", hatchet.ErrNonRetryable, ErrMissingPack, in.Pack)
 	}
 
-	attemptToken := strings.TrimSpace(in.AttemptToken)
+	attemptToken := strings.TrimSpace(in.AttemptToken.Expose())
 	if attemptToken == "" && r.cfg.Tokens != nil {
 		tok, terr := r.cfg.Tokens.AcquireAttemptToken(ctx, AttemptTokenRequest{
 			WorkstreamID: in.WorkstreamID,
@@ -323,7 +324,7 @@ func (r *Runner) Execute(ctx context.Context, in RehearsalInput) (out RehearsalR
 		if terr != nil {
 			return RehearsalResult{}, fmt.Errorf("cirehearsal: acquire attempt token: %w", terr)
 		}
-		attemptToken = strings.TrimSpace(tok.Token)
+		attemptToken = strings.TrimSpace(tok.Token.Expose())
 		if attemptToken == "" {
 			return RehearsalResult{}, errors.New("cirehearsal: attempt token acquirer returned empty token")
 		}

@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/flows"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
@@ -383,7 +384,7 @@ func (j *job) startSandboxExposure(ctx context.Context, m machine.Machine, cfg r
 
 	srv, err := sandboxmcp.New(sandboxmcp.Options{
 		Machine: m,
-		Token:   string(tokBytes),
+		Token:   secret.New(string(tokBytes)),
 		Logf: func(format string, args ...any) {
 			j.log.Warn("sandbox tool server: a tool call was refused",
 				slog.String("detail", fmt.Sprintf(format, args...)),
@@ -420,7 +421,7 @@ func (j *job) startReverseTunnelExposure(ctx context.Context, cfg resolvedSandbo
 			TunnelURL:           cfg.tunnelURL,
 			AllowEgressFallback: cfg.allowEgressFallback,
 			DispatchID:          cfg.dispatchID,
-			SandboxToken:        string(tokBytes),
+			SandboxToken:        secret.New(string(tokBytes)),
 			IdentityHeader:      j.d.cfg.ControlPlane.IdentityHeader,
 			WorkerID:            j.d.cfg.WorkerID,
 		})
@@ -552,7 +553,7 @@ func (j *job) startClusterHTTPExposure(ctx context.Context, cfg resolvedSandboxT
 			AllowEgressFallback: cfg.allowEgressFallback,
 			DispatchID:          cfg.dispatchID,
 			EndpointURL:         endpointURL,
-			SandboxToken:        string(tokBytes),
+			SandboxToken:        secret.New(string(tokBytes)),
 			TTLSeconds:          cfg.ttlSeconds,
 			IdentityHeader:      j.d.cfg.ControlPlane.IdentityHeader,
 			WorkerID:            j.d.cfg.WorkerID,

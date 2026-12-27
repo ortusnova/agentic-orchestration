@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/workspace"
@@ -76,7 +77,7 @@ type BrokerSpec struct {
 // BrokerHandle represents a running human-first acp-broker instance.
 type BrokerHandle struct {
 	URL         string
-	ViewerToken string
+	ViewerToken secret.Secret
 	Stop        func(ctx context.Context) error
 }
 

@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/workspace"
@@ -210,7 +211,7 @@ type ACPBrokerConfig struct {
 	// TokenFile is rejected fail-closed in ACPBrokerStarter to guarantee raw
 	// worker control tokens or Hatchet JWTs never leak into sandbox env.
 	TokenFile       string
-	BearerToken     string
+	BearerToken     secret.Secret
 	TokenFunc       func(ctx context.Context) (string, error)
 	ViewerTokenFile string
 	Log             *slog.Logger
@@ -360,7 +361,7 @@ func (s *ACPBrokerStarter) Start(ctx context.Context, spec BrokerSpec) (BrokerHa
 	case strings.TrimSpace(s.cfg.TokenFile) != "":
 		return BrokerHandle{}, errors.New("interactive: raw worker token_file must not be injected into sandbox AO_SESSION_TOKEN; configure SessionTokenFunc to mint a scoped attempt token")
 	default:
-		tok, err := resolveToken(ctx, s.cfg.TokenFunc, "", s.cfg.BearerToken)
+		tok, err := resolveToken(ctx, s.cfg.TokenFunc, "", s.cfg.BearerToken.Expose())
 		if err != nil {
 			return BrokerHandle{}, fmt.Errorf("interactive: resolve acp-broker session token: %w", err)
 		}
@@ -403,7 +404,7 @@ func (s *ACPBrokerStarter) Start(ctx context.Context, spec BrokerSpec) (BrokerHa
 
 	return BrokerHandle{
 		URL:         brokerURL,
-		ViewerToken: ephemeralViewerToken,
+		ViewerToken: secret.New(ephemeralViewerToken),
 		Stop: func(stopCtx context.Context) error {
 			cancel()
 			select {
@@ -447,7 +448,7 @@ type ControlPlaneCallbacksConfig struct {
 	BaseURL          string
 	HTTP             *http.Client
 	TokenFile        string
-	BearerToken      string
+	BearerToken      secret.Secret
 	TokenFunc        func(ctx context.Context) (string, error)
 	SessionTokenFunc func(ctx context.Context, sessionID, workstreamID, tenantID, principal string) (string, error)
 	IdentityHeader   string
@@ -489,8 +490,8 @@ func (c *ControlPlaneCallbacks) OnLeaseStarted(ctx context.Context, status Lease
 		"broker_url":     status.BrokerURL,
 		"checkpoint_ref": status.CheckpointRef,
 	}
-	if strings.TrimSpace(status.ViewerToken) != "" {
-		payload["viewer_token"] = strings.TrimSpace(status.ViewerToken)
+	if tok := strings.TrimSpace(status.ViewerToken.Expose()); tok != "" {
+		payload["viewer_token"] = tok
 	}
 	if strings.TrimSpace(status.TenantID) != "" {
 		payload["tenant_id"] = strings.TrimSpace(status.TenantID)
@@ -605,7 +606,7 @@ func (c *ControlPlaneCallbacks) postSession(ctx context.Context, sessionID, acti
 			return errors.New("interactive: session callback token func returned empty token")
 		}
 	} else {
-		tok, err = resolveToken(rctx, c.cfg.TokenFunc, c.cfg.TokenFile, c.cfg.BearerToken)
+		tok, err = resolveToken(rctx, c.cfg.TokenFunc, c.cfg.TokenFile, c.cfg.BearerToken.Expose())
 		if err != nil {
 			return err
 		}

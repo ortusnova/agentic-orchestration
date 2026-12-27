@@ -16,6 +16,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 )
 
@@ -351,7 +352,7 @@ func TestEgressGitHubSCM_RoutesViaConnectProxyWithBearerAuth(t *testing.T) {
 
 	scm, err := NewEgressGitHubSCM(EgressGitHubConfig{
 		EgressProxyURL: proxy.URL,
-		BearerToken:    "attempt-egress-tok",
+		BearerToken:    secret.New("attempt-egress-tok"),
 		API:            upstream.URL,
 	})
 	if err != nil {

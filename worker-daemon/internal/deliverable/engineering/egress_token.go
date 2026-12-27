@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 )
 
@@ -100,7 +101,7 @@ type ControlPlaneEgressTokenMinter struct {
 	BaseURL        string
 	HTTP           *http.Client
 	TokenFile      string
-	BearerToken    string
+	BearerToken    secret.Secret
 	IdentityHeader string
 	WorkerID       string
 	TenantID       string
@@ -120,7 +121,7 @@ type egressMintCacheKey struct {
 }
 
 type cachedEgressToken struct {
-	token     string
+	token     secret.Secret
 	expiresAt time.Time
 }
 
@@ -160,7 +161,7 @@ func (m *ControlPlaneEgressTokenMinter) TokenForContext(ctx context.Context) (st
 	m.mu.Lock()
 	if m.cache != nil {
 		if cached, ok := m.cache[key]; ok && now.Add(egressTokenRefreshLeeway).Before(cached.expiresAt) {
-			tok := cached.token
+			tok := cached.token.Expose()
 			m.mu.Unlock()
 			return tok, nil
 		}
@@ -192,7 +193,7 @@ func (m *ControlPlaneEgressTokenMinter) TokenForContext(ctx context.Context) (st
 	if err != nil {
 		return "", fmt.Errorf("engineering: mint egress token: %w", err)
 	}
-	tok := strings.TrimSpace(parsed.Token)
+	tok := strings.TrimSpace(parsed.Token.Expose())
 	exp := parsed.ExpiresAt.UTC()
 	if exp.IsZero() {
 		exp = now.Add(ttl)
@@ -202,7 +203,7 @@ func (m *ControlPlaneEgressTokenMinter) TokenForContext(ctx context.Context) (st
 	if m.cache == nil {
 		m.cache = make(map[egressMintCacheKey]cachedEgressToken)
 	}
-	m.cache[key] = cachedEgressToken{token: tok, expiresAt: exp}
+	m.cache[key] = cachedEgressToken{token: secret.New(tok), expiresAt: exp}
 	m.mu.Unlock()
 	return tok, nil
 }
