@@ -242,10 +242,10 @@ func TestCLIHelpers(t *testing.T) {
 	}
 	tokFile := filepath.Join(t.TempDir(), "secret.txt")
 	_ = os.WriteFile(tokFile, []byte("from-file\n"), 0o600)
-	if tok, err := resolveExclusiveToken("direct", tokFile, "", ""); err != nil || tok != "from-file" {
+	if tok, err := resolveExclusiveToken("direct", tokFile, "", ""); err != nil || tok.Expose() != "from-file" {
 		t.Fatalf("resolveExclusiveToken(file priority) = %q, %v", tok, err)
 	}
-	if tok, err := resolveExclusiveToken("direct", "", "env", ""); err != nil || tok != "direct" {
+	if tok, err := resolveExclusiveToken("direct", "", "env", ""); err != nil || tok.Expose() != "direct" {
 		t.Fatalf("resolveExclusiveToken(direct) = %q, %v", tok, err)
 	}
 	_ = newLogger(&bytes.Buffer{}, "ERROR")

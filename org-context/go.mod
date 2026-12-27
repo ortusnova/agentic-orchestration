@@ -5,6 +5,7 @@ go 1.26.1
 require (
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/ortusnova/agentic-orchestration/pkg/httpx v0.0.0
+	github.com/ortusnova/agentic-orchestration/pkg/secret v0.0.0
 	modernc.org/sqlite v1.64.0
 )
 
@@ -25,4 +26,7 @@ require (
 	modernc.org/memory v1.12.1 // indirect
 )
 
-replace github.com/ortusnova/agentic-orchestration/pkg/httpx => ../pkg/httpx
+replace (
+	github.com/ortusnova/agentic-orchestration/pkg/httpx => ../pkg/httpx
+	github.com/ortusnova/agentic-orchestration/pkg/secret => ../pkg/secret
+)

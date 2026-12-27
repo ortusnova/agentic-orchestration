@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestMCPServerAuthToolsAndSecurityBoundaries(t *testing.T) {
@@ -49,8 +51,8 @@ func TestMCPServerAuthToolsAndSecurityBoundaries(t *testing.T) {
 
 	auth := NewAuthenticator(AuthConfig{
 		SortieURL:          introspectSrv.URL,
-		SortieControlToken: "ctrl-secret",
-		OperatorTokens:     []string{testTenant + ":op-secret-token"},
+		SortieControlToken: secret.New("ctrl-secret"),
+		OperatorTokens:     []secret.Secret{secret.New(testTenant + ":op-secret-token")},
 		HTTPClient:         introspectSrv.Client(),
 	})
 	srv := NewMCPServer(ServerConfig{

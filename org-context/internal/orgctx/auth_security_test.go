@@ -15,6 +15,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestProxyAuthFailClosedWithoutSecretAndEmptyGroups(t *testing.T) {
@@ -25,16 +27,16 @@ func TestProxyAuthFailClosedWithoutSecretAndEmptyGroups(t *testing.T) {
 	if err := (AuthConfig{TrustUserProxy: true}).Validate(); err == nil {
 		t.Fatal("expected Validate() to reject TrustUserProxy without OperatorProxySecret")
 	}
-	if err := (AuthConfig{OperatorTokens: []string{"unbound-bare-token"}}).Validate(); err == nil {
+	if err := (AuthConfig{OperatorTokens: []secret.Secret{secret.New("unbound-bare-token")}}).Validate(); err == nil {
 		t.Fatal("expected Validate() to reject unbound operator token without tenant binding")
 	}
-	if err := (AuthConfig{OperatorTokens: []string{"bad/../tenant:tok"}}).Validate(); err == nil {
+	if err := (AuthConfig{OperatorTokens: []secret.Secret{secret.New("bad/../tenant:tok")}}).Validate(); err == nil {
 		t.Fatal("expected Validate() to reject operator token with invalid tenant_id")
 	}
-	if err := (AuthConfig{OperatorTokenTenants: map[string]string{"tok": "../bad"}}).Validate(); err == nil {
+	if err := (AuthConfig{OperatorTokenTenants: map[secret.Secret]string{secret.New("tok"): "../bad"}}).Validate(); err == nil {
 		t.Fatal("expected Validate() to reject OperatorTokenTenants with invalid tenant_id")
 	}
-	if err := (AuthConfig{TrustOperatorProxy: true, OperatorProxySecret: "shared-secret", OperatorTokens: []string{"acme:op-tok"}}).Validate(); err != nil {
+	if err := (AuthConfig{TrustOperatorProxy: true, OperatorProxySecret: secret.New("shared-secret"), OperatorTokens: []secret.Secret{secret.New("acme:op-tok")}}).Validate(); err != nil {
 		t.Fatalf("unexpected Validate() error: %v", err)
 	}
 
@@ -57,7 +59,7 @@ func TestProxyAuthFailClosedWithoutSecretAndEmptyGroups(t *testing.T) {
 	opWithSecret := NewAuthenticator(AuthConfig{
 		TrustOperatorProxy:  true,
 		OperatorProxyGroups: []string{"operators"},
-		OperatorProxySecret: "top-secret-proxy-key",
+		OperatorProxySecret: secret.New("top-secret-proxy-key"),
 	})
 	reqWrong := httptest.NewRequest(http.MethodPost, "/mcp/org-context", http.NoBody)
 	reqWrong.Header.Set(DefaultProxySecretHeader, "wrong-secret")
@@ -72,7 +74,7 @@ func TestProxyAuthFailClosedWithoutSecretAndEmptyGroups(t *testing.T) {
 		TrustOperatorProxy:  true,
 		TrustUserProxy:      false,
 		OperatorProxyGroups: nil,
-		OperatorProxySecret: "top-secret-proxy-key",
+		OperatorProxySecret: secret.New("top-secret-proxy-key"),
 	})
 	reqUser := httptest.NewRequest(http.MethodPost, "/mcp/org-context", http.NoBody)
 	reqUser.Header.Set(DefaultProxySecretHeader, "top-secret-proxy-key")
@@ -88,7 +90,7 @@ func TestProxyAuthFailClosedWithoutSecretAndEmptyGroups(t *testing.T) {
 		TrustOperatorProxy:  true,
 		TrustUserProxy:      true,
 		OperatorProxyGroups: []string{"", "   "},
-		OperatorProxySecret: "top-secret-proxy-key",
+		OperatorProxySecret: secret.New("top-secret-proxy-key"),
 	})
 	caller, err := emptyGroupsWithUser.Authenticate(context.Background(), reqUser)
 	if err != nil {
@@ -129,7 +131,7 @@ func TestProxyAuthFailClosedWithoutSecretAndEmptyGroups(t *testing.T) {
 		TrustOperatorProxy:  true,
 		TrustUserProxy:      true,
 		OperatorProxyGroups: []string{"operators"},
-		OperatorProxySecret: "top-secret-proxy-key",
+		OperatorProxySecret: secret.New("top-secret-proxy-key"),
 	})
 	reqSpoofLegacyGroups := httptest.NewRequest(http.MethodPost, "/mcp/org-context", http.NoBody)
 	reqSpoofLegacyGroups.Header.Set(DefaultProxySecretHeader, "top-secret-proxy-key")
@@ -254,13 +256,13 @@ func TestMultiTenantAuthAndCrossTenantMCPIsolation(t *testing.T) {
 
 	auth := NewAuthenticator(AuthConfig{
 		ControlPlaneURL:      introspectSrv.URL,
-		ControlPlaneToken:    "cp-secret",
-		OperatorTokens:       []string{"tenant-a:op-tok-a"},
-		OperatorTokenTenants: map[string]string{"op-tok-b": "tenant-b"},
+		ControlPlaneToken:    secret.New("cp-secret"),
+		OperatorTokens:       []secret.Secret{secret.New("tenant-a:op-tok-a")},
+		OperatorTokenTenants: map[secret.Secret]string{secret.New("op-tok-b"): "tenant-b"},
 		TrustOperatorProxy:   true,
 		TrustUserProxy:       true,
 		OperatorProxyGroups:  []string{"operators"},
-		OperatorProxySecret:  "proxy-secret",
+		OperatorProxySecret:  secret.New("proxy-secret"),
 		HTTPClient:           introspectSrv.Client(),
 	})
 	srv := NewMCPServer(ServerConfig{
@@ -292,7 +294,7 @@ func TestMultiTenantAuthAndCrossTenantMCPIsolation(t *testing.T) {
 			t.Fatalf("%s: status = %d, want 401 (%s)", name, rec.Code, rec.Body.String())
 		}
 	}
-	unboundAuth := NewAuthenticator(AuthConfig{OperatorTokens: []string{"bare-unbound-op-tok"}})
+	unboundAuth := NewAuthenticator(AuthConfig{OperatorTokens: []secret.Secret{secret.New("bare-unbound-op-tok")}})
 	unboundReq := httptest.NewRequest(http.MethodPost, "/mcp/org-context", http.NoBody)
 	unboundReq.Header.Set("Authorization", "Bearer bare-unbound-op-tok")
 	unboundReq.Header.Set(DefaultTenantHeader, "tenant-a")
@@ -512,7 +514,7 @@ func TestW3CTraceparentPropagationAndOTLPExport(t *testing.T) {
 
 	tracer := NewTracer(TelemetryConfig{
 		Endpoint:    otlpSrv.URL,
-		BearerToken: "otlp-forward-token",
+		BearerToken: secret.New("otlp-forward-token"),
 		DeployEnv:   "staging",
 		HTTPClient:  otlpSrv.Client(),
 	})
@@ -528,7 +530,7 @@ func TestW3CTraceparentPropagationAndOTLPExport(t *testing.T) {
 	}
 	auth := NewAuthenticator(AuthConfig{
 		ControlPlaneURL:   introspectSrv.URL,
-		ControlPlaneToken: "cp-tok",
+		ControlPlaneToken: secret.New("cp-tok"),
 		HTTPClient:        introspectSrv.Client(),
 	})
 	srv := NewMCPServer(ServerConfig{
@@ -660,7 +662,7 @@ func TestTelemetrySecurityScrubbingBoundedShutdownAndIndexerCorrelation(t *testi
 		Redactor:   red,
 		HTTPClient: otlpSrv.Client(),
 	})
-	auth := NewAuthenticator(AuthConfig{OperatorTokens: []string{"tenant-a:op-tok"}})
+	auth := NewAuthenticator(AuthConfig{OperatorTokens: []secret.Secret{secret.New("tenant-a:op-tok")}})
 	srv := NewMCPServer(ServerConfig{
 		Store: &failingSearchStore{
 			ContextStore: baseStore,
@@ -701,7 +703,7 @@ func TestTelemetrySecurityScrubbingBoundedShutdownAndIndexerCorrelation(t *testi
 	hungLogger := slog.New(slog.NewJSONHandler(&logBuf, nil))
 	hungTracer := NewTracer(TelemetryConfig{
 		Endpoint:     hungSrv.URL,
-		BearerToken:  "hung-secret-bearer-token",
+		BearerToken:  secret.New("hung-secret-bearer-token"),
 		CloseTimeout: 120 * time.Millisecond,
 		Logger:       hungLogger,
 		HTTPClient:   &http.Client{Timeout: 10 * time.Second},
@@ -793,12 +795,12 @@ func TestDuplicateTenantHeadersRejectedAcrossAllAuthPaths(t *testing.T) {
 
 	auth := NewAuthenticator(AuthConfig{
 		ControlPlaneURL:     introspectSrv.URL,
-		ControlPlaneToken:   "ctrl-tok",
-		OperatorTokens:      []string{"tenant-a:op-tok-a"},
+		ControlPlaneToken:   secret.New("ctrl-tok"),
+		OperatorTokens:      []secret.Secret{secret.New("tenant-a:op-tok-a")},
 		TrustOperatorProxy:  true,
 		TrustUserProxy:      true,
 		OperatorProxyGroups: []string{"operators"},
-		OperatorProxySecret: "proxy-secret",
+		OperatorProxySecret: secret.New("proxy-secret"),
 		HTTPClient:          introspectSrv.Client(),
 	})
 
@@ -876,7 +878,7 @@ func TestDuplicateTenantHeadersRejectedAcrossAllAuthPaths(t *testing.T) {
 func TestOperatorTokenDuplicateBindingsAndSecretSafeValidation(t *testing.T) {
 	// 1. Conflicting/duplicate token digest within OperatorTokens must fail closed.
 	dupSliceCfg := AuthConfig{
-		OperatorTokens: []string{"tenant-a:shared-secret-tok", "tenant-b:shared-secret-tok"},
+		OperatorTokens: []secret.Secret{secret.New("tenant-a:shared-secret-tok"), secret.New("tenant-b:shared-secret-tok")},
 	}
 	if err := dupSliceCfg.Validate(); err == nil {
 		t.Fatal("expected duplicate token in OperatorTokens to fail Validate()")
@@ -890,8 +892,8 @@ func TestOperatorTokenDuplicateBindingsAndSecretSafeValidation(t *testing.T) {
 
 	// 2. Conflicting/duplicate token digest across OperatorTokens and OperatorTokenTenants must fail closed.
 	dupCrossCfg := AuthConfig{
-		OperatorTokens:       []string{"tenant-a:cross-secret-tok"},
-		OperatorTokenTenants: map[string]string{"cross-secret-tok": "tenant-b"},
+		OperatorTokens:       []secret.Secret{secret.New("tenant-a:cross-secret-tok")},
+		OperatorTokenTenants: map[secret.Secret]string{secret.New("cross-secret-tok"): "tenant-b"},
 	}
 	if err := dupCrossCfg.Validate(); err == nil {
 		t.Fatal("expected duplicate token across OperatorTokens and OperatorTokenTenants to fail Validate()")
@@ -906,7 +908,7 @@ func TestOperatorTokenDuplicateBindingsAndSecretSafeValidation(t *testing.T) {
 	// 3. Invalid tenant prefix on a bare colon-containing secret must NEVER echo the prefix in errors.
 	const sensitivePrefix = "sk/secret-prefix-do-not-echo"
 	badPrefixCfg := AuthConfig{
-		OperatorTokens: []string{sensitivePrefix + ":super-secret-suffix"},
+		OperatorTokens: []secret.Secret{secret.New(sensitivePrefix + ":super-secret-suffix")},
 	}
 	err := badPrefixCfg.Validate()
 	if err == nil {
@@ -918,9 +920,9 @@ func TestOperatorTokenDuplicateBindingsAndSecretSafeValidation(t *testing.T) {
 
 	// 4. Valid colon-containing tokens work cleanly via both <tenant>:<token:with:colon> and OperatorTokenTenants.
 	colonCfg := AuthConfig{
-		OperatorTokens: []string{"tenant-a:tok:with:colon:a"},
-		OperatorTokenTenants: map[string]string{
-			"tok:with:colon:b": "tenant-b",
+		OperatorTokens: []secret.Secret{secret.New("tenant-a:tok:with:colon:a")},
+		OperatorTokenTenants: map[secret.Secret]string{
+			secret.New("tok:with:colon:b"): "tenant-b",
 		},
 	}
 	if err := colonCfg.Validate(); err != nil {

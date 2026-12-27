@@ -82,10 +82,10 @@ func NewMCPServer(cfg ServerConfig) *MCPServer {
 		red = NewSecretRedactor()
 	}
 	if cfg.Authenticator != nil {
-		red.AddSecrets(cfg.Authenticator.Secrets()...)
+		red.AddSecretValues(cfg.Authenticator.Secrets()...)
 	}
 	if cfg.Tracer != nil {
-		red.AddSecrets(cfg.Tracer.Secrets()...)
+		red.AddSecretValues(cfg.Tracer.Secrets()...)
 	}
 	return &MCPServer{
 		store:            cfg.Store,

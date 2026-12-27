@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
@@ -138,7 +139,7 @@ type EmbeddingConfig struct {
 	Dimensions int // 0 means omit dimensions field
 	BatchSize  int
 	Timeout    time.Duration
-	Token      string
+	Token      secret.Secret
 	HTTPClient *http.Client
 	Tracer     *Tracer
 }
@@ -149,7 +150,7 @@ type EgressEmbeddingClient struct {
 	model      string
 	dimensions int
 	batchSize  int
-	token      string
+	token      secret.Secret
 	httpClient *http.Client
 	tracer     *Tracer
 }
@@ -170,7 +171,7 @@ func NewEgressEmbeddingClient(cfg EmbeddingConfig) (*EgressEmbeddingClient, erro
 	if cfg.Dimensions < 0 || cfg.Dimensions > MaxEmbedDim {
 		return nil, &EmbeddingConfigError{Message: fmt.Sprintf("invalid embedding dimensions %d", cfg.Dimensions)}
 	}
-	tok := strings.TrimSpace(cfg.Token)
+	tok := strings.TrimSpace(cfg.Token.Expose())
 	for _, pfx := range forbiddenProviderTokenPrefixes {
 		if strings.HasPrefix(tok, pfx) {
 			return nil, &EmbeddingConfigError{Message: fmt.Sprintf("egress token looks like a direct provider key (prefix %q); refusing", pfx)}
@@ -205,26 +206,26 @@ func NewEgressEmbeddingClient(cfg EmbeddingConfig) (*EgressEmbeddingClient, erro
 		model:      model,
 		dimensions: cfg.Dimensions,
 		batchSize:  batch,
-		token:      tok,
+		token:      secret.New(tok),
 		httpClient: hc,
 		tracer:     cfg.Tracer,
 	}, nil
 }
 
 // ReadTokenFromEnvOrFile resolves a token from value, file, or fallback keys.
-func ReadTokenFromEnvOrFile(directVal, filePath string) (string, error) {
+func ReadTokenFromEnvOrFile(directVal, filePath string) (secret.Secret, error) {
 	if v := strings.TrimSpace(directVal); v != "" {
-		return v, nil
+		return secret.New(v), nil
 	}
 	if f := strings.TrimSpace(filePath); f != "" {
 		// #nosec G304 -- explicitly configured token file path
 		b, err := os.ReadFile(f)
 		if err != nil {
-			return "", fmt.Errorf("read token file %s: %w", f, err)
+			return secret.Secret{}, fmt.Errorf("read token file %s: %w", f, err)
 		}
-		return strings.TrimSpace(string(b)), nil
+		return secret.New(strings.TrimSpace(string(b))), nil
 	}
-	return "", nil
+	return secret.Secret{}, nil
 }
 
 func (c *EgressEmbeddingClient) ModelAlias() string { return c.model }
@@ -275,8 +276,8 @@ func (c *EgressEmbeddingClient) embedBatch(ctx context.Context, batch []string) 
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
+	if !c.token.IsEmpty() {
+		req.Header.Set("Authorization", "Bearer "+c.token.Expose())
 	}
 	tenantID, terr := ValidateTenantID(CorrelationFromContext(ctx).TenantID)
 	if terr != nil {

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
@@ -257,8 +258,8 @@ func (w *WebDAVSpaceIndexer) IndexSpace(ctx context.Context, sp WebDAVSpaceConfi
 	}
 
 	token := w.resolveToken(sp)
-	if token != "" {
-		w.redactor.AddSecrets(token)
+	if !token.IsEmpty() {
+		w.redactor.AddSecretValues(token)
 	}
 
 	rootURL := sp.WebDAVURL
@@ -469,26 +470,26 @@ func (w *WebDAVSpaceIndexer) collectReusableEmbeddings(ctx context.Context, tena
 	}
 }
 
-func (w *WebDAVSpaceIndexer) resolveToken(sp WebDAVSpaceConfig) string {
+func (w *WebDAVSpaceIndexer) resolveToken(sp WebDAVSpaceConfig) secret.Secret {
 	if sp.TokenFile != "" {
-		if tok, err := ReadTokenFromEnvOrFile("", sp.TokenFile); err == nil && tok != "" {
+		if tok, err := ReadTokenFromEnvOrFile("", sp.TokenFile); err == nil && !tok.IsEmpty() {
 			return tok
 		}
 	}
 	if sp.TokenEnv != "" {
 		if tok := strings.TrimSpace(w.env[sp.TokenEnv]); tok != "" {
-			return tok
+			return secret.New(tok)
 		}
 	}
 	if tok := strings.TrimSpace(w.env["ORG_CONTEXT_WEBDAV_TOKEN"]); tok != "" {
-		return tok
+		return secret.New(tok)
 	}
 	if f := strings.TrimSpace(w.env["ORG_CONTEXT_WEBDAV_TOKEN_FILE"]); f != "" {
-		if tok, err := ReadTokenFromEnvOrFile("", f); err == nil && tok != "" {
+		if tok, err := ReadTokenFromEnvOrFile("", f); err == nil && !tok.IsEmpty() {
 			return tok
 		}
 	}
-	return ""
+	return secret.Secret{}
 }
 
 const propfindBody = `<?xml version="1.0" encoding="utf-8"?>
@@ -527,7 +528,7 @@ type davQueueItem struct {
 	depth int
 }
 
-func (w *WebDAVSpaceIndexer) walkWebDAV(ctx context.Context, rootURL, token string, maxDepth, maxCollections int) ([]davEntry, error) {
+func (w *WebDAVSpaceIndexer) walkWebDAV(ctx context.Context, rootURL string, token secret.Secret, maxDepth, maxCollections int) ([]davEntry, error) {
 	if maxDepth <= 0 {
 		maxDepth = DefaultWebDAVMaxDepth
 	}
@@ -554,8 +555,8 @@ func (w *WebDAVSpaceIndexer) walkWebDAV(ctx context.Context, rootURL, token stri
 		}
 		req.Header.Set("Depth", "1")
 		req.Header.Set("Content-Type", "application/xml; charset=utf-8")
-		if token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
+		if !token.IsEmpty() {
+			req.Header.Set("Authorization", "Bearer "+token.Expose())
 		}
 		resp, err := w.httpClient.Do(req) // #nosec G704 -- operator-configured WebDAV endpoint
 		if err != nil {
@@ -658,13 +659,13 @@ func confineWebDAVHref(baseURL *url.URL, rootPath, rawHref string) (*url.URL, st
 	return resolved, rel, true
 }
 
-func (w *WebDAVSpaceIndexer) fetchFile(ctx context.Context, fileURL, token string, maxBytes int) ([]byte, error) {
+func (w *WebDAVSpaceIndexer) fetchFile(ctx context.Context, fileURL string, token secret.Secret, maxBytes int) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fileURL, http.NoBody)
 	if err != nil {
 		return nil, err
 	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+	if !token.IsEmpty() {
+		req.Header.Set("Authorization", "Bearer "+token.Expose())
 	}
 	resp, err := w.httpClient.Do(req) // #nosec G704 -- confined to operator-configured WebDAV base URL
 	if err != nil {

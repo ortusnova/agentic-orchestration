@@ -2,8 +2,11 @@ package orgctx
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestACLValidationAndCallerAccess(t *testing.T) {
@@ -95,5 +98,30 @@ func TestSecretRedactorAndBoundedJSON(t *testing.T) {
 	}
 	if decoded["token_count"] != float64(42) || decoded["truncated"] != true {
 		t.Fatalf("unexpected bounded JSON payload: %+v", decoded)
+	}
+}
+
+func TestConfigSecretsSelfRedactOnFormat(t *testing.T) {
+	authCfg := AuthConfig{
+		ControlPlaneToken:    secret.New("cp-super-secret-value"),
+		OperatorTokens:       []secret.Secret{secret.New("tenant-a:op-super-secret-value")},
+		OperatorTokenTenants: map[secret.Secret]string{secret.New("map-super-secret-value"): "tenant-b"},
+		OperatorProxySecret:  secret.New("proxy-super-secret-value"),
+	}
+	embCfg := EmbeddingConfig{Token: secret.New("embed-super-secret-value")}
+	telCfg := TelemetryConfig{BearerToken: secret.New("otlp-super-secret-value")}
+
+	formatted := fmt.Sprintf("%+v %#v %+v %+v", authCfg, authCfg, embCfg, telCfg)
+	for _, raw := range []string{
+		"cp-super-secret-value",
+		"op-super-secret-value",
+		"map-super-secret-value",
+		"proxy-super-secret-value",
+		"embed-super-secret-value",
+		"otlp-super-secret-value",
+	} {
+		if strings.Contains(formatted, raw) {
+			t.Fatalf("formatted config leaked raw secret %q: %s", raw, formatted)
+		}
 	}
 }

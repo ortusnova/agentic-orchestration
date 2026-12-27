@@ -4,28 +4,12 @@ import (
 	"encoding/json"
 	"net/url"
 	"os"
-	"regexp"
-	"sort"
 	"strings"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
-const RedactedPlaceholder = "[REDACTED]"
-
-var (
-	rePEMBlock = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	reURLCreds = regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]*://)([^/\s@:]+:[^/\s@]+)@`)
-	reAuthHdr  = regexp.MustCompile(`(?i)\b(Bearer|Basic|Token)\s+([A-Za-z0-9._~+/=-]{6,})`)
-	reGitHub   = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b`)
-	reGitLab   = regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{16,}\b`)
-	reSK       = regexp.MustCompile(`\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}\b`)
-	reHF       = regexp.MustCompile(`\bhf_[A-Za-z0-9]{16,}\b`)
-	reGroq     = regexp.MustCompile(`\bgsk_[A-Za-z0-9]{16,}\b`)
-	reGoogle   = regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{20,}\b`)
-	reSlack    = regexp.MustCompile(`\bxox[baprs]-[0-9A-Za-z-]{10,}\b`)
-	reAWS      = regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)
-	reJWT      = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
-	reKVSecret = regexp.MustCompile(`(?i)\b(password|passwd|secret|token|api_key|access_token|refresh_token|client_secret|private_key|authorization|dsn)\b(\s*[:=]\s*)(?:"([^"\r\n]{4,})"|'([^'\r\n]{4,})'|([^\s,;'"}{]{4,}))`)
-)
+const RedactedPlaceholder = secret.Redacted
 
 var exactSensitiveKeys = map[string]struct{}{
 	"password":            {},
@@ -70,14 +54,14 @@ var nonSecretMetricKeys = map[string]struct{}{
 }
 
 // SecretRedactor scrubs known literal secrets, secret patterns, and sensitive
-// JSON keys from logs, errors, and MCP responses.
+// JSON keys from logs, errors, and MCP responses via the shared pkg/secret.Redactor.
 type SecretRedactor struct {
-	literals []string
+	inner *secret.Redactor
 }
 
 // NewSecretRedactor builds a SecretRedactor from explicit secret strings.
 func NewSecretRedactor(secrets ...string) *SecretRedactor {
-	r := &SecretRedactor{}
+	r := &SecretRedactor{inner: secret.NewRedactor()}
 	r.AddSecrets(secrets...)
 	return r
 }
@@ -121,55 +105,46 @@ func NewSecretRedactorFromEnv(env map[string]string, extra ...string) *SecretRed
 	return NewSecretRedactor(secrets...)
 }
 
-// AddSecrets registers additional literal secrets (length >= 4), sorted longest-first.
+// AddSecrets registers additional literal secrets (length >= 4).
 func (r *SecretRedactor) AddSecrets(secrets ...string) {
-	seen := make(map[string]struct{}, len(r.literals)+len(secrets))
-	for _, s := range r.literals {
-		seen[s] = struct{}{}
+	if r == nil || len(secrets) == 0 {
+		return
 	}
+	if r.inner == nil {
+		r.inner = secret.NewRedactor()
+	}
+	filtered := make([]string, 0, len(secrets))
 	for _, raw := range secrets {
-		s := strings.TrimSpace(raw)
-		if len(s) < 4 {
-			continue
-		}
-		if _, exists := seen[s]; !exists {
-			seen[s] = struct{}{}
-			r.literals = append(r.literals, s)
+		if s := strings.TrimSpace(raw); len(s) >= 4 {
+			filtered = append(filtered, s)
 		}
 	}
-	sort.Slice(r.literals, func(i, j int) bool {
-		if len(r.literals[i]) != len(r.literals[j]) {
-			return len(r.literals[i]) > len(r.literals[j])
-		}
-		return r.literals[i] < r.literals[j]
-	})
+	r.inner.Add(filtered...)
 }
 
-// ScrubText redacts all known literal secrets and secret patterns from text.
+// AddSecretValues registers self-redacting Secret values with the redactor.
+func (r *SecretRedactor) AddSecretValues(secrets ...secret.Secret) {
+	if r == nil || len(secrets) == 0 {
+		return
+	}
+	raw := make([]string, 0, len(secrets))
+	for _, s := range secrets {
+		if !s.IsEmpty() {
+			raw = append(raw, s.Expose())
+		}
+	}
+	r.AddSecrets(raw...)
+}
+
+// ScrubText redacts all known literal secrets and canonical secret patterns from text.
 func (r *SecretRedactor) ScrubText(text string) string {
 	if text == "" {
 		return ""
 	}
-	out := text
-	if r != nil {
-		for _, lit := range r.literals {
-			out = strings.ReplaceAll(out, lit, RedactedPlaceholder)
-		}
+	if r == nil || r.inner == nil {
+		return secret.Scrub(text)
 	}
-	out = rePEMBlock.ReplaceAllString(out, "[REDACTED_PRIVATE_KEY]")
-	out = reURLCreds.ReplaceAllString(out, "${1}[REDACTED]@")
-	out = reAuthHdr.ReplaceAllString(out, "${1} "+RedactedPlaceholder)
-	out = reGitHub.ReplaceAllString(out, RedactedPlaceholder)
-	out = reGitLab.ReplaceAllString(out, RedactedPlaceholder)
-	out = reSK.ReplaceAllString(out, RedactedPlaceholder)
-	out = reHF.ReplaceAllString(out, RedactedPlaceholder)
-	out = reGroq.ReplaceAllString(out, RedactedPlaceholder)
-	out = reGoogle.ReplaceAllString(out, RedactedPlaceholder)
-	out = reSlack.ReplaceAllString(out, RedactedPlaceholder)
-	out = reAWS.ReplaceAllString(out, RedactedPlaceholder)
-	out = reJWT.ReplaceAllString(out, RedactedPlaceholder)
-	out = reKVSecret.ReplaceAllString(out, "${1}${2}"+RedactedPlaceholder)
-	return out
+	return r.inner.Scrub(text)
 }
 
 // ScrubValue recursively redacts strings and sensitive keys in a JSON-compatible value.

@@ -20,6 +20,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/org-context/internal/orgctx"
 	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 var version = "0.1.0"
@@ -191,7 +192,7 @@ func buildEmbedder(env map[string]string, egressURL, model, embedDimRaw string, 
 	if err != nil {
 		return nil, 0, &orgctx.EmbeddingConfigError{Message: err.Error()}
 	}
-	if tok == "" {
+	if tok.IsEmpty() {
 		tok, err = orgctx.ReadTokenFromEnvOrFile(
 			defaultVal(env["ORG_CONTEXT_CONTROL_PLANE_TOKEN"], env["ORG_CONTEXT_SORTIE_CONTROL_TOKEN"]),
 			defaultVal(env["ORG_CONTEXT_CONTROL_PLANE_TOKEN_FILE"], env["ORG_CONTEXT_SORTIE_CONTROL_TOKEN_FILE"]),
@@ -200,8 +201,8 @@ func buildEmbedder(env map[string]string, egressURL, model, embedDimRaw string, 
 			return nil, 0, &orgctx.EmbeddingConfigError{Message: err.Error()}
 		}
 	}
-	if redactor != nil && tok != "" {
-		redactor.AddSecrets(tok)
+	if redactor != nil && !tok.IsEmpty() {
+		redactor.AddSecretValues(tok)
 	}
 	client, err := orgctx.NewEgressEmbeddingClient(orgctx.EmbeddingConfig{
 		EgressURL:  egressURL,
@@ -327,7 +328,8 @@ func runIndex(ctx context.Context, args []string, env map[string]string, stdout 
 	if err != nil {
 		return &orgctx.IndexerConfigError{Message: err.Error()}
 	}
-	redactor := orgctx.NewSecretRedactorFromEnv(env, egressToken, otlpTok)
+	redactor := orgctx.NewSecretRedactorFromEnv(env, egressToken)
+	redactor.AddSecretValues(otlpTok)
 	telemetryCfg := orgctx.TelemetryConfig{
 		Endpoint:    otlpEndpoint,
 		BearerToken: otlpTok,
@@ -519,17 +521,17 @@ func runServe(ctx context.Context, args []string, env map[string]string, _ io.Wr
 	}
 
 	var (
-		opTokens       []string
-		opTokenTenants map[string]string
-		extraSecrets   []string
+		opTokens       []secret.Secret
+		opTokenTenants map[secret.Secret]string
+		extraSecrets   []secret.Secret
 	)
-	if opTok != "" {
+	if !opTok.IsEmpty() {
 		if strings.TrimSpace(operatorTokenTenant) != "" {
-			opTokenTenants = map[string]string{opTok: strings.TrimSpace(operatorTokenTenant)}
+			opTokenTenants = map[secret.Secret]string{opTok: strings.TrimSpace(operatorTokenTenant)}
 		} else {
-			opTokens = []string{opTok}
-			if _, rawSecret, ok := strings.Cut(opTok, ":"); ok && strings.TrimSpace(rawSecret) != "" {
-				extraSecrets = append(extraSecrets, strings.TrimSpace(rawSecret))
+			opTokens = []secret.Secret{opTok}
+			if _, rawSecret, ok := strings.Cut(opTok.Expose(), ":"); ok && strings.TrimSpace(rawSecret) != "" {
+				extraSecrets = append(extraSecrets, secret.New(strings.TrimSpace(rawSecret)))
 			}
 		}
 	}
@@ -552,8 +554,8 @@ func runServe(ctx context.Context, args []string, env map[string]string, _ io.Wr
 		return err
 	}
 
-	redactSecrets := append([]string{egressToken, ctrlTok, opTok, proxySec, otlpTok}, extraSecrets...)
-	redactor := orgctx.NewSecretRedactorFromEnv(env, redactSecrets...)
+	redactor := orgctx.NewSecretRedactorFromEnv(env, egressToken)
+	redactor.AddSecretValues(append([]secret.Secret{ctrlTok, opTok, proxySec, otlpTok}, extraSecrets...)...)
 	telemetryCfg := orgctx.TelemetryConfig{
 		Endpoint:    otlpEndpoint,
 		BearerToken: otlpTok,
@@ -716,12 +718,12 @@ func serveWithBackground(
 	}
 }
 
-func resolveExclusiveToken(flagVal, flagFile, envVal, envFile string) (string, error) {
+func resolveExclusiveToken(flagVal, flagFile, envVal, envFile string) (secret.Secret, error) {
 	if strings.TrimSpace(flagFile) != "" {
 		return orgctx.ReadTokenFromEnvOrFile("", flagFile)
 	}
 	if strings.TrimSpace(flagVal) != "" {
-		return strings.TrimSpace(flagVal), nil
+		return secret.New(strings.TrimSpace(flagVal)), nil
 	}
 	return orgctx.ReadTokenFromEnvOrFile(envVal, envFile)
 }

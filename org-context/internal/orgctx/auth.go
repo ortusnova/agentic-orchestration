@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func isExplicitLoopbackURL(rawURL string) bool {
@@ -86,24 +87,24 @@ type AuthenticatedCaller struct {
 // AuthConfig configures the org-context Authenticator.
 type AuthConfig struct {
 	ControlPlaneURL    string
-	ControlPlaneToken  string
-	SortieURL          string // Deprecated alias for ControlPlaneURL
-	SortieControlToken string // Deprecated alias for ControlPlaneToken
+	ControlPlaneToken  secret.Secret
+	SortieURL          string        // Deprecated alias for ControlPlaneURL
+	SortieControlToken secret.Secret // Deprecated alias for ControlPlaneToken
 	IdentityHeader     string
 	AllowedFlows       []string
 	// OperatorTokens accepts tenant-pinned operator bearer token specs in
 	// "<tenant_id>:<token>" format. Bare tokens without a tenant binding are
 	// rejected fail-closed so an operator token can never spoof another tenant.
-	OperatorTokens []string
+	OperatorTokens []secret.Secret
 	// OperatorTokenTenants maps raw operator bearer tokens to their pinned
 	// tenant_id. Every entry must specify a valid non-empty tenant_id.
-	OperatorTokenTenants map[string]string
+	OperatorTokenTenants map[secret.Secret]string
 	TrustOperatorProxy   bool
 	TrustUserProxy       bool
 	OperatorUserHeader   string
 	OperatorGroupsHeader string
 	OperatorProxyGroups  []string
-	OperatorProxySecret  string
+	OperatorProxySecret  secret.Secret
 	TenantHeader         string
 	HTTPClient           *http.Client
 }
@@ -113,14 +114,14 @@ type pinnedOperatorToken struct {
 	tenantID string
 }
 
-func parseOperatorTokenBindings(cfg AuthConfig) ([]pinnedOperatorToken, []string, error) {
+func parseOperatorTokenBindings(cfg AuthConfig) ([]pinnedOperatorToken, []secret.Secret, error) {
 	var (
 		bindings []pinnedOperatorToken
-		secrets  []string
+		secrets  []secret.Secret
 	)
 	seenDigests := make(map[[32]byte]string)
 	for _, entry := range cfg.OperatorTokens {
-		raw := strings.TrimSpace(entry)
+		raw := strings.TrimSpace(entry.Expose())
 		if raw == "" {
 			continue
 		}
@@ -142,10 +143,10 @@ func parseOperatorTokenBindings(cfg AuthConfig) ([]pinnedOperatorToken, []string
 			digest:   digest,
 			tenantID: tid,
 		})
-		secrets = append(secrets, tok, raw)
+		secrets = append(secrets, secret.New(tok), secret.New(raw))
 	}
-	for tokRaw, tenantRaw := range cfg.OperatorTokenTenants {
-		tok := strings.TrimSpace(tokRaw)
+	for tokSec, tenantRaw := range cfg.OperatorTokenTenants {
+		tok := strings.TrimSpace(tokSec.Expose())
 		if tok == "" {
 			return nil, nil, &ACLError{Message: "operator token map contains empty token"}
 		}
@@ -162,14 +163,14 @@ func parseOperatorTokenBindings(cfg AuthConfig) ([]pinnedOperatorToken, []string
 			digest:   digest,
 			tenantID: tid,
 		})
-		secrets = append(secrets, tok)
+		secrets = append(secrets, secret.New(tok))
 	}
 	return bindings, secrets, nil
 }
 
 // Validate enforces fail-closed security invariants on AuthConfig at startup.
 func (cfg AuthConfig) Validate() error {
-	if (cfg.TrustOperatorProxy || cfg.TrustUserProxy) && strings.TrimSpace(cfg.OperatorProxySecret) == "" {
+	if (cfg.TrustOperatorProxy || cfg.TrustUserProxy) && strings.TrimSpace(cfg.OperatorProxySecret.Expose()) == "" {
 		return &ACLError{Message: "proxy authentication enabled without operator-proxy-secret: refusing to trust unverified forward-auth headers"}
 	}
 	if _, _, err := parseOperatorTokenBindings(cfg); err != nil {
@@ -182,7 +183,7 @@ func (cfg AuthConfig) Validate() error {
 // MCP requests.
 type Authenticator struct {
 	controlPlaneURL      string
-	controlPlaneToken    string
+	controlPlaneToken    secret.Secret
 	identityHeader       string
 	allowedFlows         []string
 	operatorTokens       []pinnedOperatorToken
@@ -195,7 +196,7 @@ type Authenticator struct {
 	hasProxySecret       bool
 	tenantHeader         string
 	httpClient           *http.Client
-	secrets              []string
+	secrets              []secret.Secret
 }
 
 // NewAuthenticator constructs an Authenticator from cfg. Callers should also
@@ -203,7 +204,7 @@ type Authenticator struct {
 // closed on misconfigured proxy or operator token tenant bindings.
 func NewAuthenticator(cfg AuthConfig) *Authenticator {
 	cpURL := defaultStr(cfg.ControlPlaneURL, cfg.SortieURL)
-	cpTok := defaultStr(cfg.ControlPlaneToken, cfg.SortieControlToken)
+	cpTok := defaultStr(cfg.ControlPlaneToken.Expose(), cfg.SortieControlToken.Expose())
 	idHdr := defaultStr(cfg.IdentityHeader, DefaultIdentityHeader)
 	userHdr := defaultStr(cfg.OperatorUserHeader, DefaultOperatorUserHeader)
 	grpHdr := defaultStr(cfg.OperatorGroupsHeader, DefaultOperatorGroupsHeader)
@@ -215,7 +216,7 @@ func NewAuthenticator(cfg AuthConfig) *Authenticator {
 	}
 
 	var opBindings []pinnedOperatorToken
-	var secrets []string
+	var secrets []secret.Secret
 	if parsed, parsedSecrets, err := parseOperatorTokenBindings(cfg); err == nil {
 		opBindings = parsed
 		secrets = append(secrets, parsedSecrets...)
@@ -223,27 +224,27 @@ func NewAuthenticator(cfg AuthConfig) *Authenticator {
 		// Fail closed if constructed directly without Validate(): still register
 		// raw tokens for redaction, but accept zero operator tokens.
 		for _, tok := range cfg.OperatorTokens {
-			if t := strings.TrimSpace(tok); t != "" {
-				secrets = append(secrets, t)
+			if t := strings.TrimSpace(tok.Expose()); t != "" {
+				secrets = append(secrets, secret.New(t))
 			}
 		}
 		for tok := range cfg.OperatorTokenTenants {
-			if t := strings.TrimSpace(tok); t != "" {
-				secrets = append(secrets, t)
+			if t := strings.TrimSpace(tok.Expose()); t != "" {
+				secrets = append(secrets, secret.New(t))
 			}
 		}
 	}
-	ctrlTok := strings.TrimSpace(cpTok)
-	if ctrlTok != "" {
+	ctrlTok := secret.New(strings.TrimSpace(cpTok))
+	if !ctrlTok.IsEmpty() {
 		secrets = append(secrets, ctrlTok)
 	}
 
 	var proxyDigest [32]byte
 	hasProxySecret := false
-	if ps := strings.TrimSpace(cfg.OperatorProxySecret); ps != "" {
+	if ps := strings.TrimSpace(cfg.OperatorProxySecret.Expose()); ps != "" {
 		proxyDigest = sha256.Sum256([]byte(ps))
 		hasProxySecret = true
-		secrets = append(secrets, ps)
+		secrets = append(secrets, secret.New(ps))
 	}
 
 	var opGroups []string
@@ -289,7 +290,7 @@ func NewAuthenticator(cfg AuthConfig) *Authenticator {
 }
 
 // Secrets returns configured secret values for registration in SecretRedactor.
-func (a *Authenticator) Secrets() []string {
+func (a *Authenticator) Secrets() []secret.Secret {
 	if a == nil {
 		return nil
 	}
@@ -491,7 +492,7 @@ func (a *Authenticator) Authenticate(ctx context.Context, r *http.Request) (Auth
 }
 
 func (a *Authenticator) authenticateWorkerToken(ctx context.Context, workerID, tok, claimedTenant string) (AuthenticatedCaller, error) {
-	if a.controlPlaneURL == "" || a.controlPlaneToken == "" {
+	if a.controlPlaneURL == "" || a.controlPlaneToken.IsEmpty() {
 		return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusServiceUnavailable, RPCCode: -32001, Message: "token introspection backend not configured", RetryAfter: "1"}
 	}
 	payload, _ := json.Marshal(map[string]string{"token": tok})
@@ -501,7 +502,7 @@ func (a *Authenticator) authenticateWorkerToken(ctx context.Context, workerID, t
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Authorization", "Bearer "+a.controlPlaneToken)
+	req.Header.Set("Authorization", "Bearer "+a.controlPlaneToken.Expose())
 	InjectTraceContext(ctx, req.Header)
 
 	resp, err := a.httpClient.Do(req) // #nosec G704 -- operator-configured control-plane URL

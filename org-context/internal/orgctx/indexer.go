@@ -17,6 +17,8 @@ import (
 	"slices"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
@@ -282,8 +284,8 @@ func (idx *GitContextIndexer) IndexSource(ctx context.Context, src GitSourceConf
 		return rep, &IndexerError{Message: "create tenant workdir", Err: err}
 	}
 	token := idx.resolveGitToken(src)
-	if token != "" {
-		idx.redactor.AddSecrets(token)
+	if !token.IsEmpty() {
+		idx.redactor.AddSecretValues(token)
 	}
 
 	commitSHA, err := idx.syncGitRepo(ctx, src, repoDir, token)
@@ -520,40 +522,40 @@ func (idx *GitContextIndexer) collectReusableEmbeddings(ctx context.Context, ten
 	}
 }
 
-func (idx *GitContextIndexer) resolveGitToken(src GitSourceConfig) string {
+func (idx *GitContextIndexer) resolveGitToken(src GitSourceConfig) secret.Secret {
 	if src.TokenFile != "" {
-		if tok, err := ReadTokenFromEnvOrFile("", src.TokenFile); err == nil && tok != "" {
+		if tok, err := ReadTokenFromEnvOrFile("", src.TokenFile); err == nil && !tok.IsEmpty() {
 			return tok
 		}
 	}
 	if src.TokenEnv != "" {
 		if tok := strings.TrimSpace(idx.env[src.TokenEnv]); tok != "" {
-			return tok
+			return secret.New(tok)
 		}
 	}
 	for _, key := range []string{"ORG_CONTEXT_FORGEJO_TOKEN", "ORG_CONTEXT_GIT_TOKEN"} {
 		if tok := strings.TrimSpace(idx.env[key]); tok != "" {
-			return tok
+			return secret.New(tok)
 		}
 		if f := strings.TrimSpace(idx.env[key+"_FILE"]); f != "" {
-			if tok, err := ReadTokenFromEnvOrFile("", f); err == nil && tok != "" {
+			if tok, err := ReadTokenFromEnvOrFile("", f); err == nil && !tok.IsEmpty() {
 				return tok
 			}
 		}
 	}
-	return ""
+	return secret.Secret{}
 }
 
-func (idx *GitContextIndexer) gitEnv(repoURL, token string) []string {
+func (idx *GitContextIndexer) gitEnv(repoURL string, token secret.Secret) []string {
 	env := append([]string{}, os.Environ()...)
 	env = append(env, "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
 	count := 1
 	env = append(env, "GIT_CONFIG_KEY_0=safe.directory", "GIT_CONFIG_VALUE_0=*")
-	if token != "" {
+	if !token.IsEmpty() {
 		if u, err := url.Parse(repoURL); err == nil && (u.Scheme == "http" || u.Scheme == "https") && u.Host != "" {
 			origin := u.Scheme + "://" + u.Host
 			env = append(env,
-				"ORG_CONTEXT_GIT_ASKPASS_TOKEN="+token,
+				"ORG_CONTEXT_GIT_ASKPASS_TOKEN="+token.Expose(),
 				fmt.Sprintf("GIT_CONFIG_KEY_%d=credential.%s.helper", count, origin),
 				fmt.Sprintf(`GIT_CONFIG_VALUE_%d=!f() { echo username=x-access-token; echo "password=$ORG_CONTEXT_GIT_ASKPASS_TOKEN"; }; f`, count),
 			)
@@ -564,7 +566,7 @@ func (idx *GitContextIndexer) gitEnv(repoURL, token string) []string {
 	return env
 }
 
-func (idx *GitContextIndexer) runGit(ctx context.Context, dir, repoURL, token string, args ...string) ([]byte, error) {
+func (idx *GitContextIndexer) runGit(ctx context.Context, dir, repoURL string, token secret.Secret, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "git", args...) // #nosec G204 -- controlled git binary and validated args
 	if dir != "" {
 		cmd.Dir = dir
@@ -580,7 +582,7 @@ func (idx *GitContextIndexer) runGit(ctx context.Context, dir, repoURL, token st
 	return stdout.Bytes(), nil
 }
 
-func (idx *GitContextIndexer) syncGitRepo(ctx context.Context, src GitSourceConfig, repoDir, token string) (string, error) {
+func (idx *GitContextIndexer) syncGitRepo(ctx context.Context, src GitSourceConfig, repoDir string, token secret.Secret) (string, error) {
 	if _, err := os.Stat(filepath.Join(repoDir, ".git")); os.IsNotExist(err) {
 		_ = os.RemoveAll(repoDir)
 		cloneArgs := []string{"clone", "--no-tags", "--depth", "1"}
@@ -624,7 +626,7 @@ func (idx *GitContextIndexer) syncGitRepo(ctx context.Context, src GitSourceConf
 }
 
 func (idx *GitContextIndexer) listTrackedFiles(ctx context.Context, repoDir string) ([]string, error) {
-	out, err := idx.runGit(ctx, repoDir, "", "", "ls-files", "-s", "-z")
+	out, err := idx.runGit(ctx, repoDir, "", secret.Secret{}, "ls-files", "-s", "-z")
 	if err != nil {
 		return nil, err
 	}

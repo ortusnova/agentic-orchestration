@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestEgressEmbeddingClientPropagatesTenantHeader(t *testing.T) {
@@ -30,7 +32,7 @@ func TestEgressEmbeddingClientPropagatesTenantHeader(t *testing.T) {
 		EgressURL:  srv.URL,
 		ModelAlias: "embed",
 		Dimensions: 3,
-		Token:      "internal-tok",
+		Token:      secret.New("internal-tok"),
 		HTTPClient: srv.Client(),
 	})
 	if err != nil {

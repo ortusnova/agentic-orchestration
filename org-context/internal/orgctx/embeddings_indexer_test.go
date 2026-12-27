@@ -10,6 +10,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestEmbeddingsGuardrailsAndClient(t *testing.T) {
@@ -27,7 +29,7 @@ func TestEmbeddingsGuardrailsAndClient(t *testing.T) {
 	if _, err := ResolveEmbeddingsURL("http://user:pass@ao-egress:7691"); err == nil {
 		t.Fatalf("expected embedded userinfo rejected")
 	}
-	if _, err := NewEgressEmbeddingClient(EmbeddingConfig{EgressURL: "http://ao-egress:7691", ModelAlias: "embed", Token: "sk-proj-secret"}); err == nil {
+	if _, err := NewEgressEmbeddingClient(EmbeddingConfig{EgressURL: "http://ao-egress:7691", ModelAlias: "embed", Token: secret.New("sk-proj-secret")}); err == nil {
 		t.Fatalf("expected direct provider token prefix rejected")
 	}
 
@@ -54,7 +56,7 @@ func TestEmbeddingsGuardrailsAndClient(t *testing.T) {
 		EgressURL:  srv.URL + "/v1/llm",
 		ModelAlias: "embed",
 		Dimensions: 3,
-		Token:      "ctrl-tok",
+		Token:      secret.New("ctrl-tok"),
 		HTTPClient: srv.Client(),
 	})
 	if err != nil {

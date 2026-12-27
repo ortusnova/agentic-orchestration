@@ -307,6 +307,7 @@ ext.Deployable("org_context") {
     implements = [ref.interface("org_context_mcp")]
     uses = [
         ael.Use(ref.component("pkg_httpx")) { purpose = "Enforce post-DNS SSRF IP filtering, redirect controls, TLS 1.2+, and hardened HTTP server defaults for org-context." }
+        ael.Use(ref.component("pkg_secret")) { purpose = "Hold credentials in self-redacting secret.Secret values and consolidate text scrubbing onto pkg/secret.Redactor." }
         ael.Use(ref.component("cnpg")) { purpose = "Store pgvector embeddings and FTS index." }
         ael.Use(ref.component("ao_control")) { via = [ref.interface("egress_proxy")], purpose = "Call embedding model alias through egress metering." }
     ]

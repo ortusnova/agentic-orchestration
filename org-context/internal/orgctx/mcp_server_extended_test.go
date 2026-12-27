@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 type spyContextStore struct {
@@ -57,11 +59,11 @@ func TestMCPServerExtendedProtocolACLNarrowingAndGetSource(t *testing.T) {
 
 	spy := &spyContextStore{ContextStore: baseStore}
 	auth := NewAuthenticator(AuthConfig{
-		OperatorTokens:      []string{testTenant + ":op-tok"},
+		OperatorTokens:      []secret.Secret{secret.New(testTenant + ":op-tok")},
 		TrustOperatorProxy:  true,
 		TrustUserProxy:      true,
 		OperatorProxyGroups: []string{"operators"},
-		OperatorProxySecret: "proxy-sec",
+		OperatorProxySecret: secret.New("proxy-sec"),
 	})
 	srv := NewMCPServer(ServerConfig{
 		Store:            spy,
@@ -422,7 +424,7 @@ func TestArbitraryEmbedAliasesAndEmbeddingEdgeCases(t *testing.T) {
 	// Token file helper.
 	tokFile := filepath.Join(t.TempDir(), "tok")
 	_ = os.WriteFile(tokFile, []byte("  file-secret-tok \n"), 0o600)
-	if tok, err := ReadTokenFromEnvOrFile("", tokFile); err != nil || tok != "file-secret-tok" {
+	if tok, err := ReadTokenFromEnvOrFile("", tokFile); err != nil || tok.Expose() != "file-secret-tok" {
 		t.Fatalf("ReadTokenFromEnvOrFile = %q, %v", tok, err)
 	}
 	if _, err := ReadTokenFromEnvOrFile("", filepath.Join(t.TempDir(), "missing")); err == nil {

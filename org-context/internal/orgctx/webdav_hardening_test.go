@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestWebDAVWalkDepthAndCollectionCaps(t *testing.T) {
@@ -149,7 +151,7 @@ func TestOrgCtxOutboundClientsBlockRedirectsAndMetadata(t *testing.T) {
 	// 1. Authenticator refuses redirect on control-plane introspection.
 	auth := NewAuthenticator(AuthConfig{
 		ControlPlaneURL:   redir.URL,
-		ControlPlaneToken: "cp-secret",
+		ControlPlaneToken: secret.New("cp-secret"),
 	})
 	req := httptest.NewRequest(http.MethodPost, "/mcp/org-context", nil)
 	req.Header.Set("Authorization", "Bearer worker-tok")
@@ -162,7 +164,7 @@ func TestOrgCtxOutboundClientsBlockRedirectsAndMetadata(t *testing.T) {
 	embedCtx := WithCorrelation(context.Background(), CorrelationAttrs{TenantID: "tenant-a"})
 	embRedir, err := NewEgressEmbeddingClient(EmbeddingConfig{
 		EgressURL: redir.URL,
-		Token:     "egress-secret",
+		Token:     secret.New("egress-secret"),
 	})
 	if err != nil {
 		t.Fatalf("NewEgressEmbeddingClient: %v", err)
@@ -172,7 +174,7 @@ func TestOrgCtxOutboundClientsBlockRedirectsAndMetadata(t *testing.T) {
 	}
 	embMeta, err := NewEgressEmbeddingClient(EmbeddingConfig{
 		EgressURL: "http://169.254.169.254",
-		Token:     "egress-secret",
+		Token:     secret.New("egress-secret"),
 	})
 	if err != nil {
 		t.Fatalf("NewEgressEmbeddingClient metadata: %v", err)
