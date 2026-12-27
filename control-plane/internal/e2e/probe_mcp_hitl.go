@@ -303,7 +303,7 @@ func probeHITLEscalationSSEAndBudgetOverride(ctx context.Context, r *Runner, _ F
 	if inboxItems == nil {
 		ist, idoc, iraw, ierr := r.doJSON(ctx, http.MethodGet, r.cfg.ControlURL+"/api/v1/inbox", approver, nil, nil)
 		if ierr != nil || ist != http.StatusOK {
-			return ProbeResult{}, fmt.Errorf("list inbox failed (HTTP %d): %w %s", ist, ierr, truncateStr(string(iraw), 200))
+			return ProbeResult{}, formatProbeHTTPError("list inbox failed", ist, ierr, iraw)
 		}
 		inboxItems = toMapList(idoc["items"])
 	}
@@ -368,7 +368,7 @@ func probeHITLEscalationSSEAndBudgetOverride(ctx context.Context, r *Runner, _ F
 			"reason":   "e2e hitl approval",
 		})
 		if gerr != nil || gst != http.StatusOK {
-			return ProbeResult{}, fmt.Errorf("resolve HITL gate %s failed (HTTP %d): %w %s", gateID, gst, gerr, truncateStr(string(graw), 200))
+			return ProbeResult{}, formatProbeHTTPError("resolve HITL gate "+gateID+" failed", gst, gerr, graw)
 		}
 		auditID = asInt64(gdoc["audit_id"])
 	}

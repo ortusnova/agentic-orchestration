@@ -127,7 +127,16 @@ func (g *CIGate) Evaluate(ctx context.Context, ws deliverable.WorkstreamContext,
 				ev.LiveProofPassed = true
 			}
 		case g.RequireCI || spec.RequireCI:
-			return ev, fmt.Errorf("%w: CI checks for %s: check-runs=%w; status=%w", ErrEvidenceUnavailable, checkRef, runErr, statusErr)
+			switch {
+			case runErr != nil && statusErr != nil:
+				return ev, fmt.Errorf("%w: CI checks for %s: check-runs=%w; status=%w", ErrEvidenceUnavailable, checkRef, runErr, statusErr)
+			case runErr != nil:
+				return ev, fmt.Errorf("%w: CI checks for %s: check-runs=%w", ErrEvidenceUnavailable, checkRef, runErr)
+			case statusErr != nil:
+				return ev, fmt.Errorf("%w: CI checks for %s: status=%w", ErrEvidenceUnavailable, checkRef, statusErr)
+			default:
+				return ev, fmt.Errorf("%w: CI checks for %s: unavailable", ErrEvidenceUnavailable, checkRef)
+			}
 		}
 	} else if g.RequireCI || spec.RequireCI {
 		return ev, fmt.Errorf("%w: head SHA is required to read CI checks", ErrEvidenceUnavailable)

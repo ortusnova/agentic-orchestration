@@ -266,12 +266,14 @@ func (a *Adapter) VerifyGate(ctx context.Context, ws deliverable.WorkstreamConte
 		}, nil
 	}
 
+	var decodeFailed bool
 	var integrityReason string
 	expectedEntries, decodeErr := decodeDraftEntries(session)
 	if decodeErr != nil {
+		decodeFailed = true
 		integrityReason = decodeErr.Error()
 	}
-	if integrityReason != "" {
+	if decodeFailed {
 		return deliverable.GateResult{
 			Passed:        false,
 			NeedsHuman:    false,

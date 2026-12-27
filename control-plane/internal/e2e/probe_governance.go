@@ -186,7 +186,7 @@ func probeWorkclassGovernedBoundaryAndUpstream(ctx context.Context, r *Runner, _
 			"reason": "e2e protected-path escalation check",
 		})
 		if aerr != nil || ast != http.StatusOK {
-			return ProbeResult{}, fmt.Errorf("approve protected-path story %s failed (HTTP %d): %w %s", storyID, ast, aerr, truncateStr(string(araw), 200))
+			return ProbeResult{}, formatProbeHTTPError("approve protected-path story "+storyID+" failed", ast, aerr, araw)
 		}
 		if ctrl, cerr := r.ResolveActor(ctx, "control"); cerr == nil && ctrl != nil {
 			_, _, _, _ = r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/dispatcher/tick", ctrl, nil, map[string]any{})

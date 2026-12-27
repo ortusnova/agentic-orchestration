@@ -814,6 +814,14 @@ func truncateStr(s string, maxLen int) string {
 	return s[:maxLen] + "..."
 }
 
+func formatProbeHTTPError(action string, status int, err error, raw []byte) error {
+	body := truncateStr(string(raw), 200)
+	if err != nil {
+		return fmt.Errorf("%s (HTTP %d): %w %s", action, status, err, body)
+	}
+	return fmt.Errorf("%s (HTTP %d): %s", action, status, body)
+}
+
 func originOfURL(raw string) string {
 	u, err := url.Parse(strings.TrimSpace(raw))
 	if err != nil || u.Scheme == "" || u.Host == "" {

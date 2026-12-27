@@ -405,7 +405,11 @@ func (s *Smolvm) waitReady(ctx context.Context, m *smolvmMachine) error {
 		if err == nil && code == 0 {
 			return nil
 		}
-		last = fmt.Errorf("exit %d: %w", code, err)
+		if err != nil {
+			last = fmt.Errorf("exit %d: %w", code, err)
+		} else {
+			last = fmt.Errorf("exit %d", code)
+		}
 		select {
 		case <-ctx.Done():
 			return ctx.Err()

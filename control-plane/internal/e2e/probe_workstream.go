@@ -270,7 +270,7 @@ func probeWorkstreamGoalApproveEngineeringPR(ctx context.Context, r *Runner, _ F
 	_, _, _, _ = r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/forge/sync", approver, nil, map[string]any{})
 	gs, _, rawG, gerr := r.doJSON(ctx, http.MethodGet, r.cfg.ControlURL+"/api/v1/stories/"+url.PathEscape(storyID), approver, nil, nil)
 	if gerr != nil || gs != http.StatusOK {
-		return ProbeResult{}, fmt.Errorf("verify story after forge_sync (HTTP %d): %w %s", gs, gerr, truncateStr(string(rawG), 200))
+		return ProbeResult{}, formatProbeHTTPError("verify story after forge_sync", gs, gerr, rawG)
 	}
 
 	return ProbeResult{
