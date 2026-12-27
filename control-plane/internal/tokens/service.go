@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
@@ -31,14 +32,14 @@ const (
 type Config struct {
 	// ControlTokens supplies one or more bearer secrets authenticating internal
 	// callers (control-plane services, egress, acp-gateway).
-	ControlTokens []string
+	ControlTokens []secret.Secret
 	// ControlTokenFile optionally loads an additional control bearer secret from
 	// disk. At least one non-empty control token is required (fail-closed).
 	ControlTokenFile string
 	// WorkerTokens optionally supplies least-privilege worker-fabric bearer
 	// secrets admitted ONLY on POST /api/v1/tokens/mint (never revoke,
 	// introspect, or forge-token).
-	WorkerTokens []string
+	WorkerTokens []secret.Secret
 	// Store persists active token hashes and grants. Defaults to NewMemoryStore().
 	Store TokenStore
 	// ForgeMinter optionally mints repository-scoped GitHub App installation
@@ -86,7 +87,7 @@ type Service struct {
 func NewService(cfg Config) (*Service, error) {
 	var digests [][sha256.Size]byte
 	for _, raw := range cfg.ControlTokens {
-		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+		if trimmed := strings.TrimSpace(raw.Expose()); trimmed != "" {
 			digests = append(digests, sha256.Sum256([]byte(trimmed)))
 		}
 	}
@@ -106,7 +107,7 @@ func NewService(cfg Config) (*Service, error) {
 	}
 	var workerDigests [][sha256.Size]byte
 	for _, raw := range cfg.WorkerTokens {
-		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+		if trimmed := strings.TrimSpace(raw.Expose()); trimmed != "" {
 			workerDigests = append(workerDigests, sha256.Sum256([]byte(trimmed)))
 		}
 	}

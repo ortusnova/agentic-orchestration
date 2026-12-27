@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // DefaultRoutePrefix is the URL path prefix under which read-only MCP servers
@@ -256,8 +257,8 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // --- Shared helpers ---
 
-func resolveSecret(inline, file string) (string, error) {
-	if s := strings.TrimSpace(inline); s != "" {
+func resolveSecret(inline secret.Secret, file string) (string, error) {
+	if s := strings.TrimSpace(inline.Expose()); s != "" {
 		return s, nil
 	}
 	file = strings.TrimSpace(file)

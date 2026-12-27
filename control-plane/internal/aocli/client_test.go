@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestCredentialsSaveLoadPermissionsAndExpiry(t *testing.T) {
@@ -224,7 +226,7 @@ func TestClientAuthRedactionAndSignedHandoff(t *testing.T) {
 
 	client, err := NewControlPlaneClient(ClientConfig{
 		BaseURL: srv.URL,
-		Token:   secretTok,
+		Token:   secret.New(secretTok),
 	})
 	if err != nil {
 		t.Fatalf("NewControlPlaneClient: %v", err)

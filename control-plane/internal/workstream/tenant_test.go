@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
@@ -244,7 +245,7 @@ func TestIntakeHandler_MultiTenantFailClosedAndTenantScopedDedupe(t *testing.T) 
 	var onEventTenants []string
 
 	h, err := NewIntakeHandler(IntakeConfig{
-		Token: "static-intake-secret",
+		Token: secret.New("static-intake-secret"),
 		Introspect: func(_ context.Context, tok string) (*TokenGrant, error) {
 			switch tok {
 			case "tok-tenant-a":
@@ -327,7 +328,7 @@ func TestIntakeHandler_MultiTenantFailClosedAndTenantScopedDedupe(t *testing.T) 
 	// 5. Static token WITH verified tenant context succeeds and stamps that tenant.
 	stEmitter := &tenantCaptureEmitter{}
 	stHandler, err := NewIntakeHandler(IntakeConfig{
-		Token:   "static-intake-secret",
+		Token:   secret.New("static-intake-secret"),
 		Emitter: stEmitter,
 	})
 	if err != nil {

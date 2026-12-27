@@ -14,6 +14,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/bundles"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestOnDemandBundleSeederMaterializesRealGitBundle(t *testing.T) {
@@ -77,7 +78,7 @@ func TestOnDemandBundleSeederMaterializesRealGitBundle(t *testing.T) {
 
 	h, err := bundles.NewHandler(bundles.HandlerConfig{
 		Store:               bStore,
-		AuthTokens:          []string{"test-bundle-tok"},
+		AuthTokens:          []secret.Secret{secret.New("test-bundle-tok")},
 		StaticTokenTenantID: string(testPlatformTenantID),
 		SeedOnDemand:        seeder.Seed,
 	})

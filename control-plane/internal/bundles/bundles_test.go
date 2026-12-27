@@ -303,7 +303,7 @@ func TestHandlerRoutesAuthLimitsAndIntegrity(t *testing.T) {
 
 	h, err := NewHandler(HandlerConfig{
 		Store:               store,
-		AuthTokens:          []string{"ctrl-tok"},
+		AuthTokens:          []secret.Secret{secret.New("ctrl-tok")},
 		StaticTokenTenantID: "tenant-test",
 		MaxUploadBytes:      128,
 		IntrospectGrant: func(_ context.Context, tok string) (GrantInfo, error) {

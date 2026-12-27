@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 type staticAuth struct {
@@ -41,7 +43,7 @@ func TestROMCP_MultiTenantFailClosedAndPropagation(t *testing.T) {
 
 	auth := &IntrospectAuthenticator{
 		IdentityHeader: DefaultIdentityHeader,
-		InternalTokens: []string{"static-internal-secret"},
+		InternalTokens: []secret.Secret{secret.New("static-internal-secret")},
 		Introspect: func(_ context.Context, token string) (*TokenGrant, error) {
 			switch token {
 			case "tok-tenant-a":
@@ -176,7 +178,7 @@ func TestROMCP_SingleTenantDefaultAndExplicitOverride(t *testing.T) {
 
 	auth := &IntrospectAuthenticator{
 		IdentityHeader: DefaultIdentityHeader,
-		InternalTokens: []string{"static-internal-secret"},
+		InternalTokens: []secret.Secret{secret.New("static-internal-secret")},
 		Introspect: func(_ context.Context, token string) (*TokenGrant, error) {
 			switch token {
 			case "tok-no-tenant":

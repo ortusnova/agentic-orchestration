@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func writeJSON(w io.Writer, v any) error {
@@ -219,7 +221,7 @@ func runLoginCmd(ctx context.Context, args []string, g *globalFlags, opts Option
 	loginOpts := LoginOptions{
 		Issuer:            issuer,
 		ClientID:          clientID,
-		ClientSecret:      clientSecret,
+		ClientSecret:      secret.New(clientSecret),
 		Scopes:            scopes,
 		RolesClaim:        rolesClaim,
 		OrgIDClaim:        orgIDClaim,
@@ -1803,7 +1805,7 @@ func runMCPServeCmd(ctx context.Context, args []string, g *globalFlags, opts Opt
 
 	err := RunMCPStdioBridge(ctx, MCPBridgeOptions{
 		URL:         targetURL,
-		Token:       token,
+		Token:       secret.New(token),
 		Cookie:      cookie,
 		Headers:     extraHeaders,
 		ResolveAuth: resolveAuth,

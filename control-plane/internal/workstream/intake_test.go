@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
@@ -145,8 +146,8 @@ func TestIntakeHandler_Authentication(t *testing.T) {
 
 	t.Run("constant-time bearer verification", func(t *testing.T) {
 		h, err := NewIntakeHandler(IntakeConfig{
-			Token:   validToken,
-			Tokens:  []string{"rotated-token-2"},
+			Token:   secret.New(validToken),
+			Tokens:  []secret.Secret{secret.New("rotated-token-2")},
 			Emitter: emitter,
 		})
 		if err != nil {
@@ -201,7 +202,7 @@ func TestIntakeHandler_Authentication(t *testing.T) {
 
 	t.Run("mTLS verification and identity allowlist", func(t *testing.T) {
 		h, err := NewIntakeHandler(IntakeConfig{
-			Token:                 validToken,
+			Token:                 secret.New(validToken),
 			AllowMTLS:             true,
 			ClientCAs:             pool,
 			AllowedMTLSIdentities: []string{"openobserve.internal"},
@@ -252,7 +253,7 @@ func TestIntakeHandler_Authentication(t *testing.T) {
 
 	t.Run("RequireMTLS enforces both mTLS and bearer when both configured", func(t *testing.T) {
 		h, err := NewIntakeHandler(IntakeConfig{
-			Token:                 validToken,
+			Token:                 secret.New(validToken),
 			RequireMTLS:           true,
 			ClientCAs:             pool,
 			AllowedMTLSIdentities: []string{"openobserve.internal"},
@@ -294,7 +295,7 @@ func TestIntakeHandler_Authentication(t *testing.T) {
 
 	t.Run("method and payload validation", func(t *testing.T) {
 		h, err := NewIntakeHandler(IntakeConfig{
-			Token:        validToken,
+			Token:        secret.New(validToken),
 			MaxBodyBytes: 64,
 			Emitter:      emitter,
 		})
@@ -336,7 +337,7 @@ func TestIntakeHandler_NormalizationAllSources(t *testing.T) {
 	emitter := &recordingEmitter{}
 
 	h, err := NewIntakeHandler(IntakeConfig{
-		Token:     tok,
+		Token:     secret.New(tok),
 		DeployEnv: "prod",
 		Emitter:   emitter,
 		Now:       func() time.Time { return fixedNow },
@@ -566,7 +567,7 @@ func TestIntakeHandler_AlertStormDedupeAndCooldownExpiry(t *testing.T) {
 
 	emitter := &recordingEmitter{delay: 15 * time.Millisecond}
 	h, err := NewIntakeHandler(IntakeConfig{
-		Token:    tok,
+		Token:    secret.New(tok),
 		Cooldown: 5 * time.Minute,
 		Emitter:  emitter,
 		Now:      clock,
@@ -712,7 +713,7 @@ func TestHTTPHatchetClient_InjectsTokenAndRedactsErrors(t *testing.T) {
 	client, err := NewHTTPHatchetClient(HTTPHatchetConfig{
 		BaseURL: srv.URL,
 		Tenant:  "tenant-prod",
-		Token:   secretToken,
+		Token:   secret.New(secretToken),
 	})
 	if err != nil {
 		t.Fatalf("NewHTTPHatchetClient: %v", err)
@@ -814,7 +815,7 @@ func TestHTTPHatchetClient_EmitEventGRPC(t *testing.T) {
 		BaseURL: "http://hatchet-api.invalid:8080",
 		GRPCURL: srv.URL,
 		Tenant:  "tenant-prod",
-		Token:   secretToken,
+		Token:   secret.New(secretToken),
 	})
 	if err != nil {
 		t.Fatalf("NewHTTPHatchetClient: %v", err)

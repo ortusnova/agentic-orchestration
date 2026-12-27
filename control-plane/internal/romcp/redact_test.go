@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestRedactor_HeadersPatternsAndNestedSecrets(t *testing.T) {
@@ -169,7 +171,7 @@ func TestReadOnlyMCP_CrossOriginRedirectAndNotificationForbidden(t *testing.T) {
 	srv, err := NewOpenObserveServer(OpenObserveConfig{
 		BaseURL:             redirector.URL,
 		EnforceTenantFilter: true,
-		Token:               "oo-redirect-secret",
+		Token:               secret.New("oo-redirect-secret"),
 		Authenticator:       auth.authenticator(),
 		HTTPClient:          redirector.Client(),
 	})

@@ -96,7 +96,7 @@ func TestServiceFailClosedAuthAndConfig(t *testing.T) {
 		t.Fatal("NewService with no control tokens must fail closed")
 	}
 
-	svc, err := NewService(Config{ControlTokens: []string{"secret-control-tok"}})
+	svc, err := NewService(Config{ControlTokens: []secret.Secret{secret.New("secret-control-tok")}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -344,7 +344,7 @@ func TestGitHubAppMinterAndForgeHydration(t *testing.T) {
 	}
 
 	svc, err := NewService(Config{
-		ControlTokens:      []string{"ctrl"},
+		ControlTokens:      []secret.Secret{secret.New("ctrl")},
 		ForgeMinter:        minter,
 		ForgeRefreshLeeway: 5 * time.Minute,
 		Now:                func() time.Time { return now },
@@ -670,7 +670,7 @@ func TestCrossTenantTokenRevocationIsolation(t *testing.T) {
 			now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
 
 			svc, err := NewService(Config{
-				ControlTokens: []string{"ctrl"},
+				ControlTokens: []secret.Secret{secret.New("ctrl")},
 				Store:         backend.makeStore(t),
 				Now:           func() time.Time { return now },
 			})
@@ -767,7 +767,7 @@ func TestMultiTenantFailClosed(t *testing.T) {
 	t.Run("always multi-tenant fail closed over HTTP", func(t *testing.T) {
 		sqlStore := openTestSQLStore(t, "tenant-a", "tenant-b")
 		svc, err := NewService(Config{
-			ControlTokens: []string{"ctrl"},
+			ControlTokens: []secret.Secret{secret.New("ctrl")},
 			Store:         sqlStore,
 			Now:           func() time.Time { return now },
 		})

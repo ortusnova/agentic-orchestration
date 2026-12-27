@@ -11,6 +11,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/tokens"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestSQLTokenStoreLifecycleAndSharedHAReplicas(t *testing.T) {
@@ -146,14 +147,14 @@ func TestSQLTokenStoreLifecycleAndSharedHAReplicas(t *testing.T) {
 
 	// Full tokens.Service cross-replica mint -> introspect -> revoke check.
 	replicaA, err := tokens.NewService(tokens.Config{
-		ControlTokens: []string{"ctrl-secret"},
+		ControlTokens: []secret.Secret{secret.New("ctrl-secret")},
 		Store:         sqlA,
 	})
 	if err != nil {
 		t.Fatalf("replica A tokens.NewService: %v", err)
 	}
 	replicaB, err := tokens.NewService(tokens.Config{
-		ControlTokens: []string{"ctrl-secret"},
+		ControlTokens: []secret.Secret{secret.New("ctrl-secret")},
 		Store:         sqlB,
 	})
 	if err != nil {

@@ -18,6 +18,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
@@ -150,7 +152,7 @@ type IntrospectAuthenticator struct {
 	IdentityHeader string
 	AllowedFlows   []string
 	Introspect     IntrospectFunc
-	InternalTokens []string
+	InternalTokens []secret.Secret
 }
 
 // Authenticate verifies worker identity and job-token scope fail-closed.
@@ -216,14 +218,14 @@ func (a *IntrospectAuthenticator) Authenticate(ctx context.Context, serverName s
 	}, nil
 }
 
-func matchInternalToken(allowed []string, candidate string) bool {
+func matchInternalToken(allowed []secret.Secret, candidate string) bool {
 	if candidate == "" || len(allowed) == 0 {
 		return false
 	}
 	candHash := sha256.Sum256([]byte(candidate))
 	matched := 0
 	for _, tok := range allowed {
-		trimmed := strings.TrimSpace(tok)
+		trimmed := strings.TrimSpace(tok.Expose())
 		if trimmed == "" {
 			continue
 		}

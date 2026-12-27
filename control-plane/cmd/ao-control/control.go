@@ -34,6 +34,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/tokens"
 	webui "github.com/ortusnova/agentic-orchestration/control-plane/internal/web_ui"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/workstream"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
@@ -174,12 +175,12 @@ func buildControlRuntime(
 			}
 			forgeMinter = minter
 		}
-		var workerTokens []string
+		var workerTokens []secret.Secret
 		if resolvedWorkerToken != "" {
-			workerTokens = []string{resolvedWorkerToken}
+			workerTokens = []secret.Secret{secret.New(resolvedWorkerToken)}
 		}
 		tokenSvc, err = tokens.NewService(tokens.Config{
-			ControlTokens: []string{resolvedControlToken},
+			ControlTokens: []secret.Secret{secret.New(resolvedControlToken)},
 			WorkerTokens:  workerTokens,
 			Store:         tokens.NewSQLStore(st),
 			ForgeMinter:   forgeMinter,
@@ -1347,9 +1348,9 @@ func buildBundlesHandler(cfg Config, st *store.Store, tokenSvc *tokens.Service, 
 			}, nil
 		}
 	}
-	var authTokens []string
+	var authTokens []secret.Secret
 	if resolvedControlToken != "" {
-		authTokens = []string{resolvedControlToken}
+		authTokens = []secret.Secret{secret.New(resolvedControlToken)}
 	}
 	if len(authTokens) == 0 && introspectGrant == nil {
 		return nil, nil
@@ -1559,7 +1560,7 @@ func buildWorkstreamHandlers(
 			BaseURL:   cfg.HatchetURL,
 			GRPCURL:   cfg.HatchetGRPCURL,
 			Tenant:    cfg.HatchetTenant,
-			Token:     cfg.HatchetToken.Expose(),
+			Token:     cfg.HatchetToken,
 			TokenFile: cfg.HatchetTokenFile,
 		})
 		if err != nil {
@@ -1675,7 +1676,7 @@ func buildWorkstreamHandlers(
 			Logger:                log,
 		}
 		if intakeCfg.UseControlToken && intakeCfg.TokenFile == "" {
-			intakeCfg.Token = resolvedControlToken
+			intakeCfg.Token = secret.New(resolvedControlToken)
 		}
 		if hatchetClient != nil {
 			intakeCfg.Emitter = hatchetClient
@@ -1724,7 +1725,7 @@ func buildROMCPRouter(
 		roCfg.FactoryState.EgressUsageProvider = egressUsageProvider
 	} else if roCfg.FactoryState.EgressUsageURL == "" && strings.TrimSpace(cfg.SplitEgressURL) != "" {
 		roCfg.FactoryState.EgressUsageURL = strings.TrimRight(cfg.SplitEgressURL, "/") + egress.UsagePath
-		roCfg.FactoryState.EgressUsageToken = resolvedControlToken
+		roCfg.FactoryState.EgressUsageToken = secret.New(resolvedControlToken)
 	}
 	if roCfg.FactoryState.TenantRepoAllowFn == nil && st != nil {
 		roCfg.FactoryState.TenantRepoAllowFn = func(ctx context.Context, tenantID, repo string) (bool, error) {
@@ -1751,15 +1752,15 @@ func buildROMCPRouter(
 	if roCfg.FactoryState.HatchetURL == "" && strings.TrimSpace(cfg.HatchetURL) != "" {
 		roCfg.FactoryState.HatchetURL = cfg.HatchetURL
 		roCfg.FactoryState.HatchetTenant = cfg.HatchetTenant
-		roCfg.FactoryState.HatchetToken = cfg.HatchetToken.Expose()
+		roCfg.FactoryState.HatchetToken = cfg.HatchetToken
 		roCfg.FactoryState.HatchetTokenFile = cfg.HatchetTokenFile
 	}
 	if roCfg.FactoryState.ListHatchetRunsFn == nil && strings.TrimSpace(roCfg.FactoryState.HatchetURL) != "" &&
-		(strings.TrimSpace(roCfg.FactoryState.HatchetToken) != "" || strings.TrimSpace(roCfg.FactoryState.HatchetTokenFile) != "") {
+		(strings.TrimSpace(roCfg.FactoryState.HatchetToken.Expose()) != "" || strings.TrimSpace(roCfg.FactoryState.HatchetTokenFile) != "") {
 		if lister, lerr := apihttp.NewHatchetRunsLister(apihttp.HatchetClientConfig{
 			BaseURL:   roCfg.FactoryState.HatchetURL,
 			Tenant:    roCfg.FactoryState.HatchetTenant,
-			Token:     roCfg.FactoryState.HatchetToken,
+			Token:     roCfg.FactoryState.HatchetToken.Expose(),
 			TokenFile: roCfg.FactoryState.HatchetTokenFile,
 		}); lerr == nil {
 			roCfg.FactoryState.ListHatchetRunsFn = lister
@@ -1773,9 +1774,9 @@ func buildROMCPRouter(
 		}
 	}
 	if roCfg.Authenticator == nil {
-		var internalTokens []string
+		var internalTokens []secret.Secret
 		if resolvedControlToken != "" {
-			internalTokens = append(internalTokens, resolvedControlToken)
+			internalTokens = append(internalTokens, secret.New(resolvedControlToken))
 		}
 		var introspectFn func(ctx context.Context, token string) (*romcp.TokenGrant, error)
 		if tokenSvc != nil {

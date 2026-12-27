@@ -26,7 +26,7 @@ const ServerNameCluster = "cluster-ro"
 // ClusterConfig configures the cluster-ro MCP server.
 type ClusterConfig struct {
 	APIServerURL     string              `json:"api_server_url,omitempty"`
-	Token            string              `json:"-"`
+	Token            secret.Secret       `json:"-"`
 	TokenFile        string              `json:"token_file,omitempty"`
 	CAFile           string              `json:"ca_file,omitempty"`
 	DefaultNamespace string              `json:"default_namespace,omitempty"`

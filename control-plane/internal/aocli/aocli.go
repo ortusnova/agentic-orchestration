@@ -10,6 +10,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // Options configures a CLI invocation (all external dependencies are injectable
@@ -273,7 +275,7 @@ func newClientFromFlags(g *globalFlags, opts Options) (*ControlPlaneClient, stri
 	timeout := resolveTimeoutWithConfig(g, cfg)
 	client, err := NewControlPlaneClient(ClientConfig{
 		BaseURL:    baseURL,
-		Token:      auth.Token,
+		Token:      secret.New(auth.Token),
 		Cookie:     auth.Cookie,
 		Headers:    auth.Headers,
 		Timeout:    timeout,

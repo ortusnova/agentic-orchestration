@@ -119,7 +119,7 @@ func TestOpenBaoMultiTenantPathIsolationAndFailClosed(t *testing.T) {
 
 	// Empty tenant MUST fail closed in MultiTenant mode on every operation.
 	if _, err := store.StoreProviderCredential(ctx, ProviderCredentialRecord{
-		UID: "alice", Provider: "claude-sub", Credential: "secret-a",
+		UID: "alice", Provider: "claude-sub", Credential: secret.New("secret-a"),
 	}); !errors.Is(err, ErrMissingTenantID) {
 		t.Fatalf("StoreProviderCredential without tenant = %v, want ErrMissingTenantID", err)
 	}
@@ -258,8 +258,8 @@ func TestACPSubPoolAndScopedBreakerAndSandboxKeyTenantIsolation(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	_, _ = store.StoreProviderCredential(ctx, ProviderCredentialRecord{TenantID: "tenant-a", UID: "alice", Provider: "claude-sub", Credential: "a-tok"})
-	_, _ = store.StoreProviderCredential(ctx, ProviderCredentialRecord{TenantID: "tenant-b", UID: "alice", Provider: "claude-sub", Credential: "b-tok"})
+	_, _ = store.StoreProviderCredential(ctx, ProviderCredentialRecord{TenantID: "tenant-a", UID: "alice", Provider: "claude-sub", Credential: secret.New("a-tok")})
+	_, _ = store.StoreProviderCredential(ctx, ProviderCredentialRecord{TenantID: "tenant-b", UID: "alice", Provider: "claude-sub", Credential: secret.New("b-tok")})
 
 	pool := NewACPSubPool(ctx, t.TempDir(), func() *OpenBaoCredentialStore { return store }, nil, nil)
 	defer pool.Close()

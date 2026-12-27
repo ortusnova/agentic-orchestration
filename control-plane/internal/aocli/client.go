@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // CLI exit codes matching the Python ao CLI contract.
@@ -73,7 +75,7 @@ func Redact(text string, secrets ...string) string {
 // ClientConfig configures a ControlPlaneClient.
 type ClientConfig struct {
 	BaseURL      string
-	Token        string
+	Token        secret.Secret
 	Cookie       string
 	Headers      map[string]string
 	Timeout      time.Duration
@@ -84,7 +86,7 @@ type ClientConfig struct {
 // ControlPlaneClient is a thin authenticated HTTP/SSE client for ao-control.
 type ControlPlaneClient struct {
 	baseURL      string
-	token        string
+	token        secret.Secret
 	cookie       string
 	headers      map[string]string
 	secrets      []string
@@ -113,7 +115,7 @@ func NewControlPlaneClient(cfg ClientConfig) (*ControlPlaneClient, error) {
 			sc.Transport = hc.Transport
 		}
 	}
-	tok := strings.TrimSpace(cfg.Token)
+	tok := strings.TrimSpace(cfg.Token.Expose())
 	ck := strings.TrimSpace(cfg.Cookie)
 	var secrets []string
 	if tok != "" {
@@ -126,7 +128,7 @@ func NewControlPlaneClient(cfg ClientConfig) (*ControlPlaneClient, error) {
 	maps.Copy(hdrs, cfg.Headers)
 	return &ControlPlaneClient{
 		baseURL:      cleanURL,
-		token:        tok,
+		token:        secret.New(tok),
 		cookie:       ck,
 		headers:      hdrs,
 		secrets:      secrets,
@@ -145,8 +147,8 @@ func (c *ControlPlaneClient) applyHeaders(req *http.Request, accept string) {
 	for k, v := range c.headers {
 		req.Header.Set(k, v)
 	}
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
+	if tok := c.token.Expose(); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	if c.cookie != "" {
 		req.Header.Add("Cookie", "workbench_session="+c.cookie)

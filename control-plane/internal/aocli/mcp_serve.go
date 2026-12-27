@@ -12,6 +12,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
@@ -22,7 +24,7 @@ const (
 // MCPBridgeOptions configures RunMCPStdioBridge.
 type MCPBridgeOptions struct {
 	URL         string
-	Token       string
+	Token       secret.Secret
 	Cookie      string
 	Headers     map[string]string
 	ResolveAuth func(ctx context.Context) (resolvedClientAuth, error)
@@ -65,7 +67,7 @@ func RunMCPStdioBridge(ctx context.Context, opts MCPBridgeOptions) error {
 	if hc == nil {
 		hc = &http.Client{Timeout: timeout}
 	}
-	tok := strings.TrimSpace(opts.Token)
+	tok := strings.TrimSpace(opts.Token.Expose())
 	ck := strings.TrimSpace(opts.Cookie)
 	hdrs := opts.Headers
 

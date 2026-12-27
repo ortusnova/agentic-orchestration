@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 type stubPlanningProvider struct {
@@ -169,16 +171,16 @@ func TestFactoryState_AllSevenToolsWithFakeBackends(t *testing.T) {
 			ForgeKind:         "forgejo",
 			ForgeDefaultRepo:  "ortus/factory",
 			TenantRepos:       map[string][]string{"tenant-test": {"ortus/factory"}},
-			ForgeToken:        forgeToken,
+			ForgeToken:        secret.New(forgeToken),
 			ZotURL:            fakeZot.URL,
 			TenantZotPrefixes: map[string][]string{"tenant-test": {"ortus/"}},
-			ZotToken:          zotToken,
+			ZotToken:          secret.New(zotToken),
 			HatchetURL:        fakeHatchet.URL,
 			HatchetTenant:     "tenant-prod",
 			TenantHatchetMap:  map[string]string{"tenant-test": "tenant-prod"},
-			HatchetToken:      hatchetToken,
+			HatchetToken:      secret.New(hatchetToken),
 			EgressUsageURL:    fakeUsage.URL,
-			EgressUsageToken:  usageToken,
+			EgressUsageToken:  secret.New(usageToken),
 			HTTPClient:        fakeForgejo.Client(),
 		},
 	})
@@ -362,7 +364,7 @@ func TestFactoryState_GitHubHTTPPlanningStoreAndUnconfiguredDegradation(t *testi
 		ForgeKind:        "github",
 		ForgeDefaultRepo: "ortus/core",
 		TenantRepos:      map[string][]string{"tenant-test": {"ortus/core"}},
-		ForgeToken:       ghToken,
+		ForgeToken:       secret.New(ghToken),
 		EgressUsageProvider: func(_ context.Context, job, _ string) (any, error) {
 			return map[string]any{"job": job, "total_tokens": 500, "cost_usd": 0.01}, nil
 		},

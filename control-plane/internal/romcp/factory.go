@@ -46,7 +46,7 @@ type FactoryStateConfig struct {
 	// PlanningStore is an optional http(s) URL serving read-only /api/v1/goals
 	// and /api/v1/plan/status (used when PlanningProvider is nil).
 	PlanningStore          string                `json:"planning_store,omitempty"`
-	PlanningStoreToken     string                `json:"-"`
+	PlanningStoreToken     secret.Secret         `json:"-"`
 	PlanningStoreTokenFile string                `json:"planning_store_token_file,omitempty"`
 	PlanningProvider       PlanningStateProvider `json:"-"`
 
@@ -54,7 +54,7 @@ type FactoryStateConfig struct {
 	ForgeURL          string              `json:"forge_url,omitempty"`
 	ForgeKind         string              `json:"forge_kind,omitempty"` // "github", "forgejo", or "" (auto)
 	ForgeDefaultRepo  string              `json:"forge_default_repo,omitempty"`
-	ForgeToken        string              `json:"-"`
+	ForgeToken        secret.Secret       `json:"-"`
 	ForgeTokenFile    string              `json:"forge_token_file,omitempty"`
 	TenantRepos       map[string][]string `json:"tenant_repos,omitempty"`
 	TenantRepoAllowFn TenantRepoAllowFunc `json:"-"`
@@ -64,17 +64,17 @@ type FactoryStateConfig struct {
 
 	// Zot configures an OCI Distribution / zot registry for image digest inspection.
 	ZotURL            string              `json:"zot_url,omitempty"`
-	ZotToken          string              `json:"-"`
+	ZotToken          secret.Secret       `json:"-"`
 	ZotTokenFile      string              `json:"zot_token_file,omitempty"`
 	ZotUsername       string              `json:"zot_username,omitempty"`
-	ZotPassword       string              `json:"-"`
+	ZotPassword       secret.Secret       `json:"-"`
 	ZotPasswordFile   string              `json:"zot_password_file,omitempty"`
 	TenantZotPrefixes map[string][]string `json:"tenant_zot_prefixes,omitempty"`
 
 	// Hatchet configures Hatchet read-only workflow run inspection.
 	HatchetURL       string            `json:"hatchet_url,omitempty"`
 	HatchetTenant    string            `json:"hatchet_tenant,omitempty"`
-	HatchetToken     string            `json:"-"`
+	HatchetToken     secret.Secret     `json:"-"`
 	HatchetTokenFile string            `json:"hatchet_token_file,omitempty"`
 	TenantHatchetMap map[string]string `json:"tenant_hatchet_map,omitempty"`
 	// ListHatchetRunsFn optionally delegates Hatchet run listing to the control
@@ -82,9 +82,9 @@ type FactoryStateConfig struct {
 	ListHatchetRunsFn func(ctx context.Context, hatchetTenant, tenantID, status, workflowID string, limit int) (any, error) `json:"-"`
 
 	// EgressUsage configures read-only spend queries via HTTP or in-process callback.
-	EgressUsageURL            string `json:"egress_usage_url,omitempty"`
-	EgressUsageToken          string `json:"-"`
-	EgressUsageTokenFile      string `json:"egress_usage_token_file,omitempty"`
+	EgressUsageURL            string        `json:"egress_usage_url,omitempty"`
+	EgressUsageToken          secret.Secret `json:"-"`
+	EgressUsageTokenFile      string        `json:"egress_usage_token_file,omitempty"`
 	EgressUsageProvider       EgressUsageProvider
 	TenantEgressUsageProvider TenantEgressUsageProvider
 

@@ -11,6 +11,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 type testAuth struct {
@@ -192,7 +194,7 @@ func TestOpenObserveRO_MCPFlowAndTools(t *testing.T) {
 		TracesStream:        "factory_traces",
 		TenantOrgs:          map[string][]string{"tenant-test": {"prod"}},
 		EnforceTenantFilter: true,
-		Token:               ooToken,
+		Token:               secret.New(ooToken),
 		Authenticator:       auth.authenticator(),
 		HTTPClient:          fakeOO.Client(),
 	})
@@ -355,7 +357,7 @@ func TestOpenObserveRO_AuthMutatingAdminAndSQLRefusals(t *testing.T) {
 	srv, err := NewOpenObserveServer(OpenObserveConfig{
 		BaseURL:       fakeOO.URL,
 		Org:           "default",
-		Token:         "oo-secret-xyz",
+		Token:         secret.New("oo-secret-xyz"),
 		Authenticator: auth.authenticator(),
 	})
 	if err != nil {

@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // HandlerConfig configures the authenticated HTTP handler serving
@@ -24,7 +26,7 @@ type HandlerConfig struct {
 	// Store is the backing LocalStore or S3Store (required).
 	Store Store
 	// AuthTokens lists static control bearer secrets authenticating callers.
-	AuthTokens []string
+	AuthTokens []secret.Secret
 	// AuthTokenFile optionally loads an additional control bearer secret.
 	AuthTokenFile string
 	// StaticTokenTenantID pins static AuthTokens/AuthTokenFile to a specific
@@ -74,7 +76,7 @@ func NewHandler(cfg HandlerConfig) (*Handler, error) {
 	}
 	var digests [][sha256.Size]byte
 	for _, raw := range cfg.AuthTokens {
-		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+		if trimmed := strings.TrimSpace(raw.Expose()); trimmed != "" {
 			digests = append(digests, sha256.Sum256([]byte(trimmed)))
 		}
 	}

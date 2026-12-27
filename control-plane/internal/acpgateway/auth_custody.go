@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
@@ -278,7 +280,7 @@ func (g *Gateway) serveAuthProviderConnect(w http.ResponseWriter, r *http.Reques
 		TenantID:        tenantID,
 		UID:             uid,
 		Provider:        credProvider,
-		Credential:      req.Credential,
+		Credential:      secret.New(req.Credential),
 		Account:         strings.TrimSpace(req.Account),
 		OptInAutonomous: req.OptInAutonomous,
 		Scopes:          req.Scopes,

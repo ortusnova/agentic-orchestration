@@ -31,10 +31,10 @@ type OpenObserveConfig struct {
 	TenantStreams       map[string][]string `json:"tenant_streams,omitempty"`
 	TenantLabelField    string              `json:"tenant_label_field,omitempty"`
 	EnforceTenantFilter bool                `json:"enforce_tenant_filter,omitempty"`
-	Token               string              `json:"-"`
+	Token               secret.Secret       `json:"-"`
 	TokenFile           string              `json:"token_file,omitempty"`
 	Username            string              `json:"username,omitempty"`
-	Password            string              `json:"-"`
+	Password            secret.Secret       `json:"-"`
 	PasswordFile        string              `json:"password_file,omitempty"`
 	MaxRequestBytes     int64               `json:"-"`
 	MaxResponseBytes    int                 `json:"-"`

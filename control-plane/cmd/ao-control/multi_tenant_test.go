@@ -18,6 +18,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/romcp"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/tokens"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/workstream"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func seedTestTenants(t *testing.T, st *store.Store, tenantIDs ...domain.TenantID) {
@@ -237,7 +238,7 @@ func TestStoryLedgerAdapterAndTokenMinterMultiTenant(t *testing.T) {
 
 	// tenantAwareTokenMinter stamps the owning tenant onto MintRequest / RevokeRequest in multi-tenant mode.
 	tokenSvc, err := tokens.NewService(tokens.Config{
-		ControlTokens: []string{"ctrl-mt-secret"},
+		ControlTokens: []secret.Secret{secret.New("ctrl-mt-secret")},
 		Store:         tokens.NewSQLStore(st),
 	})
 	if err != nil {
@@ -274,7 +275,7 @@ func TestSessionCallbackTokenVerifierPopulatesTenantFromIntrospect(t *testing.T)
 	seedTestTenants(t, st, "tenant-a")
 
 	tokenSvc, err := tokens.NewService(tokens.Config{
-		ControlTokens: []string{"ctrl-cb-secret"},
+		ControlTokens: []secret.Secret{secret.New("ctrl-cb-secret")},
 		Store:         tokens.NewSQLStore(st),
 	})
 	if err != nil {

@@ -21,6 +21,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
@@ -105,11 +106,11 @@ type NormalizedEvent struct {
 // IntakeConfig configures the authenticated internal POST /v1/events/intake handler.
 type IntakeConfig struct {
 	// Token is an inline bearer token for authenticating internal webhook callers.
-	Token string
+	Token secret.Secret
 	// TokenFile is a path to a secret file holding a bearer token.
 	TokenFile string
 	// Tokens allows configuring multiple valid bearer tokens (e.g. during rotation).
-	Tokens []string
+	Tokens []secret.Secret
 	// UseControlToken instructs the hosting Gate to accept its control token when
 	// no dedicated intake bearer token or mTLS policy was configured.
 	UseControlToken bool
@@ -223,7 +224,7 @@ func NewIntakeHandler(cfg IntakeConfig) (*IntakeHandler, error) {
 		rawTokens = append(rawTokens, tok)
 	}
 	for _, t := range cfg.Tokens {
-		if trimmed := strings.TrimSpace(t); trimmed != "" {
+		if trimmed := strings.TrimSpace(t.Expose()); trimmed != "" {
 			rawTokens = append(rawTokens, trimmed)
 		}
 	}

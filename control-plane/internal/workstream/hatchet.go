@@ -176,7 +176,7 @@ type HTTPHatchetConfig struct {
 	BaseURL    string
 	GRPCURL    string
 	Tenant     string
-	Token      string
+	Token      secret.Secret
 	TokenFile  string
 	HTTPClient *http.Client
 	Timeout    time.Duration
@@ -198,7 +198,7 @@ func NewHTTPHatchetClient(cfg HTTPHatchetConfig) (*HTTPHatchetClient, error) {
 	orch, err := orchestrator.NewHatchetClient(orchestrator.HatchetConfig{
 		BaseURL:    cfg.BaseURL,
 		Tenant:     cfg.Tenant,
-		Token:      cfg.Token,
+		Token:      cfg.Token.Expose(),
 		TokenFile:  cfg.TokenFile,
 		HTTPClient: cfg.HTTPClient,
 		Timeout:    cfg.Timeout,
@@ -519,8 +519,8 @@ func (c *HTTPHatchetClient) SubmitWorkstream(ctx context.Context, sub ChildWorks
 	}, nil
 }
 
-func resolveSecret(inline, file string) (string, error) {
-	if s := strings.TrimSpace(inline); s != "" {
+func resolveSecret(inline secret.Secret, file string) (string, error) {
+	if s := strings.TrimSpace(inline.Expose()); s != "" {
 		return s, nil
 	}
 	file = strings.TrimSpace(file)

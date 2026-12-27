@@ -12,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestClusterRO_MCPFlowAndAllTools(t *testing.T) {
@@ -133,7 +135,7 @@ func TestClusterRO_MCPFlowAndAllTools(t *testing.T) {
 	auth := newTestAuth()
 	srv, err := NewClusterServer(ClusterConfig{
 		APIServerURL:     fakeK8s.URL,
-		Token:            k8sToken,
+		Token:            secret.New(k8sToken),
 		DefaultNamespace: "factory",
 		TenantNamespaces: map[string][]string{"tenant-test": {"factory", "flux-system", "external-secrets"}},
 		Authenticator:    auth.authenticator(),
@@ -298,7 +300,7 @@ func TestClusterRO_SecretAndMutatingVerbHardRefusals(t *testing.T) {
 	auth := newTestAuth()
 	srv, err := NewClusterServer(ClusterConfig{
 		APIServerURL:     fakeK8s.URL,
-		Token:            "k8s-secret-token",
+		Token:            secret.New("k8s-secret-token"),
 		DefaultNamespace: "default",
 		Authenticator:    auth.authenticator(),
 	})

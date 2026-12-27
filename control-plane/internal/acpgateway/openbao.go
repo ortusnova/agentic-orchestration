@@ -109,7 +109,7 @@ type ProviderCredentialRecord struct {
 	TenantID        string
 	UID             string
 	Provider        string
-	Credential      string            // raw API key, OAuth token, or JSON credential blob (never logged or echoed)
+	Credential      secret.Secret     // raw API key, OAuth token, or JSON credential blob (never logged or echoed)
 	Account         string            // optional non-secret account label
 	OptInAutonomous bool              // whether autonomous delegation is permitted
 	Scopes          []string          // optional non-secret OAuth/provider scopes
@@ -694,7 +694,7 @@ func (s *OpenBaoCredentialStore) StoreProviderCredential(ctx context.Context, re
 		}
 		return ProviderCredentialReceipt{}, fmt.Errorf("%w: %w", ErrInvalidCredentialInput, err)
 	}
-	cred := strings.TrimSpace(rec.Credential)
+	cred := strings.TrimSpace(rec.Credential.Expose())
 	if cred == "" && len(rec.Files) == 0 && len(rec.Env) == 0 {
 		return ProviderCredentialReceipt{}, fmt.Errorf("%w: credential, files, or env is required", ErrInvalidCredentialInput)
 	}
