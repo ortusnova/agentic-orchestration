@@ -87,18 +87,11 @@ func ParseTasks(text, change string) []TaskItem {
 // ReadTasks reads and parses openspec/changes/<change>/tasks.md. A missing file
 // returns an empty slice.
 func ReadTasks(storeRoot, change string) ([]TaskItem, error) {
-	changeDir, err := safeChangeDir(storeRoot, change)
-	if err != nil {
+	if err := validateChangeSegment(change); err != nil {
 		return nil, err
 	}
-	p, err := resolveStoreSubpath(changeDir, TasksFile)
-	if err != nil {
-		return nil, err
-	}
-	if err := verifyPathWithinBase(storeRoot, p); err != nil {
-		return nil, err
-	}
-	raw, err := os.ReadFile(p) // #nosec G304 -- validated change tasks.md path under store root
+	rel := ChangesDir + "/" + change + "/" + TasksFile
+	raw, err := readStoreFileBounded(storeRoot, rel, maxStoreFileBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return []TaskItem{}, nil
