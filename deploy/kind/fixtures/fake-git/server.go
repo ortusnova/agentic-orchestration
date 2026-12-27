@@ -1173,7 +1173,7 @@ func (s *Server) handleAdminReset(w http.ResponseWriter, r *http.Request) {
 func matchesPrefixBranch(branch, prefix string) bool {
 	return strings.HasPrefix(branch, prefix) ||
 		strings.HasPrefix(branch, "story/"+prefix) ||
-		strings.HasPrefix(branch, "sortie/"+prefix)
+		strings.HasPrefix(branch, "ao/"+prefix)
 }
 
 // --- Git & State Helpers -----------------------------------------------------

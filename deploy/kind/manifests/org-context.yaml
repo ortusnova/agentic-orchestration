@@ -98,9 +98,9 @@ spec:
               value: /etc/org-context/sources.json
             - name: ORG_CONTEXT_WORKDIR
               value: /var/lib/org-context/repos
-            - name: ORG_CONTEXT_SORTIE_URL
+            - name: ORG_CONTEXT_CONTROL_PLANE_URL
               value: http://ao-control.ao-dev.svc:8793
-            - name: ORG_CONTEXT_SORTIE_CONTROL_TOKEN_FILE
+            - name: ORG_CONTEXT_CONTROL_PLANE_TOKEN_FILE
               value: /run/secrets/ao/control-token
             - name: ORG_CONTEXT_OPERATOR_TOKEN_FILE
               value: /run/secrets/ao/control-token

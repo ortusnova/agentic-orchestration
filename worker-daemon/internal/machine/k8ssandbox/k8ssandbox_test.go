@@ -1816,3 +1816,17 @@ func TestRuntimeClassConfigurableWithFailClosedGVisorDefault(t *testing.T) {
 	}
 	_ = dm.Delete(context.Background())
 }
+
+func TestParseExecStatus_KubernetesReasonJSON(t *testing.T) {
+	t.Parallel()
+	// Exact metav1.Status JSON emitted by kubelet on WebSocket channel 3 for a
+	// non-zero exit code (StatusCause.Type uses JSON tag "reason").
+	raw := []byte(`{"metadata":{},"status":"Failure","message":"command terminated with non-zero exit code: command terminated with exit code 3","reason":"NonZeroExitCode","details":{"causes":[{"reason":"ExitCode","message":"3"}]}}`)
+	code, err := parseExecStatus(raw)
+	if err != nil {
+		t.Fatalf("parseExecStatus() unexpected error: %v", err)
+	}
+	if code != 3 {
+		t.Fatalf("parseExecStatus() code = %d, want 3", code)
+	}
+}
