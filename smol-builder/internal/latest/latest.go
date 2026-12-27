@@ -19,6 +19,8 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // Version is a release version of the form MAJOR.MINOR.PATCH.
@@ -62,7 +64,7 @@ func (v Version) String() string { return fmt.Sprintf("%d.%d.%d", v[0], v[1], v[
 type Client struct {
 	HTTP *http.Client
 	// GitHubToken, when set, is sent to GitHub as a bearer token.
-	GitHubToken string
+	GitHubToken secret.Secret
 
 	GitHubAPI      string
 	GoReleases     string
@@ -79,7 +81,7 @@ type Client struct {
 func New() *Client {
 	return &Client{
 		HTTP:           &http.Client{Timeout: 2 * time.Minute},
-		GitHubToken:    os.Getenv("GH_TOKEN"),
+		GitHubToken:    secret.New(os.Getenv("GH_TOKEN")),
 		GitHubAPI:      "https://api.github.com",
 		GoReleases:     "https://go.dev/dl/?mode=json",
 		NodeReleases:   "https://nodejs.org/dist/index.json",
@@ -155,8 +157,8 @@ func newest(source string, candidates []string) (Version, error) {
 func (c *Client) GitHubRelease(ctx context.Context, repo string) (Version, error) {
 	source := c.GitHubAPI + "/repos/" + repo + "/releases?per_page=100"
 	header := http.Header{"Accept": {"application/vnd.github+json"}}
-	if c.GitHubToken != "" {
-		header.Set("Authorization", "Bearer "+c.GitHubToken)
+	if !c.GitHubToken.IsEmpty() {
+		header.Set("Authorization", "Bearer "+c.GitHubToken.Expose())
 	}
 	var releases []struct {
 		TagName    string `json:"tag_name"`
@@ -299,17 +301,17 @@ func (c *Client) ImageDigest(ctx context.Context, repository, tag string, platfo
 		"scope":   {"repository:" + repository + ":pull"},
 	}.Encode()
 	var auth struct {
-		Token string `json:"token"`
+		Token secret.Secret `json:"token"`
 	}
 	if err := c.getJSON(ctx, authURL, nil, &auth); err != nil {
 		return "", err
 	}
-	if auth.Token == "" {
+	if auth.Token.IsEmpty() {
 		return "", fmt.Errorf("%s: no token", authURL)
 	}
 	source := c.Registry + "/v2/" + repository + "/manifests/" + tag
 	body, header, err := c.get(ctx, source, http.Header{
-		"Authorization": {"Bearer " + auth.Token},
+		"Authorization": {"Bearer " + auth.Token.Expose()},
 		"Accept":        {strings.Join([]string{mediaOCIIndex, mediaDockerList, mediaOCIManifest, mediaDockerManifest}, ", ")},
 	})
 	if err != nil {
