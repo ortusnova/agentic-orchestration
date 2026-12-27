@@ -80,30 +80,30 @@ When the driver cancels its own turn, the broker SHALL forward the cancel to the
 - **THEN** the driver receives the agent's answer to prompt 7
 - **AND** the agent then receives the steer as a `session/prompt`
 
-### Requirement: Sortie is told about holds
-When the broker runs under Sortie, which it recognizes from `SORTIE_API_URL`, `SORTIE_ISSUE_IDENTIFIER`, and `SORTIE_SESSION_TOKEN`, it SHALL call Sortie's hold endpoint when humans take the floor, and the release endpoint when the floor returns to the driver or the broker exits. These calls SHALL authenticate with `SORTIE_SESSION_TOKEN`. A failed call SHALL be logged and retried with backoff. It SHALL NOT block the relay.
+### Requirement: ao-control is told about holds
+When the broker runs under `ao-control`, which it recognizes from `AO_CONTROL_URL`, `AO_SESSION_ID`, and `AO_SESSION_TOKEN`, it SHALL call `ao-control`'s hold endpoint when humans take the floor, and the release endpoint when the floor returns to the driver or the broker exits. These calls SHALL authenticate with `AO_SESSION_TOKEN`. A failed call SHALL be logged and retried with backoff. It SHALL NOT block the relay.
 
 #### Scenario: Calls use the session token
 - **WHEN** the broker holds the run for `LIVE-1`
-- **THEN** its request carries `Authorization: Bearer` with the value of `SORTIE_SESSION_TOKEN`
+- **THEN** its request carries `Authorization: Bearer` with the value of `AO_SESSION_TOKEN`
 
-#### Scenario: Interrupt under Sortie
-- **WHEN** the broker runs for issue `LIVE-1` under Sortie
+#### Scenario: Interrupt under ao-control
+- **WHEN** the broker runs for issue `LIVE-1` under `ao-control`
 - **AND** a viewer interrupts
 - **THEN** the broker posts to `/api/v1/LIVE-1/hold` with holder `acp-broker` and a reason naming the action
 
-#### Scenario: Sortie unreachable
+#### Scenario: ao-control unreachable
 - **WHEN** the hold call fails
 - **THEN** the interrupt still happens
 - **AND** the broker retries the hold until it succeeds or the floor returns to the driver
 
 ### Requirement: The agent does not inherit the session token
-The broker SHALL remove `SORTIE_SESSION_TOKEN` from the environment of the agent command it launches. It SHALL pass every other variable through unchanged.
+The broker SHALL remove `AO_SESSION_TOKEN` from the environment of the agent command it launches. It SHALL pass every other variable through unchanged.
 
 #### Scenario: Agent environment
-- **WHEN** the broker launches its agent command under Sortie
-- **THEN** the agent process has `SORTIE_ISSUE_IDENTIFIER`
-- **AND** has no `SORTIE_SESSION_TOKEN`
+- **WHEN** the broker launches its agent command under `ao-control`
+- **THEN** the agent process has `AO_SESSION_ID`
+- **AND** has no `AO_SESSION_TOKEN`
 
 ### Requirement: Floor returns to the driver when humans leave
 When the last viewer disconnects while humans hold the floor and no human prompt is running, the broker SHALL hand back after a grace period, 60 seconds by default and configurable.

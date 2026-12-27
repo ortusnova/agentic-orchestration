@@ -11,10 +11,10 @@ Hatchet SHALL enforce priority queues, cron schedules, concurrency limits, dynam
 - **WHEN** a Hatchet workflow step declares `deploy_env=prod` and `nested=true`
 - **THEN** Hatchet schedules it exclusively onto a matching mTLS-authenticated prod worker without leaking credentials into the `smolvm` microVM; a worker whose labels do not match refuses the step, reports it failed with `should_not_retry`, and never runs it.
 
-#### Scenario: A worker without Hatchet configured polls Sortie only
+#### Scenario: A worker without Hatchet configured does not start a Hatchet worker
 
 - **WHEN** a worker-daemon's configuration names no `hatchet` block
-- **THEN** the daemon starts no Hatchet worker and polls Sortie exactly as before.
+- **THEN** the daemon starts no Hatchet worker.
 
 #### Scenario: A quota stop or a human wait is parked, not retried
 

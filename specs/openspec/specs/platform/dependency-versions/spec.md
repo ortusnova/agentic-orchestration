@@ -6,7 +6,7 @@ Keeps every third-party dependency of the platform on its latest stable release,
 ## Requirements
 
 ### Requirement: Dependencies track the latest stable release
-Every third-party dependency that a component pins or requires SHALL be at the latest stable release its project publishes. This covers the Go modules of every Go module we own, the smolvm release on the Sortie host, and every artifact a smol-builder layer downloads: its base image, its tools, and its toolchains. A pin SHALL still fix its exact version and checksum, so a download is checked before use.
+Every third-party dependency that a component pins or requires SHALL be at the latest stable release its project publishes. This covers the Go modules of every Go module we own, the smolvm release on the worker host, and every artifact a smol-builder layer downloads: its base image, its tools, and its toolchains. A pin SHALL still fix its exact version and checksum, so a download is checked before use.
 
 "Latest stable" SHALL mean the newest release that its project does not mark as a prerelease, draft, release candidate, or beta. For Node it SHALL mean the newest LTS release.
 
@@ -39,7 +39,7 @@ When `GH_TOKEN` is set, requests to GitHub SHALL send it.
 - **THEN** each test fails with a message naming the source it could not fetch
 
 ### Requirement: Version tests run only when enabled
-The version tests SHALL run only when their component's variable is `1`: `SORTIE_LATEST_TEST` in the Sortie fork, `SMOL_BUILDER_LATEST_TEST` in smol-builder, and `ACP_BROKER_LATEST_TEST` in acp-broker. Without it they SHALL skip. Each component SHALL have a `check-latest` make target that runs them with the variable set.
+The version tests SHALL run only when their component's variable is `1`: `AO_LATEST_TEST` in `control-plane`/`worker-daemon`, `SMOL_BUILDER_LATEST_TEST` in smol-builder, and `ACP_BROKER_LATEST_TEST` in acp-broker. Without it they SHALL skip. Each component SHALL have a `check-latest` make target that runs them with the variable set.
 
 #### Scenario: Ordinary test run
 - **WHEN** `make test` runs without the variable

@@ -26,7 +26,7 @@ The broker SHALL NOT pass its telemetry configuration to the agent. The agent's 
 ### Requirement: Spans follow Langfuse's OTLP mapping
 The exported spans SHALL use the attributes Langfuse maps from OTLP, so that Langfuse shows each turn as a priced generation:
 - Each turn SHALL be its own trace, rooted at its turn span. Its trace name SHALL name the origin.
-- Every span SHALL carry the Langfuse session ID: the dispatch ID when set, otherwise the ACP session ID. So one Sortie dispatch is one Langfuse session.
+- Every span SHALL carry the Langfuse session ID: the dispatch ID when set, otherwise the ACP session ID. So one `ao` dispatch is one Langfuse session.
 - A turn span SHALL be observation type `generation`, with the model and the usage details mapped from the turn's token counts.
 - A tool call span SHALL be observation type `tool`.
 - Every span SHALL carry the session labels as top-level trace metadata, so Langfuse can filter and group by issue, rule, chain, dispatch, and attempt.

@@ -7,14 +7,14 @@ Defines what may leave the broker as telemetry and how it is masked first, becau
 
 ### Requirement: Known secrets are masked in everything exported
 Before a span leaves the broker, the broker SHALL replace every known secret value in every exported string with a fixed marker. This covers attribute values, event attributes, status messages, and resource attributes. Known secrets SHALL include:
-- the Sortie session token;
+- the `ao` session token;
 - the values of variables in the broker's environment whose names mark them as secrets (for example names ending in `TOKEN`, `KEY`, `SECRET`, or `PASSWORD`);
 - the values in the telemetry headers file.
 
 Masking SHALL also apply to text that was cut to a length limit, so that a cut-off secret does not leak its beginning.
 
 #### Scenario: Session token in a tool title
-- **WHEN** a tool call's title contains the value of `SORTIE_SESSION_TOKEN`
+- **WHEN** a tool call's title contains the value of `AO_SESSION_TOKEN`
 - **THEN** the exported tool call span carries the title with the marker in place of the token
 
 #### Scenario: Secret-named variable in an error message

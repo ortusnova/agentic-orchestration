@@ -83,7 +83,7 @@ For every persisted catalog, routing, credential, quota, flow, or policy entity 
   - Reject any cluster-specific topology assumption, hardcoded worker hostname, or external estate-repo coupling.
 - **Compute vs. domain separation & retired components:**
   - Reject domain workflow state, approval custody, or direct DB/vault access inside `worker-daemon`.
-  - Reject any reintroduced Sortie polling/headers/config or AEL-specific parsing inside `ao` runtime binaries (`ao-control`, `ao`, `worker-daemon`, `pkg/workclass`, `acp-broker`).
+  - Reject any reintroduced retired legacy orchestrator polling/headers/config or AEL-specific parsing inside `ao` runtime binaries (`ao-control`, `ao`, `worker-daemon`, `pkg/workclass`, `acp-broker`).
 - **Modular-monolith role isolation & lifecycle hygiene:**
   - `cp_egress` and `acp_gateway` never import SQL persistence, `api_http`, `web_ui`, or Hatchet.
   - Reject untracked `go func()` in handlers and `context.WithoutCancel` detached goroutines; require lifecycle-bound cancellation, `WaitGroup`/`errgroup`, and panic recovery.
@@ -99,7 +99,7 @@ Run these directly against the branch under review before issuing `VERDICT: APPR
 
 ```bash
 # Inspect added lines for common bypasses and footguns
-git diff origin/main...HEAD -- '*.go' | grep -E '^\+.*(//nolint|\b_\s*=|t\.Skip|MultiTenant|RequireTenant|DefaultTenantID|context\.WithoutCancel|http\.DefaultClient|http\.DefaultTransport|http\.Get\(|http\.Post\(|writeError\(.*err\.Error\(\)|X-Sortie-)' || true
+git diff origin/main...HEAD -- '*.go' | grep -E '^\+.*(//nolint|\b_\s*=|t\.Skip|MultiTenant|RequireTenant|DefaultTenantID|context\.WithoutCancel|http\.DefaultClient|http\.DefaultTransport|http\.Get\(|http\.Post\(|writeError\(.*err\.Error\(\))' || true
 ```
 
 ### Full CI-Equivalent Verification

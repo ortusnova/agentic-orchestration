@@ -1,7 +1,7 @@
 # smol-builder/stack-builder Specification
 
 ## Purpose
-Defines `smol-builder`, the separate tool that turns a project's stack definition into a smolvm pack that a Sortie workflow can name, and what it reports about the result.
+Defines `smol-builder`, the separate tool that turns a project's stack definition into a smolvm pack that a `worker-daemon` workflow can name, and what it reports about the result.
 
 ## Requirements
 

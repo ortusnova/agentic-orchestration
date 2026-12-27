@@ -15,12 +15,12 @@ When the agent sends `session/request_permission` and at least one viewer is att
 - **AND** the driver never sees the request
 
 ### Requirement: Escalate when nobody answers
-When a permission request has waited for the escalation delay (30 seconds by default) without an answer, the broker SHALL escalate it through Sortie's escalation endpoint. The broker SHALL do the same at once when the request arrives and no viewer is attached. The escalation SHALL use kind `permission`, the tool title as the message, and a link to the session when a public viewer URL is configured. The broker SHALL hold Sortie's run while the request waits.
+When a permission request has waited for the escalation delay (30 seconds by default) without an answer, the broker SHALL escalate it through `ao-control`'s escalation endpoint. The broker SHALL do the same at once when the request arrives and no viewer is attached. The escalation SHALL use kind `permission`, the tool title as the message, and a link to the session when a public viewer URL is configured. The broker SHALL hold `ao-control`'s run while the request waits.
 
 #### Scenario: No viewer attached
 - **WHEN** no viewer is attached and the agent asks permission
-- **THEN** the broker calls Sortie's escalation endpoint with kind `permission`
-- **AND** calls Sortie's hold endpoint
+- **THEN** the broker calls `ao-control`'s escalation endpoint with kind `permission`
+- **AND** calls `ao-control`'s hold endpoint
 
 #### Scenario: Viewer attached but idle
 - **WHEN** a viewer is attached and does not answer for 30 seconds

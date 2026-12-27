@@ -34,7 +34,7 @@ Follow the canonical four-repository boundary contract in `ortus-nova-specs/BOUN
 - **Out of scope here:** Cluster IaC / OS provisioning, private deployment/estate manifests (ESO, CNPG CRDs, production overlays), and cross-repo OpenSpec plans (`ortus-nova-specs`).
 - **Do not fork `nolabs-ai/nono`:** Keep `ghcr.io/nolabs-ai/nono` unmodified behind `ao-control --role=egress` as the isolated secret-injection vault; implement LLM TLS-MITM metering, quotas, circuit-breakers, and OTLP telemetry in `control-plane/internal/egress/`.
 - **Retired components (do not reintroduce):**
-  - **Sortie (`sortie/`):** Retired and deleted; Hatchet is the single durable orchestrator.
+  - **Retired legacy orchestrator:** Retired and deleted; Hatchet is the single durable orchestrator.
   - **Python `workbench` backend & Python `planlib`:** Retired; `workbench/` is frontend-only (`workbench/frontend/`, embedded into `ao-control` via `control-plane/internal/web_ui`), and `pkg/openspec` + `pkg/workclass` are the canonical pure-Go libraries.
   - **Huly & SSH-walk Git decision custody:** Retired from production. User identity, RBAC roles (`operator`, `planner`, `approver`), workstreams, and append-only approval audit logs live in `ao-control` backed by the IdP and CNPG PostgreSQL, while code, `.ael/`, `pkg/workclass/`, and prod pins remain protected by Git forge branch rulesets and `CODEOWNERS`.
 - **Cross-repo specs live in `ortus-nova-specs`:** Do not create competing cross-repo specs in `specs/openspec/changes/`.
@@ -86,7 +86,7 @@ This repository enforces internal component/module boundaries, pinned public sig
   - **Stage 1 Architecture PRs (`.ael/` or `.ael/ael.pins` changes):** Architect-owned and `CODEOWNERS`-gated. Update `.ael/`, run `ael --no-daemon pin` when intentionally updating pinned signatures/verifiers, verify with `make ael-check-arch` (or `AEL_ALLOW_SPEC_EDIT=1 make lint`), and check `ael --no-daemon diff --base origin/main --fail-on-breaking`. Intentional structural weakenings require both `CODEOWNERS` review and a human maintainer applying the `arch-approved` PR label.
 - **Before editing any file**, inspect its architectural contract: `ael --no-daemon contract <path>` (or `ael --no-daemon map` for the full subsystem map). Optionally install the local pre-commit hook via `make ael-hooks`.
 - **Enforced architectural invariants (see `.ael/system.k` `Decision`s):**
-  - **One orchestrator:** Hatchet (`sortie/` is retired and deleted).
+  - **One orchestrator:** Hatchet (the legacy orchestrator is retired and deleted).
   - **One unified worker binary (`worker-daemon`):** Single-worker-per-host invariant across any deployment inventory (`cmd/steward-worker` is folded into `worker-daemon`, supporting both `-config` execution and `-workflows` steward modes; advertises scalar Hatchet v1 labels `pack_*`, `baseline_*`, GPU, and PSI headroom; never add standalone self-hosted GitHub Actions runners or hardcode hostnames).
   - **One lean Go control plane (`ao-control`) + `ao` CLI:** Unites control API, RBAC/Postgres ledger, `romcp`, `acp-gateway`, embedded Svelte UI, and pure `egress` (with `--role=all|control|egress|acp` isolation and built-in `ao-control probe`), backed by canonical pure-Go `pkg/workclass` (10 embedded presets + fail-closed case-insensitive union `mandatoryProtectedPaths`) and `pkg/openspec`.
   - **Optional edge services:** `org-context` (and any future chat channel adapters) stay cleanly decoupled with zero core dependency.
