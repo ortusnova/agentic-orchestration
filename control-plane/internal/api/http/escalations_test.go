@@ -332,3 +332,100 @@ func TestEscalationEmitter_SSRFAndRedirectBlocked(t *testing.T) {
 		}
 	})
 }
+
+func TestEscalationEmitter_ConcurrentSameKeySingleFlightWhileOtherTenantProceeds(t *testing.T) {
+	ctx := context.Background()
+	var dupHits atomic.Int32
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-AO-Dedup-Key") == "same-key" {
+			if dupHits.Add(1) == 1 {
+				close(firstEntered)
+				<-releaseFirst
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	backend, err := BuildEscalationBackend(EscalationBackendConfig{
+		Kind: "webhook",
+		URL:  srv.URL + "/hook",
+	})
+	if err != nil {
+		t.Fatalf("BuildEscalationBackend: %v", err)
+	}
+	emitter, err := NewEscalationEmitter(EscalationEmitterConfig{
+		Backend:    backend,
+		HTTPClient: srv.Client(),
+		MaxRetries: 0,
+		DedupTTL:   10 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("NewEscalationEmitter: %v", err)
+	}
+
+	escSame := domain.Escalation{
+		ID:       "esc-dup",
+		Kind:     domain.AttentionKindIncidentBrief,
+		Status:   domain.AttentionStatusPending,
+		Severity: domain.SeverityCritical,
+		Title:    "Duplicate key test",
+		DedupKey: "same-key",
+	}
+	escOther := domain.Escalation{
+		ID:       "esc-other",
+		Kind:     domain.AttentionKindIncidentBrief,
+		Status:   domain.AttentionStatusPending,
+		Severity: domain.SeverityCritical,
+		Title:    "Other tenant test",
+		DedupKey: "other-key",
+	}
+
+	res1Ch := make(chan EmitResult, 1)
+	go func() {
+		res1Ch <- emitter.Emit(ContextWithTenantID(ctx, "tenant-a"), escSame, "created")
+	}()
+
+	select {
+	case <-firstEntered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for first emit to reach webhook")
+	}
+
+	// Start a second concurrent emit for the exact same (tenant-a, same-key);
+	// it must wait on inFlight rather than sending a duplicate webhook.
+	res2Ch := make(chan EmitResult, 1)
+	go func() {
+		res2Ch <- emitter.Emit(ContextWithTenantID(ctx, "tenant-a"), escSame, "created")
+	}()
+
+	// Meanwhile, tenant-b with a different key must proceed without stalling.
+	resOtherCh := make(chan EmitResult, 1)
+	go func() {
+		resOtherCh <- emitter.Emit(ContextWithTenantID(ctx, "tenant-b"), escOther, "created")
+	}()
+	select {
+	case resOther := <-resOtherCh:
+		if !resOther.Sent {
+			t.Fatalf("expected other tenant emit to succeed concurrently, got %+v", resOther)
+		}
+	case <-time.After(2 * time.Second):
+		close(releaseFirst)
+		t.Fatal("other tenant emit stalled while tenant-a key was in flight")
+	}
+
+	close(releaseFirst)
+	r1 := <-res1Ch
+	r2 := <-res2Ch
+
+	if got := dupHits.Load(); got != 1 {
+		t.Fatalf("same-key webhook hits = %d, want exactly 1 (r1=%+v r2=%+v)", got, r1, r2)
+	}
+	oneSentOneDedup := (r1.Sent && r2.Deduplicated) || (r2.Sent && r1.Deduplicated)
+	if !oneSentOneDedup {
+		t.Fatalf("expected one Sent and one Deduplicated, got r1=%+v r2=%+v", r1, r2)
+	}
+}

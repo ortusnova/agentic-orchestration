@@ -16,6 +16,9 @@ import (
 var (
 	errOutboundRedirectBlocked = errors.New("outbound HTTP redirects are disabled")
 	cgnatPrefix                = netip.MustParsePrefix("100.64.0.0/10")
+	thisNetworkPrefix          = netip.MustParsePrefix("0.0.0.0/8")
+	reservedIPv4Prefix         = netip.MustParsePrefix("240.0.0.0/4")
+	nat64Prefix                = netip.MustParsePrefix("64:ff9b::/96")
 )
 
 func blockOutboundRedirects(_ *http.Request, _ []*http.Request) error {
@@ -36,7 +39,10 @@ func isBlockedOutboundIP(addr netip.Addr, allowLoopback bool) bool {
 		ip.IsInterfaceLocalMulticast() ||
 		ip.IsMulticast() ||
 		ip.IsUnspecified() ||
-		cgnatPrefix.Contains(ip) {
+		cgnatPrefix.Contains(ip) ||
+		thisNetworkPrefix.Contains(ip) ||
+		reservedIPv4Prefix.Contains(ip) ||
+		nat64Prefix.Contains(ip) {
 		return true
 	}
 	return false
@@ -63,7 +69,7 @@ func newSSRFGuardedHTTPClient(timeout time.Duration, allowLoopback bool) *http.C
 		KeepAlive: 30 * time.Second,
 	}
 	tr := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy:                 nil, // Never allow ambient HTTP_PROXY to bypass destination IP filtering.
 		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          32,
 		IdleConnTimeout:       60 * time.Second,

@@ -164,6 +164,16 @@ func (c *oidcClient) Discovery(ctx context.Context) (*OIDCDiscovery, error) {
 			return nil, err
 		}
 	}
+	if strings.TrimSpace(doc.AuthorizationEndpoint) != "" {
+		if err := validateOIDCDiscoveryEndpoint("authorization_endpoint", doc.AuthorizationEndpoint, c.cfg.issuer); err != nil {
+			return nil, err
+		}
+	}
+	if strings.TrimSpace(doc.EndSessionEndpoint) != "" {
+		if err := validateOIDCDiscoveryEndpoint("end_session_endpoint", doc.EndSessionEndpoint, c.cfg.issuer); err != nil {
+			return nil, err
+		}
+	}
 
 	c.discovery = &doc
 	c.discoveryAt = c.now()
@@ -176,8 +186,8 @@ func (c *oidcClient) AuthorizeURL(ctx context.Context, state, nonce, codeChallen
 	if err != nil {
 		return "", err
 	}
-	if strings.TrimSpace(doc.AuthorizationEndpoint) == "" {
-		return "", errors.New("oidc discovery missing authorization_endpoint")
+	if err := validateOIDCDiscoveryEndpoint("authorization_endpoint", doc.AuthorizationEndpoint, c.cfg.issuer); err != nil {
+		return "", err
 	}
 	endpoint, err := url.Parse(doc.AuthorizationEndpoint)
 	if err != nil {
@@ -201,7 +211,14 @@ func (c *oidcClient) EndSessionURL(ctx context.Context) string {
 	if err != nil {
 		return ""
 	}
-	return strings.TrimSpace(doc.EndSessionEndpoint)
+	endSession := strings.TrimSpace(doc.EndSessionEndpoint)
+	if endSession == "" {
+		return ""
+	}
+	if err := validateOIDCDiscoveryEndpoint("end_session_endpoint", endSession, c.cfg.issuer); err != nil {
+		return ""
+	}
+	return endSession
 }
 
 func (c *oidcClient) ExchangeCode(ctx context.Context, code, codeVerifier, expectedNonce string) (map[string]any, error) {

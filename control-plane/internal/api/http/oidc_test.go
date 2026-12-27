@@ -14,6 +14,7 @@ import (
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -978,6 +979,77 @@ func TestOIDC_DiscoverySSRFValidationAndRedirectBlocking(t *testing.T) {
 		}
 		if targetHits != 0 {
 			t.Fatalf("redirect target was hit %d times, want 0", targetHits)
+		}
+	})
+
+	t.Run("discovery rejects javascript/data/downgraded authorization_endpoint and end_session_endpoint", func(t *testing.T) {
+		for _, field := range []string{"authorization_endpoint", "end_session_endpoint"} {
+			for _, badURL := range []string{
+				"javascript:alert(1)",
+				"data:text/html,<script>alert(1)</script>",
+				"http://idp.example.com/auth",
+			} {
+				if err := validateOIDCDiscoveryEndpoint(field, badURL, "https://idp.example.com"); err == nil {
+					t.Errorf("%s accepted dangerous URL %q", field, badURL)
+				}
+			}
+		}
+
+		// Live Discovery rejects malicious authorization_endpoint / end_session_endpoint.
+		for _, badDoc := range []struct {
+			name string
+			auth string
+			end  string
+		}{
+			{"javascript authorization_endpoint", "javascript:alert(1)", ""},
+			{"data end_session_endpoint", "", "data:text/html,xss"},
+		} {
+			var srvURL string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"issuer":                 srvURL,
+					"jwks_uri":               srvURL + "/jwks",
+					"authorization_endpoint": badDoc.auth,
+					"end_session_endpoint":   badDoc.end,
+				})
+			}))
+			srvURL = srv.URL
+			cfg, err := normalizeOIDCConfig(&OIDCConfig{
+				Issuer:     srv.URL,
+				ClientID:   "cid",
+				HTTPClient: srv.Client(),
+			})
+			if err != nil {
+				srv.Close()
+				t.Fatalf("normalizeOIDCConfig: %v", err)
+			}
+			client := newOIDCClient(cfg, time.Now)
+			if _, err := client.Discovery(t.Context()); err == nil {
+				srv.Close()
+				t.Fatalf("%s: expected Discovery to reject malicious endpoint, got nil", badDoc.name)
+			}
+			srv.Close()
+		}
+	})
+
+	t.Run("outbound guard blocks 0.0.0.0/8, 240.0.0.0/4, NAT64 64:ff9b::/96 and disables HTTP_PROXY", func(t *testing.T) {
+		for _, rawIP := range []string{"0.1.2.3", "240.0.0.1", "255.255.255.255", "64:ff9b::10.0.0.1", "64:ff9b::169.254.169.254"} {
+			ip := netip.MustParseAddr(rawIP)
+			if !isBlockedOutboundIP(ip, true) {
+				t.Errorf("isBlockedOutboundIP(%s) = false, want true", rawIP)
+			}
+		}
+		if isBlockedOutboundIP(netip.MustParseAddr("93.184.216.34"), false) {
+			t.Error("isBlockedOutboundIP(93.184.216.34) = true, want false")
+		}
+		hc := newSSRFGuardedHTTPClient(5*time.Second, false)
+		tr, ok := hc.Transport.(*http.Transport)
+		if !ok || tr == nil {
+			t.Fatalf("expected *http.Transport, got %T", hc.Transport)
+		}
+		if tr.Proxy != nil {
+			t.Fatal("expected Proxy == nil on SSRF-guarded transport so ambient HTTP_PROXY cannot bypass IP filtering")
 		}
 	})
 }

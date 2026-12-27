@@ -380,6 +380,7 @@ type EscalationEmitter struct {
 
 	mu        sync.Mutex
 	delivered map[string]time.Time
+	inFlight  map[string]chan struct{}
 }
 
 // NewEscalationEmitter validates cfg and constructs an EscalationEmitter.
@@ -439,6 +440,7 @@ func NewEscalationEmitter(cfg EscalationEmitterConfig) (*EscalationEmitter, erro
 		sleepFn:     sleepFn,
 		log:         log,
 		delivered:   make(map[string]time.Time),
+		inFlight:    make(map[string]chan struct{}),
 	}, nil
 }
 
@@ -457,20 +459,52 @@ func (e *EscalationEmitter) Emit(ctx context.Context, esc domain.Escalation, eve
 		memKey = string(tenantID) + ":" + key
 	}
 
-	e.mu.Lock()
-	now := e.nowFn().UTC()
-	e.pruneLocked(now)
-	if prev, exists := e.delivered[memKey]; exists && e.dedupTTL > 0 && now.Sub(prev) < e.dedupTTL {
-		e.mu.Unlock()
-		return EmitResult{
-			Sent:         false,
-			Deduplicated: true,
-			Attempts:     0,
-			Reason:       "deduplicated",
-			DedupKey:     key,
+	var (
+		now      time.Time
+		myFlight chan struct{}
+	)
+	for {
+		e.mu.Lock()
+		now = e.nowFn().UTC()
+		e.pruneLocked(now)
+		if prev, exists := e.delivered[memKey]; exists && e.dedupTTL > 0 && now.Sub(prev) < e.dedupTTL {
+			e.mu.Unlock()
+			return EmitResult{
+				Sent:         false,
+				Deduplicated: true,
+				Attempts:     0,
+				Reason:       "deduplicated",
+				DedupKey:     key,
+			}
 		}
+		if e.inFlight == nil {
+			e.inFlight = make(map[string]chan struct{})
+		}
+		if existingCh, busy := e.inFlight[memKey]; busy {
+			e.mu.Unlock()
+			select {
+			case <-existingCh:
+				continue
+			case <-ctx.Done():
+				return EmitResult{
+					Sent:     false,
+					Reason:   "canceled",
+					DedupKey: key,
+					Error:    ctx.Err().Error(),
+				}
+			}
+		}
+		myFlight = make(chan struct{})
+		e.inFlight[memKey] = myFlight
+		e.mu.Unlock()
+		break
 	}
-	e.mu.Unlock()
+	defer func() {
+		e.mu.Lock()
+		delete(e.inFlight, memKey)
+		close(myFlight)
+		e.mu.Unlock()
+	}()
 
 	// Cross-restart deduplication backed by api_store attention_items: perform
 	// DB read WITHOUT holding e.mu so one tenant's slow store/webhook never
