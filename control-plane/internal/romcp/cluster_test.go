@@ -503,7 +503,9 @@ func TestClusterRO_LargePodListAndReadLimitError(t *testing.T) {
 	srv, err := NewClusterServer(ClusterConfig{
 		APIServerURL:     fakeK8s.URL,
 		DefaultNamespace: "homelab",
+		TenantNamespaces: map[string][]string{"tenant-test": {"homelab"}},
 		Authenticator:    auth.authenticator(),
+		HTTPClient:       fakeK8s.Client(),
 	})
 	if err != nil {
 		t.Fatalf("NewClusterServer: %v", err)

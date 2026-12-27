@@ -54,15 +54,18 @@ func probeInteractiveProviderFallback(ctx context.Context, r *Runner, _ FlowSpec
 
 	// 1. Confirm acp-gateway status is healthy with control bearer auth.
 	ctrlActor := &ActorAuth{Role: "control", BearerToken: ctrlTok}
-	st, _, rawStatus, err := r.doJSON(ctx, http.MethodGet, r.cfg.ACPURL+"/v1/acp/status", ctrlActor, nil, nil)
-	if err != nil || st != http.StatusOK {
-		return ProbeResult{}, fmt.Errorf("GET /v1/acp/status failed (HTTP %d): %v %s", st, err, truncateStr(string(rawStatus), 200))
+	st, _, rawStatus, err := r.doJSON(ctx, http.MethodGet, r.cfg.ACPURL+"/v1/acp/status?tenant_id=default", ctrlActor, map[string]string{"X-Ortus-Tenant-ID": "default"}, nil)
+	if err != nil {
+		return ProbeResult{}, fmt.Errorf("GET /v1/acp/status: %w", err)
+	}
+	if st != http.StatusOK {
+		return ProbeResult{}, fmt.Errorf("GET /v1/acp/status failed (HTTP %d): %s", st, truncateStr(string(rawStatus), 200))
 	}
 
 	// 2. Start a local sandboxmcp HTTP server serving a unique sentinel file.
 	sentinel := "e2e-fallback-sentinel-" + r.runID
 	var sandboxToolCalls atomic.Int32
-	sandboxSrv, sandboxAddr, closeSandbox, err := startProbeSandboxMCPServer(sentinel, &sandboxToolCalls)
+	sandboxSrv, sandboxAddr, closeSandbox, err := startProbeSandboxMCPServer(ctx, sentinel, &sandboxToolCalls)
 	if err != nil {
 		return ProbeResult{}, fmt.Errorf("start local sandboxmcp: %w", err)
 	}
@@ -77,12 +80,13 @@ func probeInteractiveProviderFallback(ctx context.Context, r *Runner, _ FlowSpec
 	defer tunCancel()
 
 	tun, err := dialProbeTunnel(tunCtx, r.cfg.ACPURL+"/v1/sandbox/tunnel", http.Header{
-		"Authorization":            {"Bearer " + ctrlTok},
-		"X-Sortie-Worker-Identity": {"e2e-provider-fallback-probe"},
-		"X-Ortus-Dispatch-ID":      {dispatchID},
-		"X-Ortus-Job-ID":           {jobID},
-		"X-Ortus-Attempt":          {"1"},
-		"X-Ortus-Sandbox-Token":    {sandboxTok},
+		"Authorization":         {"Bearer " + ctrlTok},
+		"X-AO-Worker-Identity":  {"e2e-provider-fallback-probe"},
+		"X-Ortus-Tenant-ID":     {"default"},
+		"X-Ortus-Dispatch-ID":   {dispatchID},
+		"X-Ortus-Job-ID":        {jobID},
+		"X-Ortus-Attempt":       {"1"},
+		"X-Ortus-Sandbox-Token": {sandboxTok},
 	}, sandboxAddr)
 	if err != nil {
 		return ProbeResult{}, fmt.Errorf("dial acp-gateway sandbox tunnel: %w", err)
@@ -93,15 +97,16 @@ func probeInteractiveProviderFallback(ctx context.Context, r *Runner, _ FlowSpec
 	//    X-Ortus-Probe-Fallback: quota_exceeded and verify gateway/fallback
 	//    detaches and preserves the live sandbox tunnel.
 	sess1, err := dialProbeACPSession(ctx, r.cfg.ACPURL+"/v1/acp/session", http.Header{
-		"Authorization":           {"Bearer " + ctrlTok},
-		"X-Ortus-Dispatch-ID":     {dispatchID},
-		"X-Ortus-Job-ID":          {jobID},
-		"X-Ortus-Attempt":         {"1"},
-		"X-Ortus-Policy":          {"build"},
-		"X-Ortus-Provider":        {"agy"},
-		"X-Ortus-Probe-Fallback":  {"quota_exceeded"},
-		"X-Ortus-Principal":       {"user:e2e-provider-fallback"},
-		"X-Ortus-Workstream-ID":   {jobID},
+		"Authorization":          {"Bearer " + ctrlTok},
+		"X-Ortus-Tenant-ID":      {"default"},
+		"X-Ortus-Dispatch-ID":    {dispatchID},
+		"X-Ortus-Job-ID":         {jobID},
+		"X-Ortus-Attempt":        {"1"},
+		"X-Ortus-Policy":         {"build"},
+		"X-Ortus-Provider":       {"agy"},
+		"X-Ortus-Probe-Fallback": {"quota_exceeded"},
+		"X-Ortus-Principal":      {"user:e2e-provider-fallback"},
+		"X-Ortus-Workstream-ID":  {jobID},
 	})
 	if err != nil {
 		return ProbeResult{}, fmt.Errorf("session 1 (agy probe fallback): %w", err)
@@ -134,15 +139,20 @@ func probeInteractiveProviderFallback(ctx context.Context, r *Runner, _ FlowSpec
 		"session_mode": "interactive",
 		"ttl_seconds":  120,
 	})
-	if mintErr != nil || mintSt < 200 || mintSt >= 300 {
-		return ProbeResult{}, fmt.Errorf("mint session token for fallback turn failed (HTTP %d): %v %s", mintSt, mintErr, truncateStr(string(mintRaw), 200))
+	if mintErr != nil {
+		return ProbeResult{}, fmt.Errorf("mint session token for fallback turn: %w", mintErr)
+	}
+	if mintSt < 200 || mintSt >= 300 {
+		return ProbeResult{}, fmt.Errorf("mint session token for fallback turn failed (HTTP %d): %s", mintSt, truncateStr(string(mintRaw), 200))
 	}
 	mintedTok = strings.TrimSpace(asString(mintDoc["token"]))
 	if mintedTok == "" {
 		return ProbeResult{}, errors.New("POST /api/v1/tokens/mint returned empty token")
 	}
 	defer func() {
-		_, _, _, _ = r.doJSON(context.Background(), http.MethodPost, r.cfg.ControlURL+"/api/v1/tokens/revoke", ctrlActor, nil, map[string]any{
+		revCtx, revCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer revCancel()
+		_, _, _, _ = r.doJSON(revCtx, http.MethodPost, r.cfg.ControlURL+"/api/v1/tokens/revoke", ctrlActor, nil, map[string]any{
 			"token": mintedTok,
 		})
 	}()
@@ -151,6 +161,7 @@ func probeInteractiveProviderFallback(ctx context.Context, r *Runner, _ FlowSpec
 	//    using the signaled fallback provider/model (pi-http -> ao-egress).
 	sess2, err := dialProbeACPSession(ctx, r.cfg.ACPURL+"/v1/acp/session", http.Header{
 		"Authorization":         {"Bearer " + ctrlTok},
+		"X-Ortus-Tenant-ID":     {"default"},
 		"X-Ortus-Dispatch-ID":   {dispatchID},
 		"X-Ortus-Job-ID":        {jobID},
 		"X-Ortus-Attempt":       {"1"},
@@ -255,8 +266,8 @@ func probeInteractiveProviderFallback(ctx context.Context, r *Runner, _ FlowSpec
 	}, nil
 }
 
-func startProbeSandboxMCPServer(sentinel string, calls *atomic.Int32) (*http.Server, string, func(), error) {
-	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+func startProbeSandboxMCPServer(ctx context.Context, sentinel string, calls *atomic.Int32) (*http.Server, string, func(), error) {
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, "", nil, err
 	}

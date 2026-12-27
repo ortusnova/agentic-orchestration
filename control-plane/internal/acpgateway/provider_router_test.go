@@ -2364,8 +2364,8 @@ func TestProbeFallback_ControlOnlyPreservesSandboxWithoutTrippingBreaker(t *test
 		PolicyStore:             NewPolicyStore(pol, drivers),
 		Drivers:                 drivers,
 		ControlPlaneURL:         "http://127.0.0.1:1",
-		ControlToken:            controlToken,
-		WorkerToken:             workerToken,
+		ControlToken:            secret.New(controlToken),
+		WorkerToken:             secret.New(workerToken),
 		AllowLoopbackSandboxURL: true,
 	}, nil)
 	if err != nil {
@@ -2380,6 +2380,7 @@ func TestProbeFallback_ControlOnlyPreservesSandboxWithoutTrippingBreaker(t *test
 	tunMux, err := DialTunnel(tunCtx, gwSrv.URL+PathSandboxTunnel, http.Header{
 		"Authorization":       {"Bearer " + controlToken},
 		DefaultIdentityHeader: {"e2e-probe"},
+		HeaderTenantID:        {"default"},
 		HeaderDispatchID:      {"disp-probe-fb"},
 		HeaderJobID:           {"JOB-PROBE-FB"},
 		HeaderAttempt:         {"1"},
@@ -2411,6 +2412,7 @@ func TestProbeFallback_ControlOnlyPreservesSandboxWithoutTrippingBreaker(t *test
 	// 1. Worker token must be rejected 403 when attempting probe fallback.
 	_, err = DialSession(context.Background(), gwSrv.URL+PathACPSession, http.Header{
 		"Authorization":     {"Bearer " + workerToken},
+		HeaderTenantID:      {"default"},
 		HeaderDispatchID:    {"disp-probe-fb"},
 		HeaderJobID:         {"JOB-PROBE-FB"},
 		HeaderAttempt:       {"1"},
@@ -2425,6 +2427,7 @@ func TestProbeFallback_ControlOnlyPreservesSandboxWithoutTrippingBreaker(t *test
 	// 2. Control token triggers gateway/fallback, detaches live sandbox, and leaves breaker closed.
 	conn1, err := DialSession(context.Background(), gwSrv.URL+PathACPSession, http.Header{
 		"Authorization":     {"Bearer " + controlToken},
+		HeaderTenantID:      {"default"},
 		HeaderDispatchID:    {"disp-probe-fb"},
 		HeaderJobID:         {"JOB-PROBE-FB"},
 		HeaderAttempt:       {"1"},
@@ -2455,6 +2458,7 @@ func TestProbeFallback_ControlOnlyPreservesSandboxWithoutTrippingBreaker(t *test
 	// 3. Reconnect with pi-http (deepinfra) against the EXACT SAME preserved sandbox tunnel.
 	conn2, err := DialSession(context.Background(), gwSrv.URL+PathACPSession, http.Header{
 		"Authorization":    {"Bearer " + controlToken},
+		HeaderTenantID:     {"default"},
 		HeaderDispatchID:   {"disp-probe-fb"},
 		HeaderJobID:        {"JOB-PROBE-FB"},
 		HeaderAttempt:      {"1"},

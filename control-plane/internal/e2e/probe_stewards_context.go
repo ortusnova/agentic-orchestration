@@ -210,38 +210,37 @@ func (r *Runner) waitHatchetWorkflowRun(ctx context.Context, runID string) error
 	statusURL := fmt.Sprintf("%s/api/v1/stable/workflow-runs/%s", r.cfg.HatchetURL, url.PathEscape(runID))
 	return pollUntil(ctx, 2*time.Second, func(pctx context.Context) (bool, error) {
 		st, doc, _, err := r.doJSON(pctx, http.MethodGet, statusURL, actor, nil, nil)
-		if err != nil || st != http.StatusOK {
-			return false, nil
-		}
-		target := doc
-		if runObj, ok := doc["run"].(map[string]any); ok {
-			target = runObj
-		}
-		cur := strings.ToUpper(asString(target["status"]))
-		switch cur {
-		case "COMPLETED", "SUCCEEDED":
-			return true, nil
-		case "FAILED", "CANCELLED":
-			var details []string
-			if runErr := strings.TrimSpace(asString(target["errorMessage"])); runErr != "" {
-				details = append(details, "run_error="+truncateStr(runErr, 240))
+		if err == nil && st == http.StatusOK {
+			target := doc
+			if runObj, ok := doc["run"].(map[string]any); ok {
+				target = runObj
 			}
-			if tasks, ok := doc["tasks"].([]any); ok {
-				for _, rawTask := range tasks {
-					tObj, ok := rawTask.(map[string]any)
-					if !ok {
-						continue
-					}
-					if tErr := strings.TrimSpace(asString(tObj["errorMessage"])); tErr != "" {
-						tName := firstNonEmptyStr(asString(tObj["actionId"]), asString(tObj["displayName"]), "task")
-						details = append(details, tName+": "+truncateStr(tErr, 240))
+			cur := strings.ToUpper(asString(target["status"]))
+			switch cur {
+			case "COMPLETED", "SUCCEEDED":
+				return true, nil
+			case "FAILED", "CANCELLED":
+				var details []string
+				if runErr := strings.TrimSpace(asString(target["errorMessage"])); runErr != "" {
+					details = append(details, "run_error="+truncateStr(runErr, 240))
+				}
+				if tasks, ok := doc["tasks"].([]any); ok {
+					for _, rawTask := range tasks {
+						tObj, ok := rawTask.(map[string]any)
+						if !ok {
+							continue
+						}
+						if tErr := strings.TrimSpace(asString(tObj["errorMessage"])); tErr != "" {
+							tName := firstNonEmptyStr(asString(tObj["actionId"]), asString(tObj["displayName"]), "task")
+							details = append(details, tName+": "+truncateStr(tErr, 240))
+						}
 					}
 				}
+				if len(details) > 0 {
+					return false, fmt.Errorf("hatchet run %s ended with status %s (%s)", runID, cur, strings.Join(details, "; "))
+				}
+				return false, fmt.Errorf("hatchet run %s ended with status %s", runID, cur)
 			}
-			if len(details) > 0 {
-				return false, fmt.Errorf("hatchet run %s ended with status %s (%s)", runID, cur, strings.Join(details, "; "))
-			}
-			return false, fmt.Errorf("hatchet run %s ended with status %s", runID, cur)
 		}
 		return false, nil
 	})

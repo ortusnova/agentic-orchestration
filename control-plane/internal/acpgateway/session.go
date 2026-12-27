@@ -53,8 +53,8 @@ const (
 	HeaderKeepSandbox      = "X-Ortus-Keep-Sandbox"
 	HeaderHandoffPrompt    = "X-Ortus-Handoff-Prompt"
 	HeaderHandoffPromptB64 = "X-Ortus-Handoff-Prompt-B64"
-	HeaderSandboxToken     = "X-Ortus-Sandbox-Token"   // #nosec G101 -- HTTP header name, not a credential
-	HeaderProbeFallback    = "X-Ortus-Probe-Fallback"  // control-token-only synthetic fallback handoff probe
+	HeaderSandboxToken     = "X-Ortus-Sandbox-Token"  // #nosec G101 -- HTTP header name, not a credential
+	HeaderProbeFallback    = "X-Ortus-Probe-Fallback" // control-token-only synthetic fallback handoff probe
 
 	// Fallback and provider signaling headers returned on 101 / 503.
 	HeaderStopCause        = "X-ACP-Stop-Cause"
