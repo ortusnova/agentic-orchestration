@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"maps"
 	"math/big"
 	"net/http"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
 )
 
 type fakeAuthCode struct {
@@ -1084,4 +1086,101 @@ func TestOIDC_DiscoverySSRFValidationAndRedirectBlocking(t *testing.T) {
 			t.Fatal("expected Proxy == nil on SSRF-guarded transport so ambient HTTP_PROXY cannot bypass IP filtering")
 		}
 	})
+}
+
+func TestNewOIDCHTTPClient_SplitHorizonAndSSRFPolicy(t *testing.T) {
+	t.Parallel()
+
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	mustURL := func(raw string) *url.URL {
+		t.Helper()
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("parse %q: %v", raw, err)
+		}
+		return u
+	}
+
+	cases := []struct {
+		name        string
+		issuer      *url.URL
+		dialAddr    string
+		wantBlocked bool
+	}{
+		{
+			name:        "split-horizon dex.localhost allows RFC1918 ClusterIP",
+			issuer:      mustURL("http://dex.localhost:5556/dex"),
+			dialAddr:    "10.96.0.10:5556",
+			wantBlocked: false,
+		},
+		{
+			name:        "split-horizon dex.localhost allows loopback",
+			issuer:      mustURL("http://dex.localhost:5556/dex"),
+			dialAddr:    "127.0.0.1:5556",
+			wantBlocked: false,
+		},
+		{
+			name:        "split-horizon dex.localhost still blocks cloud metadata",
+			issuer:      mustURL("http://dex.localhost:5556/dex"),
+			dialAddr:    "169.254.169.254:80",
+			wantBlocked: true,
+		},
+		{
+			name:        "cluster-internal svc issuer allows RFC1918",
+			issuer:      mustURL("https://dex.ao-system.svc.cluster.local/dex"),
+			dialAddr:    "10.96.12.34:443",
+			wantBlocked: false,
+		},
+		{
+			name:        "cluster-internal svc issuer blocks loopback",
+			issuer:      mustURL("https://dex.ao-system.svc.cluster.local/dex"),
+			dialAddr:    "127.0.0.1:443",
+			wantBlocked: true,
+		},
+		{
+			name:        "cluster-internal svc issuer blocks cloud metadata",
+			issuer:      mustURL("https://dex.ao-system.svc.cluster.local/dex"),
+			dialAddr:    "169.254.169.254:80",
+			wantBlocked: true,
+		},
+		{
+			name:        "public issuer blocks RFC1918",
+			issuer:      mustURL("https://idp.example.com/dex"),
+			dialAddr:    "10.96.0.10:443",
+			wantBlocked: true,
+		},
+		{
+			name:        "public issuer blocks loopback",
+			issuer:      mustURL("https://idp.example.com/dex"),
+			dialAddr:    "127.0.0.1:443",
+			wantBlocked: true,
+		},
+		{
+			name:        "public issuer blocks cloud metadata",
+			issuer:      mustURL("https://idp.example.com/dex"),
+			dialAddr:    "169.254.169.254:80",
+			wantBlocked: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			hc := newOIDCHTTPClient(5*time.Second, tc.issuer)
+			tr, ok := hc.Transport.(*http.Transport)
+			if !ok || tr == nil || tr.DialContext == nil {
+				t.Fatalf("expected *http.Transport with DialContext, got %T", hc.Transport)
+			}
+			conn, err := tr.DialContext(canceledCtx, "tcp", tc.dialAddr)
+			if conn != nil {
+				_ = conn.Close()
+			}
+			gotBlocked := errors.Is(err, httpx.ErrBlockedIP)
+			if gotBlocked != tc.wantBlocked {
+				t.Fatalf("DialContext(%s) blocked=%v (err=%v), want blocked=%v", tc.dialAddr, gotBlocked, err, tc.wantBlocked)
+			}
+		})
+	}
 }

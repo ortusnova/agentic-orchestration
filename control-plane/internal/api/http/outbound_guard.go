@@ -43,6 +43,26 @@ func newSSRFGuardedHTTPClient(timeout time.Duration, allowLoopback bool) *http.C
 	})
 }
 
+// newOIDCHTTPClient returns an SSRF-guarded HTTP client for an operator-configured
+// OIDC issuer. When the operator explicitly configures a local/cluster-internal
+// issuer (e.g., dex.localhost rewritten to a Kubernetes ClusterIP or *.svc),
+// RFC1918 private networks are permitted while cloud metadata (169.254.169.254),
+// link-local, unspecified, multicast, IPv6 transition ranges, and redirects remain
+// strictly blocked.
+func newOIDCHTTPClient(timeout time.Duration, issuerURL *url.URL) *http.Client {
+	host := ""
+	if issuerURL != nil {
+		host = issuerURL.Hostname()
+	}
+	isLocal := isLoopbackHostname(host)
+	return httpx.NewOutboundClient(httpx.OutboundPolicy{
+		AllowLoopback:        isLocal,
+		AllowPrivateNetworks: isLocal || httpx.IsClusterInternalHost(host),
+		RedirectMode:         httpx.RedirectReject,
+		Timeout:              timeout,
+	})
+}
+
 // hardenInjectedHTTPClient returns a shallow clone of client with
 // CheckRedirect set to blockOutboundRedirects if the caller left it nil.
 func hardenInjectedHTTPClient(client *http.Client) *http.Client {

@@ -533,7 +533,7 @@ func normalizeOIDCConfig(cfg *OIDCConfig) (*normalizedOIDCConfig, error) {
 	}
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
-		httpClient = newSSRFGuardedHTTPClient(15*time.Second, isLoopbackHostname(parsedIssuer.Hostname()))
+		httpClient = newOIDCHTTPClient(15*time.Second, parsedIssuer)
 	} else {
 		httpClient = hardenInjectedHTTPClient(httpClient)
 	}
