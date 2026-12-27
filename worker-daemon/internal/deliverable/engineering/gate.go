@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 
@@ -1052,7 +1053,7 @@ func (g *GitHubSCM) startLocalEgressForwarder(ctx context.Context) (string, func
 			}
 			up, derr := g.dialViaEgressProxy(inheritEgressContext(r.Context(), ctx), "tcp", r.Host)
 			if derr != nil {
-				http.Error(w, derr.Error(), http.StatusBadGateway)
+				http.Error(w, "egress proxy dial failed", http.StatusBadGateway)
 				return
 			}
 			hj, ok := w.(http.Hijacker)
@@ -1068,12 +1069,7 @@ func (g *GitHubSCM) startLocalEgressForwarder(ctx context.Context) (string, func
 			}
 			_, _ = crw.WriteString("HTTP/1.1 200 Connection Established\r\n\r\n")
 			_ = crw.Flush()
-			done := make(chan struct{}, 2)
-			go func() { _, _ = io.Copy(up, crw); done <- struct{}{} }()
-			go func() { _, _ = io.Copy(client, up); done <- struct{}{} }()
-			<-done
-			_ = up.Close()
-			_ = client.Close()
+			relayHijackedTunnel(client, up, crw)
 		}),
 	}
 	go func() { _ = srv.Serve(ln) }()
@@ -1083,6 +1079,34 @@ func (g *GitHubSCM) startLocalEgressForwarder(ctx context.Context) (string, func
 		_ = srv.Shutdown(shutCtx)
 	}
 	return "http://" + ln.Addr().String(), stop, nil
+}
+
+// relayHijackedTunnel copies traffic bidirectionally between client and up,
+// closing both ends once either direction finishes and waiting for both copy
+// goroutines to drain before returning.
+func relayHijackedTunnel(client, up net.Conn, crw *bufio.ReadWriter) {
+	var closeOnce sync.Once
+	closeBoth := func() {
+		closeOnce.Do(func() {
+			_ = up.Close()
+			_ = client.Close()
+		})
+	}
+	defer closeBoth()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(up, crw)
+		closeBoth()
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(client, up)
+		closeBoth()
+	}()
+	wg.Wait()
 }
 
 // redactSecret removes explicit secrets, bearer/basic auth headers, GitHub

@@ -99,7 +99,7 @@ func (e *Egress) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				_, _ = w.Write(refused.body)
 				return
 			}
-			http.Error(w, "egress flow: "+err.Error(), http.StatusBadGateway)
+			http.Error(w, "egress flow upstream error", http.StatusBadGateway)
 		},
 	}
 	r, cancel := detached(r)
@@ -212,7 +212,7 @@ func (e *Egress) connect(w http.ResponseWriter, r *http.Request) {
 	// Not r's context: the guest's half-close cancels it (see detached).
 	up, br, resp, err := e.tunnel(context.WithoutCancel(r.Context()), r.Host)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		http.Error(w, "egress flow upstream error", http.StatusBadGateway)
 		return
 	}
 	if resp.StatusCode != http.StatusOK {
