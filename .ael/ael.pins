@@ -109,7 +109,7 @@
         "control-plane::internal::api::http::auth_test::TestAuthentikForwardAuthAndUntrustedPeerSpoofing": {
           "file": "control-plane/internal/api/http/auth_test.go",
           "signature_hash": "55100c3fb6e7de695ae14446cbeb2fc4d1f4f2a88a5b3749607db23fae695e73",
-          "body_hash": "39a301c8591ea26ffb41581134cdd2027135911b5677d701726fa4f50a6d5075"
+          "body_hash": "c129928232aa69a0ecefa44ceb30d51e9e6674956a6b486ebd5feba0ec78c5ee"
         },
         "control-plane::internal::api::http::stories_test::TestStories_CRUDAndRBACApprovalAudit": {
           "file": "control-plane/internal/api/http/stories_test.go",
@@ -345,7 +345,7 @@
         "control-plane::internal::api::http::auth_test::TestAuthentikForwardAuthAndUntrustedPeerSpoofing": {
           "file": "control-plane/internal/api/http/auth_test.go",
           "signature_hash": "55100c3fb6e7de695ae14446cbeb2fc4d1f4f2a88a5b3749607db23fae695e73",
-          "body_hash": "39a301c8591ea26ffb41581134cdd2027135911b5677d701726fa4f50a6d5075"
+          "body_hash": "c129928232aa69a0ecefa44ceb30d51e9e6674956a6b486ebd5feba0ec78c5ee"
         }
       }
     },
