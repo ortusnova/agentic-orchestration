@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/org-context/internal/orgctx"
 )
 
 func TestCLIMigrateAndForbiddenProviderKey(t *testing.T) {
@@ -385,5 +387,59 @@ func TestCLIServeBindsHealthzImmediately(t *testing.T) {
 	}
 	if code != 0 {
 		t.Fatalf("serve exited %d on clean cancel (stderr=%s)", code, errBuf.String())
+	}
+}
+
+func TestHardenedServerTimeoutsEgressTokenRedactionAndServeErrorShutdown(t *testing.T) {
+	// 1. Verify hardened JSON-RPC http.Server timeouts and header limits.
+	srv := newMCPHTTPServer(http.NotFoundHandler())
+	if srv.ReadHeaderTimeout <= 0 || srv.ReadTimeout <= 0 || srv.WriteTimeout <= 0 || srv.IdleTimeout <= 0 || srv.MaxHeaderBytes <= 0 {
+		t.Fatalf("newMCPHTTPServer missing hardened defaults: %+v", srv)
+	}
+
+	// 2. Verify --egress-token-file secret is registered with SecretRedactor.
+	tokFile := filepath.Join(t.TempDir(), "egress.tok")
+	const fileSecret = "egress-file-secret-value-999"
+	if err := os.WriteFile(tokFile, []byte(fileSecret+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	redactor := orgctx.NewSecretRedactor()
+	if _, _, err := buildEmbedder(map[string]string{}, "http://127.0.0.1:7691", "embed", "3", 8, 5.0, "", tokFile, false, redactor, nil); err != nil {
+		t.Fatalf("buildEmbedder: %v", err)
+	}
+	if scrubbed := redactor.ScrubText("error with " + fileSecret); strings.Contains(scrubbed, fileSecret) {
+		t.Fatalf("file-loaded egress token was not redacted: %q", scrubbed)
+	}
+
+	// 3. Verify serveWithBackground cancels background indexer and returns promptly
+	// without deadlocking when httpSrv.Serve(ln) fails with an error.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = ln.Close() // Force httpSrv.Serve(ln) to fail immediately.
+
+	done := make(chan error, 1)
+	go func() {
+		done <- serveWithBackground(
+			context.Background(),
+			ln,
+			newMCPHTTPServer(http.NotFoundHandler()),
+			true,
+			60.0,
+			func(passCtx context.Context) {
+				<-passCtx.Done()
+			},
+			nil,
+		)
+	}()
+
+	select {
+	case serr := <-done:
+		if serr == nil {
+			t.Fatal("expected serve error from closed listener, got nil")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("serveWithBackground deadlocked on httpSrv.Serve error!")
 	}
 }

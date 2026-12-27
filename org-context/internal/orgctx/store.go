@@ -240,7 +240,9 @@ func (s *PostgresContextStore) Migrate(ctx context.Context) ([]string, error) {
 		return nil, &StoreError{Message: "acquire migration advisory lock", Err: err}
 	}
 	defer func() {
-		_, _ = conn.Exec(context.Background(), `SELECT pg_advisory_unlock(hashtext('org_context_migrations'))`)
+		unlockCtx, unlockCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer unlockCancel()
+		_, _ = conn.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtext('org_context_migrations'))`)
 	}()
 
 	// Ensure migrations table exists before reading existing versions.

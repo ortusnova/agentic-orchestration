@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
 )
 
 const TraceparentHeader = "Traceparent"
@@ -263,7 +265,18 @@ func NewTracer(cfg TelemetryConfig) *Tracer {
 	}
 	hc := cfg.HTTPClient
 	if hc == nil {
-		hc = &http.Client{Timeout: 5 * time.Second}
+		hc = httpx.NewOutboundClient(httpx.OutboundPolicy{
+			Timeout:              5 * time.Second,
+			AllowPrivateNetworks: true,
+			AllowLoopback:        isExplicitLoopbackURL(ep),
+			RedirectMode:         httpx.RedirectReject,
+		})
+	} else {
+		cloned := *hc
+		if cloned.CheckRedirect == nil {
+			cloned.CheckRedirect = httpx.RejectRedirect
+		}
+		hc = &cloned
 	}
 	drainCtx, drainCancel := context.WithCancel(context.Background())
 	t := &Tracer{

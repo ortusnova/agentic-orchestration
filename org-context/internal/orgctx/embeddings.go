@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
 )
 
 const (
@@ -186,7 +188,18 @@ func NewEgressEmbeddingClient(cfg EmbeddingConfig) (*EgressEmbeddingClient, erro
 	}
 	hc := cfg.HTTPClient
 	if hc == nil {
-		hc = &http.Client{Timeout: timeout}
+		hc = httpx.NewOutboundClient(httpx.OutboundPolicy{
+			Timeout:              timeout,
+			AllowPrivateNetworks: true,
+			AllowLoopback:        isExplicitLoopbackURL(endpoint),
+			RedirectMode:         httpx.RedirectReject,
+		})
+	} else {
+		cloned := *hc
+		if cloned.CheckRedirect == nil {
+			cloned.CheckRedirect = httpx.RejectRedirect
+		}
+		hc = &cloned
 	}
 	defTenant := strings.TrimSpace(cfg.DefaultTenantID)
 	if defTenant == "" {

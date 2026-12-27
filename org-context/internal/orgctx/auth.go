@@ -9,10 +9,29 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
 )
+
+func isExplicitLoopbackURL(rawURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	if h == "localhost" {
+		return true
+	}
+	if ip, err := netip.ParseAddr(h); err == nil {
+		return ip.Unmap().IsLoopback()
+	}
+	return false
+}
 
 const (
 	DefaultIdentityHeader       = "X-AO-Worker-Identity"
@@ -162,7 +181,18 @@ func NewAuthenticator(cfg AuthConfig) *Authenticator {
 
 	hc := cfg.HTTPClient
 	if hc == nil {
-		hc = &http.Client{Timeout: 10 * time.Second}
+		hc = httpx.NewOutboundClient(httpx.OutboundPolicy{
+			Timeout:              10 * time.Second,
+			AllowPrivateNetworks: true,
+			AllowLoopback:        isExplicitLoopbackURL(cpURL),
+			RedirectMode:         httpx.RedirectReject,
+		})
+	} else {
+		cloned := *hc
+		if cloned.CheckRedirect == nil {
+			cloned.CheckRedirect = httpx.RejectRedirect
+		}
+		hc = &cloned
 	}
 	return &Authenticator{
 		controlPlaneURL:      strings.TrimRight(strings.TrimSpace(cpURL), "/"),

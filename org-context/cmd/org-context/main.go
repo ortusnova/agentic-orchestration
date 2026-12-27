@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/org-context/internal/orgctx"
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
 )
 
 var version = "0.1.0"
@@ -178,7 +179,7 @@ func (m *multiStringFlag) Set(v string) error {
 	return nil
 }
 
-func buildEmbedder(env map[string]string, egressURL, model, embedDimRaw string, batchSize int, timeoutSec float64, egressTok, egressTokFile string, noEmbed bool, tracer *orgctx.Tracer) (orgctx.Embedder, int, error) {
+func buildEmbedder(env map[string]string, egressURL, model, embedDimRaw string, batchSize int, timeoutSec float64, egressTok, egressTokFile string, noEmbed bool, redactor *orgctx.SecretRedactor, tracer *orgctx.Tracer) (orgctx.Embedder, int, error) {
 	dim, err := parseEmbedDim(embedDimRaw)
 	if err != nil {
 		return nil, 0, err
@@ -198,6 +199,9 @@ func buildEmbedder(env map[string]string, egressURL, model, embedDimRaw string, 
 		if err != nil {
 			return nil, 0, &orgctx.EmbeddingConfigError{Message: err.Error()}
 		}
+	}
+	if redactor != nil && tok != "" {
+		redactor.AddSecrets(tok)
 	}
 	client, err := orgctx.NewEgressEmbeddingClient(orgctx.EmbeddingConfig{
 		EgressURL:  egressURL,
@@ -337,7 +341,7 @@ func runIndex(ctx context.Context, args []string, env map[string]string, stdout 
 	tracer := orgctx.NewTracer(telemetryCfg)
 	defer tracer.Close()
 
-	embedder, dim, err := buildEmbedder(env, egressURL, embedModel, embedDimRaw, embedBatch, embedTimeout, egressToken, egressTokFile, noEmbed, tracer)
+	embedder, dim, err := buildEmbedder(env, egressURL, embedModel, embedDimRaw, embedBatch, embedTimeout, egressToken, egressTokFile, noEmbed, redactor, tracer)
 	if err != nil {
 		return err
 	}
@@ -554,7 +558,7 @@ func runServe(ctx context.Context, args []string, env map[string]string, _ io.Wr
 	tracer := orgctx.NewTracer(telemetryCfg)
 	defer tracer.Close()
 
-	embedder, dim, err := buildEmbedder(env, egressURL, embedModel, embedDimRaw, embedBatch, embedTimeout, egressToken, egressTokFile, noEmbed, tracer)
+	embedder, dim, err := buildEmbedder(env, egressURL, embedModel, embedDimRaw, embedBatch, embedTimeout, egressToken, egressTokFile, noEmbed, redactor, tracer)
 	if err != nil {
 		return err
 	}
@@ -624,22 +628,46 @@ func runServe(ctx context.Context, args []string, env map[string]string, _ io.Wr
 		return fmt.Errorf("listen %s: %w", addr, err)
 	}
 
-	httpSrv := &http.Server{
-		Handler:           mcpSrv.Handler(),
+	httpSrv := newMCPHTTPServer(mcpSrv.Handler())
+
+	return serveWithBackground(ctx, ln, httpSrv, hasBgSources && indexInterval > 0, indexInterval, runIndexPass, func() {
+		logger.Info("org-context MCP server listening", slog.String("addr", ln.Addr().String()), slog.String("route", routePath), slog.String("backend", store.Backend()))
+	})
+}
+
+func newMCPHTTPServer(handler http.Handler) *http.Server {
+	return httpx.NewServer("", handler, httpx.ServerOptions{
 		ReadHeaderTimeout: 15 * time.Second,
-	}
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    64 << 10,
+	})
+}
+
+func serveWithBackground(
+	ctx context.Context,
+	ln net.Listener,
+	httpSrv *http.Server,
+	runPeriodic bool,
+	indexInterval float64,
+	runIndexPass func(context.Context),
+	onListening func(),
+) error {
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
 
 	// Periodic serve mode (indexInterval > 0): bind HTTP first so /healthz and
 	// /readyz respond immediately, then run initial + periodic passes asynchronously (#375).
 	var bgWG sync.WaitGroup
-	if hasBgSources && indexInterval > 0 {
+	if runPeriodic {
 		bgWG.Go(func() {
 			waitDur := time.Duration(max(indexInterval, 1.0) * float64(time.Second))
 			for {
-				runIndexPass(ctx)
+				runIndexPass(runCtx)
 				timer := time.NewTimer(waitDur)
 				select {
-				case <-ctx.Done():
+				case <-runCtx.Done():
 					timer.Stop()
 					return
 				case <-timer.C:
@@ -648,7 +676,9 @@ func runServe(ctx context.Context, args []string, env map[string]string, _ io.Wr
 		})
 	}
 
-	logger.Info("org-context MCP server listening", slog.String("addr", ln.Addr().String()), slog.String("route", routePath), slog.String("backend", store.Backend()))
+	if onListening != nil {
+		onListening()
+	}
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -660,12 +690,18 @@ func runServe(ctx context.Context, args []string, env map[string]string, _ io.Wr
 
 	select {
 	case <-ctx.Done():
-		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
+		cancelRun()
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutCancel()
 		_ = httpSrv.Shutdown(shutCtx)
+		serr := <-errCh
 		bgWG.Wait()
-		return nil
+		return serr
 	case serr := <-errCh:
+		cancelRun()
+		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer shutCancel()
+		_ = httpSrv.Shutdown(shutCtx)
 		bgWG.Wait()
 		return serr
 	}

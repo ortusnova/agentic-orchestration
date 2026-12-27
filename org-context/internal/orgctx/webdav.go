@@ -15,6 +15,15 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
+)
+
+const (
+	// DefaultWebDAVMaxDepth caps recursive PROPFIND directory traversal depth.
+	DefaultWebDAVMaxDepth = 16
+	// DefaultWebDAVMaxCollections caps total WebDAV collections visited in a single space crawl.
+	DefaultWebDAVMaxCollections = 500
 )
 
 // WebDAVSpaceConfig configures one OpenCloud/WebDAV space for ACL-filtered indexing.
@@ -36,6 +45,8 @@ type WebDAVSpaceConfig struct {
 	ChunkOverlapLines int      `json:"chunk_overlap_lines,omitempty"`
 	TokenEnv          string   `json:"token_env,omitempty"`
 	TokenFile         string   `json:"token_file,omitempty"`
+	MaxDepth          int      `json:"max_depth,omitempty"`
+	MaxCollections    int      `json:"max_collections,omitempty"`
 }
 
 // LoadWebDAVSpacesConfig parses a JSON array or {"spaces": [...]} / {"webdav_spaces": [...]}.
@@ -165,7 +176,18 @@ type WebDAVSpaceIndexer struct {
 // NewWebDAVSpaceIndexer creates a WebDAVSpaceIndexer.
 func NewWebDAVSpaceIndexer(store ContextStore, embedder Embedder, env map[string]string, redactor *SecretRedactor, httpClient *http.Client, logger *slog.Logger) *WebDAVSpaceIndexer {
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 30 * time.Second}
+		httpClient = httpx.NewOutboundClient(httpx.OutboundPolicy{
+			Timeout:              30 * time.Second,
+			AllowPrivateNetworks: true,
+			AllowLoopback:        false,
+			RedirectMode:         httpx.RedirectSameOrigin,
+		})
+	} else {
+		cloned := *httpClient
+		if cloned.CheckRedirect == nil {
+			cloned.CheckRedirect = httpx.SameOriginCheckRedirect(httpx.DefaultMaxRedirects)
+		}
+		httpClient = &cloned
 	}
 	if redactor == nil {
 		redactor = NewSecretRedactor()
@@ -243,7 +265,7 @@ func (w *WebDAVSpaceIndexer) IndexSpace(ctx context.Context, sp WebDAVSpaceConfi
 	if sp.Subpath != "" {
 		rootURL = rootURL + "/" + sp.Subpath
 	}
-	entries, err := w.walkWebDAV(ctx, rootURL, token)
+	entries, err := w.walkWebDAV(ctx, rootURL, token, sp.MaxDepth, sp.MaxCollections)
 	if err != nil {
 		return rep, err
 	}
@@ -500,21 +522,33 @@ type davProp struct {
 	ContentLength int64  `xml:"getcontentlength"`
 }
 
-func (w *WebDAVSpaceIndexer) walkWebDAV(ctx context.Context, rootURL, token string) ([]davEntry, error) {
+type davQueueItem struct {
+	url   string
+	depth int
+}
+
+func (w *WebDAVSpaceIndexer) walkWebDAV(ctx context.Context, rootURL, token string, maxDepth, maxCollections int) ([]davEntry, error) {
+	if maxDepth <= 0 {
+		maxDepth = DefaultWebDAVMaxDepth
+	}
+	if maxCollections <= 0 {
+		maxCollections = DefaultWebDAVMaxCollections
+	}
 	baseURL, err := url.Parse(rootURL)
 	if err != nil {
 		return nil, &IndexerError{Message: "parse webdav root URL", Err: err}
 	}
 	rootPath := strings.TrimRight(baseURL.Path, "/")
-	queue := []string{rootURL}
+	queue := []davQueueItem{{url: rootURL, depth: 0}}
 	visited := map[string]struct{}{rootPath: {}}
+	collectionsVisited := 1
 	var files []davEntry
 
 	for len(queue) > 0 {
-		curURL := queue[0]
+		cur := queue[0]
 		queue = queue[1:]
 
-		req, err := http.NewRequestWithContext(ctx, "PROPFIND", curURL, strings.NewReader(propfindBody))
+		req, err := http.NewRequestWithContext(ctx, "PROPFIND", cur.url, strings.NewReader(propfindBody))
 		if err != nil {
 			return nil, &IndexerError{Message: "build PROPFIND request", Err: err}
 		}
@@ -540,7 +574,7 @@ func (w *WebDAVSpaceIndexer) walkWebDAV(ctx context.Context, rootURL, token stri
 		if err := xml.Unmarshal(raw, &ms); err != nil {
 			return nil, &IndexerError{Message: "parse PROPFIND XML", Err: err}
 		}
-		curParsed, _ := url.Parse(curURL)
+		curParsed, _ := url.Parse(cur.url)
 		curPath := strings.TrimRight(curParsed.Path, "/")
 
 		for _, item := range ms.Responses {
@@ -568,8 +602,16 @@ func (w *WebDAVSpaceIndexer) walkWebDAV(ctx context.Context, rootURL, token stri
 			}
 			if isCol {
 				if _, seen := visited[itemPath]; !seen {
+					nextDepth := cur.depth + 1
+					if nextDepth > maxDepth {
+						return nil, &IndexerError{Message: fmt.Sprintf("webdav crawl exceeded maximum depth (%d)", maxDepth)}
+					}
+					collectionsVisited++
+					if collectionsVisited > maxCollections {
+						return nil, &IndexerError{Message: fmt.Sprintf("webdav crawl exceeded maximum collections (%d)", maxCollections)}
+					}
 					visited[itemPath] = struct{}{}
-					queue = append(queue, confined.String())
+					queue = append(queue, davQueueItem{url: confined.String(), depth: nextDepth})
 				}
 				continue
 			}
