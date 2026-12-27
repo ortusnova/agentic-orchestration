@@ -171,8 +171,7 @@ func (h *catalogHandler) handleCreateFlow(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var req flowPayload
-	if err := decodeBoundedJSON(r.Body, maxCatalogBodyBytes, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+	if !decodeRequestJSON(w, r, maxCatalogBodyBytes, &req, false) {
 		return
 	}
 	created, err := h.svc.CreateFlow(r.Context(), tid, req.toDomain(true))
@@ -208,8 +207,7 @@ func (h *catalogHandler) handleUpdateFlow(w http.ResponseWriter, r *http.Request
 		return
 	}
 	var req flowPayload
-	if err := decodeBoundedJSON(r.Body, maxCatalogBodyBytes, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+	if !decodeRequestJSON(w, r, maxCatalogBodyBytes, &req, false) {
 		return
 	}
 	flow := req.toDomain(true)
@@ -280,8 +278,7 @@ func (h *catalogHandler) handleCreateProject(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	var req projectPayload
-	if err := decodeBoundedJSON(r.Body, maxCatalogBodyBytes, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+	if !decodeRequestJSON(w, r, maxCatalogBodyBytes, &req, false) {
 		return
 	}
 	created, err := h.svc.CreateProject(r.Context(), tid, domain.ProjectRecord{
@@ -325,8 +322,7 @@ func (h *catalogHandler) handleUpdateProject(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	var req projectPayload
-	if err := decodeBoundedJSON(r.Body, maxCatalogBodyBytes, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+	if !decodeRequestJSON(w, r, maxCatalogBodyBytes, &req, false) {
 		return
 	}
 	updated, err := h.svc.UpdateProject(r.Context(), tid, domain.ProjectRecord{
@@ -405,8 +401,7 @@ func (h *catalogHandler) handleCreateRepository(w http.ResponseWriter, r *http.R
 		return
 	}
 	var req repositoryPayload
-	if err := decodeBoundedJSON(r.Body, maxCatalogBodyBytes, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+	if !decodeRequestJSON(w, r, maxCatalogBodyBytes, &req, false) {
 		return
 	}
 	created, err := h.svc.CreateRepository(r.Context(), tid, domain.RepositoryRecord{
@@ -449,8 +444,7 @@ func (h *catalogHandler) handleUpdateRepository(w http.ResponseWriter, r *http.R
 		return
 	}
 	var req repositoryPayload
-	if err := decodeBoundedJSON(r.Body, maxCatalogBodyBytes, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+	if !decodeRequestJSON(w, r, maxCatalogBodyBytes, &req, false) {
 		return
 	}
 	updated, err := h.svc.UpdateRepository(r.Context(), tid, domain.RepositoryRecord{
@@ -526,8 +520,7 @@ func (h *catalogHandler) handleCreateWorkClass(w http.ResponseWriter, r *http.Re
 		return
 	}
 	var req workClassPayload
-	if err := decodeBoundedJSON(r.Body, maxCatalogBodyBytes, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+	if !decodeRequestJSON(w, r, maxCatalogBodyBytes, &req, false) {
 		return
 	}
 	enabled := true
@@ -573,8 +566,7 @@ func (h *catalogHandler) handleUpdateWorkClass(w http.ResponseWriter, r *http.Re
 		return
 	}
 	var req workClassPayload
-	if err := decodeBoundedJSON(r.Body, maxCatalogBodyBytes, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+	if !decodeRequestJSON(w, r, maxCatalogBodyBytes, &req, false) {
 		return
 	}
 	enabled := true
@@ -659,8 +651,7 @@ func (h *catalogHandler) handleCreateProviderRoute(w http.ResponseWriter, r *htt
 		return
 	}
 	var req providerRoutePayload
-	if err := decodeBoundedJSON(r.Body, maxCatalogBodyBytes, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+	if !decodeRequestJSON(w, r, maxCatalogBodyBytes, &req, false) {
 		return
 	}
 	enabled := true
@@ -757,8 +748,7 @@ func (h *catalogHandler) handleRecordUsage(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var req usagePayload
-	if err := decodeBoundedJSON(r.Body, maxCatalogBodyBytes, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+	if !decodeRequestJSON(w, r, maxCatalogBodyBytes, &req, false) {
 		return
 	}
 	created, err := h.svc.RecordUsage(r.Context(), tid, domain.UsageRecord{
@@ -826,8 +816,7 @@ func (h *catalogHandler) handleUpsertQuota(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	var req quotaWindowPayload
-	if err := decodeBoundedJSON(r.Body, maxCatalogBodyBytes, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+	if !decodeRequestJSON(w, r, maxCatalogBodyBytes, &req, false) {
 		return
 	}
 	saved, err := h.svc.UpsertQuota(r.Context(), tid, domain.QuotaWindow{

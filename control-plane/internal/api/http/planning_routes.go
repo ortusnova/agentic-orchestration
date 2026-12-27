@@ -925,8 +925,7 @@ func (rt *WorkLedgerRouter) handleCreateInboxItem(w http.ResponseWriter, r *http
 		return
 	}
 	var req createInboxRequest
-	if err := decodeBoundedJSON(r.Body, maxInboxCreateBodyBytes, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+	if !decodeRequestJSON(w, r, maxInboxCreateBodyBytes, &req, false) {
 		return
 	}
 	var (
@@ -1162,8 +1161,7 @@ func (rt *WorkLedgerRouter) handleClientError(w http.ResponseWriter, r *http.Req
 	}
 
 	var req clientErrorRequest
-	if err := decodeBoundedJSON(r.Body, maxClientErrorBodyBytes, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+	if !decodeRequestJSON(w, r, maxClientErrorBodyBytes, &req, false) {
 		return
 	}
 	if err := validateClientError(&req); err != nil {

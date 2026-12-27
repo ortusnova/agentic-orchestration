@@ -3,7 +3,6 @@ package apihttp
 import (
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -49,8 +48,7 @@ func handleTriggerForgeSync(w http.ResponseWriter, r *http.Request, svc *ForgeSy
 	var body struct {
 		Repositories []string `json:"repositories"`
 	}
-	if err := decodeBoundedJSON(r.Body, maxDecisionBodyBytes, &body, true); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+	if !decodeRequestJSON(w, r, maxDecisionBodyBytes, &body, true) {
 		return
 	}
 	results, err := svc.PollAll(r.Context(), body.Repositories)
@@ -84,13 +82,13 @@ func handleTriggerForgeSync(w http.ResponseWriter, r *http.Request, svc *ForgeSy
 }
 
 func handleForgeWebhook(w http.ResponseWriter, r *http.Request, svc *ForgeSyncService, forgeHint string) {
-	raw, err := io.ReadAll(io.LimitReader(r.Body, MaxWebhookBodyBytes+1))
+	raw, err := readLimitedBody(w, r, MaxWebhookBodyBytes)
 	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "too_large", fmt.Sprintf("webhook body exceeds %d bytes", MaxWebhookBodyBytes))
+			return
+		}
 		writeError(w, http.StatusBadRequest, "bad_request", "failed to read webhook body")
-		return
-	}
-	if len(raw) > MaxWebhookBodyBytes {
-		writeError(w, http.StatusRequestEntityTooLarge, "too_large", fmt.Sprintf("webhook body exceeds %d bytes", MaxWebhookBodyBytes))
 		return
 	}
 	res, err := svc.HandleWebhook(r.Context(), raw, r.Header, forgeHint)

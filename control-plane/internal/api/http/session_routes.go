@@ -636,36 +636,7 @@ func extractBearerHeader(r *http.Request) string {
 }
 
 func decodeJSONBody(w http.ResponseWriter, r *http.Request, dst any, allowEmpty bool) bool {
-	if r.Body == nil {
-		if allowEmpty {
-			return true
-		}
-		writeError(w, http.StatusBadRequest, "invalid_request", "request body is required")
-		return false
-	}
-	limited := http.MaxBytesReader(w, r.Body, maxSessionBodyBytes)
-	raw, err := io.ReadAll(limited)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "failed to read request body")
-		return false
-	}
-	if len(strings.TrimSpace(string(raw))) == 0 {
-		if allowEmpty {
-			return true
-		}
-		writeError(w, http.StatusBadRequest, "invalid_request", "request body must not be empty")
-		return false
-	}
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
-	if err := dec.Decode(dst); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_request", "invalid JSON request body")
-		return false
-	}
-	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-		writeError(w, http.StatusBadRequest, "invalid_request", "trailing data in JSON request body")
-		return false
-	}
-	return true
+	return decodeRequestJSON(w, r, maxSessionBodyBytes, dst, allowEmpty)
 }
 
 func parseBoolParam(raw string) bool {

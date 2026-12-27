@@ -134,8 +134,7 @@ func (h *onboardingHandler) handleBootstrap(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	var req onboardingBootstrapRequest
-	if err := decodeBoundedJSON(r.Body, maxOnboardingBodyBytes, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+	if !decodeRequestJSON(w, r, maxOnboardingBodyBytes, &req, false) {
 		return
 	}
 

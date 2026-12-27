@@ -3,7 +3,6 @@ package apihttp
 import (
 	"crypto/subtle"
 	"encoding/json"
-	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -263,16 +262,10 @@ func (rt *AuthRouter) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxLoginBodyBytes))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "failed to read login request")
-		return
-	}
 	var req struct {
 		Password string `json:"password"`
 	}
-	if err := json.Unmarshal(bodyBytes, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "invalid login JSON payload")
+	if !decodeRequestJSON(w, r, maxLoginBodyBytes, &req, false) {
 		return
 	}
 

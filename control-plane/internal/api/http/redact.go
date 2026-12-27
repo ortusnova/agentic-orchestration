@@ -519,6 +519,47 @@ func readLimitedBody(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]
 	return raw, nil
 }
 
+// decodeRequestJSON is the canonical bounded JSON decoder for api/http.
+// It wraps r.Body in http.MaxBytesReader and writes HTTP 413 Request Entity
+// Too Large when the body exceeds maxBytes, or HTTP 400 Bad Request on empty
+// (when !allowEmpty), malformed JSON, or trailing tokens.
+func decodeRequestJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, dst any, allowEmpty bool) bool {
+	if r == nil || r.Body == nil {
+		if allowEmpty {
+			return true
+		}
+		writeError(w, http.StatusBadRequest, "bad_request", "request body is required")
+		return false
+	}
+	raw, err := readLimitedBody(w, r, maxBytes)
+	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds maximum allowed size")
+			return false
+		}
+		writeError(w, http.StatusBadRequest, "bad_request", "failed to read request body")
+		return false
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		if allowEmpty {
+			return true
+		}
+		writeError(w, http.StatusBadRequest, "bad_request", "request body is required")
+		return false
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	if err := dec.Decode(dst); err != nil {
+		writeError(w, http.StatusBadRequest, "bad_request", "invalid JSON payload")
+		return false
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		writeError(w, http.StatusBadRequest, "bad_request", "trailing data in JSON payload")
+		return false
+	}
+	return true
+}
+
 var defaultErrorRedactor = NewSecretRedactor()
 
 func mapDomainErrorStatus(code domain.ErrorCode) int {

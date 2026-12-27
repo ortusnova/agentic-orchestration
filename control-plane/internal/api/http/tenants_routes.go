@@ -123,8 +123,7 @@ func (h *tenantHandler) handleUpsertTenant(w http.ResponseWriter, r *http.Reques
 		Name   string              `json:"name"`
 		Status domain.TenantStatus `json:"status"`
 	}
-	if err := decodeBoundedJSON(r.Body, maxTenantBodyBytes, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+	if !decodeRequestJSON(w, r, maxTenantBodyBytes, &req, false) {
 		return
 	}
 	saved, err := h.svc.UpsertTenant(r.Context(), p, service.UpsertTenantRequest{
@@ -173,8 +172,7 @@ func (h *tenantHandler) handleUpsertMembership(w http.ResponseWriter, r *http.Re
 		Subject string        `json:"subject"`
 		Roles   []domain.Role `json:"roles"`
 	}
-	if err := decodeBoundedJSON(r.Body, maxTenantBodyBytes, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+	if !decodeRequestJSON(w, r, maxTenantBodyBytes, &req, false) {
 		return
 	}
 	saved, err := h.svc.UpsertMembership(r.Context(), p, domain.TenantID(r.PathValue("id")), domain.TenantMembership{
@@ -206,8 +204,7 @@ func (h *tenantHandler) handleDeleteMembership(w http.ResponseWriter, r *http.Re
 			Issuer  string `json:"issuer"`
 			Subject string `json:"subject"`
 		}
-		if err := decodeBoundedJSON(r.Body, maxTenantBodyBytes, &req, true); err != nil {
-			writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+		if !decodeRequestJSON(w, r, maxTenantBodyBytes, &req, true) {
 			return
 		}
 		if issuer == "" {

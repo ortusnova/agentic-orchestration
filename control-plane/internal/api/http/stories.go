@@ -1,10 +1,6 @@
 package apihttp
 
 import (
-	"bytes"
-	"encoding/json"
-	"errors"
-	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -342,8 +338,7 @@ func (h *StoriesHandler) handleCreateStory(w http.ResponseWriter, r *http.Reques
 	}
 
 	var req createStoryRequest
-	if err := decodeBoundedJSON(r.Body, maxStoryBodyBytes, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+	if !decodeRequestJSON(w, r, maxStoryBodyBytes, &req, false) {
 		return
 	}
 
@@ -496,8 +491,7 @@ func (h *StoriesHandler) handleStoryDecision(w http.ResponseWriter, r *http.Requ
 	}
 
 	var req storyDecisionRequest
-	if err := decodeBoundedJSON(r.Body, maxDecisionBodyBytes, &req, true); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+	if !decodeRequestJSON(w, r, maxDecisionBodyBytes, &req, true) {
 		return
 	}
 	reason := strings.TrimSpace(req.Reason)
@@ -545,35 +539,6 @@ func (h *StoriesHandler) handleStoryDecision(w http.ResponseWriter, r *http.Requ
 		AuditID:  audit.ID,
 		Story:    &dto,
 	})
-}
-
-// decodeBoundedJSON reads up to maxBytes from r and decodes JSON into dst.
-// When allowEmpty is true, an empty or whitespace-only body succeeds without error.
-func decodeBoundedJSON(r io.Reader, maxBytes int64, dst any, allowEmpty bool) error {
-	if r == nil {
-		if allowEmpty {
-			return nil
-		}
-		return errors.New("request body is required")
-	}
-	raw, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
-	if err != nil {
-		return errors.New("failed to read request body")
-	}
-	if int64(len(raw)) > maxBytes {
-		return errors.New("request body exceeds maximum allowed size")
-	}
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		if allowEmpty {
-			return nil
-		}
-		return errors.New("request body is required")
-	}
-	if err := json.Unmarshal(trimmed, dst); err != nil {
-		return errors.New("invalid JSON payload")
-	}
-	return nil
 }
 
 func timeToUnixFloat(t time.Time) float64 {

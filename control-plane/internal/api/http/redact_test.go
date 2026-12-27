@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 )
 
 func TestSecretRedactorScrubsPatternsAndLiterals(t *testing.T) {
@@ -307,4 +308,94 @@ func TestWriteDomainError_ZeroRawSQLLeakOn500AndConsistentStatusMapping(t *testi
 			}
 		}
 	})
+}
+
+func TestRequestBodyLimiters_Return413AcrossRoutes(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, store.Config{})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	seedTenants(t, st, domain.DefaultTenantID)
+
+	hash, err := HashScryptPassword("pw")
+	if err != nil {
+		t.Fatalf("HashScryptPassword: %v", err)
+	}
+	auth, err := NewAuthenticator(AuthConfig{
+		SessionSecret: "body-limit-secret",
+		Local: LocalAuthConfig{
+			Enabled:      true,
+			PasswordHash: hash,
+		},
+		BearerTokens: []BearerTokenConfig{
+			{
+				Token:    "admin-token",
+				TenantID: domain.DefaultTenantID,
+				Subject:  "alice",
+				Username: "alice",
+				Roles:    []domain.Role{domain.RoleOperator, domain.RolePlanner, domain.RoleApprover},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	NewAuthRouter(auth).RegisterAuthRoutes(mux)
+	storiesH, err := NewStoriesHandler(StoriesConfig{Auth: auth, Store: st})
+	if err != nil {
+		t.Fatalf("NewStoriesHandler: %v", err)
+	}
+	storiesH.RegisterRoutes(mux)
+	RegisterCatalogRoutes(mux, auth, CatalogRouteDeps{
+		Store: st,
+	})
+	sessMgr, err := NewInteractiveSessionManager(InteractiveSessionConfig{
+		Store: st,
+	})
+	if err != nil {
+		t.Fatalf("NewInteractiveSessionManager: %v", err)
+	}
+	RegisterInteractiveSessionRoutes(mux, auth, InteractiveSessionRouteDeps{
+		Manager: sessMgr,
+	})
+
+	oversized := func(limit int64) string {
+		return `{"data":"` + strings.Repeat("a", int(limit)+64) + `"}`
+	}
+
+	cases := []struct {
+		name  string
+		path  string
+		limit int64
+		auth  bool
+	}{
+		{name: "login", path: "/api/login", limit: maxLoginBodyBytes, auth: false},
+		{name: "stories", path: "/api/v1/stories", limit: maxStoryBodyBytes, auth: true},
+		{name: "catalog", path: "/api/v1/catalog/projects", limit: maxCatalogBodyBytes, auth: true},
+		{name: "sessions", path: "/api/v1/sessions", limit: maxSessionBodyBytes, auth: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "http://ao.example.com"+tc.path, strings.NewReader(oversized(tc.limit)))
+			req.Header.Set("Content-Type", "application/json")
+			if tc.auth {
+				req.Header.Set("Authorization", "Bearer admin-token")
+			} else {
+				req.Header.Set("Origin", "http://ao.example.com")
+			}
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusRequestEntityTooLarge {
+				t.Fatalf("%s oversized payload status = %d, want 413; body=%s", tc.name, rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), "payload_too_large") {
+				t.Fatalf("%s expected payload_too_large error code, got body=%s", tc.name, rec.Body.String())
+			}
+		})
+	}
 }
