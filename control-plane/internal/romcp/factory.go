@@ -284,7 +284,7 @@ func NewFactoryStateServer(cfg FactoryStateConfig) (*Server, error) {
 	if maxResp <= 0 {
 		maxResp = DefaultMaxResponseBytes
 	}
-	maxRead := max(int64(maxResp)*4, 512<<10)
+	maxRead := max(int64(maxResp)*4, DefaultMaxUpstreamReadBytes)
 	fc.redactor = redactor
 	fc.maxReadBytes = maxRead
 
