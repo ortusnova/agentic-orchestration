@@ -8,6 +8,7 @@
 FROM docker.io/library/golang:1.27.4-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28 AS go
 ENV CGO_ENABLED=0 GOWORK=off GOFLAGS=-trimpath
 WORKDIR /src
+COPY pkg/ pkg/
 COPY org-context/go.mod org-context/go.sum org-context/
 RUN cd org-context && ([ -x /staged/org-context ] || go mod download)
 COPY org-context/ org-context/

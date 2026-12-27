@@ -285,16 +285,31 @@ func probeMultitenantCrossTenantIsolation(ctx context.Context, r *Runner, _ Flow
 			"method":  "tools/call",
 			"params":  map[string]any{"name": "list_context_sources", "arguments": map[string]any{}},
 		}
-		// Missing X-Tenant-ID in multi-tenant mode MUST fail closed (401).
-		noTidSt, _, _, nErr := r.doJSON(ctx, http.MethodPost, mcpURL, ctrlActor, nil, listReq)
+		// 5a. Unauthenticated caller MUST fail closed (401).
+		unauthSt, _, _, nErr := r.doJSON(ctx, http.MethodPost, mcpURL, nil, nil, listReq)
 		if nErr != nil {
-			return ProbeResult{}, fmt.Errorf("org-context missing tenant check: %w", nErr)
+			return ProbeResult{}, fmt.Errorf("org-context unauthenticated check: %w", nErr)
 		}
-		if noTidSt != http.StatusUnauthorized {
-			return ProbeResult{}, fmt.Errorf("org-context missing X-Tenant-ID expected HTTP 401, got %d", noTidSt)
+		if unauthSt != http.StatusUnauthorized {
+			return ProbeResult{}, fmt.Errorf("org-context unauthenticated expected HTTP 401, got %d", unauthSt)
 		}
-		// Tenant B must not see Tenant A's seeded demo-sample-app source.
-		bOrgSt, _, bOrgRaw, oErr := r.doJSON(ctx, http.MethodPost, mcpURL, ctrlActor, map[string]string{"X-Tenant-ID": tenantB}, listReq)
+		// 5b. Tenant A's pinned operator token spoofing X-Tenant-ID=tenantB MUST fail closed (403).
+		spoofSt, _, _, sErr := r.doJSON(ctx, http.MethodPost, mcpURL, ctrlActor, map[string]string{"X-Tenant-ID": tenantB}, listReq)
+		if sErr != nil {
+			return ProbeResult{}, fmt.Errorf("org-context operator token spoof check: %w", sErr)
+		}
+		if spoofSt != http.StatusForbidden {
+			return ProbeResult{}, fmt.Errorf("org-context tenant-pinned operator token spoofing %s expected HTTP 403, got %d", tenantB, spoofSt)
+		}
+		// 5c. Tenant B's real minted worker token must succeed scoped to Tenant B and never see Tenant A's demo-sample-app.
+		tokBOrg, merr := r.mintTenantToken(ctx, tenantB, "mt-orgctx-b-"+r.runID, "mcp", []string{"org-context"})
+		if merr != nil {
+			return ProbeResult{}, merr
+		}
+		tokBOrgActor := &ActorAuth{Role: "worker-b", BearerToken: tokBOrg}
+		bOrgSt, _, bOrgRaw, oErr := r.doJSON(ctx, http.MethodPost, mcpURL, tokBOrgActor, map[string]string{
+			"X-AO-Worker-Identity": "e2e-mt-worker",
+		}, listReq)
 		if oErr != nil || bOrgSt != http.StatusOK {
 			return ProbeResult{}, formatProbeHTTPError("tenant B org-context list_context_sources", bOrgSt, oErr, bOrgRaw)
 		}
