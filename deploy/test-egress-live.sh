@@ -339,7 +339,7 @@ def llm_call(token):
     conn = http.client.HTTPConnection("127.0.0.1", egress_port, timeout=10)
     headers = {
         "Content-Type": "application/json",
-        "X-Sortie-Worker-Identity": "live-proof-worker",
+        "X-AO-Worker-Identity": "live-proof-worker",
     }
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -371,7 +371,7 @@ connect_req = (
     "CONNECT pastebin.com:443 HTTP/1.1\r\n"
     "Host: pastebin.com:443\r\n"
     f"Proxy-Authorization: Bearer {job_token}\r\n"
-    "X-Sortie-Worker-Identity: live-proof-worker\r\n\r\n"
+    "X-AO-Worker-Identity: live-proof-worker\r\n\r\n"
 ).encode()
 s.sendall(connect_req)
 status_line = s.recv(4096).decode("utf-8", errors="replace").splitlines()[0]

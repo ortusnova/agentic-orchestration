@@ -145,7 +145,6 @@ spec:
             - --role=control
             - -control-listen=:8793
             - -deploy-env=dev
-            - -default-tenant-id=tenant-a
             - -control-token-file=/run/secrets/ao/control-token
             - -worker-token-file=/run/secrets/ao/worker-token
             - -operator-token-file=/run/secrets/ao/worker-operator-token

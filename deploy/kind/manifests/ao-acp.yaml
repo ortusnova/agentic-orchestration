@@ -128,14 +128,13 @@ spec:
             - --role=acp
             - -acp-listen=:7692
             - -deploy-env=dev
-            - -default-tenant-id=tenant-a
             - -acp-gateway-config=/etc/ao-acp/acp-gateway.json
             - -control-plane=http://ao-control.ao-dev.svc:8793
             - -control-token-file=/run/secrets/ao/control-token
             - -worker-token-file=/run/secrets/ao/worker-token
             - -egress-url=http://ao-egress.ao-dev.svc:7691/v1/llm
             - -egress-token-file=/run/secrets/ao/control-token
-            - -identity-header=X-Sortie-Worker-Identity
+            - -identity-header=X-AO-Worker-Identity
             - -acp-work-dir=/tmp
             - -openbao-addr=http://openbao.ao-dev.svc:8200
             - -openbao-token-file=/run/secrets/ao/openbao-token
