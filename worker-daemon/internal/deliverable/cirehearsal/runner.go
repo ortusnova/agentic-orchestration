@@ -495,7 +495,7 @@ func (r *Runner) executeHostCommand(ctx context.Context, start time.Time, in Reh
 		var streamer *liveLogStreamer
 		if r.cfg.LogSink != nil && strings.TrimSpace(in.TaskRunExternalID) != "" {
 			streamer = newLiveLogStreamer(runCtx, in.TaskRunExternalID, r.cfg.LogSink)
-			defer streamer.Close()
+			defer streamer.Close(runCtx)
 		}
 		stdoutStr, stderrStr, exitCode, execErr = runHostExec(runCtx, argv, envSlice, streamer)
 	}
@@ -671,7 +671,7 @@ func (s *liveLogStreamer) drainCompleteLinesLocked() string {
 	return out
 }
 
-func (s *liveLogStreamer) Close() {
+func (s *liveLogStreamer) Close(ctx context.Context) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -682,7 +682,9 @@ func (s *liveLogStreamer) Close() {
 	s.buf.Reset()
 	s.mu.Unlock()
 	if rem != "" {
-		s.sink(context.WithoutCancel(s.ctx), s.taskID, rem)
+		flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		s.sink(flushCtx, s.taskID, rem)
 	}
 }
 

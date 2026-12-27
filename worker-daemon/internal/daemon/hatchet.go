@@ -191,6 +191,14 @@ func NewHatchetRuntime(cfg config.Config, opt EngineeringOptions, tlsConfig *tls
 // probe, dial options and TLS. It returns nil, nil when cfg names no
 // Hatchet.
 func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt HatchetWorkerOptions) (*HatchetRuntime, error) {
+	baseCtx := wopt.BaseContext
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	return newHatchetRuntimeWithContext(baseCtx, cfg, opt, wopt)
+}
+
+func newHatchetRuntimeWithContext(baseCtx context.Context, cfg config.Config, opt EngineeringOptions, wopt HatchetWorkerOptions) (*HatchetRuntime, error) {
 	if cfg.Hatchet == nil {
 		return nil, nil
 	}
@@ -325,7 +333,7 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	fabricCache := wopt.FabricCache
 	fabricJobs := wopt.FabricJobs
 	if fabricReg == nil || fabricCache == nil || fabricJobs == nil {
-		builtReg, builtCache, builtJobs, err := buildFabricComponents(wopt.BaseContext, cfg, wopt.Backend, cpHTTP, log)
+		builtReg, builtCache, builtJobs, err := buildFabricComponents(baseCtx, cfg, wopt.Backend, cpHTTP, log)
 		if err != nil {
 			return nil, err
 		}
@@ -338,7 +346,7 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 		if fabricJobs == nil {
 			fabricJobs = builtJobs
 		} else if builtJobs != nil {
-			_ = builtJobs.Close(context.Background())
+			_ = builtJobs.Close(baseCtx)
 		}
 	}
 
@@ -377,7 +385,7 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 			DeployEnv: cfg.DeployEnv,
 			Labels: func() hatchet.WorkerLabels {
 				if worker != nil {
-					if fresh, rerr := worker.RefreshLabels(); rerr == nil {
+					if fresh, _, rerr := worker.RefreshLabelsWithPressure(baseCtx); rerr == nil {
 						return fresh
 					}
 					return worker.Labels()
@@ -432,7 +440,7 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 			Command:      slices.Clone(cfg.Hatchet.BaselineRefreshCommand),
 			Labels: func() hatchet.WorkerLabels {
 				if worker != nil {
-					if fresh, rerr := worker.RefreshLabels(); rerr == nil {
+					if fresh, _, rerr := worker.RefreshLabelsWithPressure(baseCtx); rerr == nil {
 						return fresh
 					}
 					return worker.Labels()
@@ -499,7 +507,7 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	if onPressureYield == nil && intMgr != nil {
 		onPressureYield = defaultPressureYieldCallback(intMgr, log)
 	}
-	worker, err = hatchet.NewWorker(hatchet.Options{
+	worker, err = hatchet.NewWorkerWithContext(baseCtx, hatchet.Options{
 		Config:          cfg,
 		Registry:        registry,
 		Probe:           wopt.Probe,
@@ -679,11 +687,6 @@ func (r *HatchetRuntime) Run(ctx context.Context) error {
 func (r *HatchetRuntime) Close(ctx context.Context) error {
 	if r == nil || r.FabricJobs == nil {
 		return nil
-	}
-	if ctx == nil {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
 	}
 	if err := r.FabricJobs.Close(ctx); err != nil {
 		if r.log != nil {
@@ -876,12 +879,12 @@ func newDefaultHatchetRuntimeWithBackendAndContext(baseCtx context.Context, cfg 
 		FabricJobs:     fabricJobs,
 		BaseContext:    baseCtx,
 	}
-	stewardRunner, err := LoadStewardRunner(cfg, tlsConfig, log)
+	stewardRunner, err := LoadStewardRunnerWithContext(baseCtx, cfg, tlsConfig, log)
 	if err != nil {
 		return nil, err
 	}
 	wopt.Steward = stewardRunner
-	return NewHatchetRuntimeWith(cfg, EngineeringOptions{
+	return newHatchetRuntimeWithContext(baseCtx, cfg, EngineeringOptions{
 		WorkspaceRoot:  wsRoot,
 		Bundles:        bundles,
 		MachineFactory: machineFactory,
@@ -1243,7 +1246,7 @@ func buildFabricComponents(baseCtx context.Context, cfg config.Config, backend m
 
 	var jobClient *InProcessJobClient
 	if len(reg.Kinds()) > 0 {
-		jc, jcErr := NewInProcessJobClient(InProcessJobClientConfig{
+		jc, jcErr := NewInProcessJobClientWithContext(baseCtx, InProcessJobClientConfig{
 			Registry:    reg,
 			WorkerID:    cfg.WorkerID,
 			BaseContext: baseCtx,
@@ -1257,7 +1260,7 @@ func buildFabricComponents(baseCtx context.Context, cfg config.Config, backend m
 	return reg, tieredCache, jobClient, nil
 }
 
-func resolveHatchetMachineSizing(cfg config.Config, ws deliverable.WorkstreamContext, probe hostinfo.Probe, tracker *hatchetMachineTracker) (cpus, memMiB, diskGiB int) {
+func resolveHatchetMachineSizing(ctx context.Context, cfg config.Config, ws deliverable.WorkstreamContext, probe hostinfo.Probe, tracker *hatchetMachineTracker) (cpus, memMiB, diskGiB int) {
 	cpus = max(2, int(math.Ceil(cfg.SmallestJob.CPU)))
 	memMiB = max(2048, int(math.Ceil(cfg.SmallestJob.MemGiB*1024)))
 	diskGiB = max(20, int(math.Ceil(cfg.SmallestJob.DiskGiB)))
@@ -1283,7 +1286,7 @@ func resolveHatchetMachineSizing(cfg config.Config, ws deliverable.WorkstreamCon
 			}
 			var running []hostinfo.Job
 			if tracker != nil {
-				running = tracker.RunningJobs(context.Background())
+				running = tracker.RunningJobs(ctx)
 			}
 			h := snap.Headroom(res, running)
 			if availCPU := int(math.Floor(h.CPU)); availCPU > 0 && cpus > availCPU {
@@ -1333,7 +1336,7 @@ func defaultHatchetMachineFactory(cfg config.Config, backend machine.Backend, fa
 		if strings.TrimSpace(ws.TenantID) != "" {
 			labels["ao.tenant_id"] = strings.TrimSpace(ws.TenantID)
 		}
-		cpus, memMiB, diskGiB := resolveHatchetMachineSizing(cfg, ws, probe, tracker)
+		cpus, memMiB, diskGiB := resolveHatchetMachineSizing(ctx, cfg, ws, probe, tracker)
 
 		// Route live sandbox provisioning through Track 4 fabric.RuntimeRegistry
 		// when registered so all capability selection & runtime adaptation flows
@@ -1381,7 +1384,7 @@ func defaultHatchetMachineFactory(cfg config.Config, backend machine.Backend, fa
 			tracker.Track(name, m, cpus, memMiB, diskGiB)
 			cleanup := func() {
 				tracker.Untrack(name)
-				cleanCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 				defer cancel()
 				_ = handle.Stop(cleanCtx)
 				_ = handle.Destroy(cleanCtx)
@@ -1406,7 +1409,7 @@ func defaultHatchetMachineFactory(cfg config.Config, backend machine.Backend, fa
 		tracker.Track(name, m, cpus, memMiB, diskGiB)
 		cleanup := func() {
 			tracker.Untrack(name)
-			cleanCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 			defer cancel()
 			_ = m.Stop(cleanCtx)
 			_ = m.Delete(cleanCtx)

@@ -122,16 +122,16 @@ func (a *engineeringAdapterForTest) VerifyGate(_ context.Context, _ deliverable.
 	return out, nil
 }
 
-func (a *engineeringAdapterForTest) ShipDeliverable(_ context.Context, ws deliverable.WorkstreamContext, _ deliverable.Workspace, session deliverable.SessionResult, gate deliverable.GateResult) (deliverable.ShipResult, error) {
+func (a *engineeringAdapterForTest) ShipDeliverable(ctx context.Context, ws deliverable.WorkstreamContext, _ deliverable.Workspace, session deliverable.SessionResult, gate deliverable.GateResult) (deliverable.ShipResult, error) {
 	if !gate.Passed {
 		return deliverable.ShipResult{}, fmt.Errorf("%w: %s", deliverable.ErrGateFailed, gate.GateName)
 	}
 	spec := specOf(ws)
-	pr, err := a.scm.EnsurePullRequest(context.Background(), spec, session.Metadata["head_sha"], "summary")
+	pr, err := a.scm.EnsurePullRequest(ctx, spec, session.Metadata["head_sha"], "summary")
 	if err != nil {
 		return deliverable.ShipResult{}, err
 	}
-	merged, err := a.scm.MergePullRequest(context.Background(), spec, pr, "squash")
+	merged, err := a.scm.MergePullRequest(ctx, spec, pr, "squash")
 	if err != nil {
 		return deliverable.ShipResult{}, err
 	}

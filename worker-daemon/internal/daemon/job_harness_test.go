@@ -315,17 +315,17 @@ func (j *job) heartbeats() {
 		case errors.Is(err, cp.ErrLeaseLost):
 			j.log.Warn("heartbeat answered 409: stopping the machine, sending no report")
 			j.cancel(errLeaseLost)
-			j.stopMachine()
+			j.stopMachine(j.ctx)
 			return
 		case gone(err):
 			j.release(err)
-			j.stopMachine()
+			j.stopMachine(j.ctx)
 			return
 		case time.Since(accepted) > j.d.leaseDuration():
 			j.log.Warn("no heartbeat accepted for longer than the lease: stopping the machine and reporting the attempt failed",
 				slog.Duration("lease", j.d.leaseDuration()), slog.String("error", err.Error()))
 			j.cancel(errSilent)
-			j.stopMachine()
+			j.stopMachine(j.ctx)
 			return
 		default:
 			j.log.Warn("heartbeat failed", slog.String("error", err.Error()))
@@ -334,16 +334,16 @@ func (j *job) heartbeats() {
 }
 
 // stopMachine stops the machine, if there is one, now.
-func (j *job) stopMachine() {
+func (j *job) stopMachine(ctx context.Context) {
 	j.mu.Lock()
 	m := j.m
 	j.mu.Unlock()
 	if m == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), j.d.heartbeatInterval())
+	sctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), j.d.heartbeatInterval())
 	defer cancel()
-	if err := m.Stop(ctx); err != nil {
+	if err := m.Stop(sctx); err != nil {
 		j.log.Error("stopping the machine failed", slog.String("error", err.Error()))
 		return
 	}
@@ -357,14 +357,14 @@ func (j *job) stopMachine() {
 func (j *job) left() bool { return errors.Is(context.Cause(j.ctx), errLeave) }
 
 func (j *job) run() {
-	j.finish(j.execute)
+	j.finish(j.ctx, j.execute)
 }
 
 // finish runs the job with work, then ends it: it deletes the machine
 // and reports the outcome, unless the control plane ended the job, or
 // the daemon is stopping, which leaves the job as it is for its next
 // start.
-func (j *job) finish(work func(dir string) (string, string)) {
+func (j *job) finish(ctx context.Context, work func(dir string) (string, string)) {
 	defer j.d.finished(j)
 	defer close(j.done)
 	dir := j.d.JobDir(j.id(), j.attempt())
@@ -390,37 +390,37 @@ func (j *job) finish(work func(dir string) (string, string)) {
 	// If a sustained-pressure yield checkpoint is in progress, let it finish
 	// before reading final peak metrics and deleting the sandbox.
 	j.waitYieldDone()
-	j.captureFinalPeak(context.Background())
+	j.captureFinalPeak(context.WithoutCancel(ctx))
 
-	if errors.Is(context.Cause(j.ctx), errDaemonShutdown) {
-		j.stopMachine()
+	if errors.Is(context.Cause(ctx), errDaemonShutdown) {
+		j.stopMachine(ctx)
 	}
 
-	machineState := j.dispose()
+	machineState := j.dispose(ctx)
 	alloc := j.getAllocated()
 	peak, peakMeasured := j.getPeak()
 	yielded, yieldReason, resumeRef := j.yieldState()
-	if errors.Is(context.Cause(j.ctx), errYield) {
+	if errors.Is(context.Cause(ctx), errYield) {
 		yielded = true
 	}
 
-	if errors.Is(context.Cause(j.ctx), errDaemonShutdown) {
-		j.emitExitTelemetry(protocol.OutcomeFailed, yielded, yieldReason, resumeRef, alloc, peak)
+	if errors.Is(context.Cause(ctx), errDaemonShutdown) {
+		j.emitExitTelemetry(ctx, protocol.OutcomeFailed, yielded, yieldReason, resumeRef, alloc, peak)
 		j.log.Info("job stopped on daemon shutdown; machine disposed", slog.String("machine", machineState))
 		return
 	}
 
-	if errors.Is(context.Cause(j.ctx), errJobGone) {
-		j.emitExitTelemetry(protocol.OutcomeFailed, yielded, yieldReason, resumeRef, alloc, peak)
+	if errors.Is(context.Cause(ctx), errJobGone) {
+		j.emitExitTelemetry(ctx, protocol.OutcomeFailed, yielded, yieldReason, resumeRef, alloc, peak)
 		j.log.Info("job released: the control plane no longer wants the job; not reporting", slog.String("machine", machineState))
 		return
 	}
 	if j.lost() {
-		j.emitExitTelemetry(protocol.OutcomeFailed, yielded, yieldReason, resumeRef, alloc, peak)
+		j.emitExitTelemetry(ctx, protocol.OutcomeFailed, yielded, yieldReason, resumeRef, alloc, peak)
 		j.log.Info("attempt ended by the control plane; not reporting", slog.String("machine", machineState))
 		return
 	}
-	if errors.Is(context.Cause(j.ctx), errSilent) {
+	if errors.Is(context.Cause(ctx), errSilent) {
 		outcome, reason = protocol.OutcomeFailed, errSilent.Error()
 	}
 	if yielded {
@@ -432,7 +432,7 @@ func (j *job) finish(work func(dir string) (string, string)) {
 		}
 	}
 
-	j.emitExitTelemetry(outcome, yielded, yieldReason, resumeRef, alloc, peak)
+	j.emitExitTelemetry(ctx, outcome, yielded, yieldReason, resumeRef, alloc, peak)
 
 	rep := protocol.Report{
 		Outcome:   outcome,
@@ -457,10 +457,10 @@ func (j *job) finish(work func(dir string) (string, string)) {
 		rep.Workspace = ws
 		rep.WIP = wip
 	}
-	j.d.report(j.log, j.id(), j.attempt(), rep)
+	j.d.report(ctx, j.log, j.id(), j.attempt(), rep)
 }
 
-func (j *job) emitExitTelemetry(outcome string, yielded bool, yieldReason, resumeRef string, alloc protocol.Term, peak protocol.Peak) {
+func (j *job) emitExitTelemetry(ctx context.Context, outcome string, yielded bool, yieldReason, resumeRef string, alloc protocol.Term, peak protocol.Peak) {
 	req := j.offer.Job.Requires
 	telemetryOutcome := outcome
 	if yielded {
@@ -499,28 +499,28 @@ func (j *job) emitExitTelemetry(outcome string, yielded bool, yieldReason, resum
 			slog.String("resume_snapshot_ref", resumeRef),
 		)
 	}
-	j.d.log.LogAttrs(context.Background(), slog.LevelInfo, "job exit resource telemetry", attrs...)
+	j.d.log.LogAttrs(context.WithoutCancel(ctx), slog.LevelInfo, "job exit resource telemetry", attrs...)
 }
 
 // dispose deletes the machine and returns the state it is left in.
-func (j *job) dispose() string {
+func (j *job) dispose(ctx context.Context) string {
 	j.mu.Lock()
 	m, state := j.m, j.state
 	j.mu.Unlock()
 	if m == nil {
 		return protocol.MachineDeleted
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Minute)
 	defer cancel()
 	if j.networked {
-		j.d.keepRefusals(ctx, j.log, j.id(), j.attempt(), m)
+		j.d.keepRefusals(dctx, j.log, j.id(), j.attempt(), m)
 	}
-	if err := m.Delete(ctx); err != nil {
+	if err := m.Delete(dctx); err != nil {
 		j.log.Error("deleting the machine failed", slog.String("machine", m.Name()), slog.String("error", err.Error()))
 		if state == protocol.MachineStopped {
 			return state
 		}
-		if err := m.Stop(ctx); err == nil {
+		if err := m.Stop(dctx); err == nil {
 			return protocol.MachineStopped
 		}
 		return protocol.MachineRunning
@@ -565,7 +565,7 @@ func (j *job) forwards(dir string) []machine.Forward {
 
 // serveForwarders serves the job's egress, mcp, and optional llm forwarders on
 // their host sockets in dir.
-func (j *job) serveForwarders(dir string) error {
+func (j *job) serveForwarders(ctx context.Context, dir string) error {
 	eg := j.flows.Flows[protocol.FlowEgress]
 	j.egress = &flows.Egress{Upstream: eg.URL, Token: eg.Token, TLS: j.d.tls, Job: j.id()}
 	mcp := &flows.MCP{Job: j.flows}
@@ -579,7 +579,7 @@ func (j *job) serveForwarders(dir string) error {
 		handlers[protocol.FlowLLM] = j.llm
 	}
 	for _, f := range j.forwards(dir) {
-		s, err := flows.Serve(f.HostSocket, handlers[f.Name])
+		s, err := flows.ServeContext(ctx, f.HostSocket, handlers[f.Name])
 		if err != nil {
 			return err
 		}
@@ -627,7 +627,7 @@ func sizedAxisMiB(grantedGiB, minGiB, maxGiB float64) int {
 // spec is the spec of the job's machine, its state in dir. It dynamically sizes
 // CPUs, MemMiB, and DiskGiB between {min, max} using protocol.SolveAllocation
 // and populates the configured Linux cgroup v2 back-seat settings.
-func (j *job) spec(dir string) (machine.Spec, config.Image, error) {
+func (j *job) spec(ctx context.Context, dir string) (machine.Spec, config.Image, error) {
 	r := j.offer.Job.Requires
 	if reason := protocol.RequireRefusal(r); reason != "" {
 		return machine.Spec{}, config.Image{}, errors.New(reason)
@@ -685,7 +685,7 @@ func (j *job) spec(dir string) (machine.Spec, config.Image, error) {
 	j.mu.Unlock()
 	if !hasAlloc {
 		if snapErr == nil {
-			h, _, _ := j.d.headroom(context.Background(), snap)
+			h, _, _ := j.d.headroom(ctx, snap)
 			if alloc := j.d.solveFor(r, h); alloc.Admitted() {
 				j.setAllocated(alloc.Grant())
 			} else {
@@ -764,7 +764,7 @@ func (j *job) execute(dir string) (string, string) {
 	if err := j.save(dir, nil); err != nil {
 		return failed("job state: %v", err)
 	}
-	if err := j.serveForwarders(dir); err != nil {
+	if err := j.serveForwarders(ctx, dir); err != nil {
 		return failed("forwarder: %v", err)
 	}
 
@@ -782,7 +782,7 @@ func (j *job) execute(dir string) (string, string) {
 		return failed("sibling workspace seed: %v", err)
 	}
 
-	spec, img, err := j.spec(dir)
+	spec, img, err := j.spec(ctx, dir)
 	if err != nil {
 		return failed("%v", err)
 	}
@@ -798,7 +798,7 @@ func (j *job) execute(dir string) (string, string) {
 	j.mu.Unlock()
 	if ctx.Err() != nil {
 		if !j.left() {
-			j.stopMachine()
+			j.stopMachine(ctx)
 		}
 		return failed("%v", context.Cause(ctx))
 	}
@@ -844,7 +844,7 @@ func (j *job) agentAndResult(m machine.Machine, share string, seed seed, adopted
 		// uncommitted WIP edits before stopping and tearing down the machine.
 		j.preserveWIPOnTimeout(ctx, m, share, seed)
 		j.cancel(runErr)
-		j.stopMachine()
+		j.stopMachine(ctx)
 		return failed("%v", runErr)
 	}
 	if errors.Is(runErr, errStdioNotServed) {

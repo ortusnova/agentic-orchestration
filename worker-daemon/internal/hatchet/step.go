@@ -403,7 +403,7 @@ func (w *Worker) runStep(workerCtx, stepCtx context.Context, client dispatcher.D
 	reportCtx := workerCtx
 	var stopReport context.CancelFunc
 	if workerCtx.Err() != nil {
-		reportCtx, stopReport = context.WithTimeout(context.Background(), time.Second)
+		reportCtx, stopReport = context.WithTimeout(context.WithoutCancel(workerCtx), time.Second)
 		defer stopReport()
 	}
 	if wait, reason := humanWait(out); wait {
@@ -515,7 +515,7 @@ func (w *Worker) send(ctx context.Context, client dispatcher.DispatcherClient, a
 
 // deregister unsubscribes this worker from the engine so it takes no step
 // after shutdown.
-func (w *Worker) deregister(client dispatcher.DispatcherClient) {
+func (w *Worker) deregister(ctx context.Context, client dispatcher.DispatcherClient) {
 	id := w.WorkerID()
 	if id == "" {
 		return
@@ -527,9 +527,9 @@ func (w *Worker) deregister(client dispatcher.DispatcherClient) {
 		}
 		client = dispatcher.NewDispatcherClient(conn)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), DeregisterTimeout)
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), DeregisterTimeout)
 	defer cancel()
-	if _, err := client.Unsubscribe(ctx, &dispatcher.WorkerUnsubscribeRequest{WorkerId: id}); err != nil {
+	if _, err := client.Unsubscribe(dctx, &dispatcher.WorkerUnsubscribeRequest{WorkerId: id}); err != nil {
 		w.log.Warn("deregistering from hatchet failed", slog.String("error", Redact(err.Error())))
 	}
 }

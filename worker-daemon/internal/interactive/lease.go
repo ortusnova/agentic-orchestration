@@ -372,7 +372,7 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 
 	materialized := make([]*workspace.MaterializedWorkspace, 0, len(bindings))
 	cleanupWorkspaces := func() {
-		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
 		for _, ws := range materialized {
 			_ = m.workspaces.Cleanup(cleanCtx, ws)
@@ -455,7 +455,7 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 			ResumedFrom:  req.ResumeCheckpointRef,
 		})
 		if err != nil {
-			relCtx, relCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 			_ = m.leaser.Release(relCtx, sb)
 			relCancel()
 			cleanupWorkspaces()
@@ -481,11 +481,11 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 	if _, exists := m.active[req.SessionID]; exists {
 		m.mu.Unlock()
 		if brokerHandle.Stop != nil {
-			stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			_ = brokerHandle.Stop(stopCtx)
 			stopCancel()
 		}
-		relCtx, relCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		_ = m.leaser.Release(relCtx, sb)
 		relCancel()
 		cleanupWorkspaces()
@@ -546,7 +546,7 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 	}
 
 	teardown := func(state LeaseState, reason string, ckptRef string, syncRes []workspace.SyncResult) LeaseResult {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 		defer cancel()
 		if brokerHandle.Stop != nil {
 			_ = brokerHandle.Stop(stopCtx)
@@ -605,7 +605,7 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 	for {
 		select {
 		case <-ctx.Done():
-			cctx, ccancel := context.WithTimeout(context.Background(), 15*time.Second)
+			cctx, ccancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 			ref, syncRes, _ := checkpointAll(cctx)
 			ccancel()
 			res := teardown(LeaseStateHibernated, "context cancelled", ref, syncRes)

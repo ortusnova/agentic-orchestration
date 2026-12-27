@@ -468,7 +468,7 @@ func (e *ACPGatewayExecutor) startHTTPExposure(ctx context.Context, srv *sandbox
 			q.Set("tenant_id", tenantID)
 		}
 		u.RawQuery = q.Encode()
-		dctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		req, rerr := http.NewRequestWithContext(dctx, http.MethodDelete, u.String(), nil)
 		if rerr != nil {

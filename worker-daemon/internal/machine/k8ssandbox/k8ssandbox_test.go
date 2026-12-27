@@ -526,7 +526,7 @@ func (f *fakeK8sServer) handleExec(w http.ResponseWriter, r *http.Request) {
 		return sendFrame(wsOpBinary, msg)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
 	var stdinR io.Reader

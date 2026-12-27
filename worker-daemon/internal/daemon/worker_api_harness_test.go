@@ -116,7 +116,7 @@ func (d *Daemon) validateSandboxTunnelOffer(o *protocol.Offer) error {
 	return validateSandboxTunnelOfferWith(o, k8sRegisterURL)
 }
 
-func (d *Daemon) logAdmissionDeferral(jobID string, attempt int, reason, axis string, need, have float64) {
+func (d *Daemon) logAdmissionDeferral(ctx context.Context, jobID string, attempt int, reason, axis string, need, have float64) {
 	attrs := []slog.Attr{
 		slog.String("resource_event", "admission_deferred"),
 		slog.String("worker_id", d.cfg.WorkerID),
@@ -132,7 +132,7 @@ func (d *Daemon) logAdmissionDeferral(jobID string, attempt int, reason, axis st
 	if need > 0 || have > 0 {
 		attrs = append(attrs, slog.Float64("need", need), slog.Float64("have", have))
 	}
-	d.log.LogAttrs(context.Background(), slog.LevelInfo, "admission deferred", attrs...)
+	d.log.LogAttrs(ctx, slog.LevelInfo, "admission deferred", attrs...)
 }
 
 func (d *Daemon) listUnmanaged(ctx context.Context) {
@@ -240,7 +240,7 @@ func (d *Daemon) pollWhileFree(ctx context.Context) {
 			d.yieldLowestPriority(ctx, ps.DeferralReason)
 		}
 		if !ps.Open {
-			d.logAdmissionDeferral("", 0, ps.DeferralReason, "pressure", 0, 0)
+			d.logAdmissionDeferral(ctx, "", 0, ps.DeferralReason, "pressure", 0, 0)
 			return
 		}
 		h, n, _ := d.headroom(ctx, s)
@@ -252,15 +252,15 @@ func (d *Daemon) pollWhileFree(ctx context.Context) {
 		if !fits(free, sj.CPU, sj.MemGiB, sj.DiskGiB) {
 			switch {
 			case free.MemGiB < sj.MemGiB:
-				d.logAdmissionDeferral("", 0, protocol.ReasonReserveMem, protocol.AxisMem, sj.MemGiB, free.MemGiB)
+				d.logAdmissionDeferral(ctx, "", 0, protocol.ReasonReserveMem, protocol.AxisMem, sj.MemGiB, free.MemGiB)
 			case free.DiskGiB < sj.DiskGiB:
-				d.logAdmissionDeferral("", 0, protocol.ReasonReserveDisk, protocol.AxisDisk, sj.DiskGiB, free.DiskGiB)
+				d.logAdmissionDeferral(ctx, "", 0, protocol.ReasonReserveDisk, protocol.AxisDisk, sj.DiskGiB, free.DiskGiB)
 			case free.CPU < sj.CPU:
 				reason := protocol.ReasonReserveCPU
 				if h.NonSandboxCPU > 0 && max(0, h.TotalCPU-h.Reserve.CPU-h.AllocatedCPU) >= sj.CPU {
 					reason = protocol.ReasonNonSandboxCPU
 				}
-				d.logAdmissionDeferral("", 0, reason, protocol.AxisCPU, sj.CPU, free.CPU)
+				d.logAdmissionDeferral(ctx, "", 0, reason, protocol.AxisCPU, sj.CPU, free.CPU)
 			}
 			d.log.Debug("not polling: less free than the smallest job needs",
 				slog.Float64("free_cpu", free.CPU), slog.Float64("free_mem_gib", free.MemGiB), slog.Float64("free_disk_gib", free.DiskGiB))
@@ -281,13 +281,13 @@ func (d *Daemon) pollWhileFree(ctx context.Context) {
 		case offer == nil:
 			return
 		}
-		d.accept(offer)
+		d.accept(ctx, offer)
 	}
 }
 
 func jobKey(id string, attempt int) string { return fmt.Sprintf("%s#%d", id, attempt) }
 
-func (d *Daemon) refusal(o *protocol.Offer) (protocol.Allocation, string) {
+func (d *Daemon) refusal(ctx context.Context, o *protocol.Offer) (protocol.Allocation, string) {
 	if _, err := egress.Parse(o.Run.Egress); err != nil {
 		return protocol.Allocation{}, err.Error()
 	}
@@ -316,24 +316,24 @@ func (d *Daemon) refusal(o *protocol.Offer) (protocol.Allocation, string) {
 	ps := d.pressure.Evaluate(s)
 	d.observePressureTransition(ps)
 	if !ps.Open {
-		d.logAdmissionDeferral(o.Job.ID, o.Job.Attempt, ps.DeferralReason, "pressure", 0, 0)
+		d.logAdmissionDeferral(ctx, o.Job.ID, o.Job.Attempt, ps.DeferralReason, "pressure", 0, 0)
 		return protocol.Allocation{}, fmt.Sprintf("%s: host pressure gate closed", ps.DeferralReason)
 	}
-	h, n, _ := d.headroom(context.Background(), s)
+	h, n, _ := d.headroom(ctx, s)
 	if n >= d.runSlots(s) {
 		return protocol.Allocation{}, fmt.Sprintf("all %d run slots are in use", d.runSlots(s))
 	}
 	if reason := protocol.RequireRefusal(o.Job.Requires); reason != "" {
-		d.logAdmissionDeferral(o.Job.ID, o.Job.Attempt, protocol.ReasonInvalidRequires, "", 0, 0)
+		d.logAdmissionDeferral(ctx, o.Job.ID, o.Job.Attempt, protocol.ReasonInvalidRequires, "", 0, 0)
 		return protocol.Allocation{}, reason
 	}
-	if o.Job.Requires.Predicates != nil && !o.Job.Requires.Predicates.Matches(d.declarationFor(context.Background(), s, ps)) {
+	if o.Job.Requires.Predicates != nil && !o.Job.Requires.Predicates.Matches(d.declarationFor(ctx, s, ps)) {
 		return protocol.Allocation{}, "the job's capability predicates do not match this worker"
 	}
 	alloc := d.solveFor(o.Job.Requires, h)
 	if !alloc.Admitted() {
 		for _, sf := range alloc.Deferred {
-			d.logAdmissionDeferral(o.Job.ID, o.Job.Attempt, sf.Reason, sf.Axis, sf.Need, sf.Have)
+			d.logAdmissionDeferral(ctx, o.Job.ID, o.Job.Attempt, sf.Reason, sf.Axis, sf.Need, sf.Have)
 		}
 		sf := alloc.Deferred[0]
 		switch sf.Axis {
@@ -353,7 +353,7 @@ func (d *Daemon) refusal(o *protocol.Offer) (protocol.Allocation, string) {
 	return alloc, ""
 }
 
-func (d *Daemon) accept(o *protocol.Offer) {
+func (d *Daemon) accept(ctx context.Context, o *protocol.Offer) {
 	key := jobKey(o.Job.ID, o.Job.Attempt)
 	log := d.log.With(slog.String("job", o.Job.ID), slog.Int("attempt", o.Job.Attempt))
 	d.mu.Lock()
@@ -369,19 +369,19 @@ func (d *Daemon) accept(o *protocol.Offer) {
 	if err != nil {
 		reason = err.Error()
 	} else {
-		alloc, reason = d.refusal(o)
+		alloc, reason = d.refusal(ctx, o)
 	}
 	if reason != "" {
 		log.Warn("not starting the job", slog.String("reason", reason))
 		d.wg.Go(func() {
-			d.report(log, o.Job.ID, o.Job.Attempt, protocol.Report{Outcome: protocol.OutcomeFailed, Reason: "not started: " + reason, Machine: protocol.MachineDeleted})
+			d.report(ctx, log, o.Job.ID, o.Job.Attempt, protocol.Report{Outcome: protocol.OutcomeFailed, Reason: "not started: " + reason, Machine: protocol.MachineDeleted})
 		})
 		return
 	}
-	ctx, cancel := context.WithCancelCause(context.Background())
+	jctx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
 	j := &job{
 		d: d, offer: *o, key: key, flows: fj, log: log,
-		ctx: ctx, cancel: cancel, done: make(chan struct{}),
+		ctx: jctx, cancel: cancel, done: make(chan struct{}),
 		startedAt: d.now(),
 	}
 	j.setAllocated(alloc.Grant())
@@ -409,7 +409,7 @@ func lowerPriorityCandidate(a, b *job) bool {
 	return a.key > b.key
 }
 
-func (d *Daemon) yieldLowestPriority(_ context.Context, reason string) {
+func (d *Daemon) yieldLowestPriority(ctx context.Context, reason string) {
 	d.mu.Lock()
 	var victim *job
 	for _, tj := range d.jobs {
@@ -437,11 +437,11 @@ func (d *Daemon) yieldLowestPriority(_ context.Context, reason string) {
 		slog.String("deploy_env", d.cfg.DeployEnv))
 
 	d.wg.Go(func() {
-		d.executeYield(victim, reason, yieldDone)
+		d.executeYield(ctx, victim, reason, yieldDone)
 	})
 }
 
-func (d *Daemon) executeYield(victim *job, reason string, yieldDone chan struct{}) {
+func (d *Daemon) executeYield(ctx context.Context, victim *job, reason string, yieldDone chan struct{}) {
 	func() {
 		defer close(yieldDone)
 		if d.yieldHook != nil {
@@ -450,7 +450,7 @@ func (d *Daemon) executeYield(victim *job, reason string, yieldDone chan struct{
 			if m != nil {
 				machineName = m.Name()
 			}
-			hctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			hctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			res, err := d.yieldHook(hctx, YieldRequest{
 				JobID:       victim.id(),
 				Attempt:     victim.attempt(),
@@ -471,7 +471,7 @@ func (d *Daemon) executeYield(victim *job, reason string, yieldDone chan struct{
 		}
 		victim.cancel(errYield)
 	}()
-	victim.stopMachine()
+	victim.stopMachine(ctx)
 }
 
 func (d *Daemon) finished(j *job) {
@@ -481,11 +481,11 @@ func (d *Daemon) finished(j *job) {
 	d.signal()
 }
 
-func (d *Daemon) report(log *slog.Logger, id string, attempt int, r protocol.Report) {
+func (d *Daemon) report(ctx context.Context, log *slog.Logger, id string, attempt int, r protocol.Report) {
 	deadline := time.Now().Add(d.leaseDuration())
 	for {
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		err := d.cp.Report(ctx, id, attempt, r)
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		err := d.cp.Report(rctx, id, attempt, r)
 		cancel()
 		var se *cp.StatusError
 		switch {

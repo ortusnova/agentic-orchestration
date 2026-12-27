@@ -125,12 +125,12 @@ func (d *Daemon) adoptJob(ctx context.Context, dir string, rec record) bool {
 		_ = os.RemoveAll(dir)
 		log.Warn("job left by the last start not adopted: reporting it failed", slog.String("reason", why))
 		d.wg.Go(func() {
-			d.report(log, o.Job.ID, o.Job.Attempt, protocol.Report{Outcome: protocol.OutcomeFailed, Reason: why, Machine: state})
+			d.report(ctx, log, o.Job.ID, o.Job.Attempt, protocol.Report{Outcome: protocol.OutcomeFailed, Reason: why, Machine: state})
 		})
 	}
-	jctx, cancel := context.WithCancelCause(context.Background())
+	jctx, cancel := context.WithCancelCause(context.WithoutCancel(ctx))
 	j := &job{d: d, offer: o, key: jobKey(o.Job.ID, o.Job.Attempt), log: log, ctx: jctx, cancel: cancel, done: make(chan struct{}), startedAt: d.now()}
-	spec, img, err := j.spec(dir)
+	spec, img, err := j.spec(ctx, dir)
 	if err != nil {
 		cancel(nil)
 		fail(nil, err.Error())
@@ -171,11 +171,11 @@ func (d *Daemon) adoptJob(ctx context.Context, dir string, rec record) bool {
 	d.adopted = append(d.adopted, func() {
 		d.wg.Go(j.heartbeats)
 		d.wg.Go(func() {
-			j.finish(func(dir string) (string, string) {
-				if err := j.resume(); err != nil {
+			j.finish(jctx, func(dir string) (string, string) {
+				if err := j.resume(jctx); err != nil {
 					return failed("resume: %v", err)
 				}
-				if err := j.serveForwarders(dir); err != nil {
+				if err := j.serveForwarders(jctx, dir); err != nil {
 					return failed("forwarder: %v", err)
 				}
 				return j.agentAndResult(m, filepath.Join(dir, "share"), s, true)
@@ -189,14 +189,14 @@ func (d *Daemon) adoptJob(ctx context.Context, dir string, rec record) bool {
 // new flow tokens with it, for at most a lease. A 410 or 409 ends the job
 // with nothing reported, as from a heartbeat; a lease with no answer
 // ends it as a silent control plane does.
-func (j *job) resume() error {
+func (j *job) resume(ctx context.Context) error {
 	var o *protocol.Offer
 	start := time.Now()
-	err := j.retry(j.ctx, "resume", func() (bool, error) {
-		ctx, cancel := context.WithTimeout(j.ctx, j.d.heartbeatInterval()+5*time.Second)
+	err := j.retry(ctx, "resume", func() (bool, error) {
+		rctx, cancel := context.WithTimeout(ctx, j.d.heartbeatInterval()+5*time.Second)
 		defer cancel()
 		var err error
-		o, err = j.d.cp.Resume(ctx, j.id(), j.attempt())
+		o, err = j.d.cp.Resume(rctx, j.id(), j.attempt())
 		if errors.Is(err, cp.ErrLeaseLost) {
 			j.cancel(errLeaseLost)
 			return false, err
@@ -207,7 +207,7 @@ func (j *job) resume() error {
 		return err != nil, err
 	})
 	if err != nil {
-		if j.ctx.Err() == nil && time.Since(start) > j.d.leaseDuration() {
+		if ctx.Err() == nil && time.Since(start) > j.d.leaseDuration() {
 			j.cancel(errSilent)
 		}
 		return err

@@ -681,7 +681,7 @@ func serveHatchetTestExec(w http.ResponseWriter, r *http.Request, podRoot string
 		return sendFrame(0x2, msg)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	go func() {
 		for {
@@ -867,7 +867,7 @@ func TestHatchetConcurrentSmolvmAndK8sSandboxCapabilityRoutingE2E(t *testing.T) 
 					return nil, err
 				}
 				defer func() {
-					dctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 					defer cancel()
 					_ = m.Stop(dctx)
 					_ = m.Delete(dctx)
@@ -1088,7 +1088,7 @@ func TestHatchetK8sSandboxDeployEnvAndFailClosedIsolationE2E(t *testing.T) {
 					return nil, err
 				}
 				defer func() {
-					dctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+					dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 					defer cancel()
 					_ = m.Stop(dctx)
 					_ = m.Delete(dctx)
@@ -1240,7 +1240,7 @@ func TestHatchetK8sSandboxLifecycleTeardownE2E(t *testing.T) {
 						return nil, err
 					}
 					defer func() {
-						dctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+						dctx, cancel := context.WithTimeout(context.WithoutCancel(runCtx), 5*time.Second)
 						defer cancel()
 						_ = m.Stop(dctx)
 						_ = m.Delete(dctx)

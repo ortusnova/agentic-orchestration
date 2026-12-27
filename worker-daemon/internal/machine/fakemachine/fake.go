@@ -167,7 +167,7 @@ func (b *Backend) Reopen(_ context.Context, spec machine.Spec) (machine.Machine,
 }
 
 // Create implements [machine.Backend].
-func (b *Backend) Create(_ context.Context, spec machine.Spec) (machine.Machine, error) {
+func (b *Backend) Create(ctx context.Context, spec machine.Spec) (machine.Machine, error) {
 	if err := machine.ValidateRepoMounts(spec.RepoMounts); err != nil {
 		return nil, fmt.Errorf("fakemachine: %w", err)
 	}
@@ -177,18 +177,18 @@ func (b *Backend) Create(_ context.Context, spec machine.Spec) (machine.Machine,
 			return nil, err
 		}
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	m := &Machine{b: b, spec: spec, root: root, ctx: ctx, cancel: cancel, addrs: map[string]string{}}
+	mctx, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	m := &Machine{b: b, spec: spec, root: root, cancel: cancel, stopped: make(chan struct{}), addrs: map[string]string{}}
 	for _, f := range spec.Forwards {
 		var lc net.ListenConfig
-		ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
+		ln, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
 		if err != nil {
 			m.shutdown()
 			return nil, err
 		}
 		m.listeners = append(m.listeners, ln)
 		m.addrs[f.Name] = ln.Addr().String()
-		go serveForward(ln, f.HostSocket)
+		go serveForward(mctx, ln, f.HostSocket)
 	}
 	b.mu.Lock()
 	if preset, ok := b.stats[spec.Name]; ok {
@@ -199,7 +199,7 @@ func (b *Backend) Create(_ context.Context, spec machine.Spec) (machine.Machine,
 	return m, nil
 }
 
-func serveForward(ln net.Listener, socket string) {
+func serveForward(ctx context.Context, ln net.Listener, socket string) {
 	for {
 		c, err := ln.Accept()
 		if err != nil {
@@ -208,7 +208,7 @@ func serveForward(ln net.Listener, socket string) {
 		go func() {
 			defer func() { _ = c.Close() }()
 			var d net.Dialer
-			u, err := d.DialContext(context.Background(), "unix", socket)
+			u, err := d.DialContext(ctx, "unix", socket)
 			if err != nil {
 				return
 			}
@@ -234,8 +234,9 @@ type Machine struct {
 	b         *Backend
 	spec      machine.Spec
 	root      string
-	ctx       context.Context
 	cancel    context.CancelFunc
+	stopOnce  sync.Once
+	stopped   chan struct{}
 	listeners []net.Listener
 	addrs     map[string]string
 
@@ -334,8 +335,15 @@ func (m *Machine) Exec(ctx context.Context, e machine.Exec) (int, error) {
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	stop := context.AfterFunc(m.ctx, cancel)
-	defer stop()
+	doneExec := make(chan struct{})
+	defer close(doneExec)
+	go func() {
+		select {
+		case <-m.stopped:
+			cancel()
+		case <-doneExec:
+		}
+	}()
 	argv := make([]string, len(e.Argv))
 	for i, a := range e.Argv {
 		argv[i] = m.mapPaths(a)
@@ -366,6 +374,9 @@ func (m *Machine) Exec(ctx context.Context, e machine.Exec) (int, error) {
 }
 
 func (m *Machine) shutdown() {
+	m.stopOnce.Do(func() {
+		close(m.stopped)
+	})
 	m.cancel()
 	for _, ln := range m.listeners {
 		_ = ln.Close()

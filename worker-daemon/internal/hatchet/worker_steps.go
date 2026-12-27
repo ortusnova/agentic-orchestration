@@ -141,6 +141,12 @@ type Worker struct {
 // labels it advertises and refuses a configuration without Hatchet, without
 // deploy_env, and without steps.
 func NewWorker(opt Options) (*Worker, error) {
+	return NewWorkerWithContext(context.Background(), opt)
+}
+
+// NewWorkerWithContext builds the worker for opt.Config, propagating ctx to
+// any initial host/running-job probes.
+func NewWorkerWithContext(ctx context.Context, opt Options) (*Worker, error) {
 	cfg := opt.Config
 	if cfg.Hatchet == nil {
 		return nil, errors.New("hatchet: worker needs config.hatchet")
@@ -186,7 +192,7 @@ func NewWorker(opt Options) (*Worker, error) {
 	capLabels := BuildCapabilityLabels(cfg, snap)
 	var running []hostinfo.Job
 	if opt.RunningJobs != nil {
-		running = opt.RunningJobs(context.Background())
+		running = opt.RunningJobs(ctx)
 	}
 	initLabels, _ := ApplyHeadroomWithRunning(cloneLabels(capLabels), cfg, snap, running, pg, nowFn())
 	return &Worker{
@@ -352,7 +358,7 @@ func (w *Worker) SetBaselineState(ctx context.Context, name, state string) error
 // applies active runtime baseline state overrides, and immediately pushes the
 // updated labels via UpsertWorkerLabels when connected to Hatchet.
 func (w *Worker) RefreshAndUpsertLabels(ctx context.Context) (WorkerLabels, error) {
-	labels, err := w.RefreshLabels()
+	labels, _, err := w.RefreshLabelsWithPressure(ctx)
 	if err != nil {
 		return labels, err
 	}
@@ -514,7 +520,7 @@ func (w *Worker) Run(ctx context.Context) error {
 	stopListen()
 	<-listenDone
 	w.running.Wait()
-	w.deregister(client)
+	w.deregister(ctx, client)
 	<-heartbeatDone
 	w.log.Info("deregistered from hatchet")
 	return nil

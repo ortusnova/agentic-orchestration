@@ -410,8 +410,9 @@ func TestHatchetACPGatewayDeliverableE2E(t *testing.T) {
 					return nil, nil, merr
 				}
 				return m, func() {
-					_ = m.Stop(context.Background())
-					_ = m.Delete(context.Background())
+					cleanCtx := context.WithoutCancel(ctx)
+					_ = m.Stop(cleanCtx)
+					_ = m.Delete(cleanCtx)
 				}, nil
 			},
 		},

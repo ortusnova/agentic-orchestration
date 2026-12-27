@@ -1078,7 +1078,7 @@ func (g *GitHubSCM) startLocalEgressForwarder(ctx context.Context) (string, func
 	}
 	go func() { _ = srv.Serve(ln) }()
 	stop := func() {
-		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
 	}

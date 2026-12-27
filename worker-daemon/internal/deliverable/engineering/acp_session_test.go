@@ -26,6 +26,7 @@ import (
 )
 
 type fakeEngGateway struct {
+	t              *testing.T
 	srv            *httptest.Server
 	token          string
 	mu             sync.Mutex
@@ -40,6 +41,7 @@ type fakeEngGateway struct {
 func startFakeEngGateway(t *testing.T, controlToken string) *fakeEngGateway {
 	t.Helper()
 	g := &fakeEngGateway{
+		t:       t,
 		token:   controlToken,
 		tunnels: map[string]*flows.TunnelMux{},
 		httpReg: map[string]struct{ url, tok string }{},
@@ -169,7 +171,7 @@ func (g *fakeEngGateway) serve(w http.ResponseWriter, r *http.Request) {
 				var updates []string
 				var fbCause string
 				if fn != nil {
-					updates, fbCause = fn(nil, client, reg.url, reg.tok)
+					updates, fbCause = fn(g.t, client, reg.url, reg.tok)
 				}
 				for _, u := range updates {
 					send(map[string]any{
@@ -332,8 +334,9 @@ func TestACPGatewayExecutorTunnelAndHTTPEndToEnd(t *testing.T) {
 						return nil, nil, err
 					}
 					return m, func() {
-						_ = m.Stop(context.Background())
-						_ = m.Delete(context.Background())
+						cleanCtx := context.WithoutCancel(ctx)
+						_ = m.Stop(cleanCtx)
+						_ = m.Delete(cleanCtx)
 					}, nil
 				},
 			}
@@ -415,8 +418,9 @@ done
 					return nil, nil, err
 				}
 				return m, func() {
-					_ = m.Stop(context.Background())
-					_ = m.Delete(context.Background())
+					cleanCtx := context.WithoutCancel(ctx)
+					_ = m.Stop(cleanCtx)
+					_ = m.Delete(cleanCtx)
 				}, nil
 			},
 		}
@@ -455,8 +459,9 @@ done
 					return nil, nil, err
 				}
 				return m, func() {
-					_ = m.Stop(context.Background())
-					_ = m.Delete(context.Background())
+					cleanCtx := context.WithoutCancel(ctx)
+					_ = m.Stop(cleanCtx)
+					_ = m.Delete(cleanCtx)
 				}, nil
 			},
 		}
@@ -484,8 +489,9 @@ func TestACPGatewayExecutorIsolatedSandboxHydratesAndSyncsWorkspace(t *testing.T
 				return nil, nil, err
 			}
 			return m, func() {
-				_ = m.Stop(context.Background())
-				_ = m.Delete(context.Background())
+				cleanCtx := context.WithoutCancel(ctx)
+				_ = m.Stop(cleanCtx)
+				_ = m.Delete(cleanCtx)
 			}, nil
 		}
 	}
@@ -666,8 +672,9 @@ func TestACPGatewayExecutorForwardsSubagentProviderModelAndDelegation(t *testing
 						return nil, nil, err
 					}
 					return m, func() {
-						_ = m.Stop(context.Background())
-						_ = m.Delete(context.Background())
+						cleanCtx := context.WithoutCancel(ctx)
+						_ = m.Stop(cleanCtx)
+						_ = m.Delete(cleanCtx)
 					}, nil
 				},
 			}

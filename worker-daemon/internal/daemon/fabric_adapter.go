@@ -63,9 +63,10 @@ type InProcessJobClient struct {
 	maxRetainedTerminal int
 	now                 func() time.Time
 
-	lifeCtx    context.Context
-	lifeCancel context.CancelFunc
-	wg         sync.WaitGroup
+	lifeCtx       context.Context
+	lifeCancel    context.CancelFunc
+	stopLifeWatch func() bool
+	wg            sync.WaitGroup
 
 	seq atomic.Uint64
 
@@ -95,6 +96,16 @@ type inProcessJob struct {
 // NewInProcessJobClient validates cfg fail-closed and constructs an
 // InProcessJobClient.
 func NewInProcessJobClient(cfg InProcessJobClientConfig) (*InProcessJobClient, error) {
+	baseCtx := cfg.BaseContext
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	return NewInProcessJobClientWithContext(baseCtx, cfg)
+}
+
+// NewInProcessJobClientWithContext validates cfg fail-closed and constructs an
+// InProcessJobClient bound to baseCtx.
+func NewInProcessJobClientWithContext(baseCtx context.Context, cfg InProcessJobClientConfig) (*InProcessJobClient, error) {
 	if cfg.Registry == nil {
 		return nil, errors.New("daemon: fabric runtime registry is required")
 	}
@@ -129,13 +140,9 @@ func NewInProcessJobClient(cfg InProcessJobClientConfig) (*InProcessJobClient, e
 		workerID = "in-process"
 	}
 
-	baseCtx := cfg.BaseContext
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
 	lifeCtx, lifeCancel := context.WithCancel(baseCtx)
 
-	return &InProcessJobClient{
+	client := &InProcessJobClient{
 		registry:            cfg.Registry,
 		workerID:            workerID,
 		defaultMaxLogs:      maxLogs,
@@ -146,7 +153,19 @@ func NewInProcessJobClient(cfg InProcessJobClientConfig) (*InProcessJobClient, e
 		lifeCancel:          lifeCancel,
 		jobs:                make(map[string]*inProcessJob),
 		idem:                make(map[string]string),
-	}, nil
+	}
+	client.stopLifeWatch = context.AfterFunc(lifeCtx, client.cancelAllActive)
+	return client, nil
+}
+
+func (c *InProcessJobClient) cancelAllActive() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, job := range c.jobs {
+		if !job.status.State.IsTerminal() && job.cancel != nil {
+			job.cancel()
+		}
+	}
 }
 
 // SubmitJob validates spec fail-closed, resolves a matching SandboxRuntime from
@@ -198,12 +217,13 @@ func (c *InProcessJobClient) SubmitJob(ctx context.Context, spec fabric.ComputeJ
 		maxLogs = spec.Resources.MaxLogBytes
 	}
 
+	baseRunCtx := context.WithoutCancel(ctx)
 	var runCtx context.Context
 	var cancelRun context.CancelFunc
 	if spec.Resources.TimeoutSecs > 0 {
-		runCtx, cancelRun = context.WithTimeout(c.lifeCtx, time.Duration(spec.Resources.TimeoutSecs)*time.Second)
+		runCtx, cancelRun = context.WithTimeout(baseRunCtx, time.Duration(spec.Resources.TimeoutSecs)*time.Second)
 	} else {
-		runCtx, cancelRun = context.WithCancel(c.lifeCtx)
+		runCtx, cancelRun = context.WithCancel(baseRunCtx)
 	}
 
 	// Defensively clone spec inputs before handing to the background goroutine.
@@ -347,11 +367,6 @@ func (c *InProcessJobClient) Close(ctx context.Context) error {
 	if c == nil {
 		return nil
 	}
-	if ctx == nil {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(context.Background(), c.cleanupTimeout)
-		defer cancel()
-	}
 	c.mu.Lock()
 	c.closed = true
 	for _, job := range c.jobs {
@@ -366,8 +381,12 @@ func (c *InProcessJobClient) Close(ctx context.Context) error {
 		}
 	}
 	lifeCancel := c.lifeCancel
+	stopWatch := c.stopLifeWatch
 	c.mu.Unlock()
 
+	if stopWatch != nil {
+		stopWatch()
+	}
 	if lifeCancel != nil {
 		lifeCancel()
 	}
@@ -377,6 +396,16 @@ func (c *InProcessJobClient) Close(ctx context.Context) error {
 		c.wg.Wait()
 		close(done)
 	}()
+	if ctx == nil {
+		timer := time.NewTimer(c.cleanupTimeout)
+		defer timer.Stop()
+		select {
+		case <-done:
+			return nil
+		case <-timer.C:
+			return context.DeadlineExceeded
+		}
+	}
 	select {
 	case <-done:
 		return nil
@@ -438,7 +467,7 @@ func (c *InProcessJobClient) runJob(
 	cleanedUp := false
 	defer func() {
 		if !cleanedUp {
-			_ = c.cleanupSandbox(handle)
+			_ = c.cleanupSandbox(runCtx, handle)
 		}
 	}()
 
@@ -452,14 +481,14 @@ func (c *InProcessJobClient) runJob(
 
 	// Run Stop and Destroy strictly before publishing the terminal JobState so
 	// callers observing a terminal state are guaranteed cleanup has completed.
-	cleanupErr := c.cleanupSandbox(handle)
+	cleanupErr := c.cleanupSandbox(runCtx, handle)
 	cleanedUp = true
 
 	c.finishJob(job, exitCode, execErr, cleanupErr, runCtx, spec.Resources.TimeoutSecs)
 }
 
-func (c *InProcessJobClient) cleanupSandbox(handle fabric.SandboxHandle) error {
-	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(c.lifeCtx), c.cleanupTimeout)
+func (c *InProcessJobClient) cleanupSandbox(ctx context.Context, handle fabric.SandboxHandle) error {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.cleanupTimeout)
 	defer cancel()
 	stopErr := handle.Stop(cleanupCtx)
 	destroyErr := handle.Destroy(cleanupCtx)

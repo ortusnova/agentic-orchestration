@@ -635,7 +635,7 @@ func serveDaemonTestExec(w http.ResponseWriter, r *http.Request, podRoot string)
 		return sendFrame(0x2, msg)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	var stdinR io.Reader
 	var stdinW *io.PipeWriter

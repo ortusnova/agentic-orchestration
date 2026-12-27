@@ -466,9 +466,14 @@ type Server struct {
 
 // Serve listens on a Unix socket at path, readable only by this user.
 func Serve(path string, h http.Handler) (*Server, error) {
+	return ServeContext(context.Background(), path, h)
+}
+
+// ServeContext serves h on the Unix socket at path using ctx for the listen call.
+func ServeContext(ctx context.Context, path string, h http.Handler) (*Server, error) {
 	_ = os.Remove(path)
 	var lc net.ListenConfig
-	ln, err := lc.Listen(context.Background(), "unix", path)
+	ln, err := lc.Listen(ctx, "unix", path)
 	if err != nil {
 		return nil, fmt.Errorf("flows: listen %s: %w", path, err)
 	}

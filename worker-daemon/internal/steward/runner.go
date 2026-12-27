@@ -433,6 +433,12 @@ type Runner struct {
 // NewRunner wires all enabled steward workflows, step handlers, protected_paths
 // policy rails, bounded remediation guardrails, and the Hatchet worker.
 func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
+	return NewRunnerWithContext(context.Background(), cfg, deps)
+}
+
+// NewRunnerWithContext builds a steward Runner, propagating ctx to any
+// underlying Hatchet worker initialization.
+func NewRunnerWithContext(ctx context.Context, cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 	wfCfg := cfg.Workflows
 	if strings.TrimSpace(wfCfg.DeployEnv) == "" {
 		return nil, errors.New("steward: deploy_env is required in steward-workflows.yaml")
@@ -867,7 +873,7 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 	var worker *hatchet.Worker
 	if !deps.SkipWorkerInit && wfCfg.Hatchet.URL != "" && wfCfg.Hatchet.TokenFile != "" {
 		wCfg := buildWorkerConfig(wfCfg)
-		w, err := hatchet.NewWorker(hatchet.Options{
+		w, err := hatchet.NewWorkerWithContext(ctx, hatchet.Options{
 			Config:    wCfg,
 			Registry:  hatchetReg,
 			Probe:     deps.Probe,

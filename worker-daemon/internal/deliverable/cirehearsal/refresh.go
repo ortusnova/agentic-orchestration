@@ -284,7 +284,7 @@ func (r *RefreshRunner) Execute(ctx context.Context, in RefreshInput) (RefreshRe
 		var streamer *liveLogStreamer
 		if r.cfg.LogSink != nil && strings.TrimSpace(in.TaskRunExternalID) != "" {
 			streamer = newLiveLogStreamer(runCtx, in.TaskRunExternalID, r.cfg.LogSink)
-			defer streamer.Close()
+			defer streamer.Close(runCtx)
 		}
 		stdoutStr, stderrStr, exitCode, execErr = runHostExec(runCtx, argv, envSlice, streamer)
 	}

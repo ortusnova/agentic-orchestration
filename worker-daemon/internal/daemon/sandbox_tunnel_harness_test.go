@@ -525,7 +525,7 @@ func (j *job) startClusterHTTPExposure(ctx context.Context, cfg resolvedSandboxT
 	conflictRecovered := false
 	maybeRegistered := false
 	deregister := func() {
-		dctx, cancel := context.WithTimeout(context.Background(), sandboxDeregisterTimeout)
+		dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), sandboxDeregisterTimeout)
 		defer cancel()
 		if derr := j.flows.DeregisterSandboxHTTP(dctx, flows.SandboxHTTPDeregisterOptions{
 			Flow:                cfg.flow,
