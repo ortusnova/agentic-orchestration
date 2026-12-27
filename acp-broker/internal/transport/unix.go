@@ -31,6 +31,25 @@ func ServeUnix(ln net.Listener, b *broker.Broker) error {
 	}
 }
 
+const maxUnixCommandBytes = maxCommandBytes
+
+var errUnixLineTooLong = errors.New("unix viewer command line exceeds maximum length")
+
+func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
+	var out []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(out)+len(frag) > maxBytes {
+			return nil, errUnixLineTooLong
+		}
+		out = append(out, frag...)
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		return out, err
+	}
+}
+
 func serveConn(conn net.Conn, b *broker.Broker) {
 	v := b.Attach()
 
@@ -50,14 +69,15 @@ func serveConn(conn net.Conn, b *broker.Broker) {
 		_ = conn.Close()
 	}()
 
-	r := bufio.NewReader(conn)
+	r := bufio.NewReaderSize(conn, 4096)
 	for {
-		line, err := r.ReadBytes('\n')
+		line, err := readBoundedLine(r, maxUnixCommandBytes)
 		if len(line) > 0 {
 			v.CommandLine(line)
 		}
 		if err != nil {
 			v.Close()
+			_ = conn.Close()
 			return
 		}
 	}

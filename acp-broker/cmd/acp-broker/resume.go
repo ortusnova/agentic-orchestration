@@ -250,7 +250,11 @@ func validSnapshotRef(ref string) ([]string, bool) {
 func (c *resumeConfig) transcriptStore() (transcript.Store, error) {
 	switch c.transcripts.kind {
 	case storeHTTP:
-		return &transcript.HTTPStore{BaseURL: c.transcripts.url, Token: c.token, Client: c.httpClient()}, nil
+		client, err := c.httpClient()
+		if err != nil {
+			return nil, err
+		}
+		return &transcript.HTTPStore{BaseURL: c.transcripts.url, Token: c.token, Client: client}, nil
 	case storeFile:
 		return transcript.NewFileStore(c.transcripts.dir)
 	}
@@ -262,7 +266,11 @@ func (c *resumeConfig) transcriptStore() (transcript.Store, error) {
 func (c *resumeConfig) snapshotStore() (resume.SnapshotStore, error) {
 	switch c.snapshots.kind {
 	case storeHTTP:
-		return &resume.HTTPSnapshotStore{BaseURL: c.snapshots.url, Token: c.token, Client: c.httpClient()}, nil
+		client, err := c.httpClient()
+		if err != nil {
+			return nil, err
+		}
+		return &resume.HTTPSnapshotStore{BaseURL: c.snapshots.url, Token: c.token, Client: client}, nil
 	case storeFile:
 		return resume.NewFileSnapshotStore(c.snapshots.dir)
 	}
@@ -271,15 +279,12 @@ func (c *resumeConfig) snapshotStore() (resume.SnapshotStore, error) {
 
 // httpClient is the client the central stores use: mTLS when a client
 // certificate is configured, and the system's roots extended by -resume-ca.
-func (c *resumeConfig) httpClient() *http.Client {
+// Fails closed if TLS/mTLS configuration cannot be loaded.
+func (c *resumeConfig) httpClient() (*http.Client, error) {
 	if c.client != nil {
-		return c.client
+		return c.client, nil
 	}
-	client, err := buildResumeHTTPClient(c.ca, c.cert, c.key)
-	if err != nil {
-		return &http.Client{Timeout: resume.DefaultSnapshotTimeout}
-	}
-	return client
+	return buildResumeHTTPClient(c.ca, c.cert, c.key)
 }
 
 func buildResumeHTTPClient(caPath, certPath, keyPath string) (*http.Client, error) {

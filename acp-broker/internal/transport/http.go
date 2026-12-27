@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
@@ -69,11 +70,12 @@ type About struct {
 // GET /events, one command per POST /commands, and GET /state. GET /source
 // says, without a token, where to get the broker's source.
 type HTTP struct {
-	b        *broker.Broker
-	cfg      HTTPConfig
-	log      *slog.Logger
-	sessions *cookieSessions
-	mux      *http.ServeMux
+	b           *broker.Broker
+	cfg         HTTPConfig
+	tokenDigest [sha256.Size]byte
+	log         *slog.Logger
+	sessions    *cookieSessions
+	mux         *http.ServeMux
 }
 
 // NewHTTP returns the HTTP transport for b. It refuses a configuration
@@ -98,7 +100,14 @@ func NewHTTP(b *broker.Broker, cfg HTTPConfig) (*HTTP, error) {
 	if log == nil {
 		log = slog.Default()
 	}
-	h := &HTTP{b: b, cfg: cfg, log: log, sessions: newCookieSessions(), mux: http.NewServeMux()}
+	h := &HTTP{
+		b:           b,
+		cfg:         cfg,
+		tokenDigest: sha256.Sum256([]byte(cfg.Token)),
+		log:         log,
+		sessions:    newCookieSessions(),
+		mux:         http.NewServeMux(),
+	}
 	h.mux.HandleFunc("GET /events", h.authed(h.events))
 	h.mux.HandleFunc("POST /commands", h.authed(h.commands))
 	h.mux.HandleFunc("GET /state", h.authed(h.state))
@@ -115,10 +124,14 @@ func (h *HTTP) source(w http.ResponseWriter, _ *http.Request) {
 // Handler returns the transport's request handler.
 func (h *HTTP) Handler() http.Handler { return h.mux }
 
-// tokenMatches compares a presented credential with the viewer token in
-// constant time.
+// tokenMatches compares SHA-256 digests of the presented credential and
+// configured viewer token in constant time (eliminating length timing leaks).
 func (h *HTTP) tokenMatches(presented string) bool {
-	return presented != "" && subtle.ConstantTimeCompare([]byte(presented), []byte(h.cfg.Token)) == 1
+	if presented == "" {
+		return false
+	}
+	got := sha256.Sum256([]byte(presented))
+	return subtle.ConstantTimeCompare(got[:], h.tokenDigest[:]) == 1
 }
 
 func bearer(r *http.Request) string {
@@ -154,12 +167,18 @@ func (h *HTTP) state(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (h *HTTP) commands(w http.ResponseWriter, r *http.Request) {
-	data, err := io.ReadAll(io.LimitReader(r.Body, maxCommandBytes))
-	var cmd broker.Command
-	if err == nil {
-		err = json.Unmarshal(data, &cmd)
-	}
+	body := http.MaxBytesReader(w, r.Body, maxCommandBytes)
+	data, err := io.ReadAll(body)
 	if err != nil {
+		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
+			writeJSON(w, http.StatusRequestEntityTooLarge, broker.Event{Type: "error", Message: "command payload too large"})
+			return
+		}
+		writeJSON(w, http.StatusBadRequest, broker.Event{Type: "error", Message: "bad command: " + err.Error()})
+		return
+	}
+	var cmd broker.Command
+	if err := json.Unmarshal(data, &cmd); err != nil {
 		writeJSON(w, http.StatusBadRequest, broker.Event{Type: "error", Message: "bad command: " + err.Error()})
 		return
 	}
