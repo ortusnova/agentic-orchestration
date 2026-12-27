@@ -62,7 +62,6 @@ type Config struct {
 	DeployEnv     string
 
 	// Multi-tenant isolation settings (ao-control is always multi-tenant).
-	DefaultTenantID     string
 	PlatformAdminGroups []string
 
 	// Shared policy & internal tokens
@@ -196,7 +195,6 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	fs.StringVar(&cfg.ACPListen, "acp-listen", firstNonEmpty(os.Getenv("AO_ACP_LISTEN"), DefaultACPListen), "ACP gateway HTTP listen address (env: AO_ACP_LISTEN)")
 	fs.StringVar(&cfg.DeployEnv, "deploy-env", firstNonEmpty(os.Getenv("DEPLOY_ENV"), "dev"), "deployment environment tag (env: DEPLOY_ENV)")
 	var platformAdminGroupsCSV string
-	fs.StringVar(&cfg.DefaultTenantID, "default-tenant-id", firstNonEmpty(os.Getenv("AO_DEFAULT_TENANT_ID"), string(domain.DefaultTenantID)), "default tenant ID for static -operator-token when -operator-token-tenant is omitted (env: AO_DEFAULT_TENANT_ID)")
 	fs.StringVar(&platformAdminGroupsCSV, "platform-admin-groups", os.Getenv("AO_PLATFORM_ADMIN_GROUPS"), "comma-separated IdP groups granted cross-tenant platform admin privileges for tenant onboarding (env: AO_PLATFORM_ADMIN_GROUPS)")
 
 	// Shared policy & internal tokens
@@ -249,7 +247,7 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	fs.StringVar(&cfg.OperatorToken, "operator-token", os.Getenv("AO_OPERATOR_TOKEN"), "static Bearer operator token (defaults to least-privilege operator role only)")
 	fs.StringVar(&cfg.OperatorTokenFile, "operator-token-file", os.Getenv("AO_OPERATOR_TOKEN_FILE"), "file containing static Bearer operator token")
 	fs.StringVar(&operatorTokenRolesCSV, "operator-token-roles", os.Getenv("AO_OPERATOR_TOKEN_ROLES"), "optional comma-separated canonical roles for static --operator-token (operator,planner,approver; env: AO_OPERATOR_TOKEN_ROLES)")
-	fs.StringVar(&cfg.OperatorTokenTenant, "operator-token-tenant", os.Getenv("AO_OPERATOR_TOKEN_TENANT"), "optional tenant ID pinning static --operator-token in multi-tenant mode (defaults to -default-tenant-id; env: AO_OPERATOR_TOKEN_TENANT)")
+	fs.StringVar(&cfg.OperatorTokenTenant, "operator-token-tenant", os.Getenv("AO_OPERATOR_TOKEN_TENANT"), "required tenant ID pinning static --operator-token (env: AO_OPERATOR_TOKEN_TENANT)")
 	fs.StringVar(&allowedOriginsCSV, "allowed-origins", os.Getenv("AO_ALLOWED_ORIGINS"), "comma-separated extra allowed CSRF/WS origins")
 	fs.BoolVar(&cfg.RequireMFA, "require-mfa", parseBoolEnv("AO_REQUIRE_MFA"), "require MFA amr claim for approver actions")
 	fs.BoolVar(&cfg.RequireReasonOnReject, "require-reason-on-reject", false, "require non-empty reason on story rejection")
@@ -412,12 +410,6 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	}
 	cfg.Role = role
 
-	defaultTenant := domain.TenantID(cfg.DefaultTenantID).Normalized()
-	if err := defaultTenant.Validate(); err != nil {
-		return Config{}, fmt.Errorf("-default-tenant-id: %w", err)
-	}
-	cfg.DefaultTenantID = string(defaultTenant)
-
 	// Always validate -workclass-config fail-closed whenever provided!
 	workclasses, err := workclass.LoadOverlay(cfg.WorkClassConfigFile)
 	if err != nil {
@@ -465,8 +457,6 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 		return Config{}, err
 	}
 	cfg.Egress.AllowSessionTokens = allowSess
-	cfg.Egress.MultiTenant = true
-	cfg.Egress.DefaultTenantID = cfg.DefaultTenantID
 	cfg.Egress.ControlToken = cfg.ControlToken
 	cfg.Egress.ControlTokenFile = cfg.ControlTokenFile
 	cfg.Egress.ControlPlane = cfg.ControlPlaneURL
@@ -514,8 +504,6 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	cfg.ACP.EgressURL = cfg.SplitEgressURL
 	cfg.ACP.EgressTokenFile = cfg.SplitEgressTokenFile
 	cfg.ACP.RequireStatusAuth = true
-	cfg.ACP.MultiTenant = true
-	cfg.ACP.DefaultTenantID = cfg.DefaultTenantID
 
 	// Control-only features (NEVER parsed/mounted in --role=egress or --role=acp!)
 	if cfg.Role.runsControl() {
@@ -588,11 +576,9 @@ func (c Config) buildAuthConfig() (apihttp.AuthConfig, error) {
 				roles = append(roles, norm)
 			}
 		}
-		opTenant := domain.TenantID(firstNonEmpty(c.OperatorTokenTenant, c.DefaultTenantID)).Normalized()
-		if !opTenant.IsEmpty() {
-			if err := opTenant.Validate(); err != nil {
-				return apihttp.AuthConfig{}, fmt.Errorf("-operator-token-tenant: %w", err)
-			}
+		opTenant := domain.TenantID(c.OperatorTokenTenant).Normalized()
+		if err := opTenant.Validate(); err != nil {
+			return apihttp.AuthConfig{}, fmt.Errorf("-operator-token-tenant is required when -operator-token is set: %w", err)
 		}
 		bearerTokens = append(bearerTokens, apihttp.BearerTokenConfig{
 			Token:    opTok,
@@ -641,10 +627,8 @@ func (c Config) buildAuthConfig() (apihttp.AuthConfig, error) {
 			PasswordHash: strings.TrimSpace(c.LocalPasswordHash),
 			Username:     strings.TrimSpace(c.LocalUsername),
 		},
-		BearerTokens:    bearerTokens,
-		AllowedOrigins:  c.AllowedOrigins,
-		MultiTenant:     true,
-		DefaultTenantID: domain.TenantID(c.DefaultTenantID).Normalized(),
+		BearerTokens:   bearerTokens,
+		AllowedOrigins: c.AllowedOrigins,
 	}, nil
 }
 

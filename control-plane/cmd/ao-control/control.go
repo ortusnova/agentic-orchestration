@@ -100,14 +100,6 @@ func buildControlRuntime(
 		return nil, err
 	}
 
-	defaultTenantID := domain.TenantID(cfg.DefaultTenantID).Normalized()
-	if !defaultTenantID.IsEmpty() {
-		if err := defaultTenantID.Validate(); err != nil {
-			cleanupOnErr()
-			return nil, fmt.Errorf("default tenant id: %w", err)
-		}
-	}
-
 	// 2. Canonical WorkClass catalog (defaults to embedded presets when no overlay given).
 	catalog := cfg.WorkClasses
 	if catalog == nil {
@@ -126,8 +118,6 @@ func buildControlRuntime(
 		return nil, fmt.Errorf("auth config: %w", err)
 	}
 	authCfg.SystemStore = st
-	authCfg.MultiTenant = true
-	authCfg.DefaultTenantID = defaultTenantID
 	auth, err := apihttp.NewAuthenticator(authCfg)
 	if err != nil {
 		cleanupOnErr()
@@ -189,13 +179,11 @@ func buildControlRuntime(
 			workerTokens = []string{resolvedWorkerToken}
 		}
 		tokenSvc, err = tokens.NewService(tokens.Config{
-			ControlTokens:   []string{resolvedControlToken},
-			WorkerTokens:    workerTokens,
-			Store:           tokens.NewSQLStore(st),
-			ForgeMinter:     forgeMinter,
-			MultiTenant:     true,
-			DefaultTenantID: string(defaultTenantID),
-			Logger:          log,
+			ControlTokens: []string{resolvedControlToken},
+			WorkerTokens:  workerTokens,
+			Store:         tokens.NewSQLStore(st),
+			ForgeMinter:   forgeMinter,
+			Logger:        log,
 		})
 		if err != nil {
 			cleanupOnErr()
@@ -231,8 +219,6 @@ func buildControlRuntime(
 		Projects:      projectsCfg,
 		Store:         st,
 		PlanSyncStore: st,
-		TenantID:      defaultTenantID,
-		MultiTenant:   true,
 		Hatchet:       hatchetReader,
 		Logger:        log,
 	})
@@ -369,8 +355,6 @@ func buildControlRuntime(
 		SpecPRClient:          specPRClient,
 		Escalations:           escalations,
 		InternalToken:         resolvedControlToken,
-		MultiTenant:           true,
-		DefaultTenantID:       defaultTenantID,
 		RequireMFA:            cfg.RequireMFA,
 		RequireReasonOnReject: cfg.RequireReasonOnReject,
 		Logger:                log,
@@ -405,8 +389,6 @@ func buildControlRuntime(
 		SpanEmitter:       spanEmitter,
 		Redactor:          redactor,
 		DeployEnv:         cfg.DeployEnv,
-		MultiTenant:       true,
-		DefaultTenantID:   defaultTenantID,
 		Logger:            log,
 	})
 
@@ -431,8 +413,6 @@ func buildControlRuntime(
 		DisableEchoFallback: liveInteractive,
 		DeployEnv:           cfg.DeployEnv,
 		DefaultModel:        cfg.DefaultInteractiveModel,
-		MultiTenant:         true,
-		DefaultTenantID:     defaultTenantID,
 		Logger:              log,
 	})
 	if err != nil {
@@ -459,7 +439,7 @@ func buildControlRuntime(
 	})
 
 	// 14. Bundles & Checkpoints storage (/api/v1/bundles/*, /api/v1/checkpoints/*, /v1/workstreams/*/sessions*, /v1/snapshots*).
-	bundlesHandler, err := buildBundlesHandler(cfg, st, tokenSvc, defaultTenantID, resolvedControlToken, log)
+	bundlesHandler, err := buildBundlesHandler(cfg, st, tokenSvc, resolvedControlToken, log)
 	if err != nil {
 		cleanupOnErr()
 		return nil, fmt.Errorf("bundles handler: %w", err)
@@ -480,7 +460,7 @@ func buildControlRuntime(
 	}
 
 	// 16. Optional Story Dispatcher (/api/v1/dispatcher/*).
-	disp, dispHandler, err := buildStoryDispatcher(cfg, catalog, wcResolver, st, tokenSvc, defaultTenantID, resolvedControlToken, log)
+	disp, dispHandler, err := buildStoryDispatcher(cfg, catalog, wcResolver, st, tokenSvc, resolvedControlToken, log)
 	if err != nil {
 		cleanupOnErr()
 		return nil, fmt.Errorf("story dispatcher: %w", err)
@@ -498,7 +478,7 @@ func buildControlRuntime(
 		store: st,
 	}
 	intakeHandler, wsSpawnMCP, err := buildWorkstreamHandlers(
-		cfg, st, policyEval, wcResolver, budgetProvider, approvalStore, tokenSvc, defaultTenantID, resolvedControlToken, log,
+		cfg, st, policyEval, wcResolver, budgetProvider, approvalStore, tokenSvc, resolvedControlToken, log,
 	)
 	if err != nil {
 		cleanupOnErr()
@@ -509,7 +489,7 @@ func buildControlRuntime(
 	planningAdapter := &romcpPlanningStateAdapter{
 		provider: workLedger,
 	}
-	roRouter, err := buildROMCPRouter(cfg, st, planningAdapter, egressUsageProvider, tenantEgressUsageProvider, tokenSvc, defaultTenantID, resolvedControlToken, log)
+	roRouter, err := buildROMCPRouter(cfg, st, planningAdapter, egressUsageProvider, tenantEgressUsageProvider, tokenSvc, resolvedControlToken, log)
 	if err != nil {
 		cleanupOnErr()
 		return nil, fmt.Errorf("readonly mcp: %w", err)
@@ -674,8 +654,6 @@ func buildControlRuntime(
 		ControlTokens:    otlpControlTokens,
 		IntrospectGrant:  otlpIntrospect,
 		Authenticator:    auth,
-		MultiTenant:      true,
-		DefaultTenantID:  defaultTenantID,
 		Redactor:         redactor,
 		Logger:           log,
 	})
@@ -688,13 +666,11 @@ func buildControlRuntime(
 		Logger: log,
 	})
 	apihttp.RegisterProviderAuthRoutes(mux, auth, apihttp.ProviderAuthRouteDeps{
-		Store:           st,
-		ACPGateway:      acpGatewayClient,
-		FilesPolicy:     fpEngine,
-		DefaultModel:    cfg.DefaultInteractiveModel,
-		MultiTenant:     true,
-		DefaultTenantID: defaultTenantID,
-		Logger:          log,
+		Store:        st,
+		ACPGateway:   acpGatewayClient,
+		FilesPolicy:  fpEngine,
+		DefaultModel: cfg.DefaultInteractiveModel,
+		Logger:       log,
 	})
 	apihttp.RegisterACPWebSocketRoutes(mux, auth, apihttp.ACPWebSocketRouteDeps{
 		Manager: sessMgr,
@@ -828,7 +804,6 @@ func buildForgeServices(cfg Config, st *store.Store, forgeHTTPClient *http.Clien
 		Client:           forgeClient,
 		ForgeKind:        fk,
 		WebhookSecret:    cfg.ForgeWebhookSecret,
-		MultiTenant:      true,
 		UseTenantCatalog: true,
 		Logger:           log,
 	})
@@ -1335,7 +1310,7 @@ func buildHatchetLeaseClient(cfg Config) (apihttp.HatchetLeaseClient, error) {
 	})
 }
 
-func buildBundlesHandler(cfg Config, st *store.Store, tokenSvc *tokens.Service, defaultTenantID domain.TenantID, resolvedControlToken string, log *slog.Logger) (*bundles.Handler, error) {
+func buildBundlesHandler(cfg Config, st *store.Store, tokenSvc *tokens.Service, resolvedControlToken string, log *slog.Logger) (*bundles.Handler, error) {
 	var bStore bundles.Store
 	var err error
 	switch {
@@ -1346,12 +1321,10 @@ func buildBundlesHandler(cfg Config, st *store.Store, tokenSvc *tokens.Service, 
 			Region:          cfg.BundlesS3Region,
 			AccessKeyID:     cfg.BundlesS3Access,
 			SecretAccessKey: cfg.BundlesS3Secret,
-			RequireTenant:   true,
 		})
 	case strings.TrimSpace(cfg.BundlesDir) != "":
 		bStore, err = bundles.NewLocalStore(bundles.LocalStoreConfig{
-			RootDir:       cfg.BundlesDir,
-			RequireTenant: true,
+			RootDir: cfg.BundlesDir,
 		})
 	default:
 		return nil, nil
@@ -1385,8 +1358,6 @@ func buildBundlesHandler(cfg Config, st *store.Store, tokenSvc *tokens.Service, 
 		Store:           bStore,
 		AuthTokens:      authTokens,
 		IntrospectGrant: introspectGrant,
-		MultiTenant:     true,
-		DefaultTenantID: string(defaultTenantID),
 		SeedOnDemand:    newOnDemandBundleSeeder(cfg, st, bStore, log),
 		Logger:          log,
 	})
@@ -1488,7 +1459,6 @@ func buildStoryDispatcher(
 	wcResolver *apihttp.TenantWorkClassResolver,
 	st *store.Store,
 	tokenSvc *tokens.Service,
-	defaultTenantID domain.TenantID,
 	resolvedControlToken string,
 	log *slog.Logger,
 ) (*dispatcher.Dispatcher, *dispatcher.Handler, error) {
@@ -1522,8 +1492,6 @@ func buildStoryDispatcher(
 		Tokens:            &tenantAwareTokenMinter{tokens: tokenSvc, ledger: ledger},
 		Hatchet:           hatchetTrig,
 		Locker:            st,
-		MultiTenant:       true,
-		DefaultTenantID:   string(defaultTenantID),
 		PollInterval:      cfg.DispatcherInterval,
 		OnAttemptDispatched: func(ctx context.Context, tenantID string, story dispatcher.StoryRecord, outcome dispatcher.DispatchOutcome) {
 			if st == nil || strings.TrimSpace(tenantID) == "" {
@@ -1581,7 +1549,6 @@ func buildWorkstreamHandlers(
 	budgetProv workstream.BudgetProvider,
 	approvalStore workstream.PendingApprovalStore,
 	tokenSvc *tokens.Service,
-	defaultTenantID domain.TenantID,
 	resolvedControlToken string,
 	log *slog.Logger,
 ) (*workstream.IntakeHandler, *workstream.MCPServer, error) {
@@ -1635,8 +1602,6 @@ func buildWorkstreamHandlers(
 			WorkClassResolver: wsWCResolveFn,
 			Budget:            budgetProv,
 			Approvals:         approvalStore,
-			MultiTenant:       true,
-			DefaultTenantID:   string(defaultTenantID),
 			DeployEnv:         cfg.DeployEnv,
 			OnWorkstreamSpawned: func(ctx context.Context, resp workstream.SpawnWorkstreamResponse, req workstream.SpawnWorkstreamRequest) {
 				if st == nil || strings.TrimSpace(resp.TenantID) == "" {
@@ -1680,17 +1645,13 @@ func buildWorkstreamHandlers(
 			spawnerCfg.Submitter = hatchetClient
 		}
 		srv, err := workstream.NewMCPServer(workstream.MCPConfig{
-			RoutePath:       path,
-			AllowedFlows:    cfg.WorkstreamSpawnAllowedFlow,
-			MultiTenant:     true,
-			DefaultTenantID: string(defaultTenantID),
-			SpawnerConfig:   spawnerCfg,
+			RoutePath:     path,
+			AllowedFlows:  cfg.WorkstreamSpawnAllowedFlow,
+			SpawnerConfig: spawnerCfg,
 			Authenticator: &workstream.IntrospectAuthenticator{
-				IdentityHeader:  cfg.Egress.IdentityHeader,
-				AllowedFlows:    cfg.WorkstreamSpawnAllowedFlow,
-				Introspect:      wsIntrospect,
-				MultiTenant:     true,
-				DefaultTenantID: string(defaultTenantID),
+				IdentityHeader: cfg.Egress.IdentityHeader,
+				AllowedFlows:   cfg.WorkstreamSpawnAllowedFlow,
+				Introspect:     wsIntrospect,
 			},
 			Logger: log,
 		})
@@ -1706,8 +1667,6 @@ func buildWorkstreamHandlers(
 			TokenFile:             cfg.EventIntakeTokenFile,
 			UseControlToken:       cfg.EventIntakeTokenFile == "" && !cfg.EventIntakeAllowMTLS && !cfg.EventIntakeRequireMTLS && len(cfg.EventIntakeMTLSIDs) == 0,
 			Introspect:            wsIntrospect,
-			MultiTenant:           true,
-			DefaultTenantID:       string(defaultTenantID),
 			AllowMTLS:             cfg.EventIntakeAllowMTLS,
 			RequireMTLS:           cfg.EventIntakeRequireMTLS,
 			AllowedMTLSIdentities: cfg.EventIntakeMTLSIDs,
@@ -1726,12 +1685,6 @@ func buildWorkstreamHandlers(
 				intakeCfg.OnEvent = func(_ context.Context, ev workstream.NormalizedEvent) {
 					if (ev.EventType == workstream.EventWorkstreamCompleted || ev.EventType == workstream.EventWorkstreamFailed) && ev.WorkstreamID != "" {
 						trec.RecordCompleteForTenant(ev.TenantID, ev.WorkstreamID)
-					}
-				}
-			} else if rec, ok := wsSpawnMCP.Spawner().RuntimeState().(workstream.SpawnRecorder); ok {
-				intakeCfg.OnEvent = func(_ context.Context, ev workstream.NormalizedEvent) {
-					if (ev.EventType == workstream.EventWorkstreamCompleted || ev.EventType == workstream.EventWorkstreamFailed) && ev.WorkstreamID != "" {
-						rec.RecordComplete(ev.WorkstreamID)
 					}
 				}
 			}
@@ -1753,7 +1706,6 @@ func buildROMCPRouter(
 	egressUsageProvider romcp.EgressUsageProvider,
 	tenantEgressUsageProvider romcp.TenantEgressUsageProvider,
 	tokenSvc *tokens.Service,
-	defaultTenantID domain.TenantID,
 	resolvedControlToken string,
 	log *slog.Logger,
 ) (*romcp.Router, error) {
@@ -1764,8 +1716,6 @@ func buildROMCPRouter(
 	if roCfg.Logger == nil {
 		roCfg.Logger = log
 	}
-	roCfg.MultiTenant = true
-	roCfg.DefaultTenantID = string(defaultTenantID)
 	roCfg.FactoryState.PlanningProvider = planningProvider
 	if roCfg.FactoryState.TenantEgressUsageProvider == nil && tenantEgressUsageProvider != nil {
 		roCfg.FactoryState.TenantEgressUsageProvider = tenantEgressUsageProvider
@@ -1845,12 +1795,10 @@ func buildROMCPRouter(
 			}
 		}
 		roCfg.Authenticator = &romcp.IntrospectAuthenticator{
-			IdentityHeader:  cfg.Egress.IdentityHeader,
-			AllowedFlows:    roCfg.AllowedFlows,
-			InternalTokens:  internalTokens,
-			Introspect:      introspectFn,
-			MultiTenant:     true,
-			DefaultTenantID: string(defaultTenantID),
+			IdentityHeader: cfg.Egress.IdentityHeader,
+			AllowedFlows:   roCfg.AllowedFlows,
+			InternalTokens: internalTokens,
+			Introspect:     introspectFn,
 		}
 	}
 	return romcp.NewRouter(roCfg)

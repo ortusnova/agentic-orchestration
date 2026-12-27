@@ -41,12 +41,12 @@ func TestOnDemandBundleSeederMaterializesRealGitBundle(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 	if err := st.System(ctx, func(sys system.Repos) error {
-		_, err := sys.Tenants.UpsertTenant(ctx, domain.Tenant{ID: domain.DefaultTenantID, Slug: "default", Name: "Default", Status: domain.TenantStatusActive})
+		_, err := sys.Tenants.UpsertTenant(ctx, domain.Tenant{ID: testPlatformTenantID, Slug: "default", Name: "Default", Status: domain.TenantStatusActive})
 		return err
 	}); err != nil {
 		t.Fatalf("provision default tenant: %v", err)
 	}
-	if err := st.WithTx(ctx, domain.DefaultTenantID, func(repos store.Repos) error {
+	if err := st.WithTx(ctx, testPlatformTenantID, func(repos store.Repos) error {
 		_, upErr := repos.Execution.UpsertWorkstream(ctx, domain.Workstream{
 			ID:     "rtask-demo-1",
 			Kind:   "remote-task",
@@ -78,7 +78,7 @@ func TestOnDemandBundleSeederMaterializesRealGitBundle(t *testing.T) {
 	h, err := bundles.NewHandler(bundles.HandlerConfig{
 		Store:               bStore,
 		AuthTokens:          []string{"test-bundle-tok"},
-		StaticTokenTenantID: string(domain.DefaultTenantID),
+		StaticTokenTenantID: string(testPlatformTenantID),
 		SeedOnDemand:        seeder.Seed,
 	})
 	if err != nil {
@@ -125,7 +125,7 @@ func TestOnDemandBundleSeederMaterializesRealGitBundle(t *testing.T) {
 	runTestGit(t, dstRepo, "fetch", "-q", "--update-head-ok", bundleFile, "+refs/*:refs/*")
 
 	// 2. Query-param repo not registered in tenant DB catalog is refused fail-closed.
-	tenantCtx := bundles.ContextWithTenant(ctx, string(domain.DefaultTenantID))
+	tenantCtx := bundles.ContextWithTenant(ctx, string(testPlatformTenantID))
 	q := url.Values{"repo": {"evil/repo"}, "base_branch": {"main"}}
 	if _, err := seeder.Seed(tenantCtx, "ws-unlisted/seed.bundle", q); err == nil {
 		t.Fatal("expected unregistered repo to fail closed")
@@ -151,7 +151,7 @@ func TestOnDemandBundleSeederMaterializesRealGitBundle(t *testing.T) {
 	}
 
 	// Register repo in DB catalog -> now allowed for that tenant, still denied for another tenant.
-	if err := st.WithTx(ctx, domain.DefaultTenantID, func(repos store.Repos) error {
+	if err := st.WithTx(ctx, testPlatformTenantID, func(repos store.Repos) error {
 		proj, err := repos.Catalog.CreateProject(ctx, domain.ProjectRecord{Slug: "demo-proj", Name: "Demo"})
 		if err != nil {
 			return err
@@ -165,7 +165,7 @@ func TestOnDemandBundleSeederMaterializesRealGitBundle(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("register repo in catalog: %v", err)
 	}
-	if !emptyAllowSeeder.repoAllowed(tenantCtx, domain.DefaultTenantID, "tenant-org/registered-repo") {
+	if !emptyAllowSeeder.repoAllowed(tenantCtx, testPlatformTenantID, "tenant-org/registered-repo") {
 		t.Fatal("expected registered tenant DB repo to be allowed")
 	}
 	if emptyAllowSeeder.repoAllowed(tenantCtx, domain.TenantID("other-tenant"), "tenant-org/registered-repo") {

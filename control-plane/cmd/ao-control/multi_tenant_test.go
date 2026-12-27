@@ -40,44 +40,42 @@ func seedTestTenants(t *testing.T, st *store.Store, tenantIDs ...domain.TenantID
 }
 
 func TestMultiTenantCLIFlagsAndValidation(t *testing.T) {
-	t.Setenv("AO_DEFAULT_TENANT_ID", "")
+	t.Setenv("AO_OPERATOR_TOKEN_TENANT", "")
 
-	// Always multi-tenant by default; DefaultTenantID defaults to "default".
+	// Always multi-tenant by default with zero legacy default-tenant flags.
 	cfg, err := parseFlags(nil, io.Discard)
 	if err != nil {
 		t.Fatalf("parseFlags(nil): %v", err)
 	}
-	if cfg.DefaultTenantID != string(domain.DefaultTenantID) {
-		t.Fatalf("default DefaultTenantID = %q, want %q", cfg.DefaultTenantID, domain.DefaultTenantID)
-	}
-	if !cfg.Egress.MultiTenant || !cfg.ACP.MultiTenant || cfg.ACP.DefaultTenantID != string(domain.DefaultTenantID) {
-		t.Fatalf("always-multi-tenant propagation mismatch: Egress.MultiTenant=%v ACP.MultiTenant=%v DefaultTenantID=%q",
-			cfg.Egress.MultiTenant, cfg.ACP.MultiTenant, cfg.ACP.DefaultTenantID)
+	if _, err := cfg.buildAuthConfig(); err != nil {
+		t.Fatalf("buildAuthConfig(default): %v", err)
 	}
 
-	// Env var populates DefaultTenantID while MultiTenant remains unconditionally true.
-	t.Setenv("AO_DEFAULT_TENANT_ID", "acme-corp")
-	cfg, err = parseFlags(nil, io.Discard)
+	// Static -operator-token MUST fail closed when -operator-token-tenant is omitted.
+	cfgNoTenant, err := parseFlags([]string{"-operator-token=static-tok"}, io.Discard)
 	if err != nil {
-		t.Fatalf("parseFlags(env): %v", err)
+		t.Fatalf("parseFlags(-operator-token): %v", err)
 	}
-	if cfg.DefaultTenantID != "acme-corp" {
-		t.Fatalf("env DefaultTenantID = %q, want acme-corp", cfg.DefaultTenantID)
-	}
-	authCfg, err := cfg.buildAuthConfig()
-	if err != nil {
-		t.Fatalf("buildAuthConfig: %v", err)
-	}
-	if !authCfg.MultiTenant || authCfg.DefaultTenantID != "acme-corp" {
-		t.Fatalf("buildAuthConfig = (MultiTenant=%v, DefaultTenantID=%q), want (true, acme-corp)", authCfg.MultiTenant, authCfg.DefaultTenantID)
-	}
-	if !cfg.ACP.MultiTenant || cfg.ACP.DefaultTenantID != "acme-corp" {
-		t.Fatalf("ACP env propagation = (MultiTenant=%v, DefaultTenantID=%q), want (true, acme-corp)", cfg.ACP.MultiTenant, cfg.ACP.DefaultTenantID)
+	if _, err := cfgNoTenant.buildAuthConfig(); err == nil {
+		t.Fatal("expected buildAuthConfig with -operator-token and empty -operator-token-tenant to fail closed")
 	}
 
-	// Invalid -default-tenant-id and removed legacy flags fail closed.
-	t.Setenv("AO_DEFAULT_TENANT_ID", "")
+	// Explicit -operator-token-tenant pins the static operator token cleanly.
+	cfgPinned, err := parseFlags([]string{"-operator-token=static-tok", "-operator-token-tenant=acme-corp"}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseFlags(pinned operator token): %v", err)
+	}
+	authCfg, err := cfgPinned.buildAuthConfig()
+	if err != nil {
+		t.Fatalf("buildAuthConfig(pinned): %v", err)
+	}
+	if len(authCfg.BearerTokens) != 1 || authCfg.BearerTokens[0].TenantID != "acme-corp" {
+		t.Fatalf("pinned bearer token config = %+v, want TenantID=acme-corp", authCfg.BearerTokens)
+	}
+
+	// Removed legacy flags MUST fail closed.
 	for _, args := range [][]string{
+		{"-default-tenant-id=acme"},
 		{"-default-tenant-id=bad/tenant"},
 		{"-default-tenant-id="},
 		{"-multi-tenant=true"},
@@ -97,7 +95,7 @@ func TestStoreApprovalAdapterTenantIsolationAndFailClosed(t *testing.T) {
 		t.Fatalf("store.Open: %v", err)
 	}
 	defer func() { _ = st.Close() }()
-	seedTestTenants(t, st, domain.DefaultTenantID, "tenant-a", "tenant-b")
+	seedTestTenants(t, st, testPlatformTenantID, "tenant-a", "tenant-b")
 
 	mtAdapter := &storeApprovalAdapter{
 		store: st,
@@ -161,7 +159,7 @@ func TestStoryLedgerAdapterAndTokenMinterMultiTenant(t *testing.T) {
 		t.Fatalf("store.Open: %v", err)
 	}
 	defer func() { _ = st.Close() }()
-	seedTestTenants(t, st, domain.DefaultTenantID, "tenant-a", "tenant-b")
+	seedTestTenants(t, st, testPlatformTenantID, "tenant-a", "tenant-b")
 
 	// Seed an approved story in tenant-a and another in tenant-b.
 	seedApprovedStory := func(tid domain.TenantID, storyID, title string) {
@@ -241,7 +239,6 @@ func TestStoryLedgerAdapterAndTokenMinterMultiTenant(t *testing.T) {
 	tokenSvc, err := tokens.NewService(tokens.Config{
 		ControlTokens: []string{"ctrl-mt-secret"},
 		Store:         tokens.NewSQLStore(st),
-		MultiTenant:   true,
 	})
 	if err != nil {
 		t.Fatalf("tokens.NewService: %v", err)
@@ -279,7 +276,6 @@ func TestSessionCallbackTokenVerifierPopulatesTenantFromIntrospect(t *testing.T)
 	tokenSvc, err := tokens.NewService(tokens.Config{
 		ControlTokens: []string{"ctrl-cb-secret"},
 		Store:         tokens.NewSQLStore(st),
-		MultiTenant:   true,
 	})
 	if err != nil {
 		t.Fatalf("tokens.NewService: %v", err)

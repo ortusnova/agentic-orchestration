@@ -26,7 +26,7 @@ func TestSQLTokenStoreLifecycleAndSharedHAReplicas(t *testing.T) {
 	}
 	defer func() { _ = stA.Close() }()
 	if err := stA.System(ctx, func(sys system.Repos) error {
-		_, err := sys.Tenants.UpsertTenant(ctx, domain.Tenant{ID: domain.DefaultTenantID, Slug: "default", Name: "Default", Status: domain.TenantStatusActive})
+		_, err := sys.Tenants.UpsertTenant(ctx, domain.Tenant{ID: testPlatformTenantID, Slug: "default", Name: "Default", Status: domain.TenantStatusActive})
 		return err
 	}); err != nil {
 		t.Fatalf("provision default tenant: %v", err)
@@ -40,7 +40,7 @@ func TestSQLTokenStoreLifecycleAndSharedHAReplicas(t *testing.T) {
 
 	sqlA := tokens.NewSQLStore(stA)
 	sqlB := tokens.NewSQLStore(stB)
-	const defaultTenant = string(domain.DefaultTenantID)
+	const defaultTenant = string(testPlatformTenantID)
 
 	h1 := sha256.Sum256([]byte("tok-job-1"))
 	h2 := sha256.Sum256([]byte("tok-job-2"))
@@ -161,6 +161,7 @@ func TestSQLTokenStoreLifecycleAndSharedHAReplicas(t *testing.T) {
 	}
 
 	minted, err := replicaA.Mint(ctx, tokens.MintRequest{
+		TenantID:    defaultTenant,
 		Flow:        "session",
 		Principal:   "user:alice",
 		SessionID:   "isess-ha-1",
@@ -177,7 +178,7 @@ func TestSQLTokenStoreLifecycleAndSharedHAReplicas(t *testing.T) {
 	if grant == nil || grant.Flow != "session" || grant.Principal != "user:alice" || grant.SessionID != "isess-ha-1" {
 		t.Fatalf("replica B Introspect grant = %+v, want session grant for user:alice/isess-ha-1", grant)
 	}
-	revResp, err := replicaB.Revoke(ctx, tokens.RevokeRequest{Token: minted.Token})
+	revResp, err := replicaB.Revoke(ctx, tokens.RevokeRequest{TenantID: defaultTenant, Token: minted.Token})
 	if err != nil || revResp.Revoked != 1 {
 		t.Fatalf("replica B Revoke = (%+v, %v), want (Revoked:1, nil)", revResp, err)
 	}

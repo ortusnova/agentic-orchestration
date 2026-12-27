@@ -279,7 +279,7 @@ func TestAOControlLiveIntegrationSuite(t *testing.T) {
 	}))
 	defer fakeForge.Close()
 
-	seedProxyMembershipsForTest(t, dbPath, domain.DefaultTenantID, map[string][]domain.Role{
+	seedProxyMembershipsForTest(t, dbPath, testPlatformTenantID, map[string][]domain.Role{
 		"uid-dana":          {domain.RoleOperator, domain.RoleApprover},
 		"uid-live-approver": {domain.RoleApprover},
 	})
@@ -292,6 +292,7 @@ func TestAOControlLiveIntegrationSuite(t *testing.T) {
 		"-sqlite-path=" + dbPath,
 		"-control-token=" + controlSecret,
 		"-operator-token=" + operatorToken,
+		"-operator-token-tenant=" + string(testPlatformTenantID),
 		"-operator-token-roles=operator,planner",
 		"-trust-proxy-headers",
 		"-trusted-proxy-cidrs=127.0.0.1/32",
@@ -402,7 +403,7 @@ func TestAOControlLiveIntegrationSuite(t *testing.T) {
 		defer func() { _ = roStore.Close() }()
 
 		var audits []domain.ApprovalRecord
-		if err := roStore.Read(context.Background(), domain.DefaultTenantID, func(repos store.Repos) error {
+		if err := roStore.Read(context.Background(), testPlatformTenantID, func(repos store.Repos) error {
 			var listErr error
 			audits, listErr = repos.Approvals.ListApprovalAudit(context.Background(), store.ApprovalAuditFilter{
 				StoryID: "story-live-approval-1",
@@ -460,7 +461,7 @@ func TestAOControlLiveIntegrationSuite(t *testing.T) {
 		defer func() { _ = roStore.Close() }()
 
 		var before domain.ForgeSyncState
-		if err := roStore.Read(context.Background(), domain.DefaultTenantID, func(repos store.Repos) error {
+		if err := roStore.Read(context.Background(), testPlatformTenantID, func(repos store.Repos) error {
 			var getErr error
 			before, getErr = repos.Forge.GetForgeSyncState(context.Background(), domain.ForgeKindGitHub, "example-org/demo")
 			return getErr
@@ -530,7 +531,7 @@ func TestAOControlLiveIntegrationSuite(t *testing.T) {
 
 		// Cursor invariant: webhook MUST NOT advance cursor_updated_at or last_pr_number!
 		var after domain.ForgeSyncState
-		if err := roStore.Read(context.Background(), domain.DefaultTenantID, func(repos store.Repos) error {
+		if err := roStore.Read(context.Background(), testPlatformTenantID, func(repos store.Repos) error {
 			var getErr error
 			after, getErr = repos.Forge.GetForgeSyncState(context.Background(), domain.ForgeKindGitHub, "example-org/demo")
 			return getErr
@@ -956,6 +957,7 @@ deliverables:
 		"-control-token-file=" + ctrlTokFile,
 		"-session-secret=split-session-secret-0123456789abcdef",
 		"-operator-token=" + opToken,
+		"-operator-token-tenant=" + string(testPlatformTenantID),
 		"-operator-token-roles=operator,planner,approver",
 		"-egress-url=http://" + egAddrs.Egress,
 		"-acp-url=http://" + acpAddrs.ACP,
@@ -1016,7 +1018,7 @@ deliverables:
 		t.Fatalf("open split store: %v", err)
 	}
 	defer func() { _ = st.Close() }()
-	if err := st.WithTx(context.Background(), domain.DefaultTenantID, func(repos store.Repos) error {
+	if err := st.WithTx(context.Background(), testPlatformTenantID, func(repos store.Repos) error {
 		if _, upErr := repos.Execution.UpsertWorkstream(context.Background(), domain.Workstream{
 			ID:       "ws-live-broker",
 			Project:  "default",
@@ -1063,7 +1065,7 @@ deliverables:
 	status, mintRaw := httpDoJSON(t, http.MethodPost, ctrlBase+"/api/v1/tokens/mint", map[string]string{
 		"Authorization": "Bearer " + ctrlToken,
 	}, map[string]any{
-		"tenant_id":   "default",
+		"tenant_id":   string(testPlatformTenantID),
 		"job":         "job-split-romcp",
 		"attempt":     1,
 		"flow":        "mcp",

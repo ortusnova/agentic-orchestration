@@ -133,16 +133,9 @@ var explicitNonAPIHTTPRoutes = map[string]string{
 	"internal/tokens:/api/v1/tokens/forge-token":                         "wrapped in s.AuthMiddleware",
 }
 
-// trackedAOControlZeroValueMultiTenantVars is a strict fail-closed ratchet for
-// pre-existing zero-value config struct variables in cmd/ao-control/config.go
-// whose MultiTenant field is set downstream in buildROMCPRouter rather than at
-// declaration time. Phase 2.1 deletes MultiTenant globally and burns this map
-// down to empty; adding any new zero-value config struct fails immediately, and
-// cleaning up either entry without removing it here fails immediately.
-var trackedAOControlZeroValueMultiTenantVars = map[string]string{
-	"cmd/ao-control/config.go:roMCP":  "Phase 2.1: CLI flag scratch romcp.Config; MultiTenant set in control.go:buildROMCPRouter",
-	"cmd/ao-control/config.go:merged": "Phase 2.1: resolved romcp.Config; MultiTenant set in control.go:buildROMCPRouter",
-}
+// trackedAOControlZeroValueMultiTenantVars is burned down to empty (0 entries):
+// all MultiTenant / RequireTenant config fields have been deleted globally.
+var trackedAOControlZeroValueMultiTenantVars = map[string]string{}
 
 var (
 	loadOnce     sync.Once

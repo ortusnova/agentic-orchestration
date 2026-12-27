@@ -50,65 +50,11 @@ var apiHTTPDirectStoreRatchet = map[string]int{
 // all files in control-plane/internal/api/http.
 const apiHTTPDirectStoreCallCeiling = 80
 
-// multiTenantToggleRatchetFiles freezes the exact sorted list of non-test files
-// (relative to control-plane/) declaring or referencing any legacy single-vs-
-// multi-tenant toggle symbol (MultiTenant, multiTenant, RequireTenant,
-// DefaultTenantID, defaultTenantID).
-//
-// Phase 2 burns this list down to empty. Adding any new file OR cleaning up an
-// existing file without removing it here fails closed immediately.
-var multiTenantToggleRatchetFiles = []string{
-	"cmd/ao-control/acp_role.go",
-	"cmd/ao-control/config.go",
-	"cmd/ao-control/control.go",
-	"cmd/ao-control/egress_role.go",
-	"cmd/ao-control/main.go",
-	"internal/acpgateway/auth_custody.go",
-	"internal/acpgateway/gateway.go",
-	"internal/acpgateway/introspect.go",
-	"internal/acpgateway/openbao.go",
-	"internal/acpgateway/session.go",
-	"internal/api/domain/tenant.go",
-	"internal/api/http/auth.go",
-	"internal/api/http/backlog.go",
-	"internal/api/http/boundary_proposals.go",
-	"internal/api/http/config.go",
-	"internal/api/http/escalations.go",
-	"internal/api/http/forge_sync.go",
-	"internal/api/http/interactive_sessions.go",
-	"internal/api/http/interactive_sessions_broker.go",
-	"internal/api/http/interactive_sessions_events.go",
-	"internal/api/http/interactive_sessions_grants.go",
-	"internal/api/http/interactive_sessions_lifecycle.go",
-	"internal/api/http/interactive_sessions_reaper.go",
-	"internal/api/http/otlp_relay.go",
-	"internal/api/http/planning_routes.go",
-	"internal/api/http/projects_graph.go",
-	"internal/api/http/projects_handlers.go",
-	"internal/api/http/projects_validation.go",
-	"internal/api/http/provider_auth_routes.go",
-	"internal/api/http/remote_tasks.go",
-	"internal/api/http/remote_tasks_routing.go",
-	"internal/api/http/session_routes.go",
-	"internal/bundles/handler.go",
-	"internal/bundles/local.go",
-	"internal/bundles/s3.go",
-	"internal/bundles/types.go",
-	"internal/dispatcher/dispatcher.go",
-	"internal/dispatcher/types.go",
-	"internal/egress/egress.go",
-	"internal/egress/forge.go",
-	"internal/egress/llm.go",
-	"internal/romcp/cluster.go",
-	"internal/romcp/config.go",
-	"internal/romcp/factory.go",
-	"internal/romcp/mcp.go",
-	"internal/romcp/openobserve.go",
-	"internal/tokens/service.go",
-	"internal/workstream/intake.go",
-	"internal/workstream/mcp.go",
-	"internal/workstream/spawn.go",
-}
+// multiTenantToggleRatchetFiles is burned down to empty (0 files), enforcing an
+// unconditional global AST ban across all non-test files in control-plane/...
+// against declaring or referencing any legacy single-vs-multi-tenant toggle
+// symbol (MultiTenant, multiTenant, RequireTenant, DefaultTenantID, defaultTenantID).
+var multiTenantToggleRatchetFiles = []string{}
 
 var legacyMultiTenantSymbols = map[string]bool{
 	"MultiTenant":     true,

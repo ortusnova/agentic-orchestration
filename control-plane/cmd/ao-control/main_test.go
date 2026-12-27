@@ -91,6 +91,8 @@ func writeTempSecret(t *testing.T, dir, name, value string) string {
 	return p
 }
 
+const testPlatformTenantID = domain.TenantID("tenant-test")
+
 func ensureBootstrappedSQLiteForTest(t *testing.T, args []string) {
 	t.Helper()
 	var sqlitePath string
@@ -121,7 +123,7 @@ func ensureBootstrappedSQLiteForTest(t *testing.T, args []string) {
 	var out, errBuf bytes.Buffer
 	if err := admin.RunInstall(ctx, []string{
 		"-sqlite-path", sqlitePath,
-		"-tenant-id", string(domain.DefaultTenantID),
+		"-tenant-id", string(testPlatformTenantID),
 	}, &out, &errBuf); err != nil && !domain.IsCode(err, domain.ErrCodeConflict) {
 		t.Fatalf("bootstrap test sqlite %s via admin.RunInstall: %v (%s)", sqlitePath, err, errBuf.String())
 	}
@@ -583,6 +585,7 @@ func TestControlRoleSplitModeWithHTTPEgressAndACP(t *testing.T) {
 		"-sqlite-path=" + filepath.Join(dir, "control.db"),
 		"-control-token-file=" + ctrlTokFile,
 		"-operator-token=split-op-token",
+		"-operator-token-tenant=" + string(testPlatformTenantID),
 		"-egress-url=http://" + egAddrs.Egress,
 		"-acp-url=http://" + acpAddrs.ACP,
 	})
@@ -626,7 +629,7 @@ func TestAllRoleEndToEndIntegration(t *testing.T) {
 	defer fakeHatchet.Close()
 
 	dbPath := filepath.Join(dir, "monolith.db")
-	seedProxyMembershipsForTest(t, dbPath, domain.DefaultTenantID, map[string][]domain.Role{
+	seedProxyMembershipsForTest(t, dbPath, testPlatformTenantID, map[string][]domain.Role{
 		"alice": {domain.RoleOperator},
 		"bob":   {domain.RoleOperator, domain.RoleApprover},
 	})
@@ -639,6 +642,7 @@ func TestAllRoleEndToEndIntegration(t *testing.T) {
 		"-sqlite-path=" + dbPath,
 		"-control-token=all-ctrl-token",
 		"-operator-token=all-operator-token",
+		"-operator-token-tenant=" + string(testPlatformTenantID),
 		"-operator-token-roles=operator,planner,approver",
 		"-trust-proxy-headers",
 		"-trusted-proxy-cidrs=127.0.0.1/32",
@@ -756,7 +760,7 @@ func TestAllRoleEndToEndIntegration(t *testing.T) {
 
 	// 7. Attempt tokens mint -> bundles upload -> read-only MCP factory-state (in-process PlanningStateProvider!).
 	status, raw = httpDoJSON(t, http.MethodPost, ctrlBase+"/api/v1/tokens/mint", ctrlAuth, map[string]any{
-		"tenant_id":   "default",
+		"tenant_id":   string(testPlatformTenantID),
 		"job":         "job-e2e-1",
 		"attempt":     1,
 		"flow":        "mcp",
@@ -844,7 +848,7 @@ func TestOperatorTokenDefaultLeastPrivilegeAndRoleValidation(t *testing.T) {
 
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "rbac.db")
-	seedProxyMembershipsForTest(t, dbPath, domain.DefaultTenantID, map[string][]domain.Role{
+	seedProxyMembershipsForTest(t, dbPath, testPlatformTenantID, map[string][]domain.Role{
 		"planner-user": {domain.RolePlanner},
 	})
 	addrs := startRole(t, []string{
@@ -852,6 +856,7 @@ func TestOperatorTokenDefaultLeastPrivilegeAndRoleValidation(t *testing.T) {
 		"-control-listen=127.0.0.1:0",
 		"-sqlite-path=" + dbPath,
 		"-operator-token=default-op-token",
+		"-operator-token-tenant=" + string(testPlatformTenantID),
 		"-trust-proxy-headers",
 		"-trusted-proxy-cidrs=127.0.0.1/32",
 		"-proxy-auth-enable",

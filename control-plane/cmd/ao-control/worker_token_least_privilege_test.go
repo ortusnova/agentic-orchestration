@@ -81,7 +81,6 @@ func TestOperatorTokenTenantAndWorkerTokenLeastPrivilege(t *testing.T) {
 
 	addrs := startRole(t, []string{
 		"-role=all",
-		"-default-tenant-id=tenant-a",
 		"-deploy-env=test-lp",
 		"-control-listen=127.0.0.1:0",
 		"-egress-listen=127.0.0.1:0",
@@ -91,6 +90,7 @@ func TestOperatorTokenTenantAndWorkerTokenLeastPrivilege(t *testing.T) {
 		"-control-token=" + ctrlSecret,
 		"-worker-token=" + workerSecret,
 		"-operator-token=" + operatorSecret,
+		"-operator-token-tenant=tenant-a",
 		"-dispatcher-enable=true",
 		"-hatchet-url=" + fakeHatchet.URL,
 		"-hatchet-tenant=hatchet-t1",

@@ -127,7 +127,6 @@ func TestSubagentDelegationMultiTenantAndPerUserIsolation(t *testing.T) {
 			Addr:             baoSrv.URL,
 			Token:            "test-bao-token",
 			AllowHTTP:        true,
-			MultiTenant:      true,
 			HydrationBaseDir: t.TempDir(),
 		},
 	}, nil)
@@ -172,7 +171,6 @@ func TestSubagentDelegationMultiTenantAndPerUserIsolation(t *testing.T) {
 	}
 
 	auth, err := apihttp.NewAuthenticator(apihttp.AuthConfig{
-		MultiTenant:       true,
 		TrustProxyHeaders: true,
 		TrustedProxyCIDRs: []string{"127.0.0.1/32", "192.0.2.0/24"},
 		Proxy: apihttp.ProxyAuthConfig{
@@ -197,7 +195,6 @@ func TestSubagentDelegationMultiTenantAndPerUserIsolation(t *testing.T) {
 		Catalog:         wcCat,
 		Dispatcher:      disp,
 		ProviderCatalog: acpClient,
-		MultiTenant:     true,
 	})
 
 	mux := http.NewServeMux()

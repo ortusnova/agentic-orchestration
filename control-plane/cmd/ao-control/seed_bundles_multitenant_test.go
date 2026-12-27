@@ -61,8 +61,7 @@ func TestOnDemandBundleSeederMultiTenantBlocksGlobalForgeReposAndCrossTenantRepo
 	seedRepo("tenant-b", "beta/repo-b")
 
 	bStore, err := bundles.NewLocalStore(bundles.LocalStoreConfig{
-		RootDir:       t.TempDir(),
-		RequireTenant: true,
+		RootDir: t.TempDir(),
 	})
 	if err != nil {
 		t.Fatalf("NewLocalStore: %v", err)
