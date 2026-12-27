@@ -53,18 +53,30 @@ var (
 )
 
 var (
-	prefixUnspecifiedV4 = netip.MustParsePrefix("0.0.0.0/8")
-	prefixLoopbackV4    = netip.MustParsePrefix("127.0.0.0/8")
-	prefixPrivate10     = netip.MustParsePrefix("10.0.0.0/8")
-	prefixPrivate172    = netip.MustParsePrefix("172.16.0.0/12")
-	prefixPrivate192    = netip.MustParsePrefix("192.168.0.0/16")
-	prefixCGNAT         = netip.MustParsePrefix("100.64.0.0/10")
-	prefixLinkLocalV4   = netip.MustParsePrefix("169.254.0.0/16")
-	prefixMulticastV4   = netip.MustParsePrefix("224.0.0.0/4")
-	prefixBroadcastV4   = netip.MustParsePrefix("255.255.255.255/32")
-	prefixLinkLocalV6   = netip.MustParsePrefix("fe80::/10")
-	prefixULAV6         = netip.MustParsePrefix("fc00::/7")
-	prefixMulticastV6   = netip.MustParsePrefix("ff00::/8")
+	prefixUnspecifiedV4    = netip.MustParsePrefix("0.0.0.0/8")
+	prefixLoopbackV4       = netip.MustParsePrefix("127.0.0.0/8")
+	prefixPrivate10        = netip.MustParsePrefix("10.0.0.0/8")
+	prefixPrivate172       = netip.MustParsePrefix("172.16.0.0/12")
+	prefixPrivate192       = netip.MustParsePrefix("192.168.0.0/16")
+	prefixCGNAT            = netip.MustParsePrefix("100.64.0.0/10")
+	prefixLinkLocalV4      = netip.MustParsePrefix("169.254.0.0/16")
+	prefixBenchmarkV4      = netip.MustParsePrefix("198.18.0.0/15")
+	prefixMulticastV4      = netip.MustParsePrefix("224.0.0.0/4")
+	prefixReservedClassEV4 = netip.MustParsePrefix("240.0.0.0/4")
+	prefixBroadcastV4      = netip.MustParsePrefix("255.255.255.255/32")
+
+	prefixIPv4CompatV6     = netip.MustParsePrefix("::/96")
+	prefixIPv4TranslatedV6 = netip.MustParsePrefix("::ffff:0:0:0/96")
+	prefixNAT64WellKnownV6 = netip.MustParsePrefix("64:ff9b::/96")
+	prefixNAT64LocalV6     = netip.MustParsePrefix("64:ff9b:1::/48")
+	prefixDiscardV6        = netip.MustParsePrefix("100::/64")
+	prefixTeredoV6         = netip.MustParsePrefix("2001::/32")
+	prefixBenchmarkV6      = netip.MustParsePrefix("2001:2::/48")
+	prefix6to4V6           = netip.MustParsePrefix("2002::/16")
+	prefixULAV6            = netip.MustParsePrefix("fc00::/7")
+	prefixLinkLocalV6      = netip.MustParsePrefix("fe80::/10")
+	prefixSiteLocalV6      = netip.MustParsePrefix("fec0::/10")
+	prefixMulticastV6      = netip.MustParsePrefix("ff00::/8")
 
 	clusterInternalSuffixes = []string{
 		".svc.cluster.local",
@@ -109,6 +121,8 @@ type OutboundPolicy struct {
 	// AllowedHosts optionally restricts outbound connections to exact hostnames,
 	// host:port pairs, or leading-dot DNS suffixes (e.g. ".example.com").
 	AllowedHosts []string
+	// RequireAllowedHosts fails closed with ErrDisallowedHost when AllowedHosts is empty.
+	RequireAllowedHosts bool
 	// RedirectMode controls 3xx redirect behavior when CheckRedirect is nil.
 	// Defaults to RedirectReject.
 	RedirectMode RedirectMode
@@ -227,30 +241,63 @@ func HostAllowed(host, port string, allowlist []string) bool {
 	return false
 }
 
+// EffectivePort returns u.Port() when explicitly specified, or the canonical
+// default port ("80" for http, "443" for https) otherwise.
+func EffectivePort(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if p := strings.TrimSpace(u.Port()); p != "" {
+		return p
+	}
+	switch strings.ToLower(strings.TrimSpace(u.Scheme)) {
+	case "http":
+		return "80"
+	case "https":
+		return "443"
+	default:
+		return ""
+	}
+}
+
 func normalizeHost(host string) string {
 	h := strings.TrimSpace(host)
 	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
 		h = h[1 : len(h)-1]
 	}
-	return strings.ToLower(strings.TrimSuffix(h, "."))
+	return strings.ToLower(strings.TrimRight(h, "."))
 }
 
 // CheckIPAllowed validates addr against policy's SSRF IP rules.
-// IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1, ::ffff:169.254.169.254)
-// are unmapped before evaluation so IPv4 range blocks always apply.
+// Zoned IPv6 addresses (e.g. fe80::1%eth0, 64:ff9b::169.254.169.254%eth0) are
+// rejected fail-closed. IPv4-mapped IPv6 addresses (e.g. ::ffff:127.0.0.1) are
+// unmapped before evaluation, and IPv6 transition/embedded-IPv4 ranges (NAT64,
+// 6to4, Teredo, IPv4-compatible, IPv4-translated), link-local/metadata,
+// unspecified, broadcast, multicast, benchmarking, discard, site-local, and
+// Class E reserved ranges are unconditionally blocked.
 func CheckIPAllowed(addr netip.Addr, policy OutboundPolicy) error {
 	if !addr.IsValid() {
 		return fmt.Errorf("%w: invalid IP address", ErrBlockedIP)
 	}
+	if addr.Zone() != "" {
+		return fmt.Errorf("%w: zoned IP address %s is forbidden", ErrBlockedIP, addr)
+	}
 	ip := addr.Unmap()
 
 	// Always blocked regardless of AllowPrivateNetworks / AllowLoopback:
-	// unspecified, broadcast, multicast, and link-local / cloud metadata.
+	// unspecified, broadcast, Class E reserved, benchmarking, multicast,
+	// link-local/cloud metadata, site-local, discard, and IPv6 transition/embedded-IPv4.
 	if ip.IsUnspecified() || (ip.Is4() && prefixUnspecifiedV4.Contains(ip)) {
 		return fmt.Errorf("%w: unspecified IP %s", ErrBlockedIP, ip)
 	}
 	if ip.Is4() && prefixBroadcastV4.Contains(ip) {
 		return fmt.Errorf("%w: broadcast IP %s", ErrBlockedIP, ip)
+	}
+	if ip.Is4() && prefixReservedClassEV4.Contains(ip) {
+		return fmt.Errorf("%w: reserved IP %s", ErrBlockedIP, ip)
+	}
+	if (ip.Is4() && prefixBenchmarkV4.Contains(ip)) || (ip.Is6() && prefixBenchmarkV6.Contains(ip)) {
+		return fmt.Errorf("%w: benchmarking IP %s", ErrBlockedIP, ip)
 	}
 	if ip.IsMulticast() || ip.IsInterfaceLocalMulticast() || ip.IsLinkLocalMulticast() ||
 		(ip.Is4() && prefixMulticastV4.Contains(ip)) || (ip.Is6() && prefixMulticastV6.Contains(ip)) {
@@ -259,13 +306,39 @@ func CheckIPAllowed(addr netip.Addr, policy OutboundPolicy) error {
 	if ip.IsLinkLocalUnicast() || (ip.Is4() && prefixLinkLocalV4.Contains(ip)) || (ip.Is6() && prefixLinkLocalV6.Contains(ip)) {
 		return fmt.Errorf("%w: link-local/metadata IP %s", ErrBlockedIP, ip)
 	}
+	if ip.Is6() {
+		if prefixSiteLocalV6.Contains(ip) {
+			return fmt.Errorf("%w: deprecated site-local IP %s", ErrBlockedIP, ip)
+		}
+		if prefixDiscardV6.Contains(ip) {
+			return fmt.Errorf("%w: discard-only IP %s", ErrBlockedIP, ip)
+		}
+		if prefixNAT64WellKnownV6.Contains(ip) || prefixNAT64LocalV6.Contains(ip) {
+			return fmt.Errorf("%w: NAT64 IP %s", ErrBlockedIP, ip)
+		}
+		if prefix6to4V6.Contains(ip) {
+			return fmt.Errorf("%w: 6to4 IP %s", ErrBlockedIP, ip)
+		}
+		if prefixTeredoV6.Contains(ip) {
+			return fmt.Errorf("%w: Teredo IP %s", ErrBlockedIP, ip)
+		}
+		if prefixIPv4TranslatedV6.Contains(ip) {
+			return fmt.Errorf("%w: IPv4-translated IP %s", ErrBlockedIP, ip)
+		}
+	}
 
-	// Loopback (127.0.0.0/8, ::1).
+	// Loopback (127.0.0.0/8, ::1) — evaluated before deprecated ::/96 so ::1
+	// follows AllowLoopback while all other ::/96 IPv4-compatible addresses remain blocked.
 	if ip.IsLoopback() || (ip.Is4() && prefixLoopbackV4.Contains(ip)) {
 		if !policy.AllowLoopback {
 			return fmt.Errorf("%w: loopback IP %s", ErrBlockedIP, ip)
 		}
 		return nil
+	}
+
+	// Deprecated IPv4-compatible IPv6 (::/96, excluding :: and ::1 handled above).
+	if ip.Is6() && prefixIPv4CompatV6.Contains(ip) {
+		return fmt.Errorf("%w: IPv4-compatible IP %s", ErrBlockedIP, ip)
 	}
 
 	// Private / internal ranges (RFC1918, CGNAT, IPv6 ULA).
@@ -288,43 +361,58 @@ func CheckIPAllowed(addr netip.Addr, policy OutboundPolicy) error {
 // directly (preventing DNS rebinding TOCTOU), and double-checks the final socket
 // peer address inside net.Dialer.Control before connect().
 func SafeDialContext(policy OutboundPolicy) func(ctx context.Context, network, addr string) (net.Conn, error) {
-	dialTimeout := policy.DialTimeout
-	if dialTimeout <= 0 {
-		dialTimeout = DefaultDialTimeout
-	}
-	keepAlive := policy.KeepAlive
-	if keepAlive <= 0 {
-		keepAlive = DefaultKeepAlive
-	}
-	resolver := policy.Resolver
-	if resolver == nil {
-		resolver = net.DefaultResolver
-	}
+	p := policy
+	p.AllowedHosts = append([]string(nil), policy.AllowedHosts...)
+	return SafeDialContextDynamic(func() OutboundPolicy { return p })
+}
 
-	allowedHosts := append([]string(nil), policy.AllowedHosts...)
-	baseDialer := &net.Dialer{
-		Timeout:   dialTimeout,
-		KeepAlive: keepAlive,
-		Control: func(_, address string, _ syscall.RawConn) error {
-			host, _, err := net.SplitHostPort(address)
-			if err != nil {
-				return fmt.Errorf("%w: parse peer %q: %w", ErrBlockedIP, address, err)
-			}
-			ip, err := netip.ParseAddr(host)
-			if err != nil {
-				return fmt.Errorf("%w: invalid peer IP %q", ErrBlockedIP, host)
-			}
-			return CheckIPAllowed(ip, policy)
-		},
-	}
-
+// SafeDialContextDynamic behaves like SafeDialContext while evaluating
+// policyFn on every dial so runtime policy updates (e.g., host allowlist
+// changes) take effect immediately without rebuilding transports.
+func SafeDialContextDynamic(policyFn func() OutboundPolicy) func(ctx context.Context, network, addr string) (net.Conn, error) {
 	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		var policy OutboundPolicy
+		if policyFn != nil {
+			policy = policyFn()
+		}
+		dialTimeout := policy.DialTimeout
+		if dialTimeout <= 0 {
+			dialTimeout = DefaultDialTimeout
+		}
+		keepAlive := policy.KeepAlive
+		if keepAlive <= 0 {
+			keepAlive = DefaultKeepAlive
+		}
+		resolver := policy.Resolver
+		if resolver == nil {
+			resolver = net.DefaultResolver
+		}
+
 		host, port, err := net.SplitHostPort(addr)
 		if err != nil {
 			return nil, fmt.Errorf("httpx: invalid dial address %q: %w", addr, err)
 		}
-		if len(allowedHosts) > 0 && !HostAllowed(host, port, allowedHosts) {
+		if policy.RequireAllowedHosts && len(policy.AllowedHosts) == 0 {
+			return nil, fmt.Errorf("%w: %s (empty allowlist)", ErrDisallowedHost, host)
+		}
+		if len(policy.AllowedHosts) > 0 && !HostAllowed(host, port, policy.AllowedHosts) {
 			return nil, fmt.Errorf("%w: %s", ErrDisallowedHost, host)
+		}
+
+		baseDialer := &net.Dialer{
+			Timeout:   dialTimeout,
+			KeepAlive: keepAlive,
+			Control: func(_, address string, _ syscall.RawConn) error {
+				peerHost, _, sErr := net.SplitHostPort(address)
+				if sErr != nil {
+					return fmt.Errorf("%w: parse peer %q: %w", ErrBlockedIP, address, sErr)
+				}
+				ip, pErr := netip.ParseAddr(peerHost)
+				if pErr != nil {
+					return fmt.Errorf("%w: invalid peer IP %q", ErrBlockedIP, peerHost)
+				}
+				return CheckIPAllowed(ip, policy)
+			},
 		}
 
 		// IP literal path: validate directly without DNS lookup.
@@ -380,7 +468,7 @@ func UseLastResponseRedirect(_ *http.Request, _ []*http.Request) error {
 }
 
 // SameOriginCheckRedirect returns a CheckRedirect policy permitting up to
-// maxRedirects hops strictly to the same scheme and host (case-insensitive)
+// maxRedirects hops strictly to the same normalized (scheme, host, effective port)
 // without embedded URL credentials or scheme downgrades.
 func SameOriginCheckRedirect(maxRedirects int) func(req *http.Request, via []*http.Request) error {
 	if maxRedirects <= 0 {
@@ -390,12 +478,21 @@ func SameOriginCheckRedirect(maxRedirects int) func(req *http.Request, via []*ht
 		if len(via) >= maxRedirects {
 			return fmt.Errorf("%w: too many redirects (limit %d)", ErrRedirectBlocked, maxRedirects)
 		}
-		if req == nil || req.URL == nil || (req.URL.Scheme != "http" && req.URL.Scheme != "https") || req.URL.User != nil {
+		if req == nil || req.URL == nil {
+			return fmt.Errorf("%w: unsafe redirect target", ErrRedirectBlocked)
+		}
+		targetScheme := strings.ToLower(strings.TrimSpace(req.URL.Scheme))
+		targetHost := normalizeHost(req.URL.Hostname())
+		targetPort := EffectivePort(req.URL)
+		if (targetScheme != "http" && targetScheme != "https") || targetHost == "" || targetPort == "" || req.URL.User != nil {
 			return fmt.Errorf("%w: unsafe redirect target", ErrRedirectBlocked)
 		}
 		if len(via) > 0 && via[0] != nil && via[0].URL != nil {
 			orig := via[0].URL
-			if !strings.EqualFold(req.URL.Scheme, orig.Scheme) || !strings.EqualFold(req.URL.Host, orig.Host) {
+			origScheme := strings.ToLower(strings.TrimSpace(orig.Scheme))
+			origHost := normalizeHost(orig.Hostname())
+			origPort := EffectivePort(orig)
+			if targetScheme != origScheme || targetHost != origHost || targetPort != origPort {
 				return fmt.Errorf("%w: cross-origin redirect to %s is forbidden", ErrRedirectBlocked, req.URL.Host)
 			}
 		}

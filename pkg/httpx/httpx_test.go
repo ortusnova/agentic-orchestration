@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -80,6 +81,22 @@ func TestCheckIPAllowed(t *testing.T) {
 		{"224.0.0.1", false, false, false, false, "multicast v4"},
 		{"ff02::1", false, false, false, false, "multicast v6"},
 		{"255.255.255.255", false, false, false, false, "broadcast v4"},
+		{"240.0.0.1", false, false, false, false, "reserved class E v4"},
+		{"198.18.0.1", false, false, false, false, "benchmarking v4"},
+		{"2001:2::1", false, false, false, false, "benchmarking v6"},
+		{"fec0::1", false, false, false, false, "deprecated site-local v6"},
+		{"100::1", false, false, false, false, "discard-only v6"},
+		{"64:ff9b::169.254.169.254", false, false, false, false, "NAT64 well-known metadata"},
+		{"64:ff9b:1::10.0.0.1", false, false, false, false, "NAT64 local-use private"},
+		{"2002:a9fe:a9fe::1", false, false, false, false, "6to4 metadata"},
+		{"2001::1", false, false, false, false, "Teredo v6"},
+		{"::169.254.169.254", false, false, false, false, "deprecated IPv4-compatible metadata"},
+		{"::127.0.0.1", false, false, false, false, "deprecated IPv4-compatible loopback"},
+		{"::ffff:0:169.254.169.254", false, false, false, false, "IPv4-translated metadata"},
+		{"64:ff9b::169.254.169.254%eth0", false, false, false, false, "zoned NAT64 metadata"},
+		{"2002:a9fe:a9fe::1%eth0", false, false, false, false, "zoned 6to4 metadata"},
+		{"fe80::1%eth0", false, false, false, false, "zoned link-local v6"},
+		{"::1%lo", false, false, false, false, "zoned loopback v6"},
 	}
 
 	for _, tc := range cases {
@@ -377,6 +394,41 @@ func TestValidateOutboundURLAndHostAllowed(t *testing.T) {
 	}
 	if !IsClusterInternalHost("fake-git.ao-dev.svc") || !IsClusterInternalHost("k8s.default.svc.cluster.local") || IsClusterInternalHost("api.github.com") {
 		t.Error("IsClusterInternalHost mismatch")
+	}
+
+	// EffectivePort & default-port matching in HostAllowed and SameOriginCheckRedirect.
+	uHTTPS, _ := url.Parse("https://mcp.example.com/mcp")
+	if got := EffectivePort(uHTTPS); got != "443" {
+		t.Fatalf("EffectivePort(https) = %q, want 443", got)
+	}
+	uHTTP, _ := url.Parse("http://mcp.example.com/mcp")
+	if got := EffectivePort(uHTTP); got != "80" {
+		t.Fatalf("EffectivePort(http) = %q, want 80", got)
+	}
+	if !HostAllowed(uHTTPS.Hostname(), EffectivePort(uHTTPS), []string{"mcp.example.com:443"}) {
+		t.Error("expected explicit :443 allowlist entry to match default-port HTTPS URL")
+	}
+	if !HostAllowed("API.EXAMPLE.COM..", "443", allow) {
+		t.Error("expected multiple trailing dots to normalize cleanly")
+	}
+
+	sameOrigin := SameOriginCheckRedirect(5)
+	origReq, _ := http.NewRequest(http.MethodGet, "https://example.com/a", nil)
+	defaultPortRedir, _ := http.NewRequest(http.MethodGet, "https://EXAMPLE.COM.:443/b", nil)
+	if err := sameOrigin(defaultPortRedir, []*http.Request{origReq}); err != nil {
+		t.Fatalf("expected default-port same-origin redirect to succeed, got %v", err)
+	}
+	diffPortRedir, _ := http.NewRequest(http.MethodGet, "https://example.com:8443/b", nil)
+	if err := sameOrigin(diffPortRedir, []*http.Request{origReq}); !errors.Is(err, ErrRedirectBlocked) {
+		t.Fatalf("expected port-changing redirect to fail with ErrRedirectBlocked, got %v", err)
+	}
+	downgradeRedir, _ := http.NewRequest(http.MethodGet, "http://example.com/b", nil)
+	if err := sameOrigin(downgradeRedir, []*http.Request{origReq}); !errors.Is(err, ErrRedirectBlocked) {
+		t.Fatalf("expected scheme-downgrading redirect to fail with ErrRedirectBlocked, got %v", err)
+	}
+	emptyHostRedir, _ := http.NewRequest(http.MethodGet, "https:///b", nil)
+	if err := sameOrigin(emptyHostRedir, []*http.Request{origReq}); !errors.Is(err, ErrRedirectBlocked) {
+		t.Fatalf("expected empty-host redirect to fail with ErrRedirectBlocked, got %v", err)
 	}
 }
 
