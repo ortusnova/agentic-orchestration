@@ -10,7 +10,9 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -1057,21 +1059,112 @@ func connectionHeaderTokens(h http.Header) map[string]bool {
 }
 
 // gatewayRoundTrip returns the transport a backend's requests take: nono's
-// tunnel through unmodified nono, or cp-egress's own to a declared internal
-// endpoint.
+// tunnel through unmodified nono, or cp-egress's own per-backend-scoped direct
+// transport.
 func (g *Gate) gatewayRoundTrip(be GatewayBackend) http.RoundTripper {
 	if be.Auth() == GatewayTransportKindNono {
 		return g.llmTransportFor(g.cfg.Nono)
 	}
-	return g.directTransport()
+	return g.directTransportFor(be)
+}
+
+type directBackendScopeKey struct{}
+
+type directBackendScope struct {
+	loopbackHostPort string
+}
+
+type scopedDirectTransport struct {
+	base  *http.Transport
+	scope directBackendScope
+}
+
+func (s *scopedDirectTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx := context.WithValue(req.Context(), directBackendScopeKey{}, s.scope)
+	return s.base.RoundTrip(req.Clone(ctx))
+}
+
+func directBackendScopeFromContext(ctx context.Context) (directBackendScope, bool) {
+	if ctx == nil {
+		return directBackendScope{}, false
+	}
+	sc, ok := ctx.Value(directBackendScopeKey{}).(directBackendScope)
+	return sc, ok
+}
+
+func isExplicitLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimRight(strings.TrimSpace(host), "."))
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		h = h[1 : len(h)-1]
+	}
+	if h == "localhost" {
+		return true
+	}
+	if ip, err := netip.ParseAddr(h); err == nil {
+		return ip.Zone() == "" && ip.Unmap().IsLoopback()
+	}
+	return false
+}
+
+func explicitLoopbackHostPort(rawURL string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return "", false
+	}
+	host := strings.ToLower(strings.TrimRight(strings.TrimSpace(u.Hostname()), "."))
+	if !isExplicitLoopbackHost(host) {
+		return "", false
+	}
+	port := httpx.EffectivePort(u)
+	if port == "" {
+		return "", false
+	}
+	return net.JoinHostPort(host, port), true
+}
+
+func normalizeDialHostPort(addr string) (host, hostPort string, ok bool) {
+	h, p, err := net.SplitHostPort(addr)
+	if err != nil || strings.TrimSpace(h) == "" || strings.TrimSpace(p) == "" {
+		return "", "", false
+	}
+	nh := strings.ToLower(strings.TrimRight(strings.TrimSpace(h), "."))
+	return nh, net.JoinHostPort(nh, strings.TrimSpace(p)), true
+}
+
+func (g *Gate) declaredLoopbackHostPorts() map[string]struct{} {
+	if g == nil || g.cfg.LLMGateway == nil {
+		return nil
+	}
+	var out map[string]struct{}
+	for _, be := range g.cfg.LLMGateway.backends {
+		if hp, ok := explicitLoopbackHostPort(be.BaseURL); ok {
+			if out == nil {
+				out = make(map[string]struct{})
+			}
+			out[hp] = struct{}{}
+		}
+	}
+	return out
+}
+
+// directTransportFor returns a per-backend-scoped RoundTripper backed by
+// g.directTransport(). Only a backend whose own operator-configured BaseURL
+// explicitly targets a loopback host:port may dial that exact host:port;
+// custom Root CAs and other AllowHTTP backends never enable loopback globally.
+func (g *Gate) directTransportFor(be GatewayBackend) http.RoundTripper {
+	hp, _ := explicitLoopbackHostPort(be.BaseURL)
+	return &scopedDirectTransport{
+		base:  g.directTransport(),
+		scope: directBackendScope{loopbackHostPort: hp},
+	}
 }
 
 // directTransport reaches a backend by its own name and certificate; it keeps
 // its connections for the gate's lifetime, enforces post-DNS IP filtering
-// (always blocking link-local/cloud metadata, unspecified, broadcast, and
-// multicast; permitting loopback only when explicitly configured for local
-// HTTP/test backends), and trusts both system CAs and any CA configured on
-// LLMMetering (for internal/test TLS endpoints).
+// (always blocking link-local/cloud metadata, unspecified, broadcast, multicast,
+// and IPv6 transition ranges; blocking loopback unless the specific backend
+// explicitly declared that exact loopback host:port), and trusts both system
+// CAs and any CA configured on LLMMetering.
 func (g *Gate) directTransport() *http.Transport {
 	g.directMu.Lock()
 	defer g.directMu.Unlock()
@@ -1082,9 +1175,9 @@ func (g *Gate) directTransport() *http.Transport {
 	if g.meter != nil && g.meter.rootCAs != nil {
 		tlsCfg.RootCAs = g.meter.rootCAs
 	}
-	g.directTr = httpx.NewOutboundTransport(httpx.OutboundPolicy{
+	tr := httpx.NewOutboundTransport(httpx.OutboundPolicy{
 		AllowPrivateNetworks:  true,
-		AllowLoopback:         g.allowDirectLoopback(),
+		AllowLoopback:         false,
 		DisableCompression:    true,
 		TLSHandshakeTimeout:   10 * time.Second,
 		IdleConnTimeout:       60 * time.Second,
@@ -1092,21 +1185,33 @@ func (g *Gate) directTransport() *http.Transport {
 		MaxIdleConnsPerHost:   16,
 		TLSConfig:             tlsCfg,
 	})
-	return g.directTr
-}
-
-func (g *Gate) allowDirectLoopback() bool {
-	if g.meter != nil && g.meter.rootCAs != nil {
-		return true
-	}
-	if g.cfg.LLMGateway != nil {
-		for _, be := range g.cfg.LLMGateway.backends {
-			if be.AllowHTTP {
-				return true
+	strictDial := tr.DialContext
+	declaredLoopback := g.declaredLoopbackHostPorts()
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, normHP, ok := normalizeDialHostPort(addr)
+		if ok && isExplicitLoopbackHost(host) {
+			if scope, hasScope := directBackendScopeFromContext(ctx); hasScope {
+				if scope.loopbackHostPort != "" && scope.loopbackHostPort == normHP {
+					return httpx.SafeDialContext(httpx.OutboundPolicy{
+						AllowPrivateNetworks: false,
+						AllowLoopback:        true,
+						AllowedHosts:         []string{scope.loopbackHostPort},
+						RequireAllowedHosts:  true,
+					})(ctx, network, addr)
+				}
+			} else if _, allowed := declaredLoopback[normHP]; allowed {
+				return httpx.SafeDialContext(httpx.OutboundPolicy{
+					AllowPrivateNetworks: false,
+					AllowLoopback:        true,
+					AllowedHosts:         []string{normHP},
+					RequireAllowedHosts:  true,
+				})(ctx, network, addr)
 			}
 		}
+		return strictDial(ctx, network, addr)
 	}
-	return false
+	g.directTr = tr
+	return g.directTr
 }
 
 type cancelOnClose struct {

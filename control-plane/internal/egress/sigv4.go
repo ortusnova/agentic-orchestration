@@ -734,7 +734,7 @@ func (awsSigV4Transport) RoundTrip(ctx context.Context, g *Gate, be GatewayBacke
 	if err := SignAWSV4(out, bodyBytes, creds, be.SigV4.Region, service, g.sigv4.nowFn()); err != nil {
 		return nil, &AuthConfigError{Backend: be.Name, Detail: err.Error()}
 	}
-	return g.directTransport().RoundTrip(out)
+	return g.directTransportFor(be).RoundTrip(out)
 }
 
 const maxSigV4BodyBytes int64 = 16 << 20

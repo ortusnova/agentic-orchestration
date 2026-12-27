@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -2301,6 +2302,7 @@ func TestGatewayRerankRoutingBillingAndOTLP(t *testing.T) {
 func TestDirectTransportBlocksMetadataAndLoopbackByDefault(t *testing.T) {
 	t.Parallel()
 
+	// 1. Bare gate blocks metadata and loopback.
 	g := &Gate{}
 	tr := g.directTransport()
 	defer tr.CloseIdleConnections()
@@ -2316,6 +2318,86 @@ func TestDirectTransportBlocksMetadataAndLoopbackByDefault(t *testing.T) {
 			_ = resp.Body.Close()
 			t.Fatalf("expected directTransport to block %s", target)
 		}
+	}
+
+	// 2. Custom Root CAs (e.g., enterprise/private CA in production) MUST NOT enable loopback.
+	var caHits atomic.Int64
+	loopSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		caHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer loopSrv.Close()
+
+	caGate := &Gate{
+		meter: &llmMeter{rootCAs: x509.NewCertPool()},
+	}
+	caTr := caGate.directTransport()
+	defer caTr.CloseIdleConnections()
+	reqCA, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, loopSrv.URL+"/v1/chat/completions", nil)
+	if resp, err := caTr.RoundTrip(reqCA); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("custom rootCAs MUST NOT allow dialing loopback")
+	}
+
+	// 3. A cluster-internal AllowHTTP backend MUST NOT enable loopback globally, and
+	// a loopback-declared backend MUST stay pinned strictly to its own host:port and
+	// never unlock loopback for sibling backends.
+	var otherLoopHits atomic.Int64
+	otherLoopSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		otherLoopHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer otherLoopSrv.Close()
+
+	gwCfg := mustParseGateway(t, `{
+	  "backends": {
+	    "cluster-http": {"base_url": "http://vllm.cluster.local:8000/v1", "transport": "direct", "allow_http": true, "billing_mode": "local"},
+	    "local-a": {"base_url": "`+loopSrv.URL+`/v1", "transport": "direct", "allow_http": true, "billing_mode": "local"},
+	    "cloud-b": {"base_url": "https://api.example.com/v1", "transport": "direct", "billing_mode": "api"}
+	  },
+	  "aliases": {
+	    "a": [{"backend": "local-a", "model": "m"}],
+	    "b": [{"backend": "cloud-b", "model": "m"}]
+	  }
+	}`)
+	mixedGate := &Gate{cfg: Config{LLMGateway: gwCfg}}
+	defer mixedGate.directTransport().CloseIdleConnections()
+
+	beCluster, _ := gwCfg.Lookup("cluster-http")
+	beLocalA, _ := gwCfg.Lookup("local-a")
+	beCloudB, _ := gwCfg.Lookup("cloud-b")
+
+	// cluster-http (AllowHTTP=true, non-loopback) CANNOT dial loopback.
+	req1, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, loopSrv.URL+"/v1/chat/completions", nil)
+	if resp, err := mixedGate.directTransportFor(beCluster).RoundTrip(req1); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("cluster-http backend must not be allowed to dial loopback")
+	}
+
+	// cloud-b CANNOT dial local-a's loopback URL or any other loopback URL.
+	req2, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, loopSrv.URL+"/v1/chat/completions", nil)
+	if resp, err := mixedGate.directTransportFor(beCloudB).RoundTrip(req2); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("cloud-b backend must not be allowed to dial local-a's loopback URL")
+	}
+
+	// local-a CANNOT dial a DIFFERENT loopback port (otherLoopSrv).
+	req3, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, otherLoopSrv.URL+"/v1/chat/completions", nil)
+	if resp, err := mixedGate.directTransportFor(beLocalA).RoundTrip(req3); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("local-a backend must not be allowed to dial a different loopback port")
+	}
+
+	// local-a CAN dial its own explicitly declared loopback host:port.
+	req4, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, loopSrv.URL+"/v1/chat/completions", nil)
+	resp4, err := mixedGate.directTransportFor(beLocalA).RoundTrip(req4)
+	if err != nil {
+		t.Fatalf("local-a dialing its own declared loopback URL failed: %v", err)
+	}
+	_ = resp4.Body.Close()
+
+	if caHits.Load() != 1 || otherLoopHits.Load() != 0 {
+		t.Fatalf("unexpected hit counts: caHits=%d (want 1) otherLoopHits=%d (want 0)", caHits.Load(), otherLoopHits.Load())
 	}
 }
 

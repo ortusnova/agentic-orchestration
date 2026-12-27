@@ -487,7 +487,7 @@ func (oauthRefreshTransport) RoundTrip(ctx context.Context, g *Gate, be GatewayB
 	}
 	out.Header.Set(headerName, headerPrefix+token)
 
-	resp, err := g.directTransport().RoundTrip(out)
+	resp, err := g.directTransportFor(be).RoundTrip(out)
 	if err != nil || resp.StatusCode != http.StatusUnauthorized {
 		return resp, err
 	}
@@ -509,5 +509,5 @@ func (oauthRefreshTransport) RoundTrip(ctx context.Context, g *Gate, be GatewayB
 		out.Body = rc
 	}
 	out.Header.Set(headerName, headerPrefix+freshToken)
-	return g.directTransport().RoundTrip(out)
+	return g.directTransportFor(be).RoundTrip(out)
 }
