@@ -66,6 +66,24 @@ var canonicalPatterns = []patternRule{
 		},
 	},
 	{
+		re: regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,})\b`),
+		replace: func(_ string) (string, bool) {
+			return Redacted, true
+		},
+	},
+	{
+		re: regexp.MustCompile(`\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|ya29\.[A-Za-z0-9._-]+|glpat-[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{16,}|gsk_[A-Za-z0-9]{16,}|xox[baprs]-[0-9A-Za-z-]{8,})\b`),
+		replace: func(_ string) (string, bool) {
+			return Redacted, true
+		},
+	},
+	{
+		re: regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`),
+		replace: func(_ string) (string, bool) {
+			return Redacted, true
+		},
+	},
+	{
 		re: regexp.MustCompile(`(?i)\b(Token)(\s+)(\[REDACTED\]|[A-Za-z0-9._~+/=-]{6,})`),
 		replace: func(match string) (string, bool) {
 			idx := strings.IndexFunc(match, unicode.IsSpace)
@@ -83,25 +101,7 @@ var canonicalPatterns = []patternRule{
 		},
 	},
 	{
-		re: regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]{8,}|github_pat_[A-Za-z0-9_]{8,})\b`),
-		replace: func(_ string) (string, bool) {
-			return Redacted, true
-		},
-	},
-	{
-		re: regexp.MustCompile(`\b(?:sk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{20,}|AKIA[0-9A-Z]{16}|glpat-[A-Za-z0-9_-]{16,}|hf_[A-Za-z0-9]{16,}|gsk_[A-Za-z0-9]{16,}|xox[baprs]-[0-9A-Za-z-]{8,})\b`),
-		replace: func(_ string) (string, bool) {
-			return Redacted, true
-		},
-	},
-	{
-		re: regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`),
-		replace: func(_ string) (string, bool) {
-			return Redacted, true
-		},
-	},
-	{
-		re: regexp.MustCompile(`(?i)(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|viewer[_-]?token|hatchet[_-]?token|operator[_-]?token|auth[_-]?token|session[_-]?token|private[_-]?key|authorization|dsn|password|passwd|secret|token)["']?\s*[:=]\s*["']?)(\[REDACTED\]|[^\s"',;}\]]{4,})`),
+		re: regexp.MustCompile(`(?i)(\b(?:x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|sandbox[_-]?token|client[_-]?secret|viewer[_-]?token|hatchet[_-]?token|operator[_-]?token|auth[_-]?token|session[_-]?token|private[_-]?key|authorization|dsn|password|passwd|secret|token)["']?\s*[:=]\s*["']?)(\[REDACTED\]|[^\s"',;}\]]{4,})`),
 		replace: func(match string) (string, bool) {
 			// Split at the first separator ('=' or ':') followed by optional whitespace and at most one opening quote.
 			sepIdx := strings.IndexAny(match, ":=")

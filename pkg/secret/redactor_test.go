@@ -140,6 +140,24 @@ func TestRedactorScrubLiteralsAndCanonicalPatterns(t *testing.T) {
 			expected: "err [REDACTED] done",
 		},
 		{
+			name:     "google oauth access token",
+			input:    "failed with ya29.super-secret-oauth-token expired",
+			leaked:   "ya29.super-secret-oauth-token",
+			expected: "failed with [REDACTED] expired",
+		},
+		{
+			name:     "x-api-key header",
+			input:    "x-api-key: live_key_123456",
+			leaked:   "live_key_123456",
+			expected: "x-api-key: [REDACTED]",
+		},
+		{
+			name:     "id_token and sandbox_token kv",
+			input:    "id_token=idtok_secret_99 sandbox_token=sbtok_secret_88",
+			leaked:   "sbtok_secret_88",
+			expected: "id_token=[REDACTED] sandbox_token=[REDACTED]",
+		},
+		{
 			name:     "huggingface token",
 			input:    "err hf_AbCdEfGhIjKlMnOpQrSt done",
 			leaked:   "hf_AbCdEfGhIjKlMnOpQrSt",

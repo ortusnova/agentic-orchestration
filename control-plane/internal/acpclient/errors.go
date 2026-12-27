@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // Typed sentinel errors classifying ACP client failures so acp-gateway can
@@ -21,10 +23,6 @@ const maxErrorTextLen = 512
 var (
 	quotaRegex = regexp.MustCompile(`(?i)\b429\b|resource[_ ]exhausted|quota([_ -]?(exceeded|exhausted|limit))?|rate[_ -]?limit(ed|ing)?|too many requests|capacity[_ ]exhausted`)
 	authRegex  = regexp.MustCompile(`(?i)\b401\b|unauthenticated|unauthorized|login[_ ]required|not logged in|please log in|auth[_ ]?(error|required|expired|failed)|authentication[_ ]?(required|failed|error)|invalid[_ ]credentials|invalid_grant|expired (token|session|oauth|credentials)|run .*--login`)
-
-	bearerRegex = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[^\s"',;]+`)
-	kvAuthRegex = regexp.MustCompile(`(?i)\b(authorization|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|sandbox[_-]?token|client_secret|password)\s*([:=])\s*("[^"]*"|'[^']*'|[^\s,;]+)`)
-	tokenRegex  = regexp.MustCompile(`\b(ya29\.[A-Za-z0-9._-]+|AIza[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{16,}|gh[ps]_[A-Za-z0-9]{20,})\b`)
 )
 
 // RPCError is a JSON-RPC 2.0 error returned by the ACP agent. When the
@@ -127,9 +125,7 @@ func RedactSecrets(s string) string {
 	if s == "" {
 		return ""
 	}
-	s = bearerRegex.ReplaceAllString(s, "$1 [REDACTED]")
-	s = kvAuthRegex.ReplaceAllString(s, "$1$2[REDACTED]")
-	s = tokenRegex.ReplaceAllString(s, "[REDACTED]")
+	s = secret.Scrub(s)
 	s = strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(s)
 	s = strings.TrimSpace(s)
 	if len(s) > maxErrorTextLen {
