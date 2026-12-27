@@ -64,8 +64,9 @@ func probeInteractiveProviderFallback(ctx context.Context, r *Runner, _ FlowSpec
 
 	// 2. Start a local sandboxmcp HTTP server serving a unique sentinel file.
 	sentinel := "e2e-fallback-sentinel-" + r.runID
+	sandboxTok := "sb-" + r.runID
 	var sandboxToolCalls atomic.Int32
-	sandboxSrv, sandboxAddr, closeSandbox, err := startProbeSandboxMCPServer(ctx, sentinel, &sandboxToolCalls)
+	sandboxSrv, sandboxAddr, closeSandbox, err := startProbeSandboxMCPServer(ctx, sentinel, sandboxTok, &sandboxToolCalls)
 	if err != nil {
 		return ProbeResult{}, fmt.Errorf("start local sandboxmcp: %w", err)
 	}
@@ -75,7 +76,6 @@ func probeInteractiveProviderFallback(ctx context.Context, r *Runner, _ FlowSpec
 	// 3. Register ONE live reverse tunnel on acp-gateway.
 	dispatchID := "e2e-fb-" + r.runID
 	jobID := "e2e-fb-" + r.runID
-	sandboxTok := "sb-" + r.runID
 	tunCtx, tunCancel := context.WithCancel(ctx)
 	defer tunCancel()
 
@@ -266,13 +266,16 @@ func probeInteractiveProviderFallback(ctx context.Context, r *Runner, _ FlowSpec
 	}, nil
 }
 
-func startProbeSandboxMCPServer(ctx context.Context, sentinel string, calls *atomic.Int32) (*http.Server, string, func(), error) {
+func startProbeSandboxMCPServer(ctx context.Context, sentinel, sandboxTok string, calls *atomic.Int32) (*http.Server, string, func(), error) {
 	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, "", nil, err
 	}
-	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if got := strings.TrimSpace(r.Header.Get("Authorization")); got != "" && got != "Bearer "+sandboxTok {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
 		var req struct {
 			ID     json.RawMessage `json:"id"`
 			Method string          `json:"method"`
@@ -339,7 +342,7 @@ func startProbeSandboxMCPServer(ctx context.Context, sentinel string, calls *ato
 		}
 	})
 	srv := &http.Server{
-		Handler:           mux,
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	go func() {
