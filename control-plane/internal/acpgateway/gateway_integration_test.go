@@ -621,6 +621,7 @@ func TestGatewayReverseTunnelEndToEndAndLiveModelReload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	gw.sandboxes.SetExternalMCPPolicy([]string{"127.0.0.1"}, true)
 	gwSrv := httptest.NewServer(gw)
 	defer func() {
 		gwSrv.Close()
@@ -844,6 +845,7 @@ func TestGatewayGVisorHTTPRegistrationAndDelete(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	gw.sandboxes.SetExternalMCPPolicy([]string{"127.0.0.1"}, true)
 	gwSrv := httptest.NewServer(gw)
 	defer func() {
 		gwSrv.Close()
@@ -963,6 +965,7 @@ func TestGatewayCentralQuotaBreakerProcessGroupTeardownAndReset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	gw.sandboxes.SetExternalMCPPolicy([]string{"127.0.0.1"}, true)
 	gwSrv := httptest.NewServer(gw)
 	defer func() {
 		gwSrv.Close()
@@ -1248,6 +1251,7 @@ func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	gw.sandboxes.SetExternalMCPPolicy([]string{"127.0.0.1"}, true)
 	gwSrv := httptest.NewServer(gw)
 	defer func() {
 		gwSrv.Close()
@@ -1546,6 +1550,7 @@ func TestGatewayTunnelDialImmediateSessionNo404(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	gw.sandboxes.SetExternalMCPPolicy([]string{"127.0.0.1"}, true)
 	gwSrv := httptest.NewServer(gw)
 	defer func() {
 		gwSrv.Close()

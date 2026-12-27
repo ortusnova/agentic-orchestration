@@ -23,6 +23,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpclient"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/billing"
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
 )
 
 const (
@@ -624,7 +625,9 @@ func (s *acpBridgeSession) run(parentCtx context.Context) {
 		}
 		s.permScope.Clear()
 		if s.poolLease != nil {
-			s.poolLease.Release(context.Background(), s.poolFatal)
+			relCtx, relCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			s.poolLease.Release(relCtx, s.poolFatal)
+			relCancel()
 		} else if s.agent != nil {
 			_ = s.agent.Stop()
 		}
@@ -1116,15 +1119,38 @@ func (s *acpBridgeSession) handleNewSession(ctx context.Context, msg rpcEnvelope
 		if !validMCPIdentifier(srv.Name, false) || seenNames[srv.Name] || srv.URL == "" {
 			continue
 		}
-		u, err := url.Parse(srv.URL)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-			continue
+		u, err := httpx.ValidateOutboundURL(srv.URL, true)
+		if err != nil {
+			s.gw.log.Warn("acp-gateway session: rejected invalid external MCP server URL",
+				slog.String("tenant_id", s.tenantID),
+				slog.String("job_id", s.key.JobID),
+				slog.String("mcp_server", srv.Name),
+				slog.String("error", err.Error()),
+			)
+			if msg.hasID() {
+				_ = s.writeRPCError(msg.ID, -32602, "external mcp server URL rejected", nil)
+			}
+			return fmt.Errorf("session/new external mcp server %q rejected: %w", srv.Name, err)
 		}
 		var relayURL string
 		if isGuestLoopbackMCPURL(u) {
 			relayURL = s.relay.RegisterSandboxForward(srv, u)
 		} else {
-			relayURL = s.relay.RegisterExternal(srv)
+			var regErr error
+			relayURL, regErr = s.relay.RegisterExternal(srv)
+			if regErr != nil {
+				s.gw.log.Warn("acp-gateway session: rejected disallowed external MCP server",
+					slog.String("tenant_id", s.tenantID),
+					slog.String("job_id", s.key.JobID),
+					slog.String("mcp_server", srv.Name),
+					slog.String("host", u.Host),
+					slog.String("error", regErr.Error()),
+				)
+				if msg.hasID() {
+					_ = s.writeRPCError(msg.ID, -32602, "external mcp server URL rejected", nil)
+				}
+				return fmt.Errorf("session/new external mcp server %q rejected: %w", srv.Name, regErr)
+			}
 		}
 		seenNames[srv.Name] = true
 		mcpServers = append(mcpServers, acpclient.MCPServer{

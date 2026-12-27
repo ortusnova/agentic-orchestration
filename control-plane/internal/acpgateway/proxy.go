@@ -12,6 +12,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
 )
 
 // ConnectProxy is an internal loopback HTTP CONNECT proxy passed solely via
@@ -50,8 +52,12 @@ func StartConnectProxy(ctx context.Context, policy *PolicyStore, dial func(ctx c
 		log = slog.New(slog.DiscardHandler)
 	}
 	if dial == nil {
-		d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
-		dial = d.DialContext
+		dial = httpx.SafeDialContext(httpx.OutboundPolicy{
+			AllowPrivateNetworks: false,
+			AllowLoopback:        false,
+			DialTimeout:          15 * time.Second,
+			KeepAlive:            30 * time.Second,
+		})
 	}
 	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
 	if err != nil {
@@ -65,11 +71,12 @@ func StartConnectProxy(ctx context.Context, policy *PolicyStore, dial func(ctx c
 		addr:   ln.Addr().String(),
 		done:   make(chan struct{}),
 	}
-	p.srv = &http.Server{
-		Handler:           p,
+	p.srv = httpx.NewServer("", p, httpx.ServerOptions{
 		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       120 * time.Second,
 		MaxHeaderBytes:    32 << 10,
-	}
+		Streaming:         true,
+	})
 	go func() {
 		defer close(p.done)
 		_ = p.srv.Serve(ln)
@@ -166,6 +173,15 @@ func (p *ConnectProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	target := net.JoinHostPort(host, port)
 	upstream, err := p.dial(r.Context(), "tcp", target)
 	if err != nil {
+		if errors.Is(err, httpx.ErrBlockedIP) || errors.Is(err, httpx.ErrDisallowedHost) {
+			p.blocked.Add(1)
+			p.log.Warn("acp-gateway proxy: blocked resolved IP",
+				slog.String("host", host),
+				slog.String("error", err.Error()),
+			)
+			http.Error(w, "destination IP is forbidden", http.StatusForbidden)
+			return
+		}
 		p.log.Warn("acp-gateway proxy: upstream dial failed",
 			slog.String("host", host),
 			slog.String("error", err.Error()),

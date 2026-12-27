@@ -1097,6 +1097,7 @@ func TestMultiplexedPiHTTPWithFakeCPEgressAndSandboxMCP(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New Gateway: %v", err)
 	}
+	gw.sandboxes.SetExternalMCPPolicy([]string{"127.0.0.1"}, true)
 	defer gw.Close()
 	gwSrv := httptest.NewServer(gw)
 	defer gwSrv.Close()

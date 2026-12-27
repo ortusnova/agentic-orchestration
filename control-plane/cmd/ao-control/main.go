@@ -33,6 +33,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/tokens"
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
 )
 
 // readyAddrs reports bound listener addresses once all role servers are ready.
@@ -229,7 +230,12 @@ func run(ctx context.Context, args []string, stderr io.Writer, sighupCh <-chan o
 		servers = append(servers, listenerServer{
 			name: "egress",
 			ln:   egressLn,
-			srv:  &http.Server{Handler: egGate, ReadHeaderTimeout: 10 * time.Second},
+			srv: httpx.NewServer("", egGate, httpx.ServerOptions{
+				ReadHeaderTimeout: 10 * time.Second,
+				IdleTimeout:       120 * time.Second,
+				MaxHeaderBytes:    64 << 10,
+				Streaming:         true,
+			}),
 		})
 
 	case RoleACP:
@@ -243,7 +249,12 @@ func run(ctx context.Context, args []string, stderr io.Writer, sighupCh <-chan o
 		servers = append(servers, listenerServer{
 			name: "acp",
 			ln:   acpLn,
-			srv:  &http.Server{Handler: acpHandler, ReadHeaderTimeout: 15 * time.Second, MaxHeaderBytes: 64 << 10},
+			srv: httpx.NewServer("", acpHandler, httpx.ServerOptions{
+				ReadHeaderTimeout: 15 * time.Second,
+				IdleTimeout:       120 * time.Second,
+				MaxHeaderBytes:    64 << 10,
+				Streaming:         true,
+			}),
 		})
 
 	case RoleControl:
@@ -256,7 +267,12 @@ func run(ctx context.Context, args []string, stderr io.Writer, sighupCh <-chan o
 		servers = append(servers, listenerServer{
 			name: "control",
 			ln:   ctrlLn,
-			srv:  &http.Server{Handler: ctrlRT.handler, ReadHeaderTimeout: 15 * time.Second},
+			srv: httpx.NewServer("", ctrlRT.handler, httpx.ServerOptions{
+				ReadHeaderTimeout: 15 * time.Second,
+				IdleTimeout:       120 * time.Second,
+				MaxHeaderBytes:    64 << 10,
+				Streaming:         true,
+			}),
 		})
 
 	case RoleAll:
@@ -333,17 +349,32 @@ func run(ctx context.Context, args []string, stderr io.Writer, sighupCh <-chan o
 			listenerServer{
 				name: "control",
 				ln:   ctrlLn,
-				srv:  &http.Server{Handler: ctrlRT.handler, ReadHeaderTimeout: 15 * time.Second},
+				srv: httpx.NewServer("", ctrlRT.handler, httpx.ServerOptions{
+					ReadHeaderTimeout: 15 * time.Second,
+					IdleTimeout:       120 * time.Second,
+					MaxHeaderBytes:    64 << 10,
+					Streaming:         true,
+				}),
 			},
 			listenerServer{
 				name: "egress",
 				ln:   egressLn,
-				srv:  &http.Server{Handler: egGate, ReadHeaderTimeout: 10 * time.Second},
+				srv: httpx.NewServer("", egGate, httpx.ServerOptions{
+					ReadHeaderTimeout: 10 * time.Second,
+					IdleTimeout:       120 * time.Second,
+					MaxHeaderBytes:    64 << 10,
+					Streaming:         true,
+				}),
 			},
 			listenerServer{
 				name: "acp",
 				ln:   acpLn,
-				srv:  &http.Server{Handler: acpHandler, ReadHeaderTimeout: 15 * time.Second, MaxHeaderBytes: 64 << 10},
+				srv: httpx.NewServer("", acpHandler, httpx.ServerOptions{
+					ReadHeaderTimeout: 15 * time.Second,
+					IdleTimeout:       120 * time.Second,
+					MaxHeaderBytes:    64 << 10,
+					Streaming:         true,
+				}),
 			},
 		)
 	}
