@@ -188,7 +188,7 @@ func toAOAttentionItemDTO(it domain.AttentionItem) attentionItemDTO {
 		Status:           it.Status,
 		DecisionMode:     it.DecisionMode,
 		DecisionCommand:  it.DecisionCommand,
-		WorkstreamID:     it.WorkstreamID,
+		WorkstreamID:     it.WorkstreamID.String(),
 		GateID:           it.GateID,
 		Project:          it.Project,
 		Environment:      it.Environment,
@@ -707,7 +707,7 @@ func (h *aoHandler) handleWorkstreamEvents(w http.ResponseWriter, r *http.Reques
 	var subCh chan TaskEvent
 	var unsub func()
 	if follow && h.remoteTasks != nil && !domain.IsTerminalWorkstreamStatus(ws.Status) {
-		subCh, unsub = h.remoteTasks.subscribe(tenantID, ws.ID)
+		subCh, unsub = h.remoteTasks.subscribe(tenantID, ws.ID.String())
 		defer unsub()
 	}
 
@@ -826,7 +826,7 @@ func (h *aoHandler) handleWorkstreamCommand(w http.ResponseWriter, r *http.Reque
 		respBody = map[string]any{"ok": true}
 	}
 	h.log.Info("ao workstream command sent",
-		slog.String("workstream_id", ws.ID),
+		slog.String("workstream_id", ws.ID.String()),
 		slog.String("op", op),
 		slog.String("actor", principal.Key()))
 	writeJSON(w, statusCode, h.redactor.ScrubValue(respBody))

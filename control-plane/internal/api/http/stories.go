@@ -176,9 +176,9 @@ func toStoryDTO(st domain.Story) StoryDTO {
 		meta = map[string]any{}
 	}
 	return StoryDTO{
-		ID:                 st.ID,
+		ID:                 st.ID.String(),
 		PlanKey:            st.PlanKey,
-		EpicID:             st.EpicID,
+		EpicID:             st.EpicID.String(),
 		Project:            st.Project,
 		ChangeName:         st.ChangeName,
 		StoryKey:           st.StoryKey,
@@ -207,8 +207,8 @@ func toStoryDTO(st domain.Story) StoryDTO {
 
 func toStoryDependencyDTO(dep domain.StoryDependency) StoryDependencyDTO {
 	return StoryDependencyDTO{
-		BlockerID: dep.BlockerID,
-		BlockedID: dep.BlockedID,
+		BlockerID: dep.BlockerID.String(),
+		BlockedID: dep.BlockedID.String(),
 		Kind:      dep.Kind,
 		CreatedAt: timeToUnixFloat(dep.CreatedAt),
 	}
@@ -226,7 +226,7 @@ func toApprovalAuditDTO(rec domain.ApprovalRecord) ApprovalAuditDTO {
 	ts := timeToUnixFloat(rec.CreatedAt)
 	return ApprovalAuditDTO{
 		ID:            rec.ID,
-		StoryID:       rec.StoryID,
+		StoryID:       rec.StoryID.String(),
 		GateID:        rec.GateID,
 		Principal:     rec.Principal,
 		PrincipalKey:  rec.PrincipalKey,
@@ -354,9 +354,9 @@ func (h *StoriesHandler) handleCreateStory(w http.ResponseWriter, r *http.Reques
 	err := h.store.WithTx(r.Context(), tenantID, func(repos store.Repos) error {
 		var txErr error
 		story, txErr = repos.Work.CreateStory(r.Context(), domain.Story{
-			ID:                 strings.TrimSpace(req.ID),
+			ID:                 domain.StoryID(req.ID).Normalized(),
 			PlanKey:            strings.TrimSpace(req.PlanKey),
-			EpicID:             strings.TrimSpace(req.EpicID),
+			EpicID:             domain.EpicID(req.EpicID).Normalized(),
 			Project:            strings.TrimSpace(req.Project),
 			ChangeName:         strings.TrimSpace(req.ChangeName),
 			StoryKey:           strings.TrimSpace(req.StoryKey),
@@ -385,17 +385,17 @@ func (h *StoriesHandler) handleCreateStory(w http.ResponseWriter, r *http.Reques
 				continue
 			}
 			deps = append(deps, domain.StoryDependency{
-				BlockerID: clean,
+				BlockerID: domain.StoryID(clean),
 				BlockedID: story.ID,
 				Kind:      domain.DependencyBlocks,
 			})
 		}
 		if len(deps) > 0 {
-			if txErr = repos.Work.ReplaceStoryDependencies(r.Context(), story.ID, deps); txErr != nil {
+			if txErr = repos.Work.ReplaceStoryDependencies(r.Context(), story.ID.String(), deps); txErr != nil {
 				return txErr
 			}
 		}
-		storedDeps, txErr = repos.Work.ListStoryDependencies(r.Context(), story.ID)
+		storedDeps, txErr = repos.Work.ListStoryDependencies(r.Context(), story.ID.String())
 		return txErr
 	})
 	if err != nil {
@@ -409,7 +409,7 @@ func (h *StoriesHandler) handleCreateStory(w http.ResponseWriter, r *http.Reques
 	}
 
 	h.log.Info("story created",
-		slog.String("story_id", story.ID),
+		slog.String("story_id", story.ID.String()),
 		slog.String("project", story.Project),
 		slog.String("principal", principal.CanonicalID()),
 	)
@@ -445,11 +445,11 @@ func (h *StoriesHandler) handleGetStory(w http.ResponseWriter, r *http.Request) 
 		if txErr != nil {
 			return txErr
 		}
-		deps, txErr = repos.Work.ListStoryDependencies(r.Context(), story.ID)
+		deps, txErr = repos.Work.ListStoryDependencies(r.Context(), story.ID.String())
 		if txErr != nil {
 			return txErr
 		}
-		audits, txErr = repos.Approvals.ListApprovalAudit(r.Context(), store.ApprovalAuditFilter{StoryID: story.ID})
+		audits, txErr = repos.Approvals.ListApprovalAudit(r.Context(), store.ApprovalAuditFilter{StoryID: story.ID.String()})
 		return txErr
 	})
 	if err != nil {
@@ -506,7 +506,7 @@ func (h *StoriesHandler) handleStoryDecision(w http.ResponseWriter, r *http.Requ
 	err := h.store.WithTx(r.Context(), tenantID, func(repos store.Repos) error {
 		var txErr error
 		updated, audit, txErr = repos.Approvals.RecordApproval(r.Context(), principal, domain.DecisionRequest{
-			StoryID:               storyID,
+			StoryID:               domain.StoryID(storyID),
 			Decision:              decision,
 			Reason:                reason,
 			StoryDigest:           strings.TrimSpace(req.StoryDigest),
@@ -521,7 +521,7 @@ func (h *StoriesHandler) handleStoryDecision(w http.ResponseWriter, r *http.Requ
 	}
 
 	h.log.Info("story decision recorded",
-		slog.String("story_id", updated.ID),
+		slog.String("story_id", updated.ID.String()),
 		slog.String("decision", string(decision)),
 		slog.String("status", string(updated.Status)),
 		slog.Int64("audit_id", audit.ID),
@@ -533,7 +533,7 @@ func (h *StoriesHandler) handleStoryDecision(w http.ResponseWriter, r *http.Requ
 
 	dto := toStoryDTO(updated)
 	writeJSON(w, http.StatusOK, StoryDecisionResponse{
-		StoryID:  updated.ID,
+		StoryID:  updated.ID.String(),
 		Status:   updated.Status,
 		Decision: audit.Decision,
 		AuditID:  audit.ID,

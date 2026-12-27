@@ -139,24 +139,27 @@ func loadWaitingStoriesByBlockerFromRepos(ctx context.Context, repos store.Repos
 	storyByID := make(map[string]domain.Story, len(stories))
 	planKeyToID := make(map[string]string, len(stories))
 	for _, stItem := range stories {
-		storyByID[stItem.ID] = stItem
+		sid := stItem.ID.String()
+		storyByID[sid] = stItem
 		if stItem.PlanKey != "" {
-			planKeyToID[stItem.PlanKey] = stItem.ID
+			planKeyToID[stItem.PlanKey] = sid
 		}
 	}
 
 	out := make(map[string][]string)
 	for _, dep := range deps {
-		blocked, exists := storyByID[dep.BlockedID]
+		blockedID := dep.BlockedID.String()
+		blockerID := dep.BlockerID.String()
+		blocked, exists := storyByID[blockedID]
 		if !exists {
 			continue
 		}
 		if blocked.Status == domain.StoryStatusDelivered || blocked.Status == domain.StoryStatusCanceled || blocked.Status == domain.StoryStatusRejected {
 			continue
 		}
-		out[dep.BlockerID] = append(out[dep.BlockerID], blocked.ID)
-		if blockerStory, ok := storyByID[dep.BlockerID]; ok && blockerStory.PlanKey != "" {
-			out[blockerStory.PlanKey] = append(out[blockerStory.PlanKey], blocked.ID)
+		out[blockerID] = append(out[blockerID], blocked.ID.String())
+		if blockerStory, ok := storyByID[blockerID]; ok && blockerStory.PlanKey != "" {
+			out[blockerStory.PlanKey] = append(out[blockerStory.PlanKey], blocked.ID.String())
 		}
 	}
 	// Also map planKey -> blockerID aliases if needed.

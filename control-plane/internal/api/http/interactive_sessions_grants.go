@@ -45,7 +45,7 @@ func (m *InteractiveSessionManager) Grant(ctx context.Context, principal domain.
 		cg, cerr := m.filesPolicy.MintCapabilityGrant(filespolicy.MintGrantRequest{
 			Caller:    callerFromPrincipal(principal),
 			Profile:   sess.Profile,
-			SessionID: sess.ID,
+			SessionID: sess.ID.String(),
 			Bindings:  bindings,
 			FilesOnly: len(bindings) > 0 && strings.HasPrefix(strings.ToLower(strings.TrimSpace(bindings[0].URI)), "files://"),
 		})
@@ -96,11 +96,11 @@ func (m *InteractiveSessionManager) Grant(ctx context.Context, principal domain.
 		if txErr != nil {
 			return txErr
 		}
-		active, txErr = repos.Sessions.ListSessionGrants(ctx, sess.ID, true, now)
+		active, txErr = repos.Sessions.ListSessionGrants(ctx, sess.ID.String(), true, now)
 		if txErr != nil {
 			return txErr
 		}
-		grantEv, _ = repos.Sessions.AppendSessionEvent(ctx, sess.ID, "grant", map[string]any{
+		grantEv, _ = repos.Sessions.AppendSessionEvent(ctx, sess.ID.String(), "grant", map[string]any{
 			"type":      "grant",
 			"sessionId": sess.ACPSessionID,
 			"grant":     grantToDTO(rec),
@@ -113,12 +113,12 @@ func (m *InteractiveSessionManager) Grant(ctx context.Context, principal domain.
 	grantDTO := grantToDTO(rec)
 	activeDTOs := grantsToDTOs(active)
 	if grantEv.Seq > 0 {
-		m.broadcastEvent(sess.ID, grantEv)
+		m.broadcastEvent(sess.ID.String(), grantEv)
 	}
 	return GrantSessionResponse{
 		Grant:           grantDTO,
 		ActiveGrants:    activeDTOs,
-		SessionID:       sess.ID,
+		SessionID:       sess.ID.String(),
 		CapabilityGrant: issuedCapGrant,
 	}, nil
 }
@@ -134,7 +134,7 @@ func (m *InteractiveSessionManager) CheckCapability(ctx context.Context, sess do
 	var grants []domain.SessionGrant
 	err = m.store.Read(ctx, tenantID, func(repos store.Repos) error {
 		var listErr error
-		grants, listErr = repos.Sessions.ListSessionGrants(ctx, sess.ID, true, now)
+		grants, listErr = repos.Sessions.ListSessionGrants(ctx, sess.ID.String(), true, now)
 		return listErr
 	})
 	if err != nil {
@@ -202,7 +202,7 @@ func (m *InteractiveSessionManager) SetConfigOption(
 		var updated domain.Session
 		err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
 			var txErr error
-			updated, txErr = repos.Sessions.UpdateSession(ctx, sess.ID, store.InteractiveSessionUpdate{
+			updated, txErr = repos.Sessions.UpdateSession(ctx, sess.ID.String(), store.InteractiveSessionUpdate{
 				Model:         &modelVal,
 				Provider:      &prov,
 				TouchActivity: true,
@@ -213,7 +213,7 @@ func (m *InteractiveSessionManager) SetConfigOption(
 			return nil, mapPolicyOrStoreErr(err)
 		}
 		opts := m.ConfigOptions(updated, catalogModels)
-		m.emitEvent(ctx, tenantID, sess.ID, "update", map[string]any{
+		m.emitEvent(ctx, tenantID, sess.ID.String(), "update", map[string]any{
 			"sessionId": updated.ACPSessionID,
 			"update": map[string]any{
 				"sessionUpdate": "config_option_update",
@@ -230,7 +230,7 @@ func (m *InteractiveSessionManager) SetConfigOption(
 		var updated domain.Session
 		err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
 			var txErr error
-			updated, txErr = repos.Sessions.UpdateSession(ctx, sess.ID, store.InteractiveSessionUpdate{
+			updated, txErr = repos.Sessions.UpdateSession(ctx, sess.ID.String(), store.InteractiveSessionUpdate{
 				IdleTimeoutSeconds: &secs,
 				TouchActivity:      true,
 			})
@@ -352,7 +352,7 @@ func capabilityClaimsFromSummary(summary map[string]any, sess domain.Session) *f
 	}
 	return &filespolicy.CapabilityGrantClaims{
 		GrantID:                 asString(summary["grant_id"]),
-		SessionID:               firstNonEmpty(asString(summary["session_id"]), sess.ID),
+		SessionID:               firstNonEmpty(asString(summary["session_id"]), sess.ID.String()),
 		Profile:                 firstNonEmpty(asString(summary["profile"]), sess.Profile),
 		WorkClass:               firstNonEmpty(asString(summary["workclass"]), sess.WorkClass),
 		Principal:               firstNonEmpty(asString(summary["principal"]), sess.OwnerPrincipal),
@@ -424,9 +424,9 @@ func sessionToDTO(s domain.Session, activeGrants []domain.SessionGrant) SessionD
 		mode = domain.SessionModeInteractive
 	}
 	dto := SessionDTO{
-		ID:                 s.ID,
+		ID:                 s.ID.String(),
 		Mode:               mode,
-		WorkstreamID:       s.WorkstreamID,
+		WorkstreamID:       s.WorkstreamID.String(),
 		OwnerPrincipal:     s.OwnerPrincipal,
 		OwnerKey:           s.OwnerKey,
 		OwnerGroups:        groups,
@@ -463,7 +463,7 @@ func sessionToDTO(s domain.Session, activeGrants []domain.SessionGrant) SessionD
 func grantToDTO(g domain.SessionGrant) GrantDTO {
 	return GrantDTO{
 		ID:        g.ID,
-		SessionID: g.SessionID,
+		SessionID: g.SessionID.String(),
 		GrantKind: string(g.GrantKind),
 		Target:    g.Target,
 		GrantedBy: g.GrantedBy,

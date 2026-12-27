@@ -46,7 +46,7 @@ func (r *WorkRepo) UpsertEpic(ctx context.Context, epic domain.Epic) (domain.Epi
 		return domain.Epic{}, domain.NewError(domain.ErrCodeValidation, "epic change_name is required")
 	}
 	project := strings.TrimSpace(epic.Project)
-	id := strings.TrimSpace(epic.ID)
+	id := epic.ID.Normalized().String()
 	if id == "" {
 		if project != "" {
 			id = project + ":" + changeName
@@ -204,7 +204,7 @@ func (r *WorkRepo) CreateStory(ctx context.Context, story domain.Story) (domain.
 		return domain.Story{}, domain.NewError(domain.ErrCodeValidation, fmt.Sprintf("invalid story status %q", status))
 	}
 
-	id := strings.TrimSpace(story.ID)
+	id := story.ID.Normalized().String()
 	if id == "" {
 		id = "story-" + randomHex(6)
 	}
@@ -257,7 +257,7 @@ func (r *WorkRepo) CreateStory(ctx context.Context, story domain.Story) (domain.
 		tid,
 		id,
 		strings.TrimSpace(story.PlanKey),
-		strings.TrimSpace(story.EpicID),
+		story.EpicID.Normalized().String(),
 		strings.TrimSpace(story.Project),
 		strings.TrimSpace(story.ChangeName),
 		strings.TrimSpace(story.StoryKey),
@@ -430,7 +430,7 @@ func (r *WorkRepo) UpdateStoryStatus(ctx context.Context, id string, next domain
 	); err != nil {
 		return domain.Story{}, fmt.Errorf("update story status %q: %w", cur.ID, err)
 	}
-	return getStoryByID(ctx, r.repoBase, tid, cur.ID)
+	return getStoryByID(ctx, r.repoBase, tid, cur.ID.String())
 }
 
 // ReplaceStoryDependencies replaces all outgoing blocker edges for blockedID
@@ -449,7 +449,7 @@ func (r *WorkRepo) ReplaceStoryDependencies(ctx context.Context, blockedID strin
 	}
 	nowEpoch := timeToEpoch(r.now())
 	for _, dep := range deps {
-		blocker := strings.TrimSpace(dep.BlockerID)
+		blocker := dep.BlockerID.Normalized().String()
 		if blocker == "" {
 			return domain.NewError(domain.ErrCodeValidation, "blocker_id is required")
 		}
@@ -589,7 +589,7 @@ func (r *WorkRepo) upsertOpenSpecStory(ctx context.Context, in openSpecStoryInpu
 		nextStatus := existing.Status
 		nextNeedsReapproval := existing.NeedsReapproval
 		newDigest := strings.TrimSpace(in.Digest)
-		outcome := openSpecStorySyncOutcome{StoryID: existing.ID}
+		outcome := openSpecStorySyncOutcome{StoryID: existing.ID.String()}
 
 		if existing.StoryDigest == newDigest {
 			outcome.Preserved = true

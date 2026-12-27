@@ -589,7 +589,7 @@ func (rt *WorkLedgerRouter) buildPlanStatusResponse(ctx context.Context, project
 			continue
 		}
 		changes = append(changes, map[string]any{
-			"id":            ep.ID,
+			"id":            ep.ID.String(),
 			"project":       ep.Project,
 			"name":          ep.ChangeName,
 			"title":         ep.Title,
@@ -608,7 +608,7 @@ func (rt *WorkLedgerRouter) buildPlanStatusResponse(ctx context.Context, project
 	inProgressCount := 0
 	sf := strings.TrimSpace(storyFilter)
 	for _, st := range stories {
-		if sf != "" && st.ID != sf && st.StoryKey != sf && st.PlanKey != sf {
+		if sf != "" && st.ID.String() != sf && st.StoryKey != sf && st.PlanKey != sf {
 			continue
 		}
 		_, isDeliv := deliveredKeys[strings.ToLower(st.PlanKey)]
@@ -627,7 +627,7 @@ func (rt *WorkLedgerRouter) buildPlanStatusResponse(ctx context.Context, project
 		}
 		if len(deliverables) < limit {
 			deliverables = append(deliverables, map[string]any{
-				"id":               st.ID,
+				"id":               st.ID.String(),
 				"story_key":        st.StoryKey,
 				"plan_key":         st.PlanKey,
 				"project":          st.Project,
@@ -914,7 +914,7 @@ func (rt *WorkLedgerRouter) handleCreateInboxItem(w http.ResponseWriter, r *http
 			Severity:        domain.NormalizeSeverity(req.Severity),
 			DecisionMode:    domain.DecisionMode(strings.TrimSpace(req.DecisionMode)),
 			DecisionCommand: req.DecisionCommand,
-			WorkstreamID:    req.WorkstreamID,
+			WorkstreamID:    domain.WorkstreamID(req.WorkstreamID).Normalized(),
 			GateID:          req.GateID,
 			Project:         req.Project,
 			Environment:     req.Environment,
@@ -1054,7 +1054,7 @@ func toWorkstreamDTO(ws domain.Workstream) WorkstreamDTO {
 		comp = &v
 	}
 	return WorkstreamDTO{
-		ID:          ws.ID,
+		ID:          ws.ID.String(),
 		Project:     ws.Project,
 		PlanKey:     ws.PlanKey,
 		Kind:        ws.Kind,
@@ -1063,7 +1063,7 @@ func toWorkstreamDTO(ws domain.Workstream) WorkstreamDTO {
 		Branch:      ws.Branch,
 		PRRef:       ws.PRRef,
 		WorkerHost:  ws.WorkerHost,
-		SessionID:   ws.SessionID,
+		SessionID:   ws.SessionID.String(),
 		Metadata:    meta,
 		CreatedAt:   timeToUnixFloat(ws.CreatedAt),
 		UpdatedAt:   timeToUnixFloat(ws.UpdatedAt),

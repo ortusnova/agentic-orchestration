@@ -144,7 +144,7 @@ func TestCatalogRoutesCRUDRBACAndCrossTenantIsolation(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &flowCreateResp); err != nil {
 		t.Fatalf("decode flow response: %v", err)
 	}
-	flowID := flowCreateResp.Flow.ID
+	flowID := flowCreateResp.Flow.ID.String()
 	if flowID == "" || !flowCreateResp.Flow.Enabled {
 		t.Fatalf("unexpected created flow: %+v", flowCreateResp.Flow)
 	}
@@ -191,7 +191,7 @@ func TestCatalogRoutesCRUDRBACAndCrossTenantIsolation(t *testing.T) {
 		Project domain.ProjectRecord `json:"project"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &projResp)
-	projID := projResp.Project.ID
+	projID := projResp.Project.ID.String()
 
 	// Beta cannot attach a repository to acme's project.
 	if rec := doCatalogReq(t, mux, http.MethodPost, "/api/v1/catalog/repositories", "tok-beta-app", map[string]any{
@@ -215,7 +215,7 @@ func TestCatalogRoutesCRUDRBACAndCrossTenantIsolation(t *testing.T) {
 		Repository domain.RepositoryRecord `json:"repository"`
 	}
 	_ = json.Unmarshal(rec.Body.Bytes(), &repoResp)
-	repoID := repoResp.Repository.ID
+	repoID := repoResp.Repository.ID.String()
 
 	if rec := doCatalogReq(t, mux, http.MethodGet, "/api/v1/catalog/repositories?project_id="+projID, "tok-acme-op", nil); rec.Code != http.StatusOK {
 		t.Fatalf("GET repositories = %d", rec.Code)

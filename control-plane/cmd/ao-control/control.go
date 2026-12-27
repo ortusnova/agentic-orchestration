@@ -955,7 +955,7 @@ func buildInteractivePromptRunner(
 		// Enforce DB QuotaWindow caps fail-closed before issuing LLM inference.
 		if st != nil {
 			var snap workstream.BudgetSnapshot
-			if qErr := applyQuotaWindowsToBudget(ctx, st, tenantID, firstNonEmpty(sess.WorkstreamID, sess.ID), sess.ID, &snap); qErr != nil {
+			if qErr := applyQuotaWindowsToBudget(ctx, st, tenantID, firstNonEmpty(sess.WorkstreamID.String(), sess.ID.String()), sess.ID.String(), &snap); qErr != nil {
 				return nil, fmt.Errorf("interactive prompt quota check failed: %w", qErr)
 			}
 			if snap.Blocked {
@@ -1000,7 +1000,7 @@ func buildInteractivePromptRunner(
 			}
 		}
 		if traceparent == "" {
-			traceparent = apihttp.ResolveTraceContext("", sess.ID, sess.ID).Traceparent()
+			traceparent = apihttp.ResolveTraceContext("", sess.ID.String(), sess.ID.String()).Traceparent()
 		}
 
 		applyHeaders := func(req *http.Request) {
@@ -1015,8 +1015,8 @@ func buildInteractivePromptRunner(
 				req.Header.Set("X-Tenant-ID", tenantIDStr)
 				req.Header.Set("X-Ortus-Tenant-ID", tenantIDStr)
 			}
-			if strings.TrimSpace(sess.ID) != "" {
-				req.Header.Set("X-Ortus-Session-ID", strings.TrimSpace(sess.ID))
+			if sid := sess.ID.Normalized().String(); sid != "" {
+				req.Header.Set("X-Ortus-Session-ID", sid)
 			}
 			if strings.TrimSpace(sess.OwnerPrincipal) != "" {
 				req.Header.Set("X-Ortus-Principal", strings.TrimSpace(sess.OwnerPrincipal))
@@ -1112,8 +1112,8 @@ func buildInteractivePromptRunner(
 							continue
 						}
 						if (qw.Scope == "tenant" && (qw.ScopeID == "" || qw.ScopeID == tenantIDStr)) ||
-							(qw.Scope == "workstream" && sess.WorkstreamID != "" && qw.ScopeID == sess.WorkstreamID) ||
-							(qw.Scope == "session" && qw.ScopeID == sess.ID) {
+							(qw.Scope == "workstream" && sess.WorkstreamID != "" && qw.ScopeID == sess.WorkstreamID.String()) ||
+							(qw.Scope == "session" && qw.ScopeID == sess.ID.String()) {
 							qw.SpentTokens += totalTok
 							_, _ = repos.Metering.UpsertQuotaWindow(ctx, qw)
 						}
@@ -1501,13 +1501,13 @@ func buildStoryDispatcher(
 			now := time.Now().UTC()
 			_ = st.WithTx(ctx, domain.TenantID(tenantID), func(repos store.Repos) error {
 				_, _ = repos.Execution.UpsertWorkstream(ctx, domain.Workstream{
-					ID:         outcome.WorkstreamID,
+					ID:         domain.WorkstreamID(outcome.WorkstreamID),
 					Kind:       "engineering",
 					Status:     domain.WorkstreamStatusRunning,
 					Repository: story.Repository,
 					Branch:     story.Branch,
 					GoalID:     story.GoalID,
-					StoryID:    story.StoryID,
+					StoryID:    domain.StoryID(story.StoryID),
 					Metadata: map[string]any{
 						"workclass_id":    outcome.WorkClassID,
 						"workflow_run_id": outcome.WorkflowRunID,
@@ -1515,8 +1515,8 @@ func buildStoryDispatcher(
 					},
 				})
 				_, err := repos.Execution.CreateExecutionAttempt(ctx, domain.ExecutionAttempt{
-					WorkstreamID:  outcome.WorkstreamID,
-					StoryID:       story.StoryID,
+					WorkstreamID:  domain.WorkstreamID(outcome.WorkstreamID),
+					StoryID:       domain.StoryID(story.StoryID),
 					AttemptNumber: max(1, outcome.Attempt),
 					WorkflowRunID: outcome.WorkflowRunID,
 					WorkClass:     outcome.WorkClassID,
@@ -1611,11 +1611,11 @@ func buildWorkstreamHandlers(
 				now := time.Now().UTC()
 				_ = st.WithTx(ctx, domain.TenantID(resp.TenantID), func(repos store.Repos) error {
 					_, err := repos.Execution.UpsertWorkstream(ctx, domain.Workstream{
-						ID:                 resp.WorkstreamID,
+						ID:                 domain.WorkstreamID(resp.WorkstreamID),
 						Kind:               firstNonEmpty(resp.DeliverableAdapter, resp.WorkClassID),
 						Status:             domain.WorkstreamStatusQueued,
 						Repository:         req.Repo,
-						ParentWorkstreamID: resp.ParentWorkstreamID,
+						ParentWorkstreamID: domain.WorkstreamID(resp.ParentWorkstreamID),
 						GoalID:             req.GoalID,
 						Metadata: map[string]any{
 							"workclass_id":    resp.WorkClassID,
@@ -1630,7 +1630,7 @@ func buildWorkstreamHandlers(
 						return err
 					}
 					_, err = repos.Execution.CreateExecutionAttempt(ctx, domain.ExecutionAttempt{
-						WorkstreamID:  resp.WorkstreamID,
+						WorkstreamID:  domain.WorkstreamID(resp.WorkstreamID),
 						AttemptNumber: 1,
 						WorkflowRunID: resp.WorkflowRunID,
 						WorkClass:     resp.WorkClassID,

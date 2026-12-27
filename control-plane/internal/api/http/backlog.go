@@ -189,7 +189,7 @@ func computeBacklogProjectionFromRepos(
 	storyByPlanKey := make(map[string]domain.Story, len(stories))
 	storiesByChange := make(map[string][]domain.Story)
 	for _, s := range stories {
-		storyByID[s.ID] = s
+		storyByID[s.ID.String()] = s
 		if pk := strings.ToLower(strings.TrimSpace(s.PlanKey)); pk != "" {
 			storyByPlanKey[pk] = s
 		}
@@ -206,6 +206,7 @@ func computeBacklogProjectionFromRepos(
 	recordedSet := make(map[string]struct{})
 
 	for _, s := range stories {
+		sid := s.ID.String()
 		pk := strings.ToLower(strings.TrimSpace(s.PlanKey))
 		_, inCNPG := deliveredKeys[pk]
 		if inCNPG && pk != "" {
@@ -213,16 +214,16 @@ func computeBacklogProjectionFromRepos(
 		}
 		switch {
 		case s.Status == domain.StoryStatusDelivered || len(s.DeliveredBy) > 0 || (pk != "" && inCNPG):
-			deliveredIDs[s.ID] = struct{}{}
+			deliveredIDs[sid] = struct{}{}
 		case s.Status == domain.StoryStatusCanceled || s.Status == domain.StoryStatusRejected:
-			droppedIDs[s.ID] = struct{}{}
+			droppedIDs[sid] = struct{}{}
 		default:
-			openIDs[s.ID] = struct{}{}
+			openIDs[sid] = struct{}{}
 			if s.Status == domain.StoryStatusRunning || s.Status == domain.StoryStatusQueued {
-				inProgressIDs[s.ID] = struct{}{}
+				inProgressIDs[sid] = struct{}{}
 			} else if pk != "" {
 				if _, running := activeWS[pk]; running {
-					inProgressIDs[s.ID] = struct{}{}
+					inProgressIDs[sid] = struct{}{}
 				}
 			}
 		}
@@ -243,10 +244,12 @@ func computeBacklogProjectionFromRepos(
 	blockersOf := make(map[string][]string)
 	epicBlockersOf := make(map[string][]string)
 	for _, dep := range deps {
+		blockedID := dep.BlockedID.String()
+		blockerID := dep.BlockerID.String()
 		if dep.Kind == domain.DependencyEpicBlocks {
-			epicBlockersOf[dep.BlockedID] = append(epicBlockersOf[dep.BlockedID], dep.BlockerID)
+			epicBlockersOf[blockedID] = append(epicBlockersOf[blockedID], blockerID)
 		} else {
-			blockersOf[dep.BlockedID] = append(blockersOf[dep.BlockedID], dep.BlockerID)
+			blockersOf[blockedID] = append(blockersOf[blockedID], blockerID)
 		}
 	}
 
@@ -313,7 +316,7 @@ func computeBacklogProjectionFromRepos(
 			}
 		}
 		for _, st := range storiesByChange[changeName] {
-			if _, isOpen := openIDs[st.ID]; isOpen {
+			if _, isOpen := openIDs[st.ID.String()]; isOpen {
 				return true
 			}
 		}
@@ -355,18 +358,19 @@ func computeBacklogProjectionFromRepos(
 
 	// Partition open stories into in_progress, blocked, and ready.
 	for _, s := range stories {
-		if _, isOpen := openIDs[s.ID]; !isOpen {
+		sid := s.ID.String()
+		if _, isOpen := openIDs[sid]; !isOpen {
 			continue
 		}
 		item := backlogItemFromStory(s)
 
-		if _, running := inProgressIDs[s.ID]; running {
+		if _, running := inProgressIDs[sid]; running {
 			doc.InProgress = append(doc.InProgress, item)
 			continue
 		}
 
 		var openBlockers []string
-		for _, blockerID := range blockersOf[s.ID] {
+		for _, blockerID := range blockersOf[sid] {
 			if _, blockerOpen := openIDs[blockerID]; blockerOpen {
 				openBlockers = append(openBlockers, blockerID)
 			} else if _, known := storyByID[blockerID]; !known {
@@ -379,7 +383,7 @@ func computeBacklogProjectionFromRepos(
 				}
 			}
 		}
-		openBlockers = append(openBlockers, epicAncestorsUnfinished(s.EpicID, s.ChangeName)...)
+		openBlockers = append(openBlockers, epicAncestorsUnfinished(s.EpicID.String(), s.ChangeName)...)
 		if len(openBlockers) > 0 {
 			item.BlockedBy = dedupSorted(openBlockers)
 			doc.Blocked = append(doc.Blocked, item)
@@ -429,11 +433,11 @@ func backlogItemFromStory(s domain.Story) BacklogStoryItem {
 	}
 	planKey := s.PlanKey
 	if planKey == "" {
-		planKey = s.ID
+		planKey = s.ID.String()
 	}
 	storyKey := s.StoryKey
 	if storyKey == "" {
-		storyKey = s.ID
+		storyKey = s.ID.String()
 	}
 	return BacklogStoryItem{
 		ID:         storyKey,

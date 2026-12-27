@@ -69,8 +69,8 @@ func (m *InteractiveSessionManager) RecordCommand(ctx context.Context, principal
 		}
 		var steerEv domain.SessionEvent
 		_ = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-			_, _ = repos.Sessions.UpdateSession(ctx, sess.ID, store.InteractiveSessionUpdate{TouchActivity: true})
-			steerEv, _ = repos.Sessions.AppendSessionEvent(ctx, sess.ID, "steer", map[string]any{
+			_, _ = repos.Sessions.UpdateSession(ctx, sess.ID.String(), store.InteractiveSessionUpdate{TouchActivity: true})
+			steerEv, _ = repos.Sessions.AppendSessionEvent(ctx, sess.ID.String(), "steer", map[string]any{
 				"type":      "steer",
 				"sessionId": sess.ACPSessionID,
 				"text":      text,
@@ -78,7 +78,7 @@ func (m *InteractiveSessionManager) RecordCommand(ctx context.Context, principal
 			return nil
 		})
 		if steerEv.Seq > 0 {
-			m.broadcastEvent(sess.ID, steerEv)
+			m.broadcastEvent(sess.ID.String(), steerEv)
 		}
 		return map[string]any{
 			"type":        "state",
@@ -115,8 +115,8 @@ func (m *InteractiveSessionManager) RecordCommand(ctx context.Context, principal
 		}
 		var permEv domain.SessionEvent
 		_ = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-			_, _ = repos.Sessions.UpdateSession(ctx, sess.ID, store.InteractiveSessionUpdate{TouchActivity: true})
-			permEv, _ = repos.Sessions.AppendSessionEvent(ctx, sess.ID, "permission_resolved", map[string]any{
+			_, _ = repos.Sessions.UpdateSession(ctx, sess.ID.String(), store.InteractiveSessionUpdate{TouchActivity: true})
+			permEv, _ = repos.Sessions.AppendSessionEvent(ctx, sess.ID.String(), "permission_resolved", map[string]any{
 				"type":       "permission_resolved",
 				"id":         reqID,
 				"option":     opt,
@@ -125,7 +125,7 @@ func (m *InteractiveSessionManager) RecordCommand(ctx context.Context, principal
 			return nil
 		})
 		if permEv.Seq > 0 {
-			m.broadcastEvent(sess.ID, permEv)
+			m.broadcastEvent(sess.ID.String(), permEv)
 		}
 		return map[string]any{
 			"type":      "permission_resolved",
@@ -164,7 +164,7 @@ func (m *InteractiveSessionManager) ExecutePrompt(
 	}
 	err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
 		var txErr error
-		sess, txErr = repos.Sessions.UpdateSession(ctx, sess.ID, store.InteractiveSessionUpdate{TouchActivity: true})
+		sess, txErr = repos.Sessions.UpdateSession(ctx, sess.ID.String(), store.InteractiveSessionUpdate{TouchActivity: true})
 		return txErr
 	})
 	if err != nil {
@@ -174,14 +174,14 @@ func (m *InteractiveSessionManager) ExecutePrompt(
 	startTime := m.clock().UTC()
 	turnCtx, turnCancel := context.WithCancel(ctx)
 	turn := &activePromptTurn{cancel: turnCancel}
-	m.setActiveTurn(sess.ID, turn)
+	m.setActiveTurn(sess.ID.String(), turn)
 	defer func() {
 		turnCancel()
-		m.clearActiveTurn(sess.ID, turn)
+		m.clearActiveTurn(sess.ID.String(), turn)
 	}()
 
 	emitUpdate := func(updateObj map[string]any) {
-		m.emitEvent(ctx, tenantID, sess.ID, "update", map[string]any{
+		m.emitEvent(ctx, tenantID, sess.ID.String(), "update", map[string]any{
 			"type":      "update",
 			"sessionId": sess.ACPSessionID,
 			"update":    updateObj,
@@ -232,7 +232,7 @@ func (m *InteractiveSessionManager) ExecutePrompt(
 	if len(denied) > 0 {
 		m.emitSpan(ctx, OTLPSpan{
 			Name:        "interactive.turn.denied",
-			SessionID:   sess.ID,
+			SessionID:   sess.ID.String(),
 			Principal:   principal.CanonicalID(),
 			Profile:     sess.Profile,
 			Backend:     sess.Backend,
@@ -313,8 +313,8 @@ func (m *InteractiveSessionManager) ExecutePrompt(
 
 	var resultEv domain.SessionEvent
 	_ = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-		_, _ = repos.Sessions.UpdateSession(ctx, sess.ID, store.InteractiveSessionUpdate{TouchActivity: true})
-		resultEv, _ = repos.Sessions.AppendSessionEvent(ctx, sess.ID, "result", map[string]any{
+		_, _ = repos.Sessions.UpdateSession(ctx, sess.ID.String(), store.InteractiveSessionUpdate{TouchActivity: true})
+		resultEv, _ = repos.Sessions.AppendSessionEvent(ctx, sess.ID.String(), "result", map[string]any{
 			"type":      "result",
 			"op":        "prompt",
 			"sessionId": sess.ACPSessionID,
@@ -323,11 +323,11 @@ func (m *InteractiveSessionManager) ExecutePrompt(
 		return nil
 	})
 	if resultEv.Seq > 0 {
-		m.broadcastEvent(sess.ID, resultEv)
+		m.broadcastEvent(sess.ID.String(), resultEv)
 	}
 	m.emitSpan(ctx, OTLPSpan{
 		Name:      "interactive.turn",
-		SessionID: sess.ID,
+		SessionID: sess.ID.String(),
 		Principal: principal.CanonicalID(),
 		Profile:   sess.Profile,
 		Backend:   sess.Backend,
@@ -353,17 +353,17 @@ func (m *InteractiveSessionManager) CancelPrompt(ctx context.Context, principal 
 	if err != nil {
 		return nil, err
 	}
-	m.cancelActiveTurn(sess.ID)
+	m.cancelActiveTurn(sess.ID.String())
 	if strings.TrimSpace(sess.BrokerURL) != "" && sess.Status == domain.SessionStatusRunning {
 		bctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		_ = m.postBrokerCommand(bctx, sess.ID, sess.BrokerURL, map[string]any{"op": "interrupt"})
+		_ = m.postBrokerCommand(bctx, sess.ID.String(), sess.BrokerURL, map[string]any{"op": "interrupt"})
 	}
-	m.emitEvent(ctx, tenantID, sess.ID, "cancelled", map[string]any{
+	m.emitEvent(ctx, tenantID, sess.ID.String(), "cancelled", map[string]any{
 		"type":      "cancelled",
 		"sessionId": sess.ACPSessionID,
 	})
-	return map[string]any{"cancelled": true, "session_id": sess.ID}, nil
+	return map[string]any{"cancelled": true, "session_id": sess.ID.String()}, nil
 }
 
 // HandleBrokerCallback processes acp-broker sessionclient registrations and
@@ -442,11 +442,11 @@ func (m *InteractiveSessionManager) HandleBrokerCallback(ctx context.Context, se
 			}
 		}
 		var updErr error
-		updated, updErr = repos.Sessions.UpdateSession(ctx, sess.ID, patch)
+		updated, updErr = repos.Sessions.UpdateSession(ctx, sess.ID.String(), patch)
 		if updErr != nil {
 			return updErr
 		}
-		brokerEv, _ = repos.Sessions.AppendSessionEvent(ctx, sess.ID, "broker", map[string]any{
+		brokerEv, _ = repos.Sessions.AppendSessionEvent(ctx, sess.ID.String(), "broker", map[string]any{
 			"type":          "broker",
 			"sessionId":     updated.ACPSessionID,
 			"workerId":      updated.WorkerID,
@@ -462,16 +462,16 @@ func (m *InteractiveSessionManager) HandleBrokerCallback(ctx context.Context, se
 		return BrokerCallbackResponse{}, mapPolicyOrStoreErr(err)
 	}
 	if setTok != "" {
-		m.setBrokerToken(updated.ID, setTok)
+		m.setBrokerToken(updated.ID.String(), setTok)
 	}
 	if clearTok {
-		m.deleteBrokerToken(updated.ID)
+		m.deleteBrokerToken(updated.ID.String())
 	}
 	if brokerEv.Seq > 0 {
-		m.broadcastEvent(updated.ID, brokerEv)
+		m.broadcastEvent(updated.ID.String(), brokerEv)
 	}
 	m.log.Info("interactive session broker callback recorded",
-		slog.String("session_id", updated.ID),
+		slog.String("session_id", updated.ID.String()),
 		slog.String("worker_id", updated.WorkerID),
 		slog.String("state", firstNonEmpty(state, string(updated.Status))),
 	)
@@ -492,7 +492,7 @@ func (m *InteractiveSessionManager) ForwardPromptToBroker(
 	emitUpdate func(map[string]any),
 ) (map[string]any, error) {
 	base := strings.TrimRight(strings.TrimSpace(sess.BrokerURL), "/")
-	tok := m.getBrokerToken(sess.ID)
+	tok := m.getBrokerToken(sess.ID.String())
 
 	// Best-effort attach to GET /events SSE before posting /commands so fast
 	// updates and prompt results from a real acp-broker are never missed.

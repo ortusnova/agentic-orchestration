@@ -233,7 +233,7 @@ func (p *PlanSyncer) sync(ctx context.Context, force bool) (PlanSyncSummary, err
 			}
 			epicID := p.scopedID(node.Change)
 			ep, upErr := repos.Work.UpsertEpic(ctx, domain.Epic{
-				ID:           epicID,
+				ID:           domain.EpicID(epicID),
 				Project:      p.project,
 				ChangeName:   node.Change,
 				Title:        node.Title,
@@ -246,8 +246,8 @@ func (p *PlanSyncer) sync(ctx context.Context, force bool) (PlanSyncSummary, err
 			if upErr != nil {
 				return fmt.Errorf("upsert epic %q: %w", node.Change, upErr)
 			}
-			epicIDByChange[node.Change] = ep.ID
-			syncedBlockedIDs = append(syncedBlockedIDs, ep.ID)
+			epicIDByChange[node.Change] = ep.ID.String()
+			syncedBlockedIDs = append(syncedBlockedIDs, ep.ID.String())
 			summary.EpicsUpserted++
 		}
 
@@ -432,7 +432,7 @@ func (p *PlanSyncer) dbMatchesGraph(ctx context.Context, graph *openspec.Graph) 
 			return nil
 		}
 		for _, ep := range epics {
-			want, ok := expectedEpics[ep.ID]
+			want, ok := expectedEpics[ep.ID.String()]
 			if !ok {
 				return nil
 			}

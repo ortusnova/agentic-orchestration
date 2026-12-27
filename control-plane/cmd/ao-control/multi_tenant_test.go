@@ -176,7 +176,7 @@ func TestStoryLedgerAdapterAndTokenMinterMultiTenant(t *testing.T) {
 		})
 		if err := st.WithTx(ctx, tid, func(repos store.Repos) error {
 			if _, err := repos.Work.CreateStory(ctx, domain.Story{
-				ID:         storyID,
+				ID:         domain.StoryID(storyID),
 				Project:    "demo",
 				Title:      title,
 				Repository: "example/repo",
@@ -184,7 +184,7 @@ func TestStoryLedgerAdapterAndTokenMinterMultiTenant(t *testing.T) {
 				return err
 			}
 			_, _, err := repos.Approvals.RecordApproval(ctx, approver, domain.DecisionRequest{
-				StoryID:  storyID,
+				StoryID:  domain.StoryID(storyID),
 				Decision: domain.DecisionApprove,
 				Reason:   "approved for dispatch",
 			})

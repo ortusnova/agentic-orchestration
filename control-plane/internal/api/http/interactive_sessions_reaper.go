@@ -77,14 +77,14 @@ func (m *InteractiveSessionManager) ReapIdleSessions(ctx context.Context) Reaper
 			if err := m.hibernateOneIdleSession(ctx, tenantID, sess); err != nil {
 				m.log.Error("interactive session reaper: failed to hibernate idle session",
 					slog.String("tenant_id", string(tenantID)),
-					slog.String("session_id", sess.ID),
+					slog.String("session_id", sess.ID.String()),
 					slog.String("hatchet_run_id", sess.HatchetRunID),
 					slog.String("error", err.Error()),
 				)
-				res.Errors[sess.ID] = err
+				res.Errors[sess.ID.String()] = err
 				continue
 			}
-			res.Hibernated = append(res.Hibernated, sess.ID)
+			res.Hibernated = append(res.Hibernated, sess.ID.String())
 		}
 	}
 	return res
@@ -92,7 +92,8 @@ func (m *InteractiveSessionManager) ReapIdleSessions(ctx context.Context) Reaper
 
 func (m *InteractiveSessionManager) hibernateOneIdleSession(ctx context.Context, tenantID domain.TenantID, sess domain.Session) error {
 	startTime := m.clock().UTC()
-	ckpt, err := m.hatchet.CheckpointLease(ctx, sess.ID, sess.HatchetRunID, true)
+	sid := sess.ID.String()
+	ckpt, err := m.hatchet.CheckpointLease(ctx, sid, sess.HatchetRunID, true)
 	if err != nil {
 		return fmt.Errorf("checkpoint lease: %w", err)
 	}
@@ -104,7 +105,7 @@ func (m *InteractiveSessionManager) hibernateOneIdleSession(ctx context.Context,
 	)
 	err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
 		var txErr error
-		updated, txErr = repos.Sessions.UpdateSession(ctx, sess.ID, store.InteractiveSessionUpdate{
+		updated, txErr = repos.Sessions.UpdateSession(ctx, sid, store.InteractiveSessionUpdate{
 			Status:        &hibStatus,
 			CheckpointRef: &ckpt.CheckpointRef,
 			SandboxID:     &empty,
@@ -114,7 +115,7 @@ func (m *InteractiveSessionManager) hibernateOneIdleSession(ctx context.Context,
 		if txErr != nil {
 			return txErr
 		}
-		hibEv, _ = repos.Sessions.AppendSessionEvent(ctx, sess.ID, "hibernated", map[string]any{
+		hibEv, _ = repos.Sessions.AppendSessionEvent(ctx, sid, "hibernated", map[string]any{
 			"type":          "hibernated",
 			"sessionId":     updated.ACPSessionID,
 			"checkpointRef": ckpt.CheckpointRef,
@@ -125,13 +126,13 @@ func (m *InteractiveSessionManager) hibernateOneIdleSession(ctx context.Context,
 	if err != nil {
 		return fmt.Errorf("update hibernated session: %w", err)
 	}
-	m.cancelActiveTurn(sess.ID)
+	m.cancelActiveTurn(sid)
 	if hibEv.Seq > 0 {
-		m.broadcastEvent(sess.ID, hibEv)
+		m.broadcastEvent(sid, hibEv)
 	}
 	m.emitSpan(ctx, OTLPSpan{
 		Name:      "interactive.session.hibernate",
-		SessionID: sess.ID,
+		SessionID: sid,
 		Principal: updated.OwnerPrincipal,
 		Profile:   updated.Profile,
 		Backend:   updated.Backend,
@@ -145,7 +146,7 @@ func (m *InteractiveSessionManager) hibernateOneIdleSession(ctx context.Context,
 	})
 	m.log.Info("interactive session hibernated due to idle timeout",
 		slog.String("tenant_id", string(tenantID)),
-		slog.String("session_id", sess.ID),
+		slog.String("session_id", sid),
 		slog.String("checkpoint_ref", ckpt.CheckpointRef),
 	)
 	return nil

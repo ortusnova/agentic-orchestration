@@ -470,12 +470,12 @@ func TestWorkLedgerAndImmutableApprovalAudit(t *testing.T) {
 		t.Fatalf("CreateStory s2: %v", err)
 	}
 
-	if err := repos.Work.ReplaceStoryDependencies(ctx, s2.ID, []domain.StoryDependency{
+	if err := repos.Work.ReplaceStoryDependencies(ctx, s2.ID.String(), []domain.StoryDependency{
 		{BlockerID: s1.ID, BlockedID: s2.ID, Kind: domain.DependencyBlocks},
 	}); err != nil {
 		t.Fatalf("ReplaceStoryDependencies: %v", err)
 	}
-	deps, err := repos.Work.ListStoryDependencies(ctx, s2.ID)
+	deps, err := repos.Work.ListStoryDependencies(ctx, s2.ID.String())
 	if err != nil || len(deps) != 1 || deps[0].BlockerID != s1.ID {
 		t.Fatalf("ListStoryDependencies = %+v err=%v", deps, err)
 	}
@@ -501,7 +501,7 @@ func TestWorkLedgerAndImmutableApprovalAudit(t *testing.T) {
 		t.Fatalf("unexpected audit record: %+v", rec)
 	}
 
-	audits, err := repos.Approvals.ListApprovalAudit(ctx, ApprovalAuditFilter{StoryID: s1.ID})
+	audits, err := repos.Approvals.ListApprovalAudit(ctx, ApprovalAuditFilter{StoryID: s1.ID.String()})
 	if err != nil || len(audits) != 1 || audits[0].Reason != "meets spec" {
 		t.Fatalf("ListApprovalAudit = %+v err=%v", audits, err)
 	}
@@ -516,7 +516,7 @@ func TestWorkLedgerAndImmutableApprovalAudit(t *testing.T) {
 
 	// Execution lifecycle transitions.
 	for _, next := range []domain.StoryStatus{domain.StoryStatusQueued, domain.StoryStatusRunning, domain.StoryStatusDelivered} {
-		if _, err := repos.Work.UpdateStoryStatus(ctx, s1.ID, next); err != nil {
+		if _, err := repos.Work.UpdateStoryStatus(ctx, s1.ID.String(), next); err != nil {
 			t.Fatalf("UpdateStoryStatus(%s): %v", next, err)
 		}
 	}
@@ -735,41 +735,41 @@ func TestSessionsGrantsEventsAndConnections(t *testing.T) {
 	if err != nil || !grant.IsActive(now) {
 		t.Fatalf("RecordSessionGrant: %+v err=%v", grant, err)
 	}
-	activeGrants, err := repos.Sessions.ListSessionGrants(ctx, sess.ID, true, now.Add(time.Minute))
+	activeGrants, err := repos.Sessions.ListSessionGrants(ctx, sess.ID.String(), true, now.Add(time.Minute))
 	if err != nil || len(activeGrants) != 1 {
 		t.Fatalf("expected 1 active grant, got %d", len(activeGrants))
 	}
-	expiredGrants, err := repos.Sessions.ListSessionGrants(ctx, sess.ID, true, now.Add(20*time.Minute))
+	expiredGrants, err := repos.Sessions.ListSessionGrants(ctx, sess.ID.String(), true, now.Add(20*time.Minute))
 	if err != nil || len(expiredGrants) != 0 {
 		t.Fatalf("expected 0 active grants after expiry, got %d", len(expiredGrants))
 	}
 
-	ev1, err := repos.Sessions.AppendSessionEvent(ctx, sess.ID, "started", map[string]any{"worker": "w1"})
+	ev1, err := repos.Sessions.AppendSessionEvent(ctx, sess.ID.String(), "started", map[string]any{"worker": "w1"})
 	if err != nil || ev1.Seq <= 0 {
 		t.Fatalf("AppendSessionEvent #1: %+v err=%v", ev1, err)
 	}
-	ev2, err := repos.Sessions.AppendSessionEvent(ctx, sess.ID, "checkpointed", map[string]any{"ref": "chk-1"})
+	ev2, err := repos.Sessions.AppendSessionEvent(ctx, sess.ID.String(), "checkpointed", map[string]any{"ref": "chk-1"})
 	if err != nil || ev2.Seq <= ev1.Seq {
 		t.Fatalf("AppendSessionEvent #2: %+v err=%v", ev2, err)
 	}
-	afterEv1, err := repos.Sessions.ListSessionEvents(ctx, sess.ID, ev1.Seq, 100)
+	afterEv1, err := repos.Sessions.ListSessionEvents(ctx, sess.ID.String(), ev1.Seq, 100)
 	if err != nil || len(afterEv1) != 1 || afterEv1[0].EventType != "checkpointed" {
 		t.Fatalf("ListSessionEvents: %+v err=%v", afterEv1, err)
 	}
 
 	hib := domain.SessionStatusHibernated
 	chk := "s3://checkpoints/isess-1"
-	updated, err := repos.Sessions.UpdateSession(ctx, sess.ID, InteractiveSessionUpdate{
+	updated, err := repos.Sessions.UpdateSession(ctx, sess.ID.String(), InteractiveSessionUpdate{
 		Status: &hib, CheckpointRef: &chk,
 	})
 	if err != nil || updated.Status != domain.SessionStatusHibernated || updated.HibernatedAt == nil {
 		t.Fatalf("UpdateSession hibernate: %+v err=%v", updated, err)
 	}
-	deleted, err := repos.Sessions.DeleteSession(ctx, sess.ID)
+	deleted, err := repos.Sessions.DeleteSession(ctx, sess.ID.String())
 	if err != nil || !deleted {
 		t.Fatalf("DeleteSession: deleted=%v err=%v", deleted, err)
 	}
-	if _, err := repos.Sessions.GetSession(ctx, sess.ID); !domain.IsCode(err, domain.ErrCodeNotFound) {
+	if _, err := repos.Sessions.GetSession(ctx, sess.ID.String()); !domain.IsCode(err, domain.ErrCodeNotFound) {
 		t.Fatalf("expected ErrCodeNotFound after DeleteSession, got %v", err)
 	}
 

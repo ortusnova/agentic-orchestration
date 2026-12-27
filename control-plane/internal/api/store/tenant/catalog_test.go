@@ -50,7 +50,7 @@ func TestCatalogRepoCRUDAndCrossTenantIsolation(t *testing.T) {
 	}
 
 	// Tenant B cannot see Tenant A's flow, and can create its own with the same ID & slug.
-	if _, err := repoB.GetFlow(ctx, flowA.ID); !domain.IsCode(err, domain.ErrCodeNotFound) {
+	if _, err := repoB.GetFlow(ctx, flowA.ID.String()); !domain.IsCode(err, domain.ErrCodeNotFound) {
 		t.Fatalf("tenant B saw tenant A flow: %v", err)
 	}
 	flowB, err := repoB.CreateFlow(ctx, domain.WorkstreamFlow{
@@ -103,7 +103,7 @@ func TestCatalogRepoCRUDAndCrossTenantIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateProject(A): %v", err)
 	}
-	if _, err := repoB.GetProject(ctx, projA.ID); !domain.IsCode(err, domain.ErrCodeNotFound) {
+	if _, err := repoB.GetProject(ctx, projA.ID.String()); !domain.IsCode(err, domain.ErrCodeNotFound) {
 		t.Fatalf("tenant B saw tenant A project: %v", err)
 	}
 
@@ -135,7 +135,7 @@ func TestCatalogRepoCRUDAndCrossTenantIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateRepository(A): %v", err)
 	}
-	if _, err := repoB.GetRepository(ctx, recRepoA.ID); !domain.IsCode(err, domain.ErrCodeNotFound) {
+	if _, err := repoB.GetRepository(ctx, recRepoA.ID.String()); !domain.IsCode(err, domain.ErrCodeNotFound) {
 		t.Fatalf("tenant B saw tenant A repository: %v", err)
 	}
 	recRepoB, err := repoB.CreateRepository(ctx, domain.RepositoryRecord{
@@ -147,21 +147,21 @@ func TestCatalogRepoCRUDAndCrossTenantIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateRepository(B): %v", err)
 	}
-	if listA, err := repoA.ListRepositories(ctx, RepositoryFilter{ProjectID: projA.ID}); err != nil || len(listA) != 1 || listA[0].Slug != "acme/platform" {
+	if listA, err := repoA.ListRepositories(ctx, RepositoryFilter{ProjectID: projA.ID.String()}); err != nil || len(listA) != 1 || listA[0].Slug != "acme/platform" {
 		t.Fatalf("ListRepositories(A) = %+v, err=%v", listA, err)
 	}
-	if listB, err := repoB.ListRepositories(ctx, RepositoryFilter{ProjectID: projB.ID}); err != nil || len(listB) != 1 || listB[0].ID != recRepoB.ID {
+	if listB, err := repoB.ListRepositories(ctx, RepositoryFilter{ProjectID: projB.ID.String()}); err != nil || len(listB) != 1 || listB[0].ID != recRepoB.ID {
 		t.Fatalf("ListRepositories(B) = %+v, err=%v", listB, err)
 	}
 
 	// Deleting tenant B's project must cascade tenant B's repository without affecting tenant A.
-	if deleted, err := repoB.DeleteProject(ctx, projB.ID); err != nil || !deleted {
+	if deleted, err := repoB.DeleteProject(ctx, projB.ID.String()); err != nil || !deleted {
 		t.Fatalf("DeleteProject(B) = (%v, %v), want (true, nil)", deleted, err)
 	}
-	if _, err := repoB.GetRepository(ctx, recRepoB.ID); !domain.IsCode(err, domain.ErrCodeNotFound) {
+	if _, err := repoB.GetRepository(ctx, recRepoB.ID.String()); !domain.IsCode(err, domain.ErrCodeNotFound) {
 		t.Fatalf("expected cascade delete of repoB, got err=%v", err)
 	}
-	if gotA, err := repoA.GetRepository(ctx, recRepoA.ID); err != nil || gotA.Slug != "acme/platform" {
+	if gotA, err := repoA.GetRepository(ctx, recRepoA.ID.String()); err != nil || gotA.Slug != "acme/platform" {
 		t.Fatalf("tenant A repository affected by tenant B delete: %+v, err=%v", gotA, err)
 	}
 
@@ -201,10 +201,10 @@ func TestCatalogRepoCRUDAndCrossTenantIsolation(t *testing.T) {
 	}
 
 	// DeleteFlow isolation check.
-	if deleted, err := repoA.DeleteFlow(ctx, flowA.ID); err != nil || !deleted {
+	if deleted, err := repoA.DeleteFlow(ctx, flowA.ID.String()); err != nil || !deleted {
 		t.Fatalf("DeleteFlow(A) = (%v, %v)", deleted, err)
 	}
-	if _, err := repoB.GetFlow(ctx, flowB.ID); err != nil {
+	if _, err := repoB.GetFlow(ctx, flowB.ID.String()); err != nil {
 		t.Fatalf("tenant B flow deleted by tenant A: %v", err)
 	}
 }
@@ -360,7 +360,7 @@ func TestSessionModeAndWorkstreamIDPersistence(t *testing.T) {
 
 	// Update mode to hybrid.
 	hybrid := domain.SessionModeHybrid
-	updated, err := sr.UpdateSession(ctx, sAuto.ID, InteractiveSessionUpdate{Mode: &hybrid})
+	updated, err := sr.UpdateSession(ctx, sAuto.ID.String(), InteractiveSessionUpdate{Mode: &hybrid})
 	if err != nil {
 		t.Fatalf("UpdateSession(hybrid): %v", err)
 	}

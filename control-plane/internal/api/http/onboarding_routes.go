@@ -163,7 +163,7 @@ func (h *onboardingHandler) handleBootstrap(w http.ResponseWriter, r *http.Reque
 	}
 	for _, pp := range req.Projects {
 		svcReq.Projects = append(svcReq.Projects, domain.ProjectRecord{
-			ID:            pp.ID,
+			ID:            domain.ProjectID(pp.ID).Normalized(),
 			Slug:          pp.Slug,
 			Name:          pp.Name,
 			Description:   pp.Description,
@@ -216,7 +216,7 @@ func (h *onboardingHandler) handleBootstrap(w http.ResponseWriter, r *http.Reque
 			enabled = *pr.Enabled
 		}
 		svcReq.ProviderRoutes = append(svcReq.ProviderRoutes, domain.ProviderRoute{
-			ID:            pr.ID,
+			ID:            domain.RouteID(pr.ID).Normalized(),
 			Alias:         strings.TrimSpace(pr.Alias),
 			Provider:      strings.TrimSpace(pr.Provider),
 			Model:         strings.TrimSpace(pr.Model),

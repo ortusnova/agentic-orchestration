@@ -89,7 +89,7 @@ func (s *CatalogService) UpdateFlow(ctx context.Context, tid domain.TenantID, fl
 	if err := s.checkStore(); err != nil {
 		return domain.WorkstreamFlow{}, err
 	}
-	flow.ID = strings.TrimSpace(flow.ID)
+	flow.ID = flow.ID.Normalized()
 	if flow.ID == "" {
 		return domain.WorkstreamFlow{}, domain.NewError(domain.ErrCodeValidation, "flow id is required")
 	}
@@ -181,7 +181,7 @@ func (s *CatalogService) UpdateProject(ctx context.Context, tid domain.TenantID,
 	if err := s.checkStore(); err != nil {
 		return domain.ProjectRecord{}, err
 	}
-	rec.ID = strings.TrimSpace(rec.ID)
+	rec.ID = rec.ID.Normalized()
 	if rec.ID == "" {
 		return domain.ProjectRecord{}, domain.NewError(domain.ErrCodeValidation, "project id is required")
 	}
@@ -273,7 +273,7 @@ func (s *CatalogService) UpdateRepository(ctx context.Context, tid domain.Tenant
 	if err := s.checkStore(); err != nil {
 		return domain.RepositoryRecord{}, err
 	}
-	rec.ID = strings.TrimSpace(rec.ID)
+	rec.ID = rec.ID.Normalized()
 	if rec.ID == "" {
 		return domain.RepositoryRecord{}, domain.NewError(domain.ErrCodeValidation, "repository id is required")
 	}

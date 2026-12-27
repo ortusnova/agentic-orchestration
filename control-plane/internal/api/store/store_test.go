@@ -422,11 +422,13 @@ func runCrossTenantIsolationSuite(t *testing.T, ctx context.Context, st *Store, 
 	}
 
 	// Seed identical IDs in Tenant A and Tenant B (proving composite PKs allow independent ID spaces).
-	storyID := "story-shared-id"
-	sessionID := "sess-shared-id"
-	flowID := "flow-shared-id"
-	projectID := "proj-shared-id"
-	usageID := "usg-shared-id"
+	const (
+		storyID   = "story-shared-id"
+		sessionID = "sess-shared-id"
+		flowID    = "flow-shared-id"
+		projectID = "proj-shared-id"
+		usageID   = "usg-shared-id"
+	)
 	if err := st.WithTx(ctx, tenantA, func(repos tenant.Repos) error {
 		if _, err := repos.Work.CreateStory(ctx, domain.Story{
 			ID: storyID, Project: "proj", PlanKey: "c1/s1", Title: "Tenant A Story", Source: domain.StorySourceNative,

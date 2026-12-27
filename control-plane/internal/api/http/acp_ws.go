@@ -529,8 +529,9 @@ func (c *acpWSClient) ensureAttachedUpstream(sid string, resumeIfHibernated bool
 }
 
 func (c *acpWSClient) attachUpstreamStream(sess domain.Session) (ACPStream, error) {
+	sid := sess.ID.String()
 	c.attachMu.Lock()
-	if existing, ok := c.attached[sess.ID]; ok {
+	if existing, ok := c.attached[sid]; ok {
 		c.attachMu.Unlock()
 		return existing, nil
 	}
@@ -538,7 +539,7 @@ func (c *acpWSClient) attachUpstreamStream(sess domain.Session) (ACPStream, erro
 
 	stream, err := c.handler.dialer.DialSession(c.ctx, sess, c.principal)
 	if err != nil {
-		slog.Error("acp_ws upstream dial failed", slog.String("session_id", sess.ID), slog.String("error", defaultErrorRedactor.Scrub(err.Error())))
+		slog.Error("acp_ws upstream dial failed", slog.String("session_id", sid), slog.String("error", defaultErrorRedactor.Scrub(err.Error())))
 		return nil, newSessionError(http.StatusBadGateway, "acp_upstream_dial_failed", "upstream ACP dial failed")
 	}
 
@@ -548,16 +549,16 @@ func (c *acpWSClient) attachUpstreamStream(sess domain.Session) (ACPStream, erro
 		_ = stream.Close()
 		return nil, c.ctx.Err()
 	}
-	if existing, ok := c.attached[sess.ID]; ok {
+	if existing, ok := c.attached[sid]; ok {
 		c.attachMu.Unlock()
 		_ = stream.Close()
 		return existing, nil
 	}
-	c.attached[sess.ID] = stream
+	c.attached[sid] = stream
 	c.wg.Add(1)
 	c.attachMu.Unlock()
 
-	go c.pumpUpstream(sess.ID, stream)
+	go c.pumpUpstream(sid, stream)
 	return stream, nil
 }
 

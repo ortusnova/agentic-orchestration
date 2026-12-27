@@ -249,7 +249,7 @@ func (h *remoteTaskHandler) handleEvents(w http.ResponseWriter, r *http.Request)
 			lastID = strconv.FormatInt(*sinceSeq, 10)
 		}
 		emitted := false
-		err := h.svc.events.StreamEvents(r.Context(), taskID, ws.SessionID, brokerURL, lastID, trace, func(ev TaskEvent) error {
+		err := h.svc.events.StreamEvents(r.Context(), taskID, ws.SessionID.String(), brokerURL, lastID, trace, func(ev TaskEvent) error {
 			emitted = true
 			return writeSSE(ev)
 		})

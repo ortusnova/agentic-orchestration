@@ -616,7 +616,7 @@ func (s *RemoteTaskService) DispatchTask(
 	err = s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
 		var txErr error
 		ws, txErr = repos.Execution.UpsertWorkstream(ctx, domain.Workstream{
-			ID:                 workstreamID,
+			ID:                 domain.WorkstreamID(workstreamID),
 			Project:            project,
 			PlanKey:            planKey,
 			Kind:               string(wc.DeliverableAdapter),
@@ -624,12 +624,12 @@ func (s *RemoteTaskService) DispatchTask(
 			Repository:         repo,
 			Branch:             branch,
 			WorkerHost:         receipt.WorkerHost,
-			SessionID:          receipt.SessionID,
-			FlowID:             flowID,
-			ParentWorkstreamID: parentWSID,
+			SessionID:          domain.SessionID(receipt.SessionID),
+			FlowID:             domain.FlowID(flowID),
+			ParentWorkstreamID: domain.WorkstreamID(parentWSID),
 			CurrentStage:       currentStage,
 			GoalID:             goalID,
-			StoryID:            storyID,
+			StoryID:            domain.StoryID(storyID),
 			Metadata:           metaDoc,
 		})
 		if txErr != nil {
@@ -640,9 +640,9 @@ func (s *RemoteTaskService) DispatchTask(
 			attemptStatus = domain.ExecutionAttemptRunning
 		}
 		_, txErr = repos.Execution.CreateExecutionAttempt(ctx, domain.ExecutionAttempt{
-			WorkstreamID:   workstreamID,
-			StoryID:        storyID,
-			SessionID:      receipt.SessionID,
+			WorkstreamID:   domain.WorkstreamID(workstreamID),
+			StoryID:        domain.StoryID(storyID),
+			SessionID:      domain.SessionID(receipt.SessionID),
 			AttemptNumber:  1,
 			Status:         attemptStatus,
 			WorkflowRunID:  receipt.WorkflowRunID,
@@ -721,7 +721,7 @@ func (s *RemoteTaskService) TaskStatus(
 	syncErr := ""
 
 	if refresh && s.dispatcher != nil && runID != "" && !domain.IsTerminalWorkstreamStatus(ws.Status) {
-		live, err := s.dispatcher.GetTaskStatus(ctx, ws.ID, runID, trace)
+		live, err := s.dispatcher.GetTaskStatus(ctx, ws.ID.String(), runID, trace)
 		if err != nil {
 			syncErr = s.redactor.Scrub(err.Error())
 		} else {
@@ -760,7 +760,7 @@ func (s *RemoteTaskService) TaskStatus(
 					Branch:     live.Branch,
 					PRRef:      live.PRRef,
 					WorkerHost: live.WorkerHost,
-					SessionID:  live.SessionID,
+					SessionID:  domain.SessionID(live.SessionID),
 					Metadata:   meta,
 				})
 				return txErr
@@ -768,7 +768,7 @@ func (s *RemoteTaskService) TaskStatus(
 			if upErr == nil {
 				ws = updated
 				if statusEv != nil {
-					s.PublishEventForTenant(tenantID, ws.ID, *statusEv)
+					s.PublishEventForTenant(tenantID, ws.ID.String(), *statusEv)
 				}
 			}
 		}
@@ -805,7 +805,7 @@ func (s *RemoteTaskService) TaskEvents(
 	hasMore := false
 
 	if s.events != nil && brokerURL != "" {
-		if provSrc, provEvents, provMore, provErr := s.events.FetchEvents(ctx, ws.ID, ws.SessionID, brokerURL, sinceSeq, limit, trace); provErr == nil {
+		if provSrc, provEvents, provMore, provErr := s.events.FetchEvents(ctx, ws.ID.String(), ws.SessionID.String(), brokerURL, sinceSeq, limit, trace); provErr == nil {
 			source = provSrc
 			events = make([]TaskEvent, len(provEvents))
 			for i, ev := range provEvents {
@@ -841,8 +841,8 @@ func (s *RemoteTaskService) TaskEvents(
 	}
 
 	return map[string]any{
-		"task_id":        ws.ID,
-		"workstream_id":  ws.ID,
+		"task_id":        ws.ID.String(),
+		"workstream_id":  ws.ID.String(),
 		"source":         source,
 		"events":         eventDocs,
 		"next_cursor":    nextCursor,
@@ -895,11 +895,11 @@ func (s *RemoteTaskService) CancelTask(
 	runID := strings.TrimSpace(stringMeta(meta, "workflow_run_id"))
 	hatchetCancelled := false
 	if s.dispatcher != nil && runID != "" {
-		if err := s.dispatcher.CancelTask(ctx, ws.ID, runID, cleanReason, trace); err != nil {
+		if err := s.dispatcher.CancelTask(ctx, ws.ID.String(), runID, cleanReason, trace); err != nil {
 			if rte, ok := errors.AsType[*RemoteTaskError](err); ok {
 				return nil, rte
 			}
-			slog.Error("remote task cancel failed", slog.String("workstream_id", ws.ID), slog.String("error", s.redactor.Scrub(err.Error())))
+			slog.Error("remote task cancel failed", slog.String("workstream_id", ws.ID.String()), slog.String("error", s.redactor.Scrub(err.Error())))
 			return nil, &RemoteTaskError{
 				Status:  http.StatusBadGateway,
 				Code:    "cancel_failed",
@@ -934,15 +934,15 @@ func (s *RemoteTaskService) CancelTask(
 		return nil, err
 	}
 
-	s.PublishEventForTenant(tenantID, ws.ID, cancelEv)
+	s.PublishEventForTenant(tenantID, ws.ID.String(), cancelEv)
 	s.emitSpan(ctx, "remote_mcp.cancel_task", trace, start, map[string]any{
-		"workstream.id":           ws.ID,
+		"workstream.id":           ws.ID.String(),
 		"hatchet.workflow_run_id": runID,
 		"cancel.reason":           cleanReason,
 	}, true, "")
 
 	s.log.Info("remote task cancelled",
-		slog.String("task_id", ws.ID),
+		slog.String("task_id", ws.ID.String()),
 		slog.String("actor", caller.Key()),
 		slog.String("correlation_id", trace.CorrelationID))
 
@@ -1068,8 +1068,8 @@ func (s *RemoteTaskService) formatTask(ws domain.Workstream) map[string]any {
 		targetPathsVal = []string{}
 	}
 	doc := map[string]any{
-		"task_id":          ws.ID,
-		"workstream_id":    ws.ID,
+		"task_id":          ws.ID.String(),
+		"workstream_id":    ws.ID.String(),
 		"status":           string(ws.Status),
 		"workclass_id":     stringMeta(meta, "workclass_id"),
 		"workflow_name":    firstNonEmpty(stringMeta(meta, "workflow_name"), ws.Kind),
@@ -1083,7 +1083,7 @@ func (s *RemoteTaskService) formatTask(ws domain.Workstream) map[string]any {
 		"project":          ws.Project,
 		"plan_key":         ws.PlanKey,
 		"worker_host":      ws.WorkerHost,
-		"session_id":       ws.SessionID,
+		"session_id":       ws.SessionID.String(),
 		"deploy_env":       stringMeta(meta, "deploy_env"),
 		"nested":           boolMeta(meta, "nested"),
 		"requires_kvm":     boolMeta(meta, "requires_kvm"),

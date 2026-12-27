@@ -56,7 +56,7 @@ func (m *InteractiveSessionManager) Escalate(ctx context.Context, sessionID stri
 		if txErr != nil {
 			return txErr
 		}
-		ev, txErr = repos.Sessions.AppendSessionEvent(ctx, sess.ID, "escalation", map[string]any{
+		ev, txErr = repos.Sessions.AppendSessionEvent(ctx, sess.ID.String(), "escalation", map[string]any{
 			"type":          "escalation",
 			"sessionId":     sess.ACPSessionID,
 			"kind":          kind,
@@ -72,7 +72,7 @@ func (m *InteractiveSessionManager) Escalate(ctx context.Context, sessionID stri
 		}
 		resp = SessionEscalationResponse{
 			Escalated: true,
-			SessionID: sess.ID,
+			SessionID: sess.ID.String(),
 			EventSeq:  ev.Seq,
 		}
 		if sameEsc {
@@ -87,10 +87,10 @@ func (m *InteractiveSessionManager) Escalate(ctx context.Context, sessionID stri
 				Summary:      msg,
 				Status:       domain.AttentionStatusPending,
 				DecisionMode: decisionMode,
-				WorkstreamID: firstNonEmpty(req.WorkstreamID, sess.ID),
+				WorkstreamID: domain.WorkstreamID(firstNonEmpty(req.WorkstreamID, sess.ID.String())),
 				URL:          strings.TrimSpace(req.URL),
 				Metadata: map[string]any{
-					"session_id": sess.ID,
+					"session_id": sess.ID.String(),
 					"kind":       kind,
 					"url":        strings.TrimSpace(req.URL),
 					"principal":  sess.OwnerPrincipal,
@@ -98,7 +98,7 @@ func (m *InteractiveSessionManager) Escalate(ctx context.Context, sessionID stri
 			})
 			if aerr != nil {
 				m.log.Warn("interactive session escalation failed to persist attention item",
-					slog.String("session_id", sess.ID),
+					slog.String("session_id", sess.ID.String()),
 					slog.String("error", aerr.Error()),
 				)
 			} else {
@@ -111,7 +111,7 @@ func (m *InteractiveSessionManager) Escalate(ctx context.Context, sessionID stri
 	if err != nil {
 		return SessionEscalationResponse{}, mapPolicyOrStoreErr(err)
 	}
-	m.broadcastEvent(sess.ID, ev)
+	m.broadcastEvent(sess.ID.String(), ev)
 
 	if m.escalations != nil && !sameEsc {
 		attID := fmt.Sprintf("esc-%s-%d", sess.ID, ev.Seq)
@@ -131,10 +131,10 @@ func (m *InteractiveSessionManager) Escalate(ctx context.Context, sessionID stri
 				Summary:      msg,
 				Status:       domain.AttentionStatusPending,
 				DecisionMode: decisionMode,
-				WorkstreamID: firstNonEmpty(req.WorkstreamID, sess.ID),
+				WorkstreamID: domain.WorkstreamID(firstNonEmpty(req.WorkstreamID, sess.ID.String())),
 				URL:          strings.TrimSpace(req.URL),
 				Metadata: map[string]any{
-					"session_id": sess.ID,
+					"session_id": sess.ID.String(),
 					"kind":       kind,
 					"url":        strings.TrimSpace(req.URL),
 					"principal":  sess.OwnerPrincipal,
@@ -144,7 +144,7 @@ func (m *InteractiveSessionManager) Escalate(ctx context.Context, sessionID stri
 		})
 		if aerr != nil {
 			m.log.Warn("interactive session escalation failed to persist attention item",
-				slog.String("session_id", sess.ID),
+				slog.String("session_id", sess.ID.String()),
 				slog.String("error", aerr.Error()),
 			)
 		} else {
@@ -172,18 +172,18 @@ func (m *InteractiveSessionManager) SubscribeEvents(
 	var liveCh chan domain.SessionEvent
 	if follow {
 		liveCh = make(chan domain.SessionEvent, subscriberChannelBuffer)
-		m.addSubscriber(sess.ID, liveCh)
+		m.addSubscriber(sess.ID.String(), liveCh)
 	}
 
 	var history []domain.SessionEvent
 	err = m.store.Read(ctx, tenantID, func(repos store.Repos) error {
 		var listErr error
-		history, listErr = repos.Sessions.ListSessionEvents(ctx, sess.ID, afterSeq, 2000)
+		history, listErr = repos.Sessions.ListSessionEvents(ctx, sess.ID.String(), afterSeq, 2000)
 		return listErr
 	})
 	if err != nil {
 		if liveCh != nil {
-			m.removeSubscriber(sess.ID, liveCh)
+			m.removeSubscriber(sess.ID.String(), liveCh)
 		}
 		return nil, mapPolicyOrStoreErr(err)
 	}
@@ -192,7 +192,7 @@ func (m *InteractiveSessionManager) SubscribeEvents(
 	go func() {
 		defer close(out)
 		if liveCh != nil {
-			defer m.removeSubscriber(sess.ID, liveCh)
+			defer m.removeSubscriber(sess.ID.String(), liveCh)
 		}
 
 		seenSeq := afterSeq
@@ -245,7 +245,7 @@ func (m *InteractiveSessionManager) ListHistoryEvents(ctx context.Context, princ
 	var events []domain.SessionEvent
 	err = m.store.Read(ctx, tenantID, func(repos store.Repos) error {
 		var listErr error
-		events, listErr = repos.Sessions.ListSessionEvents(ctx, sess.ID, afterSeq, 2000)
+		events, listErr = repos.Sessions.ListSessionEvents(ctx, sess.ID.String(), afterSeq, 2000)
 		return listErr
 	})
 	return events, err

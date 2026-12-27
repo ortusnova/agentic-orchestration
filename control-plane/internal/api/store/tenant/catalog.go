@@ -58,7 +58,7 @@ func (r *CatalogRepo) CreateFlow(ctx context.Context, flow domain.WorkstreamFlow
 	if err := flow.Validate(); err != nil {
 		return domain.WorkstreamFlow{}, err
 	}
-	id := strings.TrimSpace(flow.ID)
+	id := flow.ID.Normalized().String()
 	if id == "" {
 		id = "flow-" + randomHex(6)
 	}
@@ -209,7 +209,7 @@ func (r *CatalogRepo) UpdateFlow(ctx context.Context, flow domain.WorkstreamFlow
 	if err != nil {
 		return domain.WorkstreamFlow{}, err
 	}
-	id := strings.TrimSpace(flow.ID)
+	id := flow.ID.Normalized().String()
 	if id == "" {
 		return domain.WorkstreamFlow{}, domain.NewError(domain.ErrCodeValidation, "flow id is required")
 	}
@@ -300,7 +300,7 @@ func (r *CatalogRepo) CreateProject(ctx context.Context, proj domain.ProjectReco
 	if err := proj.Validate(); err != nil {
 		return domain.ProjectRecord{}, err
 	}
-	id := strings.TrimSpace(proj.ID)
+	id := proj.ID.Normalized().String()
 	if id == "" {
 		id = "proj-" + randomHex(6)
 	}
@@ -432,7 +432,7 @@ func (r *CatalogRepo) UpdateProject(ctx context.Context, proj domain.ProjectReco
 	if err != nil {
 		return domain.ProjectRecord{}, err
 	}
-	id := strings.TrimSpace(proj.ID)
+	id := proj.ID.Normalized().String()
 	if id == "" {
 		return domain.ProjectRecord{}, domain.NewError(domain.ErrCodeValidation, "project id is required")
 	}
@@ -505,11 +505,11 @@ func (r *CatalogRepo) CreateRepository(ctx context.Context, repo domain.Reposito
 	if err := repo.Validate(); err != nil {
 		return domain.RepositoryRecord{}, err
 	}
-	projectID := strings.TrimSpace(repo.ProjectID)
+	projectID := repo.ProjectID.Normalized().String()
 	if _, err := r.GetProject(ctx, projectID); err != nil {
 		return domain.RepositoryRecord{}, err
 	}
-	id := strings.TrimSpace(repo.ID)
+	id := repo.ID.Normalized().String()
 	if id == "" {
 		id = "repo-" + randomHex(6)
 	}
@@ -627,7 +627,7 @@ func (r *CatalogRepo) UpdateRepository(ctx context.Context, repo domain.Reposito
 	if err != nil {
 		return domain.RepositoryRecord{}, err
 	}
-	id := strings.TrimSpace(repo.ID)
+	id := repo.ID.Normalized().String()
 	if id == "" {
 		return domain.RepositoryRecord{}, domain.NewError(domain.ErrCodeValidation, "repository id is required")
 	}
@@ -637,7 +637,7 @@ func (r *CatalogRepo) UpdateRepository(ctx context.Context, repo domain.Reposito
 	if _, err := r.GetRepository(ctx, id); err != nil {
 		return domain.RepositoryRecord{}, err
 	}
-	projectID := strings.TrimSpace(repo.ProjectID)
+	projectID := repo.ProjectID.Normalized().String()
 	if _, err := r.GetProject(ctx, projectID); err != nil {
 		return domain.RepositoryRecord{}, err
 	}
@@ -901,7 +901,7 @@ func (r *CatalogRepo) CreateProviderRoute(ctx context.Context, route domain.Prov
 	if err := route.Validate(); err != nil {
 		return domain.ProviderRoute{}, err
 	}
-	id := strings.TrimSpace(route.ID)
+	id := route.ID.Normalized().String()
 	if id == "" {
 		id = "pr-" + randomHex(6)
 	}

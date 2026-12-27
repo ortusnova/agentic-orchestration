@@ -442,7 +442,7 @@ func toDeliveryDTO(d domain.Delivery) DeliveryDTO {
 		Project:        d.Project,
 		PlanKey:        d.PlanKey,
 		ChangeName:     d.ChangeName,
-		StoryID:        d.StoryID,
+		StoryID:        d.StoryID.String(),
 		ForgeKind:      d.ForgeKind,
 		Repository:     d.Repository,
 		PRNumber:       d.PRNumber,

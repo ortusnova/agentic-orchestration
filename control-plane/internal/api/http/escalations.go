@@ -136,7 +136,7 @@ func FormatEscalationMessage(esc domain.Escalation) string {
 	if src := strings.TrimSpace(esc.Source); src != "" {
 		details = append(details, "source="+src)
 	}
-	if ws := strings.TrimSpace(esc.WorkstreamID); ws != "" {
+	if ws := esc.WorkstreamID.Normalized().String(); ws != "" {
 		details = append(details, "workstream="+ws)
 	}
 	if gid := strings.TrimSpace(esc.GateID); gid != "" {
@@ -203,7 +203,7 @@ func (b *WebhookEscalationBackend) Prepare(esc domain.Escalation, dedupKey strin
 		"severity":      string(domain.NormalizeSeverity(string(esc.Severity))),
 		"title":         esc.Title,
 		"summary":       esc.Summary,
-		"workstream_id": esc.WorkstreamID,
+		"workstream_id": esc.WorkstreamID.String(),
 		"gate_id":       esc.GateID,
 		"project":       esc.Project,
 		"url":           esc.URL,

@@ -39,7 +39,7 @@ func (r *stubWorkstreamRelay) SendCommand(_ context.Context, ws domain.Workstrea
 	r.mu.Unlock()
 	return http.StatusOK, map[string]any{
 		"ok":            true,
-		"workstream_id": ws.ID,
+		"workstream_id": ws.ID.String(),
 		"op":            cmd["op"],
 		"actor":         caller.Key(),
 	}, nil

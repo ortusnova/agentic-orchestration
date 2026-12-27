@@ -537,7 +537,7 @@ func seedAll24TablesForTenant(t *testing.T, ctx context.Context, st *Store, tid 
 		}); err != nil {
 			return fmt.Errorf("interactive_session_grants: %w", err)
 		}
-		if _, err := r.Sessions.AppendSessionEvent(ctx, sess.ID, "started", map[string]any{"k": "v"}); err != nil {
+		if _, err := r.Sessions.AppendSessionEvent(ctx, sess.ID.String(), "started", map[string]any{"k": "v"}); err != nil {
 			return fmt.Errorf("interactive_session_events: %w", err)
 		}
 		// 11. user_provider_connections

@@ -41,7 +41,7 @@ func IsTerminalWorkstreamStatus(s WorkstreamStatus) bool {
 
 // Workstream is a live or historical runtime workstream execution record.
 type Workstream struct {
-	ID                 string
+	ID                 WorkstreamID
 	Project            string
 	PlanKey            string
 	Kind               string
@@ -50,12 +50,12 @@ type Workstream struct {
 	Branch             string
 	PRRef              string
 	WorkerHost         string
-	SessionID          string
-	FlowID             string
-	ParentWorkstreamID string
+	SessionID          SessionID
+	FlowID             FlowID
+	ParentWorkstreamID WorkstreamID
 	CurrentStage       string
 	GoalID             string
-	StoryID            string
+	StoryID            StoryID
 	Metadata           map[string]any
 	CreatedAt          time.Time
 	UpdatedAt          time.Time
@@ -96,9 +96,9 @@ func IsTerminalExecutionAttemptStatus(s ExecutionAttemptStatus) bool {
 // Workstream, Story, or Session within a tenant.
 type ExecutionAttempt struct {
 	ID             string                 `json:"id"`
-	WorkstreamID   string                 `json:"workstream_id,omitempty"`
-	StoryID        string                 `json:"story_id,omitempty"`
-	SessionID      string                 `json:"session_id,omitempty"`
+	WorkstreamID   WorkstreamID           `json:"workstream_id,omitempty"`
+	StoryID        StoryID                `json:"story_id,omitempty"`
+	SessionID      SessionID              `json:"session_id,omitempty"`
 	AttemptNumber  int                    `json:"attempt_number"`
 	WorkflowRunID  string                 `json:"workflow_run_id,omitempty"`
 	WorkerID       string                 `json:"worker_id,omitempty"`
@@ -158,7 +158,7 @@ type Delivery struct {
 	Project        string
 	PlanKey        string
 	ChangeName     string
-	StoryID        string
+	StoryID        StoryID
 	ForgeKind      ForgeKind
 	Repository     string
 	PRNumber       int
@@ -310,7 +310,7 @@ type AttentionItem struct {
 	Status           AttentionStatus
 	DecisionMode     DecisionMode
 	DecisionCommand  string
-	WorkstreamID     string
+	WorkstreamID     WorkstreamID
 	GateID           string
 	Project          string
 	Environment      string
@@ -408,7 +408,7 @@ type Escalation struct {
 	Title         string
 	Summary       string
 	Source        string
-	WorkstreamID  string
+	WorkstreamID  WorkstreamID
 	GateID        string
 	Project       string
 	Environment   string
@@ -446,7 +446,7 @@ func (e Escalation) EffectiveDedupKey() string {
 	if id != "" {
 		return kind + ":" + id
 	}
-	return kind + ":" + strings.TrimSpace(e.WorkstreamID) + ":" + strings.TrimSpace(e.Title)
+	return kind + ":" + string(e.WorkstreamID.Normalized()) + ":" + strings.TrimSpace(e.Title)
 }
 
 // ShouldNotify enforces the strict escalation notification filter: only newly
@@ -578,7 +578,7 @@ type HITLApproval struct {
 	CallerWorkClass    string
 	CallerWorker       string
 	CallerJob          string
-	ParentWorkstreamID string
+	ParentWorkstreamID WorkstreamID
 	ChildSpawnDepth    int
 	Repository         string
 	Title              string

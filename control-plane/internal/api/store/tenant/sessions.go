@@ -75,7 +75,7 @@ func (r *SessionRepo) CreateSession(ctx context.Context, sess domain.Session) (d
 	if idleTimeout <= 0 {
 		return domain.Session{}, domain.NewError(domain.ErrCodeValidation, "idle_timeout_seconds must be positive")
 	}
-	sid := strings.TrimSpace(sess.ID)
+	sid := sess.ID.Normalized().String()
 	if sid == "" {
 		sid = "isess-" + randomHex(6)
 	}
@@ -139,7 +139,7 @@ func (r *SessionRepo) CreateSession(ctx context.Context, sess domain.Session) (d
 		tid,
 		sid,
 		string(mode),
-		strings.TrimSpace(sess.WorkstreamID),
+		sess.WorkstreamID.Normalized().String(),
 		strings.TrimSpace(sess.OwnerPrincipal),
 		strings.TrimSpace(sess.OwnerKey),
 		ownerGroupsJSON,
@@ -354,7 +354,7 @@ func (r *SessionRepo) UpdateSession(ctx context.Context, sessionID string, patch
 			WHERE tenant_id = ? AND id = ?
 		`),
 		string(nextMode),
-		applyStr(existing.WorkstreamID, patch.WorkstreamID),
+		applyStr(existing.WorkstreamID.String(), patch.WorkstreamID),
 		string(nextStatus),
 		applyStr(existing.Model, patch.Model),
 		applyStr(existing.Provider, patch.Provider),
@@ -378,7 +378,7 @@ func (r *SessionRepo) UpdateSession(ctx context.Context, sessionID string, patch
 		return domain.Session{}, fmt.Errorf("update interactive_session %q: %w", existing.ID, err)
 	}
 
-	return r.GetSession(ctx, existing.ID)
+	return r.GetSession(ctx, existing.ID.String())
 }
 
 // DeleteSession soft-deletes a tenant-scoped interactive session and revokes
@@ -464,7 +464,7 @@ func (r *SessionRepo) RecordSessionGrant(ctx context.Context, grant domain.Sessi
 	if target == "" {
 		return domain.SessionGrant{}, domain.NewError(domain.ErrCodeValidation, "grant target is required")
 	}
-	sid := strings.TrimSpace(grant.SessionID)
+	sid := grant.SessionID.Normalized().String()
 	if _, err := r.GetSession(ctx, sid); err != nil {
 		return domain.SessionGrant{}, err
 	}
@@ -589,7 +589,7 @@ func (r *SessionRepo) AppendSessionEvent(ctx context.Context, sessionID, eventTy
 	}
 	return domain.SessionEvent{
 		Seq:       seq,
-		SessionID: sid,
+		SessionID: domain.SessionID(sid),
 		EventType: et,
 		Payload:   decodedPayload,
 		CreatedAt: now,

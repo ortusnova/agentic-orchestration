@@ -310,7 +310,7 @@ func (r *ExecutionRepo) CreateAttentionItem(ctx context.Context, item domain.Att
 		`),
 		tid, iid, string(kind), string(cat), strings.TrimSpace(item.Source), string(sev), title,
 		strings.TrimSpace(item.Summary), string(mode), strings.TrimSpace(item.DecisionCommand),
-		strings.TrimSpace(item.WorkstreamID), gid, strings.TrimSpace(item.Project),
+		item.WorkstreamID.Normalized().String(), gid, strings.TrimSpace(item.Project),
 		strings.TrimSpace(item.Environment), strings.TrimSpace(item.URL),
 		strings.TrimSpace(item.DedupKey), metaJSON, nowEpoch, nowEpoch,
 	)
@@ -570,7 +570,7 @@ func (r *ExecutionRepo) UpsertWorkstream(ctx context.Context, ws domain.Workstre
 	if err != nil {
 		return domain.Workstream{}, err
 	}
-	wid := strings.TrimSpace(ws.ID)
+	wid := ws.ID.Normalized().String()
 	if wid == "" {
 		return domain.Workstream{}, domain.NewError(domain.ErrCodeValidation, "workstream id is required")
 	}
@@ -610,9 +610,9 @@ func (r *ExecutionRepo) UpsertWorkstream(ctx context.Context, ws domain.Workstre
 			`),
 			tid, wid, strings.TrimSpace(ws.Project), strings.ToLower(strings.TrimSpace(ws.PlanKey)),
 			kind, string(status), strings.TrimSpace(ws.Repository), strings.TrimSpace(ws.Branch),
-			strings.TrimSpace(ws.PRRef), strings.TrimSpace(ws.WorkerHost), strings.TrimSpace(ws.SessionID),
-			strings.TrimSpace(ws.FlowID), strings.TrimSpace(ws.ParentWorkstreamID), strings.TrimSpace(ws.CurrentStage),
-			strings.TrimSpace(ws.GoalID), strings.TrimSpace(ws.StoryID),
+			strings.TrimSpace(ws.PRRef), strings.TrimSpace(ws.WorkerHost), ws.SessionID.Normalized().String(),
+			ws.FlowID.Normalized().String(), ws.ParentWorkstreamID.Normalized().String(), strings.TrimSpace(ws.CurrentStage),
+			strings.TrimSpace(ws.GoalID), ws.StoryID.Normalized().String(),
 			metaJSON, nowEpoch, nowEpoch, completedAt,
 		); execErr != nil {
 			return domain.Workstream{}, fmt.Errorf("insert workstream %q: %w", wid, execErr)
@@ -627,12 +627,12 @@ func (r *ExecutionRepo) UpsertWorkstream(ctx context.Context, ws domain.Workstre
 		branch := firstNonEmptyStr(strings.TrimSpace(ws.Branch), existing.Branch)
 		prRef := firstNonEmptyStr(strings.TrimSpace(ws.PRRef), existing.PRRef)
 		workerHost := firstNonEmptyStr(strings.TrimSpace(ws.WorkerHost), existing.WorkerHost)
-		sessionID := firstNonEmptyStr(strings.TrimSpace(ws.SessionID), existing.SessionID)
-		flowID := firstNonEmptyStr(strings.TrimSpace(ws.FlowID), existing.FlowID)
-		parentWSID := firstNonEmptyStr(strings.TrimSpace(ws.ParentWorkstreamID), existing.ParentWorkstreamID)
+		sessionID := firstNonEmptyStr(ws.SessionID.Normalized().String(), existing.SessionID.String())
+		flowID := firstNonEmptyStr(ws.FlowID.Normalized().String(), existing.FlowID.String())
+		parentWSID := firstNonEmptyStr(ws.ParentWorkstreamID.Normalized().String(), existing.ParentWorkstreamID.String())
 		currentStage := firstNonEmptyStr(strings.TrimSpace(ws.CurrentStage), existing.CurrentStage)
 		goalID := firstNonEmptyStr(strings.TrimSpace(ws.GoalID), existing.GoalID)
-		storyID := firstNonEmptyStr(strings.TrimSpace(ws.StoryID), existing.StoryID)
+		storyID := firstNonEmptyStr(ws.StoryID.Normalized().String(), existing.StoryID.String())
 		meta := existing.Metadata
 		if ws.Metadata != nil {
 			meta = ws.Metadata
@@ -1042,8 +1042,8 @@ func (r *ExecutionRepo) CreateExecutionAttempt(ctx context.Context, att domain.E
 				error_message, metadata_json, started_at, completed_at, updated_at
 			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`),
-		tid, id, strings.TrimSpace(att.WorkstreamID), strings.TrimSpace(att.StoryID),
-		strings.TrimSpace(att.SessionID), attemptNum, strings.TrimSpace(att.WorkflowRunID),
+		tid, id, att.WorkstreamID.Normalized().String(), att.StoryID.Normalized().String(),
+		att.SessionID.Normalized().String(), attemptNum, strings.TrimSpace(att.WorkflowRunID),
 		strings.TrimSpace(att.WorkerID), strings.TrimSpace(att.SandboxRuntime),
 		strings.TrimSpace(att.WorkClass), string(status), strings.TrimSpace(att.ErrorMessage),
 		metaJSON, timeToEpoch(startedAt), completedAt, timeToEpoch(now),

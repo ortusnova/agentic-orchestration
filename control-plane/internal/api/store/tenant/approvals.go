@@ -62,7 +62,7 @@ func (r *ApprovalRepo) RecordApproval(ctx context.Context, principal domain.Prin
 	if err := domain.ValidateDecision(principal, req); err != nil {
 		return domain.Story{}, domain.ApprovalRecord{}, err
 	}
-	storyID := strings.TrimSpace(req.StoryID)
+	storyID := req.StoryID.Normalized().String()
 	if storyID == "" {
 		return domain.Story{}, domain.ApprovalRecord{}, domain.NewError(domain.ErrCodeValidation, "story_id is required for story approval")
 	}
@@ -117,7 +117,7 @@ func (r *ApprovalRepo) RecordApproval(ctx context.Context, principal domain.Prin
 		return domain.Story{}, domain.ApprovalRecord{}, fmt.Errorf("update story %q approval status: %w", story.ID, err)
 	}
 
-	updatedStory, err := getStoryByID(ctx, r.repoBase, tid, story.ID)
+	updatedStory, err := getStoryByID(ctx, r.repoBase, tid, story.ID.String())
 	if err != nil {
 		return domain.Story{}, domain.ApprovalRecord{}, err
 	}
@@ -131,7 +131,7 @@ func (r *ApprovalRepo) InsertApprovalAudit(ctx context.Context, rec domain.Appro
 	if err != nil {
 		return 0, err
 	}
-	storyID := strings.TrimSpace(rec.StoryID)
+	storyID := rec.StoryID.Normalized().String()
 	gateID := strings.TrimSpace(rec.GateID)
 	if storyID == "" && gateID == "" {
 		return 0, domain.NewError(domain.ErrCodeValidation, "story_id or gate_id is required")
@@ -314,7 +314,7 @@ func (r *ApprovalRepo) CreateHITLApproval(ctx context.Context, item domain.HITLA
 		strings.TrimSpace(item.CallerWorkClass),
 		strings.TrimSpace(item.CallerWorker),
 		strings.TrimSpace(item.CallerJob),
-		strings.TrimSpace(item.ParentWorkstreamID),
+		item.ParentWorkstreamID.Normalized().String(),
 		item.ChildSpawnDepth,
 		strings.TrimSpace(item.Repository),
 		collapseWhitespace(item.Title),

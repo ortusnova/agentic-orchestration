@@ -352,7 +352,7 @@ func (s *OnboardingService) Bootstrap(ctx context.Context, actor domain.Principa
 		if err != nil {
 			return err
 		}
-		projByID := make(map[string]domain.ProjectRecord, len(existingProjects))
+		projByID := make(map[domain.ProjectID]domain.ProjectRecord, len(existingProjects))
 		projBySlug := make(map[string]domain.ProjectRecord, len(existingProjects))
 		for _, ep := range existingProjects {
 			projByID[ep.ID] = ep
@@ -360,7 +360,7 @@ func (s *OnboardingService) Bootstrap(ctx context.Context, actor domain.Principa
 		}
 
 		for _, pp := range req.Projects {
-			id := strings.TrimSpace(pp.ID)
+			id := pp.ID.Normalized()
 			slug := strings.TrimSpace(pp.Slug)
 			rec := domain.ProjectRecord{
 				ID:            id,
@@ -398,7 +398,7 @@ func (s *OnboardingService) Bootstrap(ctx context.Context, actor domain.Principa
 		if err != nil {
 			return err
 		}
-		repoByID := make(map[string]domain.RepositoryRecord, len(existingRepos))
+		repoByID := make(map[domain.RepositoryID]domain.RepositoryRecord, len(existingRepos))
 		repoBySlug := make(map[string]domain.RepositoryRecord, len(existingRepos))
 		for _, er := range existingRepos {
 			repoByID[er.ID] = er
@@ -406,7 +406,7 @@ func (s *OnboardingService) Bootstrap(ctx context.Context, actor domain.Principa
 		}
 
 		for _, rp := range req.Repositories {
-			projectID := strings.TrimSpace(rp.ProjectID)
+			projectID := domain.ProjectID(rp.ProjectID).Normalized()
 			if projectID == "" && strings.TrimSpace(rp.ProjectSlug) != "" {
 				if pRec, ok := projBySlug[strings.ToLower(strings.TrimSpace(rp.ProjectSlug))]; ok {
 					projectID = pRec.ID
@@ -416,7 +416,7 @@ func (s *OnboardingService) Bootstrap(ctx context.Context, actor domain.Principa
 				projectID = savedProjects[0].ID
 			}
 			rec := domain.RepositoryRecord{
-				ID:            strings.TrimSpace(rp.ID),
+				ID:            domain.RepositoryID(rp.ID).Normalized(),
 				ProjectID:     projectID,
 				ForgeKind:     rp.ForgeKind,
 				Slug:          strings.TrimSpace(rp.Slug),
@@ -525,7 +525,7 @@ func (s *OnboardingService) Bootstrap(ctx context.Context, actor domain.Principa
 				continue
 			}
 			saved, err := repos.Catalog.CreateProviderRoute(ctx, domain.ProviderRoute{
-				ID:            strings.TrimSpace(pr.ID),
+				ID:            pr.ID.Normalized(),
 				Alias:         strings.TrimSpace(pr.Alias),
 				Provider:      strings.TrimSpace(pr.Provider),
 				Model:         strings.TrimSpace(pr.Model),

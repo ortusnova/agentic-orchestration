@@ -82,8 +82,8 @@ func TestBoundaryProposalsHTTPAndInboxSurfaceE2E(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		for _, blockedID := range []string{stage2A.ID, stage2B.ID} {
-			if err := repos.Work.ReplaceStoryDependencies(ctx, blockedID, []domain.StoryDependency{
+		for _, blockedID := range []domain.StoryID{stage2A.ID, stage2B.ID} {
+			if err := repos.Work.ReplaceStoryDependencies(ctx, blockedID.String(), []domain.StoryDependency{
 				{BlockerID: stage1.ID, BlockedID: blockedID, Kind: domain.DependencyBlocks},
 			}); err != nil {
 				return err
@@ -144,7 +144,7 @@ func TestBoundaryProposalsHTTPAndInboxSurfaceE2E(t *testing.T) {
 			"breaking_change":        true,
 			"boundary_diff_summary":  "## Protobuf Diff\n- Breaking change on CreateOrderResponse",
 			"touched_proposal_paths": []string{"api/proto/v2/orders.proto"},
-			"stage1_story_id":        stage1.ID,
+			"stage1_story_id":        stage1.ID.String(),
 		},
 	}
 	rawBody, _ := json.Marshal(payload)

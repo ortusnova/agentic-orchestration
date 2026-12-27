@@ -433,7 +433,7 @@ func (r *ProjectRegistry) ResolveForTenant(ctx context.Context, tenantID domain.
 		})
 		if len(dbProjects) > 0 {
 			for _, p := range dbProjects {
-				if trimmed == "" || p.Slug == trimmed || p.ID == trimmed {
+				if trimmed == "" || p.Slug == trimmed || p.ID.String() == trimmed {
 					cfg := ProjectConfig{
 						Slug: p.Slug,
 						Name: p.Name,
@@ -558,7 +558,7 @@ func (r *ProjectRegistry) buildMergedGraph(ctx context.Context, ps *projectState
 	latestApprovalByStory := make(map[string]domain.ApprovalRecord)
 	for _, rec := range audits {
 		if rec.StoryID != "" && rec.Decision == domain.DecisionApprove {
-			latestApprovalByStory[rec.StoryID] = rec
+			latestApprovalByStory[rec.StoryID.String()] = rec
 		}
 	}
 	deliveriesByPlanKey := make(map[string][]domain.Delivery)
@@ -633,8 +633,8 @@ func (r *ProjectRegistry) buildMergedGraph(ctx context.Context, ps *projectState
 		}
 		for _, d := range deps {
 			graph.Blocks = append(graph.Blocks, openspec.BlockEdge{
-				Blocker: d.BlockerID,
-				Blocked: d.BlockedID,
+				Blocker: d.BlockerID.String(),
+				Blocked: d.BlockedID.String(),
 			})
 		}
 	}
@@ -763,7 +763,7 @@ func buildMergedNodeFromOpenSpec(
 	pk := strings.ToLower(n.PlanKey)
 	st, hasStory := storyByPlanKey[pk]
 	if hasStory {
-		node.ID = st.ID
+		node.ID = st.ID.String()
 		if st.Supersedes != "" {
 			sup := st.Supersedes
 			node.Supersedes = &sup
@@ -795,7 +795,7 @@ func buildMergedNodeFromStory(
 ) MergedGraphNode {
 	pk := st.PlanKey
 	if pk == "" {
-		pk = st.ID
+		pk = st.ID.String()
 	}
 	hasSpec := st.HasSpec
 	dk := st.DeliverableKind
@@ -811,7 +811,7 @@ func buildMergedNodeFromStory(
 		ac = []string{}
 	}
 	node := MergedGraphNode{
-		ID:                 st.ID,
+		ID:                 st.ID.String(),
 		PlanKey:            pk,
 		Kind:               "story",
 		Change:             st.ChangeName,
@@ -850,7 +850,7 @@ func enrichStoryNode(
 	}
 	node.Approval = &approval
 
-	if rec, ok := latestApprovalByStory[st.ID]; ok {
+	if rec, ok := latestApprovalByStory[st.ID.String()]; ok {
 		node.ApprovedBy = &MergedGraphApprovedBy{
 			Name: firstNonEmptyString(rec.PrincipalName, rec.Principal),
 			ID:   firstNonEmptyString(rec.PrincipalKey, rec.Principal),
@@ -882,7 +882,7 @@ func enrichStoryNode(
 		node.Runtime = &MergedGraphRuntime{
 			Status:    "running",
 			Stage:     stringPtrIfNotEmpty(stage),
-			SessionID: stringPtrIfNotEmpty(ws.SessionID),
+			SessionID: stringPtrIfNotEmpty(ws.SessionID.String()),
 			Holder:    stringPtrIfNotEmpty(ws.WorkerHost),
 		}
 	}
@@ -969,8 +969,8 @@ func formatHomeDeliveries(dels []domain.Delivery, titleByKey map[string]string) 
 			Project:        d.Project,
 			PlanKey:        d.PlanKey,
 			Change:         d.ChangeName,
-			Story:          d.StoryID,
-			Label:          d.StoryID,
+			Story:          d.StoryID.String(),
+			Label:          d.StoryID.String(),
 			StoryTitle:     title,
 			ForgeKind:      string(d.ForgeKind),
 			Repository:     d.Repository,
@@ -1209,7 +1209,7 @@ func toAttentionItemDTO(it domain.AttentionItem, rank int, group string) Attenti
 		Status:           it.Status,
 		DecisionMode:     it.DecisionMode,
 		DecisionCommand:  it.DecisionCommand,
-		WorkstreamID:     it.WorkstreamID,
+		WorkstreamID:     it.WorkstreamID.String(),
 		GateID:           it.GateID,
 		Project:          it.Project,
 		Environment:      it.Environment,

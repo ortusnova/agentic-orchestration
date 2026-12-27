@@ -128,7 +128,7 @@ func (p flowPayload) toDomain(defaultEnabled bool) domain.WorkstreamFlow {
 		enabled = *p.Enabled
 	}
 	return domain.WorkstreamFlow{
-		ID:               strings.TrimSpace(p.ID),
+		ID:               domain.FlowID(p.ID).Normalized(),
 		Slug:             strings.TrimSpace(p.Slug),
 		Name:             strings.TrimSpace(p.Name),
 		Description:      strings.TrimSpace(p.Description),
@@ -211,7 +211,7 @@ func (h *catalogHandler) handleUpdateFlow(w http.ResponseWriter, r *http.Request
 		return
 	}
 	flow := req.toDomain(true)
-	flow.ID = strings.TrimSpace(r.PathValue("id"))
+	flow.ID = domain.FlowID(r.PathValue("id")).Normalized()
 	updated, err := h.svc.UpdateFlow(r.Context(), tid, flow)
 	if err != nil {
 		writeDomainError(w, err)
@@ -282,7 +282,7 @@ func (h *catalogHandler) handleCreateProject(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	created, err := h.svc.CreateProject(r.Context(), tid, domain.ProjectRecord{
-		ID:            strings.TrimSpace(req.ID),
+		ID:            domain.ProjectID(req.ID).Normalized(),
 		Slug:          strings.TrimSpace(req.Slug),
 		Name:          strings.TrimSpace(req.Name),
 		Description:   strings.TrimSpace(req.Description),
@@ -326,7 +326,7 @@ func (h *catalogHandler) handleUpdateProject(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	updated, err := h.svc.UpdateProject(r.Context(), tid, domain.ProjectRecord{
-		ID:            strings.TrimSpace(r.PathValue("id")),
+		ID:            domain.ProjectID(r.PathValue("id")).Normalized(),
 		Slug:          strings.TrimSpace(req.Slug),
 		Name:          strings.TrimSpace(req.Name),
 		Description:   strings.TrimSpace(req.Description),
@@ -405,8 +405,8 @@ func (h *catalogHandler) handleCreateRepository(w http.ResponseWriter, r *http.R
 		return
 	}
 	created, err := h.svc.CreateRepository(r.Context(), tid, domain.RepositoryRecord{
-		ID:            strings.TrimSpace(req.ID),
-		ProjectID:     strings.TrimSpace(req.ProjectID),
+		ID:            domain.RepositoryID(req.ID).Normalized(),
+		ProjectID:     domain.ProjectID(req.ProjectID).Normalized(),
 		ForgeKind:     req.ForgeKind,
 		Slug:          strings.TrimSpace(req.Slug),
 		DefaultBranch: strings.TrimSpace(req.DefaultBranch),
@@ -448,8 +448,8 @@ func (h *catalogHandler) handleUpdateRepository(w http.ResponseWriter, r *http.R
 		return
 	}
 	updated, err := h.svc.UpdateRepository(r.Context(), tid, domain.RepositoryRecord{
-		ID:            strings.TrimSpace(r.PathValue("id")),
-		ProjectID:     strings.TrimSpace(req.ProjectID),
+		ID:            domain.RepositoryID(r.PathValue("id")).Normalized(),
+		ProjectID:     domain.ProjectID(req.ProjectID).Normalized(),
 		ForgeKind:     req.ForgeKind,
 		Slug:          strings.TrimSpace(req.Slug),
 		DefaultBranch: strings.TrimSpace(req.DefaultBranch),
@@ -659,7 +659,7 @@ func (h *catalogHandler) handleCreateProviderRoute(w http.ResponseWriter, r *htt
 		enabled = *req.Enabled
 	}
 	created, err := h.svc.CreateProviderRoute(r.Context(), tid, domain.ProviderRoute{
-		ID:            strings.TrimSpace(req.ID),
+		ID:            domain.RouteID(req.ID).Normalized(),
 		Alias:         strings.TrimSpace(req.Alias),
 		Provider:      strings.TrimSpace(req.Provider),
 		Model:         strings.TrimSpace(req.Model),
@@ -753,8 +753,8 @@ func (h *catalogHandler) handleRecordUsage(w http.ResponseWriter, r *http.Reques
 	}
 	created, err := h.svc.RecordUsage(r.Context(), tid, domain.UsageRecord{
 		ID:           strings.TrimSpace(req.ID),
-		WorkstreamID: strings.TrimSpace(req.WorkstreamID),
-		SessionID:    strings.TrimSpace(req.SessionID),
+		WorkstreamID: domain.WorkstreamID(req.WorkstreamID).Normalized(),
+		SessionID:    domain.SessionID(req.SessionID).Normalized(),
 		Provider:     strings.TrimSpace(req.Provider),
 		Model:        strings.TrimSpace(req.Model),
 		BillingMode:  strings.TrimSpace(req.BillingMode),

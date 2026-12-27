@@ -123,7 +123,7 @@ func TargetStoryStatus(d ApprovalDecision) (StoryStatus, error) {
 // Epic represents a logical grouping of stories (e.g. an OpenSpec change or
 // native initiative).
 type Epic struct {
-	ID           string
+	ID           EpicID
 	Project      string
 	ChangeName   string
 	Title        string
@@ -140,9 +140,9 @@ type Epic struct {
 // Story represents one deliverable unit of work in the control-plane ledger,
 // shared by Git-imported OpenSpec stories and native Postgres stories.
 type Story struct {
-	ID                 string
+	ID                 StoryID
 	PlanKey            string
-	EpicID             string
+	EpicID             EpicID
 	Project            string
 	ChangeName         string
 	StoryKey           string
@@ -183,8 +183,8 @@ func IsValidDependencyKind(k StoryDependencyKind) bool {
 
 // StoryDependency records that BlockerID must complete before BlockedID.
 type StoryDependency struct {
-	BlockerID string
-	BlockedID string
+	BlockerID StoryID
+	BlockedID StoryID
 	Kind      StoryDependencyKind
 	CreatedAt time.Time
 }
@@ -193,7 +193,7 @@ type StoryDependency struct {
 // RBAC-authorized human decision on a story or HITL gate.
 type ApprovalRecord struct {
 	ID            int64
-	StoryID       string
+	StoryID       StoryID
 	GateID        string
 	Principal     string
 	PrincipalKey  string
@@ -210,7 +210,7 @@ type ApprovalRecord struct {
 // DecisionRequest carries the parameters for validating and recording an RBAC
 // approval, rejection, or cancellation decision.
 type DecisionRequest struct {
-	StoryID               string
+	StoryID               StoryID
 	GateID                string
 	Decision              ApprovalDecision
 	Reason                string
@@ -236,7 +236,7 @@ func ValidateDecision(principal Principal, req DecisionRequest) error {
 	if !IsValidApprovalDecision(req.Decision) {
 		return NewError(ErrCodeValidation, fmt.Sprintf("decision %q must be one of approve, reject, cancel", req.Decision))
 	}
-	if strings.TrimSpace(req.StoryID) == "" && strings.TrimSpace(req.GateID) == "" {
+	if req.StoryID.IsEmpty() && strings.TrimSpace(req.GateID) == "" {
 		return NewError(ErrCodeValidation, "story_id or gate_id is required")
 	}
 	if req.RequireReasonOnReject && req.Decision == DecisionReject && strings.TrimSpace(req.Reason) == "" {
@@ -266,7 +266,7 @@ func NewApprovalRecord(principal Principal, req DecisionRequest, now time.Time) 
 		now = now.UTC()
 	}
 	return ApprovalRecord{
-		StoryID:       strings.TrimSpace(req.StoryID),
+		StoryID:       req.StoryID.Normalized(),
 		GateID:        strings.TrimSpace(req.GateID),
 		Principal:     principal.CanonicalID(),
 		PrincipalKey:  principal.Key(),

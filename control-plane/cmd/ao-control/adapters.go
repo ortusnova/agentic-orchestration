@@ -750,7 +750,7 @@ func (a *storeApprovalAdapter) Create(ctx context.Context, item workstream.Pendi
 			CallerWorkClass:    item.CallerWorkClass,
 			CallerWorker:       item.CallerWorker,
 			CallerJob:          item.CallerJob,
-			ParentWorkstreamID: item.ParentWorkstreamID,
+			ParentWorkstreamID: domain.WorkstreamID(item.ParentWorkstreamID),
 			ChildSpawnDepth:    item.ChildSpawnDepth,
 			Repository:         item.Repo,
 			Title:              item.Title,
@@ -863,7 +863,7 @@ func hitlToWorkstreamApproval(tenantID domain.TenantID, r domain.HITLApproval) w
 		CallerWorkClass:    r.CallerWorkClass,
 		CallerWorker:       r.CallerWorker,
 		CallerJob:          r.CallerJob,
-		ParentWorkstreamID: r.ParentWorkstreamID,
+		ParentWorkstreamID: r.ParentWorkstreamID.String(),
 		ChildSpawnDepth:    r.ChildSpawnDepth,
 		Repo:               r.Repository,
 		Title:              r.Title,
@@ -1000,11 +1000,11 @@ func (a *storeStoryLedgerAdapter) ListDispatchable(ctx context.Context) ([]dispa
 				var audits []domain.ApprovalRecord
 				if st.Status == domain.StoryStatusApproved {
 					audits, _ = repos.Approvals.ListApprovalAudit(ctx, store.ApprovalAuditFilter{
-						StoryID: st.ID,
+						StoryID: st.ID.String(),
 						Limit:   1,
 					})
 				}
-				a.rememberStoryTenant(st.ID, tid)
+				a.rememberStoryTenant(st.ID.String(), tid)
 				out = append(out, domainStoryToDispatcherRecord(tid, st, audits))
 			}
 			return nil
@@ -1038,7 +1038,7 @@ func (a *storeStoryLedgerAdapter) GetStoryForTenant(ctx context.Context, tenantI
 		found = true
 		if st.Status == domain.StoryStatusApproved && !st.NeedsReapproval {
 			audits, _ = repos.Approvals.ListApprovalAudit(ctx, store.ApprovalAuditFilter{
-				StoryID: st.ID,
+				StoryID: st.ID.String(),
 				Limit:   1,
 			})
 		}
@@ -1047,7 +1047,7 @@ func (a *storeStoryLedgerAdapter) GetStoryForTenant(ctx context.Context, tenantI
 	if err != nil || !found {
 		return dispatcher.StoryRecord{}, false, err
 	}
-	a.rememberStoryTenant(st.ID, tid)
+	a.rememberStoryTenant(st.ID.String(), tid)
 	return domainStoryToDispatcherRecord(tid, st, audits), true, nil
 }
 
@@ -1126,14 +1126,14 @@ func domainStoryToDispatcherRecord(tenantID domain.TenantID, s domain.Story, aud
 	}
 	rec := dispatcher.StoryRecord{
 		TenantID:           string(tenantID),
-		StoryID:            s.ID,
+		StoryID:            s.ID.String(),
 		Title:              s.Title,
 		Repository:         s.Repository,
 		AcceptanceCriteria: strings.Join(s.AcceptanceCriteria, "\n"),
 		ReviewMode:         s.ReviewMode,
 		WorkClassID:        wcID,
 		Status:             string(s.Status),
-		GoalID:             s.EpicID,
+		GoalID:             s.EpicID.String(),
 		ChangeID:           s.ChangeName,
 		Labels:             map[string]string{"tenant_id": string(tenantID)},
 	}
@@ -1517,7 +1517,7 @@ func newOnGateResolvedHandler(
 					"gate_audit_id":        res.GateAuditID,
 				}
 				_, err = repos.Execution.UpsertWorkstream(ctx, domain.Workstream{
-					ID:                 childWSID,
+					ID:                 domain.WorkstreamID(childWSID),
 					Kind:               kind,
 					Status:             domain.WorkstreamStatusQueued,
 					Repository:         hitl.Repository,
@@ -1529,7 +1529,7 @@ func newOnGateResolvedHandler(
 					return err
 				}
 				_, err = repos.Execution.CreateExecutionAttempt(ctx, domain.ExecutionAttempt{
-					WorkstreamID:  childWSID,
+					WorkstreamID:  domain.WorkstreamID(childWSID),
 					AttemptNumber: 1,
 					WorkClass:     hitl.RequestedWorkClass,
 					Status:        domain.ExecutionAttemptQueued,
@@ -1551,7 +1551,7 @@ func newOnGateResolvedHandler(
 
 		// 2. If the gate is attached to a workstream executing a WorkstreamFlow,
 		//    advance current_stage to the next step (or mark completed).
-		wsID := strings.TrimSpace(res.Item.WorkstreamID)
+		wsID := res.Item.WorkstreamID.Normalized().String()
 		if wsID == "" {
 			return
 		}
@@ -1563,10 +1563,10 @@ func newOnGateResolvedHandler(
 				}
 				return err
 			}
-			if strings.TrimSpace(ws.FlowID) == "" {
+			if ws.FlowID.IsEmpty() {
 				return nil
 			}
-			flow, err := repos.Catalog.GetFlow(ctx, ws.FlowID)
+			flow, err := repos.Catalog.GetFlow(ctx, ws.FlowID.String())
 			if err != nil {
 				if domain.IsCode(err, domain.ErrCodeNotFound) {
 					return nil
@@ -1609,7 +1609,7 @@ func newOnGateResolvedHandler(
 				return err
 			}
 			if nextStatus == domain.WorkstreamStatusRunning {
-				existing, _ := repos.Execution.ListExecutionAttempts(ctx, store.ExecutionAttemptFilter{WorkstreamID: ws.ID})
+				existing, _ := repos.Execution.ListExecutionAttempts(ctx, store.ExecutionAttemptFilter{WorkstreamID: ws.ID.String()})
 				_, err = repos.Execution.CreateExecutionAttempt(ctx, domain.ExecutionAttempt{
 					WorkstreamID:  ws.ID,
 					StoryID:       ws.StoryID,
@@ -1618,7 +1618,7 @@ func newOnGateResolvedHandler(
 					Status:        domain.ExecutionAttemptQueued,
 					StartedAt:     now,
 					Metadata: map[string]any{
-						"flow_id":       ws.FlowID,
+						"flow_id":       ws.FlowID.String(),
 						"current_stage": nextStage,
 						"gate_id":       res.GateID,
 					},
@@ -1690,7 +1690,7 @@ func (r *httpWorkstreamRelay) resolveBrokerURL(ctx context.Context, ws domain.Wo
 		if !ok {
 			return ""
 		}
-		for _, sid := range []string{mapString(ws.Metadata, "session_id"), ws.ID} {
+		for _, sid := range []string{mapString(ws.Metadata, "session_id"), ws.ID.String()} {
 			if sid == "" {
 				continue
 			}
