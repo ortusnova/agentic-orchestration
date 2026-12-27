@@ -71,6 +71,7 @@ func buildControlRuntime(
 	resolvedControlToken string,
 	egressGate *egress.Gate,
 	acpGW *acpgateway.Gateway,
+	forgeHTTPClient *http.Client,
 	log *slog.Logger,
 ) (*controlRuntime, error) {
 	rt := &controlRuntime{controlToken: resolvedControlToken}
@@ -343,7 +344,7 @@ func buildControlRuntime(
 	}
 
 	// 9. Optional ForgeSyncService & SpecPRClient.
-	forgeSyncSvc, specPRClient, err := buildForgeServices(cfg, st, log)
+	forgeSyncSvc, specPRClient, err := buildForgeServices(cfg, st, forgeHTTPClient, log)
 	if err != nil {
 		cleanupOnErr()
 		return nil, fmt.Errorf("forge sync: %w", err)
@@ -795,7 +796,7 @@ func buildEscalationEmitter(cfg Config, log *slog.Logger) (*apihttp.EscalationEm
 	})
 }
 
-func buildForgeServices(cfg Config, st *store.Store, log *slog.Logger) (*apihttp.ForgeSyncService, apihttp.SpecPRClient, error) {
+func buildForgeServices(cfg Config, st *store.Store, forgeHTTPClient *http.Client, log *slog.Logger) (*apihttp.ForgeSyncService, apihttp.SpecPRClient, error) {
 	tok := strings.TrimSpace(cfg.ForgeToken)
 	if tok == "" && strings.TrimSpace(cfg.ForgeTokenFile) != "" {
 		s, err := readTrimmedSecret(cfg.ForgeTokenFile)
@@ -808,12 +809,12 @@ func buildForgeServices(cfg Config, st *store.Store, log *slog.Logger) (*apihttp
 	var forgeClient apihttp.ForgeClient
 	var specPRClient apihttp.SpecPRClient
 	if strings.TrimSpace(cfg.ForgeURL) != "" && fk != "" {
-		fc, err := apihttp.NewHTTPForgeClient(fk, cfg.ForgeURL, tok, nil)
+		fc, err := apihttp.NewHTTPForgeClient(fk, cfg.ForgeURL, tok, forgeHTTPClient)
 		if err != nil {
 			return nil, nil, err
 		}
 		forgeClient = fc
-		sc, err := apihttp.NewHTTPSpecPRClient(fk, cfg.ForgeURL, tok, nil)
+		sc, err := apihttp.NewHTTPSpecPRClient(fk, cfg.ForgeURL, tok, forgeHTTPClient)
 		if err != nil {
 			return nil, nil, err
 		}

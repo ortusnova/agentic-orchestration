@@ -284,7 +284,7 @@ func TestAOControlLiveIntegrationSuite(t *testing.T) {
 		"uid-live-approver": {domain.RoleApprover},
 	})
 
-	addrs := startRole(t, []string{
+	addrs := startRoleWithForgeClient(t, []string{
 		"-role=all",
 		"-control-listen=127.0.0.1:0",
 		"-egress-listen=127.0.0.1:0",
@@ -317,7 +317,7 @@ func TestAOControlLiveIntegrationSuite(t *testing.T) {
 		"-llm-hosts=api.anthropic.com",
 		"-llm-ca-cert=" + caCert,
 		"-llm-ca-key=" + caKey,
-	})
+	}, fakeForge.Client())
 
 	ctrlBase := "http://" + addrs.Control
 	egBase := "http://" + addrs.Egress
@@ -1094,5 +1094,44 @@ deliverables:
 	})
 	if status != http.StatusOK || strings.Contains(string(raw), "not configured") || strings.Contains(string(raw), `"error"`) || !strings.Contains(string(raw), "jobs") {
 		t.Fatalf("romcp factory-state get_egress_spend = %d %s, want configured split-role response with jobs", status, string(raw))
+	}
+}
+
+func startRoleWithForgeClient(t *testing.T, args []string, forgeClient *http.Client) readyAddrs {
+	t.Helper()
+	ensureBootstrappedSQLiteForTest(t, args)
+	ctx, cancel := context.WithCancel(context.Background())
+	readyCh := make(chan readyAddrs, 1)
+	errCh := make(chan error, 1)
+	var logBuf bytes.Buffer
+
+	go func() {
+		errCh <- runWithForgeClient(ctx, args, &logBuf, nil, func(a readyAddrs) {
+			readyCh <- a
+		}, forgeClient)
+	}()
+
+	select {
+	case addrs := <-readyCh:
+		t.Cleanup(func() {
+			cancel()
+			select {
+			case err := <-errCh:
+				if err != nil {
+					t.Errorf("ao-control shutdown error: %v\nlogs:\n%s", err, logBuf.String())
+				}
+			case <-time.After(10 * time.Second):
+				t.Errorf("timed out waiting for ao-control graceful shutdown")
+			}
+		})
+		return addrs
+	case err := <-errCh:
+		cancel()
+		t.Fatalf("ao-control exited before ready: %v\nlogs:\n%s", err, logBuf.String())
+		return readyAddrs{}
+	case <-time.After(10 * time.Second):
+		cancel()
+		t.Fatalf("timed out waiting for ao-control ready\nlogs:\n%s", logBuf.String())
+		return readyAddrs{}
 	}
 }

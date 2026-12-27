@@ -109,6 +109,10 @@ func runCredentialHelper(args []string, scope string, stdout io.Writer) error {
 }
 
 func run(ctx context.Context, args []string, stderr io.Writer, sighupCh <-chan os.Signal, onReady func(readyAddrs)) error {
+	return runWithForgeClient(ctx, args, stderr, sighupCh, onReady, nil)
+}
+
+func runWithForgeClient(ctx context.Context, args []string, stderr io.Writer, sighupCh <-chan os.Signal, onReady func(readyAddrs), forgeHTTPClient *http.Client) error {
 	if stderr == nil {
 		stderr = os.Stderr
 	}
@@ -258,7 +262,7 @@ func run(ctx context.Context, args []string, stderr io.Writer, sighupCh <-chan o
 		})
 
 	case RoleControl:
-		ctrlRT, err = buildControlRuntime(runCtx, cfg, resolvedControlToken, nil, nil, log)
+		ctrlRT, err = buildControlRuntime(runCtx, cfg, resolvedControlToken, nil, nil, forgeHTTPClient, log)
 		if err != nil {
 			cleanupAll()
 			return err
@@ -333,7 +337,7 @@ func run(ctx context.Context, args []string, stderr io.Writer, sighupCh <-chan o
 			return fmt.Errorf("egress gate: %w", err)
 		}
 
-		ctrlRT, err = buildControlRuntime(runCtx, cfg, resolvedControlToken, egGate, acpGW, log)
+		ctrlRT, err = buildControlRuntime(runCtx, cfg, resolvedControlToken, egGate, acpGW, forgeHTTPClient, log)
 		if err != nil {
 			cleanupAll()
 			return err

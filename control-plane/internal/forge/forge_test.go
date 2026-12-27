@@ -51,7 +51,14 @@ func TestForgeSSRFAndCrossOriginRedirectBlocked(t *testing.T) {
 	}))
 	defer evil.Close()
 
-	// 1. Default client (nil) rejects cloud metadata and non-cluster private IPs fail-closed.
+	// 1. Default client (nil) rejects loopback, cloud metadata, and non-cluster private IPs fail-closed.
+	ghLoop, err := NewGitHubProvider(evil.URL, "gh-tok", nil)
+	if err != nil {
+		t.Fatalf("NewGitHubProvider loopback URL: %v", err)
+	}
+	if _, err := ghLoop.PullsSince(context.Background(), "acme/app", ""); err == nil {
+		t.Fatal("expected default GitHubProvider to block loopback SSRF unconditionally")
+	}
 	ghMeta, err := NewGitHubProvider("http://169.254.169.254", "gh-tok", nil)
 	if err != nil {
 		t.Fatalf("NewGitHubProvider metadata URL: %v", err)

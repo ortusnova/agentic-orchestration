@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -257,17 +256,6 @@ func newHTTPClient(kind domain.ForgeKind, baseURL, token string, client *http.Cl
 	}, nil
 }
 
-func isExplicitLoopbackHost(host string) bool {
-	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-	if h == "localhost" {
-		return true
-	}
-	if ip, err := netip.ParseAddr(h); err == nil {
-		return ip.Unmap().IsLoopback()
-	}
-	return false
-}
-
 func wrapForgeHTTPClient(client *http.Client, baseURL *url.URL) *http.Client {
 	if client == nil {
 		host := ""
@@ -281,7 +269,7 @@ func wrapForgeHTTPClient(client *http.Client, baseURL *url.URL) *http.Client {
 		return httpx.NewOutboundClient(httpx.OutboundPolicy{
 			Timeout:              DefaultHTTPTimeout,
 			AllowPrivateNetworks: httpx.IsClusterInternalHost(host),
-			AllowLoopback:        isExplicitLoopbackHost(host),
+			AllowLoopback:        false,
 			AllowedHosts:         allowedHosts,
 			RedirectMode:         httpx.RedirectSameOrigin,
 		})
