@@ -86,9 +86,10 @@ class WriteToEffectTests(unittest.TestCase):
                 root,
                 routes_go=SAMPLE_ROUTES,
                 ael_system_k='impl.Bind(ref.invariant("write_to_effect_control_plane_wiring")) {\n    verified_by = []\n}\n',
-                # Store files and _test.go files MUST NOT count as runtime consumers.
+                # Store files, onboarding CRUD routes, and _test.go files MUST NOT count as runtime consumers.
                 runtime_files={
                     "control-plane/internal/api/store/tenant/widgets.go": "package tenant\nfunc x() { repos.Catalog.ListWidgets(ctx) }\n",
+                    "control-plane/internal/api/http/onboarding_routes.go": "package apihttp\nfunc x() { repos.Catalog.ListWidgets(ctx) }\n",
                     "control-plane/cmd/ao-control/widgets_test.go": "package main\nfunc TestX() { repos.Catalog.ListWidgets(ctx) }\n",
                 },
             )

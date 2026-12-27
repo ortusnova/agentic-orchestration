@@ -28,6 +28,12 @@ import sys
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CATALOG_ROUTES_REL = Path("control-plane/internal/api/http/catalog_routes.go")
+CRUD_ROUTE_FILES_REL = frozenset(
+    {
+        CATALOG_ROUTES_REL,
+        Path("control-plane/internal/api/http/onboarding_routes.go"),
+    }
+)
 AEL_SYSTEM_REL = Path(".ael/system.k")
 CONTROL_PLANE_REL = Path("control-plane")
 
@@ -103,14 +109,14 @@ def find_runtime_consumers(repo_root: Path, repo_methods: set[str]) -> list[str]
         return []
     cp_dir = repo_root / CONTROL_PLANE_REL
     store_dir = cp_dir / "internal" / "api" / "store"
-    crud_file = repo_root / CATALOG_ROUTES_REL
+    crud_files = {repo_root / rel for rel in CRUD_ROUTE_FILES_REL}
 
     patterns = [re.compile(rf"\.{re.escape(rm)}\s*\(") for rm in sorted(repo_methods)]
     hits: list[str] = []
     for go_file in sorted(cp_dir.rglob("*.go")):
         if go_file.name.endswith("_test.go"):
             continue
-        if go_file == crud_file:
+        if go_file in crud_files:
             continue
         try:
             go_file.relative_to(store_dir)
