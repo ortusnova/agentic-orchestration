@@ -528,3 +528,39 @@ func TestMCPRemoteSubagentProviderDiscoveryAndDelegation(t *testing.T) {
 		t.Fatalf("expected 400 invalid_model, got %d: %s", recBadModel.Code, recBadModel.Body.String())
 	}
 }
+
+func TestMCPWorkstreamDefaultWorkerIdentityHeader(t *testing.T) {
+	st := newTestStore(t)
+	auth := newTestAuthenticator(t)
+	cat := newDefaultWorkClassCatalog(t)
+	svc := NewRemoteTaskService(RemoteTaskConfig{
+		Store:   st,
+		Catalog: cat,
+	})
+
+	workerCalled := 0
+	mux := http.NewServeMux()
+	RegisterMCPRoutes(mux, auth, MCPRouteDeps{
+		RemoteTasks: svc,
+		WorkstreamWorkerHandler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			workerCalled++
+			w.WriteHeader(http.StatusAccepted)
+		}),
+	})
+
+	// Canonical X-AO-Worker-Identity header dispatches to WorkstreamWorkerHandler by default.
+	recAO := callMCP(t, mux, "/mcp/workstream", "", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "initialize"}, map[string]string{
+		"X-AO-Worker-Identity": "worker-1",
+	})
+	if recAO.Code != http.StatusAccepted || workerCalled != 1 {
+		t.Fatalf("X-AO-Worker-Identity routing = (%d, calls=%d), want (202, 1)", recAO.Code, workerCalled)
+	}
+
+	// Retired legacy X-Sortie-Worker-Identity header is no longer the default router key.
+	recLegacy := callMCP(t, mux, "/mcp/workstream", "", map[string]any{"jsonrpc": "2.0", "id": 2, "method": "initialize"}, map[string]string{
+		"X-Sortie-Worker-Identity": "worker-1",
+	})
+	if recLegacy.Code != http.StatusUnauthorized || workerCalled != 1 {
+		t.Fatalf("legacy header routing = (%d, calls=%d), want (401, 1)", recLegacy.Code, workerCalled)
+	}
+}

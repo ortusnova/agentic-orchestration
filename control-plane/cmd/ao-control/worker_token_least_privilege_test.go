@@ -13,6 +13,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
 )
 
 func TestOperatorTokenTenantAndWorkerTokenLeastPrivilege(t *testing.T) {
@@ -258,10 +259,10 @@ func TestOperatorTokenTenantAndWorkerTokenLeastPrivilege(t *testing.T) {
 		t.Fatalf("decode egress minted token: %v %s", err, string(egressMintRaw))
 	}
 	if stCode, raw := doRaw(http.MethodPost, egressBase+"/v1/llm/chat/completions", map[string]string{
-		"Authorization":            "Bearer " + egressMinted.Token,
-		"X-Tenant-ID":              "tenant-a",
-		"X-Sortie-Worker-Identity": "worker-1",
-		"Content-Type":             "application/json",
+		"Authorization":              "Bearer " + egressMinted.Token,
+		"X-Tenant-ID":                "tenant-a",
+		egress.DefaultIdentityHeader: "worker-1",
+		"Content-Type":               "application/json",
 	}, `{"model":"review","messages":[{"role":"user","content":"review diff"}]}`); stCode != http.StatusOK {
 		t.Fatalf("minted egress-token POST /v1/llm/chat/completions = %d %s, want 200", stCode, string(raw))
 	}
@@ -333,10 +334,10 @@ func TestOperatorTokenTenantAndWorkerTokenLeastPrivilege(t *testing.T) {
 	}
 	for _, tc := range deniedCases {
 		stCode, raw := doRaw(tc.method, tc.url, map[string]string{
-			"Authorization":            "Bearer " + workerSecret,
-			"X-Tenant-ID":              "tenant-a",
-			"X-Sortie-Worker-Identity": "worker-1",
-			"Content-Type":             "application/json",
+			"Authorization":              "Bearer " + workerSecret,
+			"X-Tenant-ID":                "tenant-a",
+			egress.DefaultIdentityHeader: "worker-1",
+			"Content-Type":               "application/json",
 		}, tc.body)
 		if stCode != http.StatusUnauthorized && stCode != http.StatusForbidden {
 			t.Errorf("worker-token on denied route %s returned HTTP %d %s, want 401 or 403", tc.name, stCode, string(raw))

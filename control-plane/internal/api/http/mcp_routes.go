@@ -85,7 +85,7 @@ func RegisterMCPRoutes(mux *http.ServeMux, auth *Authenticator, deps MCPRouteDep
 
 	workerHeader := strings.TrimSpace(deps.WorkerIdentityHeader)
 	if workerHeader == "" {
-		workerHeader = "X-Sortie-Worker-Identity"
+		workerHeader = "X-AO-Worker-Identity"
 	}
 
 	mux.Handle("POST /mcp/remote", auth.Authenticate(http.HandlerFunc(h.handleRemotePost)))
