@@ -67,7 +67,7 @@ func PlannerWorkflowDefinition(opts WorkflowOptions) hatchet.WorkflowSpec {
 	if version == "" {
 		version = "1"
 	}
-	workerLabels := hatchet.DeployEnvLabels(opts.DeployEnv)
+	workerLabels := hatchet.StewardWorkerLabels(opts.DeployEnv)
 
 	return hatchet.WorkflowSpec{
 		Name:          WorkflowPlannerSteward,
@@ -123,7 +123,7 @@ func SpecWorkflowDefinition(opts WorkflowOptions) hatchet.WorkflowSpec {
 	if version == "" {
 		version = "1"
 	}
-	workerLabels := hatchet.DeployEnvLabels(opts.DeployEnv)
+	workerLabels := hatchet.StewardWorkerLabels(opts.DeployEnv)
 
 	return hatchet.WorkflowSpec{
 		Name:          WorkflowSpecSteward,

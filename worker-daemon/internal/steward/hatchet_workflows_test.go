@@ -4,6 +4,8 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -11,7 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet/hatchettest"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
@@ -424,5 +428,44 @@ goals:
 	failEv := eng.WaitStepEvent(t, "plan-bad-goals", hatchettest.StepEventFailed)
 	if !failEv.ShouldNotRetry {
 		t.Fatalf("invalid goals.yaml must not be retried: %+v", failEv)
+	}
+}
+
+func TestStewardWorkflowDefinitionsRequireOpenPressureGate(t *testing.T) {
+	t.Parallel()
+	for _, def := range []hatchet.WorkflowSpec{
+		PlannerWorkflowDefinition(WorkflowOptions{DeployEnv: "prod"}),
+		SpecWorkflowDefinition(WorkflowOptions{DeployEnv: "prod"}),
+	} {
+		for _, task := range def.Tasks {
+			lbl, ok := task.WorkerLabels["pressure_gate_open"]
+			if !ok || lbl.StringVal() != "true" || !lbl.Required {
+				t.Fatalf("%s/%s must require pressure_gate_open=true, got %+v", def.Name, task.ReadableID, lbl)
+			}
+			envLbl, ok := task.WorkerLabels["deploy_env"]
+			if !ok || envLbl.StringVal() != "prod" || !envLbl.Required {
+				t.Fatalf("%s/%s must require deploy_env=prod, got %+v", def.Name, task.ReadableID, envLbl)
+			}
+		}
+	}
+}
+
+func TestHTTPPlanningStorePropagatesTenantHeader(t *testing.T) {
+	t.Parallel()
+	var gotTenant string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotTenant = r.Header.Get(cp.HeaderTenantID)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"goals_yaml":"schema_version: 1\nnode: test\ngoals: []\n","changes":[]}`))
+	}))
+	defer srv.Close()
+
+	store := &HTTPPlanningStore{BaseURL: srv.URL, Token: secret.New("tok-1"), HTTP: srv.Client()}
+	ctx := cp.WithTenantID(context.Background(), "tenant-alpha")
+	if _, err := store.ReadGoals(ctx); err != nil {
+		t.Fatalf("ReadGoals: %v", err)
+	}
+	if gotTenant != "tenant-alpha" {
+		t.Fatalf("X-Tenant-ID = %q, want %q", gotTenant, "tenant-alpha")
 	}
 }

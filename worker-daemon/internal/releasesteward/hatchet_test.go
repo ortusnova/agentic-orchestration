@@ -392,3 +392,27 @@ func TestSkippedBatchWindowCompletesFourStepDAGCleanly(t *testing.T) {
 		t.Fatalf("expected zero fleet PRs while batch window is open")
 	}
 }
+
+func TestReleaseStewardWorkflowDefinitionRequiresOpenPressureGate(t *testing.T) {
+	t.Parallel()
+	def, err := WorkflowDefinition(Config{
+		DeployEnv:         "prod",
+		TargetEnvironment: "metal-prod",
+		Fleet:             FleetConfig{Repository: "homelab/fleet"},
+		Zot:               ZotConfig{BaseURL: "https://registry.example", RegistryHost: "registry.example"},
+		Artifacts:         []ArtifactRule{{Component: "ao-control", SourceRepo: "ortusnova/agentic-orchestration", Image: "agent-factory/ao-control", ManifestPath: "apps/metal/kustomization.yaml"}},
+	})
+	if err != nil {
+		t.Fatalf("WorkflowDefinition: %v", err)
+	}
+	for _, task := range def.Tasks {
+		lbl, ok := task.WorkerLabels["pressure_gate_open"]
+		if !ok || lbl.StringVal() != "true" || !lbl.Required {
+			t.Fatalf("release-steward/%s must require pressure_gate_open=true, got %+v", task.ReadableID, lbl)
+		}
+		envLbl, ok := task.WorkerLabels["deploy_env"]
+		if !ok || envLbl.StringVal() != "prod" || !envLbl.Required {
+			t.Fatalf("release-steward/%s must require deploy_env=prod, got %+v", task.ReadableID, envLbl)
+		}
+	}
+}

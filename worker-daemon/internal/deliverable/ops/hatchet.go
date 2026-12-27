@@ -124,6 +124,7 @@ func ensureWorkflowField(raw json.RawMessage, workflow string) (json.RawMessage,
 // ops-triage, triggered by internal alert.fired and ci.failed events and
 // deduplicated concurrently per incident_fingerprint.
 func TriageWorkflowDefinition() hatchet.WorkflowSpec {
+	workerLabels := hatchet.StewardWorkerLabels("")
 	return hatchet.WorkflowSpec{
 		Name:          WorkflowTriage,
 		Description:   "Read-only ops triage: correlates openobserve-ro and cluster-ro evidence into a deduplicated IncidentBrief and escalates or spawns bounded dev-verified ops-repair.",
@@ -137,28 +138,33 @@ func TriageWorkflowDefinition() hatchet.WorkflowSpec {
 		},
 		Tasks: []hatchet.TaskSpec{
 			{
-				ReadableID: deliverable.StepPrepareWorkspace,
-				Action:     hatchet.Action(WorkflowTriage, deliverable.StepPrepareWorkspace),
-				Timeout:    "2m",
+				ReadableID:   deliverable.StepPrepareWorkspace,
+				Action:       hatchet.Action(WorkflowTriage, deliverable.StepPrepareWorkspace),
+				Timeout:      "2m",
+				Retries:      2,
+				WorkerLabels: workerLabels,
 			},
 			{
-				ReadableID: deliverable.StepExecuteSession,
-				Action:     hatchet.Action(WorkflowTriage, deliverable.StepExecuteSession),
-				Parents:    []string{deliverable.StepPrepareWorkspace},
-				Timeout:    "10m",
+				ReadableID:   deliverable.StepExecuteSession,
+				Action:       hatchet.Action(WorkflowTriage, deliverable.StepExecuteSession),
+				Parents:      []string{deliverable.StepPrepareWorkspace},
+				Timeout:      "10m",
+				WorkerLabels: workerLabels,
 			},
 			{
-				ReadableID: deliverable.StepVerifyGate,
-				Action:     hatchet.Action(WorkflowTriage, deliverable.StepVerifyGate),
-				Parents:    []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession},
-				Timeout:    "5m",
-				IsDurable:  true,
+				ReadableID:   deliverable.StepVerifyGate,
+				Action:       hatchet.Action(WorkflowTriage, deliverable.StepVerifyGate),
+				Parents:      []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession},
+				Timeout:      "5m",
+				IsDurable:    true,
+				WorkerLabels: workerLabels,
 			},
 			{
-				ReadableID: deliverable.StepShipDeliverable,
-				Action:     hatchet.Action(WorkflowTriage, deliverable.StepShipDeliverable),
-				Parents:    []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession, deliverable.StepVerifyGate},
-				Timeout:    "5m",
+				ReadableID:   deliverable.StepShipDeliverable,
+				Action:       hatchet.Action(WorkflowTriage, deliverable.StepShipDeliverable),
+				Parents:      []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession, deliverable.StepVerifyGate},
+				Timeout:      "5m",
+				WorkerLabels: workerLabels,
 			},
 		},
 	}
@@ -168,6 +174,7 @@ func TriageWorkflowDefinition() hatchet.WorkflowSpec {
 // ops-repair, triggered by ops.repair.requested and running a bounded
 // dev/ENV=vm-verified remediation PR flow without auto-merge.
 func RepairWorkflowDefinition() hatchet.WorkflowSpec {
+	workerLabels := hatchet.StewardWorkerLabels("")
 	return hatchet.WorkflowSpec{
 		Name:          WorkflowRepair,
 		Description:   "Bounded ops repair: verifies non-protected fixes against dev/ENV=vm and drafts a remediation PR without auto-merge, pausing fail-closed on prod mutation or protected_paths.",
@@ -181,28 +188,33 @@ func RepairWorkflowDefinition() hatchet.WorkflowSpec {
 		},
 		Tasks: []hatchet.TaskSpec{
 			{
-				ReadableID: deliverable.StepPrepareWorkspace,
-				Action:     hatchet.Action(WorkflowRepair, deliverable.StepPrepareWorkspace),
-				Timeout:    "5m",
+				ReadableID:   deliverable.StepPrepareWorkspace,
+				Action:       hatchet.Action(WorkflowRepair, deliverable.StepPrepareWorkspace),
+				Timeout:      "5m",
+				Retries:      2,
+				WorkerLabels: workerLabels,
 			},
 			{
-				ReadableID: deliverable.StepExecuteSession,
-				Action:     hatchet.Action(WorkflowRepair, deliverable.StepExecuteSession),
-				Parents:    []string{deliverable.StepPrepareWorkspace},
-				Timeout:    "20m",
+				ReadableID:   deliverable.StepExecuteSession,
+				Action:       hatchet.Action(WorkflowRepair, deliverable.StepExecuteSession),
+				Parents:      []string{deliverable.StepPrepareWorkspace},
+				Timeout:      "20m",
+				WorkerLabels: workerLabels,
 			},
 			{
-				ReadableID: deliverable.StepVerifyGate,
-				Action:     hatchet.Action(WorkflowRepair, deliverable.StepVerifyGate),
-				Parents:    []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession},
-				Timeout:    "15m",
-				IsDurable:  true,
+				ReadableID:   deliverable.StepVerifyGate,
+				Action:       hatchet.Action(WorkflowRepair, deliverable.StepVerifyGate),
+				Parents:      []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession},
+				Timeout:      "15m",
+				IsDurable:    true,
+				WorkerLabels: workerLabels,
 			},
 			{
-				ReadableID: deliverable.StepShipDeliverable,
-				Action:     hatchet.Action(WorkflowRepair, deliverable.StepShipDeliverable),
-				Parents:    []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession, deliverable.StepVerifyGate},
-				Timeout:    "5m",
+				ReadableID:   deliverable.StepShipDeliverable,
+				Action:       hatchet.Action(WorkflowRepair, deliverable.StepShipDeliverable),
+				Parents:      []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession, deliverable.StepVerifyGate},
+				Timeout:      "5m",
+				WorkerLabels: workerLabels,
 			},
 		},
 	}

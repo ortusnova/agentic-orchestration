@@ -99,6 +99,7 @@ func WorkflowDefinition(cfg Config) (hatchet.WorkflowSpec, error) {
 		})
 	}
 	concKey := fmt.Sprintf("'%s:%s'", norm.DeployEnv, norm.TargetEnvironment)
+	workerLabels := hatchet.StewardWorkerLabels(norm.DeployEnv)
 
 	return hatchet.WorkflowSpec{
 		Name:          norm.WorkflowName,
@@ -115,29 +116,33 @@ func WorkflowDefinition(cfg Config) (hatchet.WorkflowSpec, error) {
 		},
 		Tasks: []hatchet.TaskSpec{
 			{
-				ReadableID: StepCollectAndVerify,
-				Action:     ActionName(StepCollectAndVerify),
-				Retries:    2,
+				ReadableID:   StepCollectAndVerify,
+				Action:       ActionName(StepCollectAndVerify),
+				Retries:      2,
+				WorkerLabels: workerLabels,
 			},
 			{
-				ReadableID: StepStagePromotion,
-				Action:     ActionName(StepStagePromotion),
-				Parents:    []string{StepCollectAndVerify},
-				Retries:    2,
+				ReadableID:   StepStagePromotion,
+				Action:       ActionName(StepStagePromotion),
+				Parents:      []string{StepCollectAndVerify},
+				Retries:      2,
+				WorkerLabels: workerLabels,
 			},
 			{
-				ReadableID: StepHumanApprovalGate,
-				Action:     ActionName(StepHumanApprovalGate),
-				Parents:    []string{StepStagePromotion},
-				IsDurable:  true,
-				Retries:    0,
+				ReadableID:   StepHumanApprovalGate,
+				Action:       ActionName(StepHumanApprovalGate),
+				Parents:      []string{StepStagePromotion},
+				IsDurable:    true,
+				Retries:      0,
+				WorkerLabels: workerLabels,
 			},
 			{
-				ReadableID: StepSoakWatch,
-				Action:     ActionName(StepSoakWatch),
-				Parents:    []string{StepHumanApprovalGate},
-				IsDurable:  true,
-				Retries:    1,
+				ReadableID:   StepSoakWatch,
+				Action:       ActionName(StepSoakWatch),
+				Parents:      []string{StepHumanApprovalGate},
+				IsDurable:    true,
+				Retries:      1,
+				WorkerLabels: workerLabels,
 			},
 		},
 	}, nil

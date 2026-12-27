@@ -716,6 +716,37 @@ func TestProbeStewardsPropagateDeployEnv(t *testing.T) {
 	}
 }
 
+func TestWaitHatchetWorkflowRunIncludesTaskErrorMessage(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"run": map[string]any{"status": "FAILED", "errorMessage": "worker bounced"},
+			"tasks": []map[string]any{
+				{"actionId": "ops-repair:prepare_workspace", "errorMessage": "pressure gate closed (critical)"},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	r, err := NewRunner(Config{
+		ControlURL:    srv.URL,
+		HatchetURL:    srv.URL,
+		HatchetTenant: "tenant-1",
+		AuthMode:      "bearer",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.hatchetToken = "h-tok"
+	werr := r.waitHatchetWorkflowRun(context.Background(), "run-123")
+	if werr == nil {
+		t.Fatal("expected FAILED run error")
+	}
+	if !strings.Contains(werr.Error(), "ops-repair:prepare_workspace: pressure gate closed") {
+		t.Fatalf("error missing task errorMessage: %v", werr)
+	}
+}
+
 func TestProbeMCPStdioDispatchCapabilityGate(t *testing.T) {
 	const opTok = "op-tok"
 	var mu sync.Mutex

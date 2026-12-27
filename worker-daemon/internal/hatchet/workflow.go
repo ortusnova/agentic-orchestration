@@ -80,6 +80,19 @@ func DeployEnvLabels(deployEnv string) map[string]DesiredLabel {
 	}
 }
 
+// StewardWorkerLabels returns a DesiredLabel map requiring
+// pressure_gate_open=true (and deploy_env when non-empty) so Hatchet routes
+// steward/ops tasks only to healthy workers whose PSI pressure gate is open.
+func StewardWorkerLabels(deployEnv string) map[string]DesiredLabel {
+	labels := map[string]DesiredLabel{
+		"pressure_gate_open": RequiredStringLabel("true"),
+	}
+	if env := strings.TrimSpace(deployEnv); env != "" {
+		labels["deploy_env"] = RequiredStringLabel(env)
+	}
+	return labels
+}
+
 // ConcurrencySpec configures workflow-level concurrency control.
 type ConcurrencySpec struct {
 	Expression    string
