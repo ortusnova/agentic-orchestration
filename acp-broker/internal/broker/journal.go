@@ -13,8 +13,8 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/resume"
-	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/secrets"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/transcript"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // JournalDefaults bound the journal's queues and retries.
@@ -68,6 +68,11 @@ type JournalConfig struct {
 	// Retries is how many times a failed write is retried, backing off
 	// between attempts. Zero selects DefaultJournalRetries.
 	Retries int
+
+	// Redactor scrubs registered literal secrets and canonical patterns from
+	// recorded prompts, decisions, tool events, and stops. Nil falls back to
+	// stateless secret.Scrub.
+	Redactor *secret.Redactor
 
 	Logger *slog.Logger
 }
@@ -484,6 +489,13 @@ func (j *Journal) checkpoint(ctx context.Context, kind string) error {
 	return nil
 }
 
+func (j *Journal) scrub(s string) string {
+	if j != nil && j.cfg.Redactor != nil {
+		return j.cfg.Redactor.Scrub(s)
+	}
+	return secret.Scrub(s)
+}
+
 // recordPrompt appends the prompt blocks a driver or a human sent.
 func (j *Journal) recordPrompt(blocks []string) {
 	if j == nil {
@@ -491,7 +503,7 @@ func (j *Journal) recordPrompt(blocks []string) {
 	}
 	var text []string
 	for _, b := range blocks {
-		masked := secrets.Mask(b)
+		masked := j.scrub(b)
 		if strings.TrimSpace(masked) != "" {
 			text = append(text, masked)
 		}
@@ -510,9 +522,9 @@ func (j *Journal) recordDecision(subject string, outcome map[string]string, why 
 	if j == nil {
 		return
 	}
-	subject = secrets.Mask(subject)
-	why = secrets.Mask(why)
-	decision := secrets.Mask(outcome["outcome"])
+	subject = j.scrub(subject)
+	why = j.scrub(why)
+	decision := j.scrub(outcome["outcome"])
 	if decision == "" {
 		decision = "forwarded"
 	}
@@ -537,7 +549,7 @@ func (j *Journal) recordStop(result, rpcErr []byte) {
 	if stop == "" && hasRPCError(rpcErr) {
 		stop = "error"
 	}
-	stop = secrets.Mask(cmp.Or(stop, "unknown"))
+	stop = j.scrub(cmp.Or(stop, "unknown"))
 	var tokens int64
 	if res.Usage != nil && res.Usage.Total != nil {
 		tokens = *res.Usage.Total

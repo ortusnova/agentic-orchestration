@@ -1,6 +1,10 @@
 package sessionclient
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
+)
 
 // Neutral session environment variables passed to acp-broker by worker-daemon
 // and ao-control.
@@ -66,7 +70,7 @@ type Session struct {
 	TenantID     string
 	TraceParent  string
 	Purpose      string
-	Token        string
+	Token        secret.Secret
 	Rule         string
 	ChainID      string
 	Attempt      string
@@ -89,7 +93,7 @@ func SessionFromEnv(getenv func(string) string) Session {
 		TenantID:     firstTrimmed(getenv, EnvTenantID, EnvTenantIDAlias),
 		TraceParent:  firstTrimmed(getenv, EnvTraceParent, EnvTraceParentAlias),
 		Purpose:      firstTrimmed(getenv, EnvSessionPurpose, EnvSessionPurposeAlias),
-		Token:        token,
+		Token:        secret.New(token),
 		Rule:         firstRaw(getenv, EnvRule, EnvRuleAlias, EnvLegacyRule),
 		ChainID:      firstRaw(getenv, EnvChainID, EnvChainIDAlias),
 		Attempt:      firstRaw(getenv, EnvAttempt, EnvAttemptAlias),
@@ -123,7 +127,7 @@ func (s Session) CredentialCheck() bool { return s.Purpose == PurposeCredentialC
 // metadata to ao-control: it runs a work or interactive session and every
 // required coordinate is present.
 func (s Session) Supervised() bool {
-	if s.APIURL == "" || s.SessionID == "" || s.Token == "" {
+	if s.APIURL == "" || s.SessionID == "" || s.Token.IsEmpty() {
 		return false
 	}
 	return s.Purpose == PurposeWork || s.Purpose == PurposeInteractive

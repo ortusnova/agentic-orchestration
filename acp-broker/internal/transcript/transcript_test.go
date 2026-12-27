@@ -11,7 +11,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/secrets"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestFileStoreRoundTripAndDeterministicHandoff(t *testing.T) {
@@ -179,7 +179,7 @@ func TestHTTPStoreRoundTrip(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	client := &HTTPStore{BaseURL: srv.URL, Token: tok, Client: srv.Client()}
+	client := &HTTPStore{BaseURL: srv.URL, Token: secret.New(tok), Client: srv.Client()}
 	ctx := context.Background()
 	if err := client.SaveMetadata(ctx, Metadata{
 		WorkstreamID:        "ws-http",
@@ -210,7 +210,7 @@ func TestHTTPStoreRoundTrip(t *testing.T) {
 
 func TestHTTPStore_RefusesRedirectsAndBoundsResponses(t *testing.T) {
 	const token = "transcript-secret-token"
-	secrets.Add("test-transcript-token", token)
+	redactor := secret.NewRedactor(token)
 
 	var leaked bool
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -226,7 +226,7 @@ func TestHTTPStore_RefusesRedirectsAndBoundsResponses(t *testing.T) {
 	}))
 	defer redirector.Close()
 
-	store := &HTTPStore{BaseURL: redirector.URL, Token: token, Client: redirector.Client()}
+	store := &HTTPStore{BaseURL: redirector.URL, Token: secret.New(token), Client: redirector.Client(), Redactor: redactor}
 	if _, err := store.Load(context.Background(), "ws", "sess"); err == nil {
 		t.Fatal("Load followed a cross-origin redirect")
 	}
@@ -245,7 +245,7 @@ func TestHTTPStore_RefusesRedirectsAndBoundsResponses(t *testing.T) {
 	}))
 	defer errSrv.Close()
 	withUser := strings.Replace(errSrv.URL, "http://", "http://user:pwsecret@", 1)
-	errStore := &HTTPStore{BaseURL: withUser, Token: token, Client: errSrv.Client()}
+	errStore := &HTTPStore{BaseURL: withUser, Token: secret.New(token), Client: errSrv.Client(), Redactor: redactor}
 	_, err := errStore.Load(context.Background(), "ws", "sess")
 	if err == nil {
 		t.Fatal("expected HTTP 400 error")

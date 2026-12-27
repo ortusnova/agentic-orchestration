@@ -13,8 +13,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/secrets"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/transcript"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestGitRepository_FindsTheTopLevelOfAWorktree(t *testing.T) {
@@ -220,12 +220,11 @@ func TestHTTPSnapshotStore_MultipartAndBoundsAndRefChecks(t *testing.T) {
 
 	t.Run("masks secret in ErrStatus body", func(t *testing.T) {
 		const tok = "snap-err-secret-token"
-		secrets.Add("test-snap-token", tok)
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "denied "+tok, http.StatusForbidden)
 		}))
 		defer srv.Close()
-		store := &HTTPSnapshotStore{BaseURL: srv.URL, Token: tok, Client: srv.Client()}
+		store := &HTTPSnapshotStore{BaseURL: srv.URL, Token: secret.New(tok), Client: srv.Client(), Redactor: secret.NewRedactor(tok)}
 		_, _, _, err := store.Get(context.Background(), "ws/sess/snap-1")
 		if err == nil || strings.Contains(err.Error(), tok) {
 			t.Fatalf("ErrStatus leaked token: %v", err)

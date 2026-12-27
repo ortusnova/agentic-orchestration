@@ -16,6 +16,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/sessionclient"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/telemetry"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/telemetry/otlp"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // telemetryConfig is the validated telemetry configuration, nil when no
@@ -23,7 +24,7 @@ import (
 type telemetryConfig struct {
 	endpoint        string
 	headers         http.Header
-	bearerToken     string
+	bearerToken     secret.Secret
 	bearerTokenFile string
 	content         bool
 	contentMax      int
@@ -50,7 +51,7 @@ func telemetryFromFlags(f brokerFlags) (*telemetryConfig, error) {
 	cfg := &telemetryConfig{
 		endpoint:        f.otlpEndpoint,
 		headers:         http.Header{},
-		bearerToken:     strings.TrimSpace(os.Getenv(sessionclient.EnvOTLPBearerToken)),
+		bearerToken:     secret.New(strings.TrimSpace(os.Getenv(sessionclient.EnvOTLPBearerToken))),
 		bearerTokenFile: strings.TrimSpace(os.Getenv(sessionclient.EnvOTLPBearerTokenFile)),
 		content:         f.telemetryContent,
 		contentMax:      f.telemetryContentMax,
@@ -60,12 +61,12 @@ func telemetryFromFlags(f brokerFlags) (*telemetryConfig, error) {
 			return nil, fmt.Errorf("-otlp-headers-file: %w", err)
 		}
 	}
-	if cfg.bearerToken == "" && cfg.bearerTokenFile != "" {
+	if cfg.bearerToken.IsEmpty() && cfg.bearerTokenFile != "" {
 		raw, err := os.ReadFile(cfg.bearerTokenFile) //nolint:gosec // G304: operator-configured OTLP bearer token file
 		if err != nil {
 			return nil, fmt.Errorf("%s: %w", sessionclient.EnvOTLPBearerTokenFile, err)
 		}
-		cfg.bearerToken = strings.TrimSpace(string(raw))
+		cfg.bearerToken = secret.New(strings.TrimSpace(string(raw)))
 	}
 	return cfg, nil
 }
@@ -108,21 +109,21 @@ type telemetryPipeline struct {
 
 // startTelemetry registers the secrets the export must never carry and
 // starts the exporter. The recorder it returns feeds that exporter.
-func startTelemetry(cfg *telemetryConfig, session sessionclient.Session, logger *slog.Logger) *telemetryPipeline {
+func startTelemetry(cfg *telemetryConfig, session sessionclient.Session, redactor *secret.Redactor, logger *slog.Logger) *telemetryPipeline {
 	maskHeaders := cfg.headers.Clone()
 	if maskHeaders == nil {
 		maskHeaders = http.Header{}
 	}
-	if cfg.bearerToken != "" && maskHeaders.Get("Authorization") == "" {
-		maskHeaders.Set("Authorization", "Bearer "+cfg.bearerToken)
+	if !cfg.bearerToken.IsEmpty() && maskHeaders.Get("Authorization") == "" {
+		maskHeaders.Set("Authorization", "Bearer "+cfg.bearerToken.Expose())
 	}
-	otlp.RegisterSecrets(session.Token, os.Environ(), maskHeaders)
+	otlp.RegisterSecrets(redactor, session.Token, os.Environ(), maskHeaders)
 	exporter := otlp.New(otlp.Config{
 		Endpoint:        cfg.endpoint,
 		Headers:         cfg.headers,
 		BearerToken:     cfg.bearerToken,
 		BearerTokenFile: cfg.bearerTokenFile,
-		Encoder:         otlp.Encoder{ServiceVersion: serviceVersion(), ContentMax: cfg.contentMax},
+		Encoder:         otlp.Encoder{ServiceVersion: serviceVersion(), ContentMax: cfg.contentMax, Redactor: redactor},
 		Logger:          logger,
 	})
 	ctx, stop := context.WithCancel(context.Background())

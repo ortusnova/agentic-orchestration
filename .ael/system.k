@@ -709,7 +709,6 @@ impl.Bind(ref.component("acp_broker")) {
         impl.glob("acp-broker/internal/latest/*.go"),
         impl.glob("acp-broker/internal/registry/*.go"),
         impl.glob("acp-broker/internal/resume/*.go"),
-        impl.glob("acp-broker/internal/secrets/*.go"),
         impl.glob("acp-broker/internal/sessionclient/*.go"),
         impl.glob("acp-broker/internal/telemetry/*.go"),
         impl.glob("acp-broker/internal/telemetry/otlp/*.go"),

@@ -77,7 +77,7 @@ func TestResumeFromFlags_ValidatesTheConfiguration(t *testing.T) {
 		t.Fatalf("resumeFromFlags = %v", err)
 	}
 	if cfg.sessionID != "sess-1" || cfg.workerID != "worker-b" || cfg.harness != resume.ModeSessionLoad ||
-		cfg.token != "store-token" || cfg.transcripts.kind != storeFile || cfg.snapshots.kind != storeFile {
+		cfg.token.Expose() != "store-token" || cfg.transcripts.kind != storeFile || cfg.snapshots.kind != storeFile {
 		t.Fatalf("configuration = %+v", cfg)
 	}
 	// A transcript store alone needs no session ID.
@@ -274,7 +274,7 @@ func TestOpenResumption_WorkerAStoresWorkerBRestoresViaSessionLoad(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := openResumption(ctx, cfgA, discardLogger())
+	a, err := openResumption(ctx, cfgA, nil, discardLogger())
 	if err != nil {
 		t.Fatalf("open on worker-a: %v", err)
 	}
@@ -309,7 +309,7 @@ func TestOpenResumption_WorkerAStoresWorkerBRestoresViaSessionLoad(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := openResumption(ctx, cfgB, discardLogger())
+	b, err := openResumption(ctx, cfgB, nil, discardLogger())
 	if err != nil {
 		t.Fatalf("open on worker-b: %v", err)
 	}
@@ -349,7 +349,7 @@ func TestOpenResumption_WorkerBReplaysTheCanonicalHandoff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := openResumption(ctx, cfgA, discardLogger())
+	a, err := openResumption(ctx, cfgA, nil, discardLogger())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -377,7 +377,7 @@ func TestOpenResumption_WorkerBReplaysTheCanonicalHandoff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := openResumption(ctx, cfgB, discardLogger())
+	b, err := openResumption(ctx, cfgB, nil, discardLogger())
 	if err != nil {
 		t.Fatal(err)
 	}

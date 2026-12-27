@@ -23,10 +23,10 @@ func TestResumeConfigHTTPClient_FailsClosedOnInvalidTLS(t *testing.T) {
 	if _, err := cfgBadCA.httpClient(); err == nil {
 		t.Fatal("httpClient() succeeded with invalid CA; want fail-closed error")
 	}
-	if _, err := cfgBadCA.transcriptStore(); err == nil {
+	if _, err := cfgBadCA.transcriptStore(nil); err == nil {
 		t.Fatal("transcriptStore() succeeded with invalid CA; want fail-closed error")
 	}
-	if _, err := cfgBadCA.snapshotStore(); err == nil {
+	if _, err := cfgBadCA.snapshotStore(nil); err == nil {
 		t.Fatal("snapshotStore() succeeded with invalid CA; want fail-closed error")
 	}
 
@@ -39,10 +39,10 @@ func TestResumeConfigHTTPClient_FailsClosedOnInvalidTLS(t *testing.T) {
 	if _, err := cfgMissingCert.httpClient(); err == nil {
 		t.Fatal("httpClient() succeeded with missing client cert/key; want fail-closed error")
 	}
-	if _, err := cfgMissingCert.transcriptStore(); err == nil {
+	if _, err := cfgMissingCert.transcriptStore(nil); err == nil {
 		t.Fatal("transcriptStore() succeeded with missing client cert/key; want fail-closed error")
 	}
-	if _, err := cfgMissingCert.snapshotStore(); err == nil {
+	if _, err := cfgMissingCert.snapshotStore(nil); err == nil {
 		t.Fatal("snapshotStore() succeeded with missing client cert/key; want fail-closed error")
 	}
 }

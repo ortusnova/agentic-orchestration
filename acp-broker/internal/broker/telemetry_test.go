@@ -14,9 +14,9 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/broker"
-	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/secrets"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/telemetry"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/telemetry/otlp"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // spanLog collects the spans a recorder emits.
@@ -486,22 +486,26 @@ func TestTelemetry_DefaultExportCarriesNoTranscript(t *testing.T) {
 func TestTelemetry_ViewersSeeWhatTelemetryMasks(t *testing.T) {
 	t.Parallel()
 
-	secret := "viewerTestSecret-5e4d3c2b"
-	secrets.Add("test", secret)
+	secretVal := "viewerTestSecret-5e4d3c2b"
+	redactor := secret.NewRedactor(secretVal)
 	s, log := startRecorded(t, telemetry.Options{Content: true})
 	ve := viewerEvents{t, s.b.Attach()}
 	s.b.Do(broker.Command{Op: "interrupt"})
 	s.b.Do(broker.Command{Op: "prompt", Text: "check the logs"})
 	human := s.agent.nextWhere(isMethod("session/prompt"))
-	s.agent.send(agentText("the key is " + secret))
+	s.agent.send(agentText("the key is " + secretVal))
 	ev := ve.nextWhere(eventType("update"))
 	s.agent.send(endTurn(human["id"]))
 
-	if !strings.Contains(string(ev.Update), secret) {
+	if !strings.Contains(string(ev.Update), secretVal) {
 		t.Errorf("viewer update = %s, want the message unchanged", ev.Update)
 	}
-	out := encodeAll(t, log.wait(t, 1))
-	if strings.Contains(out, secret) || !strings.Contains(out, "the key is "+secrets.Marker) || !strings.Contains(out, "check the logs") {
+	raw, err := (otlp.Encoder{Redactor: redactor}).Encode(log.wait(t, 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := string(raw)
+	if strings.Contains(out, secretVal) || !strings.Contains(out, "the key is "+secret.Redacted) || !strings.Contains(out, "check the logs") {
 		t.Errorf("export = %s, want the prompt as input and the secret masked in the output", out)
 	}
 }

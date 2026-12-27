@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 type request struct {
@@ -85,7 +87,7 @@ func newTestClient(t *testing.T, f *fakeControlPlane) (*Client, context.CancelFu
 		BaseURL:        srv.URL,
 		SessionID:      "sess-1",
 		WorkstreamID:   "ws-1",
-		Token:          "session-token-x",
+		Token:          secret.New("session-token-x"),
 		Logger:         slog.New(slog.DiscardHandler),
 		MinBackoff:     10 * time.Millisecond,
 		MaxBackoff:     40 * time.Millisecond,
@@ -213,7 +215,7 @@ func TestClient_ReportBrokerRetriesThenStops(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		c.ReportBroker(context.Background(), "http://127.0.0.1:41001", "viewer-token")
+		c.ReportBroker(context.Background(), "http://127.0.0.1:41001", secret.New("viewer-token"))
 		close(done)
 	}()
 	select {
@@ -242,7 +244,7 @@ func TestClient_ReportBrokerStopsWithItsContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
-		c.ReportBroker(ctx, "http://127.0.0.1:41001", "viewer-token")
+		c.ReportBroker(ctx, "http://127.0.0.1:41001", secret.New("viewer-token"))
 		close(done)
 	}()
 	f.waitFor(t, 2)

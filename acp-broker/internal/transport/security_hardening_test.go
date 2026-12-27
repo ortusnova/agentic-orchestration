@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/broker"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func newMinimalBroker(t *testing.T) *broker.Broker {
@@ -104,7 +105,7 @@ func TestHTTP_TokenMatchesSHA256AndCommandPayload413(t *testing.T) {
 
 	b := newMinimalBroker(t)
 	h, err := NewHTTP(b, HTTPConfig{
-		Token:  "super-secret-viewer-token",
+		Token:  secret.New("super-secret-viewer-token"),
 		Logger: slog.New(slog.DiscardHandler),
 	})
 	if err != nil {

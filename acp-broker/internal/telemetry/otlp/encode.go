@@ -9,8 +9,8 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/secrets"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/telemetry"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // ServiceName names the broker in every export's resource.
@@ -34,6 +34,11 @@ type Encoder struct {
 
 	// ContentMax bounds each exported transcript value in bytes.
 	ContentMax int
+
+	// Redactor scrubs registered literal secrets and canonical credential
+	// patterns before spans are exported. Nil falls back to stateless
+	// secret.Scrub.
+	Redactor *secret.Redactor
 }
 
 // Encode returns the export request for spans.
@@ -241,12 +246,15 @@ func (e Encoder) value(a attr) string {
 }
 
 // clean masks s. A value the recorder kept only the start of may end in
-// the first part of a secret, which MaskTruncated removes too.
+// the first part of a secret, which ScrubTruncated removes too.
 func (e Encoder) clean(s string, cut bool) string {
-	if cut {
-		return secrets.MaskTruncated(s)
+	if e.Redactor != nil {
+		if cut {
+			return e.Redactor.ScrubTruncated(s)
+		}
+		return e.Redactor.Scrub(s)
 	}
-	return secrets.Mask(s)
+	return secret.Scrub(s)
 }
 
 // truncatedMarker ends a transcript value cut to the export limit.

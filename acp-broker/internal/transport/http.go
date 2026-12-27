@@ -1,8 +1,6 @@
 package transport
 
 import (
-	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"io"
@@ -13,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/broker"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // Defaults for the HTTP transport.
@@ -29,7 +28,7 @@ var ErrNoViewerToken = errors.New("an HTTP listener needs a viewer token")
 // HTTPConfig configures the HTTP transport.
 type HTTPConfig struct {
 	// Token is the viewer token every request must present. Required.
-	Token string
+	Token secret.Secret
 
 	// PublicURL is the address people use to reach this listener. An
 	// https URL makes the session cookie Secure.
@@ -70,18 +69,17 @@ type About struct {
 // GET /events, one command per POST /commands, and GET /state. GET /source
 // says, without a token, where to get the broker's source.
 type HTTP struct {
-	b           *broker.Broker
-	cfg         HTTPConfig
-	tokenDigest [sha256.Size]byte
-	log         *slog.Logger
-	sessions    *cookieSessions
-	mux         *http.ServeMux
+	b        *broker.Broker
+	cfg      HTTPConfig
+	log      *slog.Logger
+	sessions *cookieSessions
+	mux      *http.ServeMux
 }
 
 // NewHTTP returns the HTTP transport for b. It refuses a configuration
 // without a viewer token.
 func NewHTTP(b *broker.Broker, cfg HTTPConfig) (*HTTP, error) {
-	if strings.TrimSpace(cfg.Token) == "" {
+	if strings.TrimSpace(cfg.Token.Expose()) == "" {
 		return nil, ErrNoViewerToken
 	}
 	if cfg.Heartbeat <= 0 {
@@ -101,12 +99,11 @@ func NewHTTP(b *broker.Broker, cfg HTTPConfig) (*HTTP, error) {
 		log = slog.Default()
 	}
 	h := &HTTP{
-		b:           b,
-		cfg:         cfg,
-		tokenDigest: sha256.Sum256([]byte(cfg.Token)),
-		log:         log,
-		sessions:    newCookieSessions(),
-		mux:         http.NewServeMux(),
+		b:        b,
+		cfg:      cfg,
+		log:      log,
+		sessions: newCookieSessions(),
+		mux:      http.NewServeMux(),
 	}
 	h.mux.HandleFunc("GET /events", h.authed(h.events))
 	h.mux.HandleFunc("POST /commands", h.authed(h.commands))
@@ -124,14 +121,13 @@ func (h *HTTP) source(w http.ResponseWriter, _ *http.Request) {
 // Handler returns the transport's request handler.
 func (h *HTTP) Handler() http.Handler { return h.mux }
 
-// tokenMatches compares SHA-256 digests of the presented credential and
-// configured viewer token in constant time (eliminating length timing leaks).
+// tokenMatches compares the presented credential and configured viewer token
+// in constant time via secret.Secret.Equal (SHA-256 + subtle.ConstantTimeCompare).
 func (h *HTTP) tokenMatches(presented string) bool {
 	if presented == "" {
 		return false
 	}
-	got := sha256.Sum256([]byte(presented))
-	return subtle.ConstantTimeCompare(got[:], h.tokenDigest[:]) == 1
+	return h.cfg.Token.Equal(secret.New(presented))
 }
 
 func bearer(r *http.Request) string {

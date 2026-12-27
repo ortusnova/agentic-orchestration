@@ -56,7 +56,7 @@ func TestSessionFromEnv_NeutralAndLegacyFallbacks(t *testing.T) {
 			}
 			if tt.wantSupervised {
 				cfg := s.Config()
-				if cfg.SessionID != "sess-42" || cfg.WorkstreamID != "ws-42" || cfg.BaseURL != "https://control.example" || cfg.Token != "tok-neutral-secret" {
+				if cfg.SessionID != "sess-42" || cfg.WorkstreamID != "ws-42" || cfg.BaseURL != "https://control.example" || cfg.Token.Expose() != "tok-neutral-secret" {
 					t.Errorf("unexpected Config: %+v", cfg)
 				}
 				if s.Identifier != "sess-42" || s.Rule != "implement" || s.ChainID != "chain-1" || s.Attempt != "2" || s.DispatchID != "disp-1" {
@@ -83,7 +83,7 @@ func TestSessionFromEnv_NeutralAndLegacyFallbacks(t *testing.T) {
 		EnvLegacyDispatchID:    "disp-legacy",
 	}))
 	if precedence.APIURL != "https://ao-control.example" || precedence.SessionID != "ao-sess-1" ||
-		precedence.Purpose != PurposeInteractive || precedence.Token != "ao-token-1234" ||
+		precedence.Purpose != PurposeInteractive || precedence.Token.Expose() != "ao-token-1234" ||
 		precedence.Rule != "review" || precedence.DispatchID != "disp-ao" {
 		t.Errorf("neutral AO_* vars should win over aliases and fallbacks: %+v", precedence)
 	}

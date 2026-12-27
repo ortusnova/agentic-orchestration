@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/secrets"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/transcript"
 )
 
@@ -44,7 +43,7 @@ func (b *Broker) noteUpdate(update json.RawMessage) {
 		if u.Content.Type != "text" || strings.TrimSpace(u.Content.Text) == "" {
 			return
 		}
-		b.cfg.Journal.record(transcript.Event{Kind: transcript.KindAssistant, Summary: clip(secrets.Mask(u.Content.Text))})
+		b.cfg.Journal.record(transcript.Event{Kind: transcript.KindAssistant, Summary: clip(b.cfg.Journal.scrub(u.Content.Text))})
 	case updateToolCall:
 		if u.ToolCallID == "" {
 			return
@@ -52,9 +51,9 @@ func (b *Broker) noteUpdate(update json.RawMessage) {
 		if u.Title != "" {
 			b.toolCalls[u.ToolCallID] = u.Title
 		}
-		maskedID := secrets.Mask(u.ToolCallID)
-		maskedTitle := secrets.Mask(u.Title)
-		maskedStatus := secrets.Mask(u.Status)
+		maskedID := b.cfg.Journal.scrub(u.ToolCallID)
+		maskedTitle := b.cfg.Journal.scrub(u.Title)
+		maskedStatus := b.cfg.Journal.scrub(u.Status)
 		summary := fmt.Sprintf("tool %s: %s", maskedID, clip(maskedTitle))
 		b.cfg.Journal.record(transcript.Event{
 			Kind: transcript.KindToolCall, Summary: strings.TrimRight(summary, ": "),
@@ -77,9 +76,9 @@ func (b *Broker) noteToolResult(id, status string) {
 	}
 	title := b.toolCalls[id]
 	delete(b.toolCalls, id)
-	maskedID := secrets.Mask(id)
-	maskedTitle := secrets.Mask(title)
-	maskedStatus := secrets.Mask(status)
+	maskedID := b.cfg.Journal.scrub(id)
+	maskedTitle := b.cfg.Journal.scrub(title)
+	maskedStatus := b.cfg.Journal.scrub(status)
 	summary := fmt.Sprintf("tool %s %s", maskedID, maskedStatus)
 	if maskedTitle != "" {
 		summary = fmt.Sprintf("tool %s: %s", maskedID, clip(maskedTitle))

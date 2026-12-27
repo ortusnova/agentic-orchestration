@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/telemetry"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // Defaults for the exporter's limits.
@@ -46,7 +47,7 @@ type Config struct {
 	// BearerToken optionally supplies a Bearer token sent as
 	// "Authorization: Bearer <token>" when Headers does not already define
 	// Authorization (used when forwarding telemetry through Control Plane).
-	BearerToken string
+	BearerToken secret.Secret
 
 	// BearerTokenFile optionally points to a file containing a Bearer token
 	// read when BearerToken is empty and Headers lacks Authorization.
@@ -290,7 +291,7 @@ func (e *Exporter) send(ctx context.Context, batch []telemetry.Span) (time.Durat
 }
 
 func (e *Exporter) bearerToken() string {
-	if tok := strings.TrimSpace(e.cfg.BearerToken); tok != "" {
+	if tok := strings.TrimSpace(e.cfg.BearerToken.Expose()); tok != "" {
 		return tok
 	}
 	if path := strings.TrimSpace(e.cfg.BearerTokenFile); path != "" {
