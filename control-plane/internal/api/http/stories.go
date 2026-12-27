@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 )
 
@@ -27,6 +28,7 @@ type StoryLedgerStore interface {
 type StoriesConfig struct {
 	Auth                  *Authenticator
 	Store                 StoryLedgerStore
+	Service               *service.StoryService
 	RequireMFA            bool
 	RequireReasonOnReject bool
 	Logger                *slog.Logger
@@ -42,7 +44,7 @@ type StoriesConfig struct {
 //   - POST /api/v1/stories/{id}/cancel
 type StoriesHandler struct {
 	auth                  *Authenticator
-	store                 StoryLedgerStore
+	svc                   *service.StoryService
 	requireMFA            bool
 	requireReasonOnReject bool
 	log                   *slog.Logger
@@ -54,8 +56,12 @@ func NewStoriesHandler(cfg StoriesConfig) (*StoriesHandler, error) {
 	if cfg.Auth == nil {
 		return nil, domain.NewError(domain.ErrCodeValidation, "stories handler requires Authenticator")
 	}
-	if cfg.Store == nil {
-		return nil, domain.NewError(domain.ErrCodeValidation, "stories handler requires Store")
+	svc := cfg.Service
+	if svc == nil {
+		if cfg.Store == nil {
+			return nil, domain.NewError(domain.ErrCodeValidation, "stories handler requires Store")
+		}
+		svc = service.NewStoryService(cfg.Store)
 	}
 	log := cfg.Logger
 	if log == nil {
@@ -63,7 +69,7 @@ func NewStoriesHandler(cfg StoriesConfig) (*StoriesHandler, error) {
 	}
 	return &StoriesHandler{
 		auth:                  cfg.Auth,
-		store:                 cfg.Store,
+		svc:                   svc,
 		requireMFA:            cfg.RequireMFA,
 		requireReasonOnReject: cfg.RequireReasonOnReject,
 		log:                   log,
@@ -289,12 +295,7 @@ func (h *StoriesHandler) handleListStories(w http.ResponseWriter, r *http.Reques
 		filter.Limit = n
 	}
 
-	var stories []domain.Story
-	err := h.store.Read(r.Context(), tenantID, func(repos store.Repos) error {
-		var listErr error
-		stories, listErr = repos.Work.ListStories(r.Context(), filter)
-		return listErr
-	})
+	stories, err := h.svc.ListStories(r.Context(), tenantID, filter)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -347,61 +348,32 @@ func (h *StoriesHandler) handleCreateStory(w http.ResponseWriter, r *http.Reques
 		rawDeps = req.DependsOn
 	}
 
-	var (
-		story      domain.Story
-		storedDeps []domain.StoryDependency
-	)
-	err := h.store.WithTx(r.Context(), tenantID, func(repos store.Repos) error {
-		var txErr error
-		story, txErr = repos.Work.CreateStory(r.Context(), domain.Story{
-			ID:                 domain.StoryID(req.ID).Normalized(),
-			PlanKey:            strings.TrimSpace(req.PlanKey),
-			EpicID:             domain.EpicID(req.EpicID).Normalized(),
-			Project:            strings.TrimSpace(req.Project),
-			ChangeName:         strings.TrimSpace(req.ChangeName),
-			StoryKey:           strings.TrimSpace(req.StoryKey),
-			Title:              req.Title,
-			Body:               req.Body,
-			DeliverableKind:    strings.TrimSpace(req.DeliverableKind),
-			Source:             domain.StorySourceNative,
-			Status:             domain.StoryStatusDraft,
-			Repository:         strings.TrimSpace(req.Repository),
-			ReviewMode:         strings.TrimSpace(req.ReviewMode),
-			Depth:              req.Depth,
-			HasSpec:            req.HasSpec,
-			Covers:             req.Covers,
-			AcceptanceCriteria: req.AcceptanceCriteria,
-			Supersedes:         strings.TrimSpace(req.Supersedes),
-			Metadata:           req.Metadata,
-			CreatedBy:          principal.CanonicalID(),
-		})
-		if txErr != nil {
-			return txErr
-		}
-		deps := make([]domain.StoryDependency, 0, len(rawDeps))
-		for _, blocker := range rawDeps {
-			clean := strings.TrimSpace(blocker)
-			if clean == "" {
-				continue
-			}
-			deps = append(deps, domain.StoryDependency{
-				BlockerID: domain.StoryID(clean),
-				BlockedID: story.ID,
-				Kind:      domain.DependencyBlocks,
-			})
-		}
-		if len(deps) > 0 {
-			if txErr = repos.Work.ReplaceStoryDependencies(r.Context(), story.ID.String(), deps); txErr != nil {
-				return txErr
-			}
-		}
-		storedDeps, txErr = repos.Work.ListStoryDependencies(r.Context(), story.ID.String())
-		return txErr
+	created, err := h.svc.CreateStory(r.Context(), tenantID, principal, service.CreateStoryInput{
+		ID:                 req.ID,
+		PlanKey:            req.PlanKey,
+		EpicID:             req.EpicID,
+		Project:            req.Project,
+		ChangeName:         req.ChangeName,
+		StoryKey:           req.StoryKey,
+		Title:              req.Title,
+		Body:               req.Body,
+		DeliverableKind:    req.DeliverableKind,
+		Repository:         req.Repository,
+		ReviewMode:         req.ReviewMode,
+		Depth:              req.Depth,
+		HasSpec:            req.HasSpec,
+		Covers:             req.Covers,
+		AcceptanceCriteria: req.AcceptanceCriteria,
+		Supersedes:         req.Supersedes,
+		Dependencies:       rawDeps,
+		Metadata:           req.Metadata,
 	})
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
+	story := created.Story
+	storedDeps := created.Dependencies
 
 	depDTOs := make([]StoryDependencyDTO, 0, len(storedDeps))
 	for _, d := range storedDeps {
@@ -434,28 +406,14 @@ func (h *StoriesHandler) handleGetStory(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	var (
-		story  domain.Story
-		deps   []domain.StoryDependency
-		audits []domain.ApprovalRecord
-	)
-	err := h.store.Read(r.Context(), tenantID, func(repos store.Repos) error {
-		var txErr error
-		story, txErr = repos.Work.GetStory(r.Context(), id)
-		if txErr != nil {
-			return txErr
-		}
-		deps, txErr = repos.Work.ListStoryDependencies(r.Context(), story.ID.String())
-		if txErr != nil {
-			return txErr
-		}
-		audits, txErr = repos.Approvals.ListApprovalAudit(r.Context(), store.ApprovalAuditFilter{StoryID: story.ID.String()})
-		return txErr
-	})
+	detail, err := h.svc.GetStory(r.Context(), tenantID, id)
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
+	story := detail.Story
+	deps := detail.Dependencies
+	audits := detail.Audit
 
 	depDTOs := make([]StoryDependencyDTO, 0, len(deps))
 	for _, d := range deps {
@@ -499,26 +457,20 @@ func (h *StoriesHandler) handleStoryDecision(w http.ResponseWriter, r *http.Requ
 		reason = strings.TrimSpace(req.Comment)
 	}
 
-	var (
-		updated domain.Story
-		audit   domain.ApprovalRecord
-	)
-	err := h.store.WithTx(r.Context(), tenantID, func(repos store.Repos) error {
-		var txErr error
-		updated, audit, txErr = repos.Approvals.RecordApproval(r.Context(), principal, domain.DecisionRequest{
-			StoryID:               domain.StoryID(storyID),
-			Decision:              decision,
-			Reason:                reason,
-			StoryDigest:           strings.TrimSpace(req.StoryDigest),
-			RequireMFA:            h.requireMFA,
-			RequireReasonOnReject: h.requireReasonOnReject,
-		})
-		return txErr
+	res, err := h.svc.RecordStoryDecision(r.Context(), tenantID, principal, service.StoryDecisionInput{
+		StoryID:               storyID,
+		Decision:              decision,
+		Reason:                reason,
+		StoryDigest:           req.StoryDigest,
+		RequireMFA:            h.requireMFA,
+		RequireReasonOnReject: h.requireReasonOnReject,
 	})
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
+	updated := res.Story
+	audit := res.Audit
 
 	h.log.Info("story decision recorded",
 		slog.String("story_id", updated.ID.String()),
