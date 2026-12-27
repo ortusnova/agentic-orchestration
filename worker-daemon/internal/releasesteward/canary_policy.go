@@ -2,16 +2,89 @@ package releasesteward
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/ops"
 )
+
+// CanaryCooldownRequest describes a per-fingerprint canary auto-promotion
+// cooldown and anti-thrash check-and-reserve request, idempotent per
+// PromotionID across worker restarts.
+type CanaryCooldownRequest struct {
+	Fingerprint          string        `json:"fingerprint"`
+	PromotionID          string        `json:"promotion_id,omitempty"`
+	Now                  time.Time     `json:"now"`
+	Cooldown             time.Duration `json:"cooldown"`
+	AntiThrashWindow     time.Duration `json:"anti_thrash_window"`
+	MaxAttemptsPerWindow int           `json:"max_attempts_per_window"`
+}
+
+// CanaryCooldownStore persists per-fingerprint anti-thrash cooldown and
+// idempotent PromotionID reservation state across worker restarts (backed by
+// Control Plane / FactoryState in production).
+type CanaryCooldownStore interface {
+	CheckAndReserve(ctx context.Context, req CanaryCooldownRequest) error
+}
+
+// MCPCanaryCooldownStore persists canary cooldown and PromotionID reservation
+// state through the Control Plane / factory-state MCP server
+// (check_and_reserve_canary_cooldown) so anti-thrash limits survive worker
+// restarts and horizontal worker scaling.
+type MCPCanaryCooldownStore struct {
+	Client *MCPClient
+}
+
+var _ CanaryCooldownStore = (*MCPCanaryCooldownStore)(nil)
+
+// NewMCPCanaryCooldownStore constructs a durable MCPCanaryCooldownStore backed
+// by ep (typically cfg.FactoryState).
+func NewMCPCanaryCooldownStore(ep MCPEndpoint, httpClient *http.Client) *MCPCanaryCooldownStore {
+	return &MCPCanaryCooldownStore{
+		Client: newMCPClient(ep, httpClient),
+	}
+}
+
+// CheckAndReserve delegates cooldown evaluation and idempotent PromotionID
+// reservation to the factory-state MCP tool check_and_reserve_canary_cooldown,
+// failing closed on transport errors or denied responses.
+func (s *MCPCanaryCooldownStore) CheckAndReserve(ctx context.Context, req CanaryCooldownRequest) error {
+	if s == nil || s.Client == nil {
+		return errors.New("release-steward: canary cooldown MCP client is not configured")
+	}
+	fp := strings.TrimSpace(req.Fingerprint)
+	if fp == "" {
+		return errors.New("release-steward: canary cooldown fingerprint is required")
+	}
+	var resp struct {
+		Allowed bool   `json:"allowed"`
+		Reason  string `json:"reason,omitempty"`
+	}
+	err := s.Client.CallTool(ctx, "check_and_reserve_canary_cooldown", map[string]any{
+		"fingerprint":                fp,
+		"promotion_id":               strings.TrimSpace(req.PromotionID),
+		"now":                        req.Now.UTC().Format(time.RFC3339Nano),
+		"cooldown_seconds":           int64(req.Cooldown / time.Second),
+		"anti_thrash_window_seconds": int64(req.AntiThrashWindow / time.Second),
+		"max_attempts_per_window":    req.MaxAttemptsPerWindow,
+	}, &resp)
+	if err != nil {
+		return fmt.Errorf("durable canary cooldown check failed: %w", err)
+	}
+	if !resp.Allowed {
+		reason := strings.TrimSpace(resp.Reason)
+		if reason == "" {
+			reason = fmt.Sprintf("fingerprint %q is within cooldown or anti-thrash window", fp)
+		}
+		return errors.New(reason)
+	}
+	return nil
+}
 
 // G4LowRiskCanaryPolicy implements CanaryAutoPromoteEvaluator for the
 // g4-low-risk-canary-prod-autopromote policy contract.
@@ -25,22 +98,22 @@ import (
 //   - Component allowlist and MaxBlastRadius bounds.
 //   - Mandatory signed zot digests and passing dev/ENV=vm checks.
 //   - Optional clean canary soak requirement.
-//   - Per-fingerprint anti-thrash cooldowns (idempotent per PromotionID).
+//   - Per-fingerprint anti-thrash cooldowns persisted via CanaryCooldownStore
+//     (idempotent per PromotionID; fails closed when CooldownStore is nil).
 type G4LowRiskCanaryPolicy struct {
-	Cooldown ops.CooldownTracker
-	Clock    func() time.Time
-
-	mu       sync.Mutex
-	reserved map[string]struct{}
+	CooldownStore CanaryCooldownStore
+	Clock         func() time.Time
 }
 
-// NewG4LowRiskCanaryPolicy constructs a G4LowRiskCanaryPolicy with an in-memory
-// concurrency-safe per-fingerprint cooldown tracker.
-func NewG4LowRiskCanaryPolicy() *G4LowRiskCanaryPolicy {
-	return &G4LowRiskCanaryPolicy{
-		Cooldown: ops.NewMemoryCooldownTracker(),
-		reserved: make(map[string]struct{}),
+// NewG4LowRiskCanaryPolicyWithStore constructs a G4LowRiskCanaryPolicy backed
+// by a durable CanaryCooldownStore. It fails closed if store is nil.
+func NewG4LowRiskCanaryPolicyWithStore(store CanaryCooldownStore) (*G4LowRiskCanaryPolicy, error) {
+	if store == nil {
+		return nil, errors.New("release-steward: canary cooldown store is required")
 	}
+	return &G4LowRiskCanaryPolicy{
+		CooldownStore: store,
+	}, nil
 }
 
 func (p *G4LowRiskCanaryPolicy) now() time.Time {
@@ -189,25 +262,33 @@ func (p *G4LowRiskCanaryPolicy) Evaluate(ctx context.Context, req PromotionPolic
 		}, nil
 	}
 
-	// 9. Per-fingerprint anti-thrash cooldown enforcement (idempotent across
-	// repeated evaluations of the same PromotionID, e.g. StagePromotion ->
-	// EvaluateHumanGate).
-	if p != nil && p.Cooldown != nil {
-		fp := canaryFingerprint(req)
-		pol := ops.BoundedRemediationPolicy{
-			Enabled:              true,
-			Cooldown:             req.Policy.Cooldown,
-			AntiThrashWindow:     req.Policy.AntiThrashWindow,
-			MaxAttemptsPerWindow: req.Policy.MaxAttemptsPerWindow,
-		}
-		if err := p.checkAndReserveCooldown(fp, req.PromotionID, pol); err != nil {
-			return PromotionPolicyDecision{
-				PolicyID:         policyID,
-				AllowAutoPromote: false,
-				RequireHumanGate: true,
-				Reason:           fmt.Sprintf("%s cooldown/anti-thrash enforced: %v", policyID, err),
-			}, nil
-		}
+	// 9. Per-fingerprint anti-thrash cooldown enforcement persisted via
+	// CanaryCooldownStore (idempotent across repeated evaluations of the same
+	// PromotionID, e.g. StagePromotion -> EvaluateHumanGate). Fails closed when
+	// no cooldown store is configured.
+	if p == nil || p.CooldownStore == nil {
+		return PromotionPolicyDecision{
+			PolicyID:         policyID,
+			AllowAutoPromote: false,
+			RequireHumanGate: true,
+			Reason:           fmt.Sprintf("%s refused: durable canary cooldown store is not configured (fail-closed)", policyID),
+		}, nil
+	}
+	fp := canaryFingerprint(req)
+	if err := p.CooldownStore.CheckAndReserve(ctx, CanaryCooldownRequest{
+		Fingerprint:          fp,
+		PromotionID:          strings.TrimSpace(req.PromotionID),
+		Now:                  p.now(),
+		Cooldown:             req.Policy.Cooldown,
+		AntiThrashWindow:     req.Policy.AntiThrashWindow,
+		MaxAttemptsPerWindow: req.Policy.MaxAttemptsPerWindow,
+	}); err != nil {
+		return PromotionPolicyDecision{
+			PolicyID:         policyID,
+			AllowAutoPromote: false,
+			RequireHumanGate: true,
+			Reason:           fmt.Sprintf("%s cooldown/anti-thrash enforced: %v", policyID, err),
+		}, nil
 	}
 
 	return PromotionPolicyDecision{
@@ -216,27 +297,6 @@ func (p *G4LowRiskCanaryPolicy) Evaluate(ctx context.Context, req PromotionPolic
 		RequireHumanGate: false,
 		Reason:           fmt.Sprintf("%s approved low-risk canary auto-promotion (%d component(s), signed digests and dev/ENV=vm checks verified)", policyID, len(req.Pins)),
 	}, nil
-}
-
-func (p *G4LowRiskCanaryPolicy) checkAndReserveCooldown(fp, promotionID string, pol ops.BoundedRemediationPolicy) error {
-	promoID := strings.TrimSpace(promotionID)
-	if promoID == "" {
-		return p.Cooldown.CheckAndRecord(fp, p.now(), pol)
-	}
-	resKey := fp + "\x00" + promoID
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	if p.reserved == nil {
-		p.reserved = make(map[string]struct{})
-	}
-	if _, already := p.reserved[resKey]; already {
-		return nil
-	}
-	if err := p.Cooldown.CheckAndRecord(fp, p.now(), pol); err != nil {
-		return err
-	}
-	p.reserved[resKey] = struct{}{}
-	return nil
 }
 
 func checkCanarySecurityBoundaries(req PromotionPolicyRequest) (blocked, rules []string, reason string) {

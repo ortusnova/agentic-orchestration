@@ -256,6 +256,20 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 		if contentAdapter.Telemetry == nil {
 			contentAdapter.Telemetry = telemetryRecorder
 		}
+		if contentAdapter.Approvals == nil && strings.TrimSpace(cfg.ControlPlane.URL) != "" {
+			cpApprovals, aerr := content.NewControlPlaneApprovalStore(content.ControlPlaneApprovalStoreConfig{
+				BaseURL:        cfg.ControlPlane.URL,
+				TokenFile:      resolveControlTokenFile(cfg),
+				IdentityHeader: cfg.ControlPlane.IdentityHeader,
+				WorkerID:       cfg.WorkerID,
+				TenantID:       cfg.Hatchet.TenantID,
+				HTTPClient:     cpHTTP,
+			})
+			if aerr != nil {
+				return nil, fmt.Errorf("daemon: init content approval store: %w", aerr)
+			}
+			contentAdapter.Approvals = cpApprovals
+		}
 		if err := deliverables.Register(contentAdapter); err != nil {
 			return nil, err
 		}

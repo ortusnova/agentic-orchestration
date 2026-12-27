@@ -702,7 +702,14 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 					rdeps.FleetSCM = &dryRunFleetSCM{inner: rdeps.FleetSCM}
 				}
 				if rdeps.CanaryPolicy == nil && rsCfg.CanaryAutoPromote.Enabled {
-					rdeps.CanaryPolicy = releasesteward.NewG4LowRiskCanaryPolicy()
+					if strings.TrimSpace(rsCfg.FactoryState.URL) == "" {
+						return nil, errors.New("steward: canary_auto_promote requires factory_state.url or an explicit CanaryPolicy")
+					}
+					pol, perr := releasesteward.NewG4LowRiskCanaryPolicyWithStore(releasesteward.NewMCPCanaryCooldownStore(rsCfg.FactoryState, httpClient))
+					if perr != nil {
+						return nil, fmt.Errorf("steward: init canary policy: %w", perr)
+					}
+					rdeps.CanaryPolicy = pol
 				}
 				rsWF, err = releasesteward.New(rsCfg, rdeps)
 			} else if rsDryRun {
@@ -1241,8 +1248,12 @@ func buildDryRunReleaseSteward(cfg releasesteward.Config, httpClient *http.Clien
 		ooClient = releasesteward.NewMCPOpenObserveClient(cfg.OpenObserve, httpClient)
 	}
 	var canaryPolicy releasesteward.CanaryAutoPromoteEvaluator
-	if cfg.CanaryAutoPromote.Enabled {
-		canaryPolicy = releasesteward.NewG4LowRiskCanaryPolicy()
+	if cfg.CanaryAutoPromote.Enabled && strings.TrimSpace(cfg.FactoryState.URL) != "" {
+		var err error
+		canaryPolicy, err = releasesteward.NewG4LowRiskCanaryPolicyWithStore(releasesteward.NewMCPCanaryCooldownStore(cfg.FactoryState, httpClient))
+		if err != nil {
+			return nil, err
+		}
 	}
 	return releasesteward.New(cfg, releasesteward.Dependencies{
 		FactoryState: fsClient,

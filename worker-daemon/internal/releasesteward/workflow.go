@@ -141,7 +141,10 @@ func NewFromConfig(cfg Config, httpClient *http.Client, log *slog.Logger) (*Work
 	}
 	var canaryPolicy CanaryAutoPromoteEvaluator
 	if norm.CanaryAutoPromote.Enabled {
-		canaryPolicy = NewG4LowRiskCanaryPolicy()
+		canaryPolicy, err = NewG4LowRiskCanaryPolicyWithStore(NewMCPCanaryCooldownStore(norm.FactoryState, httpClient))
+		if err != nil {
+			return nil, err
+		}
 	}
 	return New(norm, Dependencies{
 		FactoryState: NewMCPFactoryStateClient(norm.FactoryState, httpClient),

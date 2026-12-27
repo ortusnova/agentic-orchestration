@@ -2,14 +2,68 @@ package releasesteward
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/ops"
 )
+
+// memoryCanaryCooldownStore is a test-only in-memory CanaryCooldownStore.
+// Production release-steward persists cooldown/reservation state durably via
+// MCPCanaryCooldownStore backed by Control Plane / FactoryState.
+type memoryCanaryCooldownStore struct {
+	cooldown ops.CooldownTracker
+	mu       sync.Mutex
+	reserved map[string]struct{}
+}
+
+func newMemoryCanaryCooldownStore() *memoryCanaryCooldownStore {
+	return &memoryCanaryCooldownStore{
+		cooldown: ops.NewMemoryCooldownTracker(),
+		reserved: make(map[string]struct{}),
+	}
+}
+
+func (s *memoryCanaryCooldownStore) CheckAndReserve(_ context.Context, req CanaryCooldownRequest) error {
+	pol := ops.BoundedRemediationPolicy{
+		Enabled:              true,
+		Cooldown:             req.Cooldown,
+		AntiThrashWindow:     req.AntiThrashWindow,
+		MaxAttemptsPerWindow: req.MaxAttemptsPerWindow,
+	}
+	promoID := strings.TrimSpace(req.PromotionID)
+	if promoID == "" {
+		return s.cooldown.CheckAndRecord(req.Fingerprint, req.Now, pol)
+	}
+	resKey := req.Fingerprint + "\x00" + promoID
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, already := s.reserved[resKey]; already {
+		return nil
+	}
+	if err := s.cooldown.CheckAndRecord(req.Fingerprint, req.Now, pol); err != nil {
+		return err
+	}
+	s.reserved[resKey] = struct{}{}
+	return nil
+}
+
+func newTestG4CanaryPolicy(t *testing.T) *G4LowRiskCanaryPolicy {
+	t.Helper()
+	pol, err := NewG4LowRiskCanaryPolicyWithStore(newMemoryCanaryCooldownStore())
+	if err != nil {
+		t.Fatalf("NewG4LowRiskCanaryPolicyWithStore: %v", err)
+	}
+	return pol
+}
 
 func TestCanaryAutoPromoteConfigHooksParsingAndDefaults(t *testing.T) {
 	// Default JSON omitting canary_auto_promote must default Enabled=false and RequireDevVM/RequireSignatures=true.
@@ -58,14 +112,14 @@ func TestCanaryAutoPromoteConfigHooksParsingAndDefaults(t *testing.T) {
 		t.Fatalf("unexpected parsed canary policy: %+v", cfgOpt.CanaryAutoPromote)
 	}
 	if len(cfgOpt.CanaryAutoPromote.ProtectedPaths) != 1 || cfgOpt.CanaryAutoPromote.ProtectedPaths[0] != "clusters/prod/core/**" {
-		t.Fatalf("unexpected protected_paths: %+v", cfgOpt.CanaryAutoPromote.ProtectedPaths)
+		t.Fatalf("unexpected protected_paths: %+v", cfgOpt.CanaryAutoPromote)
 	}
 }
 
 func TestG4LowRiskCanaryPolicyEvaluationAndCooldown(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 11, 14, 0, 0, 0, time.UTC)
-	pol := NewG4LowRiskCanaryPolicy()
+	pol := newTestG4CanaryPolicy(t)
 	pol.Clock = func() time.Time { return now }
 
 	validPin := DigestPin{
@@ -181,9 +235,119 @@ func TestG4LowRiskCanaryPolicyEvaluationAndCooldown(t *testing.T) {
 	}
 }
 
+func TestG4LowRiskCanaryPolicyFailClosedWithoutStoreAndMCPStoreRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	if _, err := NewG4LowRiskCanaryPolicyWithStore(nil); err == nil {
+		t.Fatal("NewG4LowRiskCanaryPolicyWithStore(nil) must fail closed")
+	}
+
+	validPin := DigestPin{
+		Component:      "workbench",
+		ManifestPath:   "apps/canary/workbench.yaml",
+		Image:          "zot.example.internal/acme/workbench",
+		Digest:         digestAPIv1,
+		SignatureRef:   digestSigRef1,
+		SignerIdentity: "forgejo-buildkit@acme.example",
+	}
+	req := PromotionPolicyRequest{
+		DeployEnv:         "prod",
+		TargetEnvironment: "canary-prod",
+		Fingerprint:       "canary-mcp-1",
+		PromotionID:       "promo-mcp-1",
+		Policy: CanaryAutoPromotePolicy{
+			Enabled:              true,
+			AllowedComponents:    []string{"workbench"},
+			MaxBlastRadius:       1,
+			Cooldown:             15 * time.Minute,
+			AntiThrashWindow:     1 * time.Hour,
+			MaxAttemptsPerWindow: 2,
+		},
+		Pins: []DigestPin{validPin},
+		CheckResults: map[string][]CheckResult{
+			"b1": {{Name: "dev", Status: "passed"}, {Name: "ENV=vm", Status: "passed"}},
+		},
+	}
+
+	// Zero-value policy with nil CooldownStore MUST fail closed.
+	nilStorePol := &G4LowRiskCanaryPolicy{}
+	decNil, err := nilStorePol.Evaluate(ctx, req)
+	if err != nil || decNil.AllowAutoPromote || !decNil.RequireHumanGate {
+		t.Fatalf("nil CooldownStore must fail closed, got dec=%+v err=%v", decNil, err)
+	}
+
+	// Durable MCPCanaryCooldownStore round-trip via FactoryState MCP endpoint.
+	var mu sync.Mutex
+	allowed := true
+	reason := ""
+	failHTTP := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rpcReq struct {
+			ID     any `json:"id"`
+			Params struct {
+				Name      string         `json:"name"`
+				Arguments map[string]any `json:"arguments"`
+			} `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&rpcReq); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		isFail := failHTTP
+		isAllowed := allowed
+		denyReason := reason
+		mu.Unlock()
+		if isFail {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if rpcReq.Params.Name != "check_and_reserve_canary_cooldown" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		payload, _ := json.Marshal(map[string]any{"allowed": isAllowed, "reason": denyReason})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      rpcReq.ID,
+			"result": map[string]any{
+				"content": []map[string]any{{"type": "text", "text": string(payload)}},
+			},
+		})
+	}))
+	t.Cleanup(srv.Close)
+
+	store := NewMCPCanaryCooldownStore(MCPEndpoint{URL: srv.URL}, srv.Client())
+	pol, err := NewG4LowRiskCanaryPolicyWithStore(store)
+	if err != nil {
+		t.Fatalf("NewG4LowRiskCanaryPolicyWithStore: %v", err)
+	}
+
+	decOK, err := pol.Evaluate(ctx, req)
+	if err != nil || !decOK.AllowAutoPromote || decOK.RequireHumanGate {
+		t.Fatalf("MCP allowed response must approve auto-promote, got dec=%+v err=%v", decOK, err)
+	}
+
+	mu.Lock()
+	allowed = false
+	reason = "cooldown active in factory-state"
+	mu.Unlock()
+	decDenied, err := pol.Evaluate(ctx, req)
+	if err != nil || decDenied.AllowAutoPromote || !decDenied.RequireHumanGate || !strings.Contains(decDenied.Reason, "cooldown active in factory-state") {
+		t.Fatalf("MCP denied response must require human gate, got dec=%+v err=%v", decDenied, err)
+	}
+
+	mu.Lock()
+	failHTTP = true
+	mu.Unlock()
+	decErr, err := pol.Evaluate(ctx, req)
+	if err != nil || decErr.AllowAutoPromote || !decErr.RequireHumanGate {
+		t.Fatalf("MCP transport error must fail closed to human gate, got dec=%+v err=%v", decErr, err)
+	}
+}
+
 func TestG4LowRiskCanaryPolicyHardBlocksSecurityBoundariesFailClosed(t *testing.T) {
 	ctx := context.Background()
-	pol := NewG4LowRiskCanaryPolicy()
+	pol := newTestG4CanaryPolicy(t)
 	passing := map[string][]CheckResult{
 		"b1": {
 			{Name: "dev", Status: "passed"},
