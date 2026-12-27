@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/ortusnova/agentic-orchestration/pkg/secret"
@@ -99,5 +100,59 @@ func TestMCPClientCallToolJSONAndSSEAndRedaction(t *testing.T) {
 	err = client.CallTool(context.Background(), "empty", nil, &out)
 	if !errors.Is(err, ErrMCPEmptyResponse) {
 		t.Fatalf("empty err = %v, want ErrMCPEmptyResponse", err)
+	}
+}
+
+func TestMCPClientPrefersJSONContentBlockOverLeadingProse(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"summary: found 3 items"},{"type":"text","text":"{\"ok\":true,\"n\":3}"}]}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	client := &MCPClient{Endpoint: srv.URL, HTTP: srv.Client()}
+	var out struct {
+		OK bool `json:"ok"`
+		N  int  `json:"n"`
+	}
+	if err := client.CallTool(context.Background(), "mixed_blocks", nil, &out); err != nil {
+		t.Fatalf("mixed_blocks: %v", err)
+	}
+	if !out.OK || out.N != 3 {
+		t.Fatalf("mixed_blocks out = %+v, want {OK:true N:3}", out)
+	}
+}
+
+func TestMCPClientDefaultHTTPClientRejectsRedirects(t *testing.T) {
+	t.Parallel()
+
+	var redirectTargetHit atomic.Bool
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirectTargetHit.Store(true)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(target.Close)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, target.URL, http.StatusTemporaryRedirect)
+	}))
+	t.Cleanup(srv.Close)
+
+	// Explicitly exercise defaultMCPHTTPClient (HTTP == nil).
+	client := &MCPClient{
+		Endpoint:    srv.URL,
+		BearerToken: secret.New("redirect-secret-token"),
+	}
+	_, err := client.CallToolRaw(context.Background(), "probe", nil)
+	if err == nil || !strings.Contains(err.Error(), "redirects are forbidden") {
+		t.Fatalf("expected redirect refusal error, got %v", err)
+	}
+	if strings.Contains(err.Error(), "redirect-secret-token") {
+		t.Fatalf("error leaked bearer token: %v", err)
+	}
+	if redirectTargetHit.Load() {
+		t.Fatal("defaultMCPHTTPClient followed HTTP redirect")
 	}
 }

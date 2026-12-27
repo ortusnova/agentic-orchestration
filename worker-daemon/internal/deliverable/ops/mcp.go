@@ -10,7 +10,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/engineering"
 )
@@ -81,29 +80,6 @@ type ClusterRO interface {
 // MCPToolCaller invokes a named MCP tool on a server and returns its raw JSON payload.
 type MCPToolCaller interface {
 	CallTool(ctx context.Context, server, tool string, args any) (json.RawMessage, error)
-}
-
-// HTTPMCPToolCaller adapts the shared cp.MCPClient to MCPToolCaller so ops
-// deliverables share the canonical JSON-RPC 2.0 Streamable HTTP MCP transport.
-type HTTPMCPToolCaller struct {
-	Client *cp.MCPClient
-}
-
-// NewHTTPMCPToolCaller constructs an MCPToolCaller backed by client.
-func NewHTTPMCPToolCaller(client *cp.MCPClient) *HTTPMCPToolCaller {
-	return &HTTPMCPToolCaller{Client: client}
-}
-
-// CallTool invokes tool via the shared cp.MCPClient.
-func (c *HTTPMCPToolCaller) CallTool(ctx context.Context, server, tool string, args any) (json.RawMessage, error) {
-	if c == nil || c.Client == nil {
-		return nil, fmt.Errorf("ops: MCP client is not configured for %s/%s", server, tool)
-	}
-	raw, err := c.Client.CallToolRaw(ctx, tool, args)
-	if err != nil {
-		return nil, fmt.Errorf("ops: mcp %s/%s: %w", server, tool, err)
-	}
-	return raw, nil
 }
 
 // ReadOnlyMCPClient wraps a generic MCPToolCaller with fail-closed

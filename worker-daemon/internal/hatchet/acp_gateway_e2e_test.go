@@ -213,7 +213,7 @@ func runHatchetFakeAgy() int {
 						continue
 					}
 					if err := callSandbox("run_command", map[string]any{
-						"command": `mkdir -p .sortie && printf 'done\n' > .sortie/status && git add hatchet-feature.txt && git -c user.name=agent -c user.email=agent@example.invalid commit -q -m "hatchet acp-gateway work"`,
+						"command": `mkdir -p .ao && printf 'done\n' > .ao/status && git add hatchet-feature.txt && git -c user.name=agent -c user.email=agent@example.invalid commit -q -m "hatchet acp-gateway work"`,
 					}); err != nil {
 						send(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "error": map[string]any{"code": -32603, "message": err.Error()}})
 						continue
@@ -263,8 +263,8 @@ func runHatchetFakeFallback() int {
 				_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "error": map[string]any{"code": -32603, "message": err.Error()}})
 				continue
 			}
-			_ = os.MkdirAll(".sortie", 0o700)
-			_ = os.WriteFile(".sortie/status", []byte("done\n"), 0o600)
+			_ = os.MkdirAll(".ao", 0o700)
+			_ = os.WriteFile(".ao/status", []byte("done\n"), 0o600)
 			for _, args := range [][]string{
 				{"add", "-A"},
 				{"-c", "user.name=agent", "-c", "user.email=agent@example.invalid", "commit", "-q", "-m", "hatchet fallback work"},

@@ -21,7 +21,14 @@ import (
 // empty response body or an empty result when a decoded output was requested.
 var ErrMCPEmptyResponse = errors.New("cp: mcp empty response")
 
-var defaultMCPHTTPClient = &http.Client{Timeout: 30 * time.Second}
+// defaultMCPHTTPClient relies on each call's context.WithTimeout so caller
+// timeouts exceeding 30s are honored, and forbids HTTP redirects so bearer
+// credentials are never forwarded across redirect targets.
+var defaultMCPHTTPClient = &http.Client{
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return errors.New("cp: mcp redirects are forbidden")
+	},
+}
 
 // MCPClient is the shared JSON-RPC 2.0 Streamable HTTP (`tools/call`) client
 // used by worker-daemon stewards, release-steward, and ops deliverables.
@@ -174,10 +181,21 @@ func (c *MCPClient) CallToolRaw(ctx context.Context, tool string, args any) (jso
 		if len(bytes.TrimSpace(toolRes.StructuredContent)) > 0 {
 			return toolRes.StructuredContent, nil
 		}
+		var firstText string
 		for _, block := range toolRes.Content {
-			if txt := strings.TrimSpace(block.Text); txt != "" {
+			txt := strings.TrimSpace(block.Text)
+			if txt == "" {
+				continue
+			}
+			if json.Valid([]byte(txt)) {
 				return json.RawMessage(txt), nil
 			}
+			if firstText == "" {
+				firstText = txt
+			}
+		}
+		if firstText != "" {
+			return json.RawMessage(firstText), nil
 		}
 	}
 	return rpcResp.Result, nil
@@ -209,7 +227,7 @@ func (c *MCPClient) resolveToken() (secret.Secret, error) {
 	if strings.TrimSpace(c.TokenFile) == "" {
 		return secret.Secret{}, nil
 	}
-	raw, err := os.ReadFile(c.TokenFile) // #nosec G304 -- operator-configured MCP bearer token file path
+	raw, err := os.ReadFile(c.TokenFile)
 	if err != nil {
 		return secret.Secret{}, err
 	}
