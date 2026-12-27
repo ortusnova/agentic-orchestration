@@ -2,6 +2,7 @@ package interactive
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -348,6 +349,25 @@ func TestInteractiveGitLeaseNestedSmolvmAndWorkflowDefinition(t *testing.T) {
 	res := <-doneCh
 	if res.State != LeaseStateHibernated || res.Backend != hatchet.BackendSmolvm {
 		t.Fatalf("unexpected result: %+v", res)
+	}
+}
+
+func TestLeaseManagerTouchContextHandling(t *testing.T) {
+	t.Parallel()
+
+	mgr := NewLeaseManager(ManagerConfig{
+		WorkerID:      "worker-touch",
+		WorkspaceRoot: t.TempDir(),
+		Workspaces:    workspace.NewRegistry(),
+		Leaser:        &fakeSandboxLeaser{},
+	})
+	if err := mgr.Touch(nil, "sess-1"); err == nil { //nolint:staticcheck // SA1012: intentionally testing nil-context guard.
+		t.Fatal("Touch(nil, ...) must fail closed")
+	}
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := mgr.Touch(canceledCtx, "sess-missing"); !errors.Is(err, ErrLeaseNotFound) && !errors.Is(err, context.Canceled) {
+		t.Fatalf("Touch(canceled, missing) = %v, want ErrLeaseNotFound or context.Canceled", err)
 	}
 }
 

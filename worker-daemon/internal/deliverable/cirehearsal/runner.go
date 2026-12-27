@@ -22,6 +22,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/fabric"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
@@ -71,8 +72,13 @@ type RunnerConfig struct {
 	// Labels returns this worker's live capability, pack, baseline, and PSI
 	// pressure labels for defense-in-depth capability verification.
 	Labels func() hatchet.WorkerLabels
-	// Backend provisions isolated CoW smolvm sandboxes (required unless HostCommand is set).
+	// Backend provisions isolated CoW smolvm sandboxes (required unless
+	// HostCommand or FabricExecutor is set).
 	Backend machine.Backend
+	// FabricExecutor optionally routes isolated compute execution through the
+	// least-privilege compute-fabric JobClient contract when neither HostCommand
+	// nor a direct machine.Backend is configured.
+	FabricExecutor *deliverable.FabricExecutor
 	// HostCommand optionally delegates rehearsal execution to a deployment-provided
 	// host script (e.g. a CoW smolvm warm-vm rehearsal wrapper) invoked with
 	// sanitized ENV=vm environment variables and zero metal credentials.
@@ -145,8 +151,8 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	if strings.TrimSpace(cfg.DeployEnv) == "" {
 		return nil, fmt.Errorf("%w: deploy_env is required", ErrInvalidInput)
 	}
-	if cfg.Backend == nil && len(cfg.HostCommand) == 0 {
-		return nil, fmt.Errorf("%w: machine backend is required", ErrInvalidInput)
+	if cfg.Backend == nil && len(cfg.HostCommand) == 0 && cfg.FabricExecutor == nil {
+		return nil, fmt.Errorf("%w: machine backend, host_command, or fabric executor is required", ErrInvalidInput)
 	}
 	if len(cfg.HostCommand) > 0 && !filepath.IsAbs(strings.TrimSpace(cfg.HostCommand[0])) {
 		return nil, fmt.Errorf("%w: host_command[0] must be an absolute path", ErrInvalidInput)
@@ -312,6 +318,10 @@ func (r *Runner) Execute(ctx context.Context, in RehearsalInput) (out RehearsalR
 		return RehearsalResult{}, fmt.Errorf("%w: %w: %q", hatchet.ErrNonRetryable, ErrMissingPack, in.Pack)
 	}
 
+	if r.cfg.Backend == nil && r.cfg.FabricExecutor != nil {
+		return r.executeViaFabric(ctx, start, in, packPath, baselineHash)
+	}
+
 	attemptToken := strings.TrimSpace(in.AttemptToken.Expose())
 	if attemptToken == "" && r.cfg.Tokens != nil {
 		tok, terr := r.cfg.Tokens.AcquireAttemptToken(ctx, AttemptTokenRequest{
@@ -417,6 +427,91 @@ func (r *Runner) Execute(ctx context.Context, in RehearsalInput) (out RehearsalR
 		slog.String("baseline_hash", res.BaselineHash),
 	)
 
+	if r.cfg.Reporter != nil {
+		if repErr := r.reportCheckRun(ctx, res); repErr != nil {
+			return res, fmt.Errorf("cirehearsal: report check run outcome: %w", repErr)
+		}
+	}
+	return res, nil
+}
+
+func (r *Runner) executeViaFabric(ctx context.Context, start time.Time, in RehearsalInput, packPath, baselineHash string) (RehearsalResult, error) {
+	timeout := DefaultTimeout
+	if in.TimeoutSeconds > 0 {
+		timeout = time.Duration(in.TimeoutSeconds) * time.Second
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	_, execSpec, levers := r.buildSandboxPlan(in, packPath, baselineHash, "", nil)
+	envMap := make(map[string]string, len(execSpec.Env))
+	for _, kv := range execSpec.Env {
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			envMap[k] = v
+		}
+	}
+	wsID := in.WorkstreamID
+	if wsID == "" {
+		wsID = fmt.Sprintf("ci-%s-pr%d-%s", hatchet.NormalizeLabelSlug(in.Repository), in.PRNumber, shortSHA(in.HeadSHA))
+	}
+	ws := deliverable.WorkstreamContext{
+		TenantID:     in.TenantID,
+		WorkstreamID: wsID,
+		RunID:        wsID,
+		Deliverable:  WorkflowName,
+		DeployEnv:    in.DeployEnv,
+		WorkerID:     r.cfg.WorkerID,
+		Attempt:      1,
+	}
+	jobStatus, execErr := r.cfg.FabricExecutor.ExecuteForWorkstream(runCtx, ws, fabric.ComputeJobSpec{
+		IdempotencyKey: fmt.Sprintf("ci-rehearsal:%s:%s", in.Repository, in.HeadSHA),
+		WorkstreamID:   wsID,
+		TenantID:       in.TenantID,
+		Backend:        fabric.BackendSmolVM,
+		PackOrImage:    packPath,
+		Command:        slices.Clone(execSpec.Argv),
+		Env:            envMap,
+		Resources: fabric.ComputeResources{
+			VCPUs:       r.cfg.CPUs,
+			MemoryMiB:   r.cfg.MemMiB,
+			DiskMiB:     r.cfg.DiskGiB * 1024,
+			TimeoutSecs: int(timeout.Seconds()),
+			NestedKVM:   true,
+		},
+	})
+	dur := r.nowFn().Sub(start)
+	res := RehearsalResult{
+		RunURL:       r.resolveRunURL(in),
+		Duration:     dur,
+		DurationMS:   dur.Milliseconds(),
+		WorkerID:     r.cfg.WorkerID,
+		BaselineHash: baselineHash,
+		CheckRunID:   in.CheckRunID,
+		Repository:   in.Repository,
+		PRNumber:     in.PRNumber,
+		HeadSHA:      in.HeadSHA,
+		ExitCode:     jobStatus.ExitCode,
+		CacheLevers:  append(slices.Clone(levers), "compute_fabric"),
+		DetailsText:  formatLogDetails(jobStatus.StdoutTail, jobStatus.StderrTail),
+	}
+	if execErr != nil || jobStatus.State != fabric.JobStateSucceeded || jobStatus.ExitCode != 0 {
+		res.Conclusion = ConclusionFailure
+		switch {
+		case errors.Is(runCtx.Err(), context.DeadlineExceeded):
+			res.Error = fmt.Sprintf("rehearsal timed out after %s (exit=%d)", timeout, jobStatus.ExitCode)
+		case execErr != nil:
+			res.Error = execErr.Error()
+		case strings.TrimSpace(jobStatus.Error) != "":
+			res.Error = strings.TrimSpace(jobStatus.Error)
+		default:
+			res.Error = fmt.Sprintf("rehearsal exited with status %d", jobStatus.ExitCode)
+		}
+		res.Summary = fmt.Sprintf("fabric rehearsal failed on %s: %s", r.cfg.WorkerID, res.Error)
+	} else {
+		res.Conclusion = ConclusionSuccess
+		res.Summary = fmt.Sprintf("fabric rehearsal passed on %s (job %s, baseline %s=%s, %s).",
+			r.cfg.WorkerID, jobStatus.JobID, in.Baseline, baselineHash, dur.Round(time.Millisecond))
+	}
 	if r.cfg.Reporter != nil {
 		if repErr := r.reportCheckRun(ctx, res); repErr != nil {
 			return res, fmt.Errorf("cirehearsal: report check run outcome: %w", repErr)

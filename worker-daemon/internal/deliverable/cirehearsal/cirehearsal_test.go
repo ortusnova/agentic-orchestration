@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/pkg/secret"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/fabric"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
 )
@@ -960,5 +962,68 @@ func TestRunnerStreamsLiveLogsToSink(t *testing.T) {
 	}
 	if decoded.TaskRunExternalID != "task-from-step-99" {
 		t.Fatalf("decoded.TaskRunExternalID = %q, want task-from-step-99", decoded.TaskRunExternalID)
+	}
+}
+
+type stubFabricJobClient struct {
+	mu        sync.Mutex
+	submitted []fabric.ComputeJobSpec
+}
+
+func (s *stubFabricJobClient) SubmitJob(_ context.Context, spec fabric.ComputeJobSpec) (fabric.JobReceipt, error) {
+	s.mu.Lock()
+	s.submitted = append(s.submitted, spec)
+	s.mu.Unlock()
+	return fabric.JobReceipt{JobID: "fab-ci-1", State: fabric.JobStateRunning, Backend: string(fabric.BackendSmolVM)}, nil
+}
+
+func (s *stubFabricJobClient) GetJobStatus(_ context.Context, jobID string) (fabric.JobStatus, error) {
+	return fabric.JobStatus{
+		JobID:      jobID,
+		State:      fabric.JobStateSucceeded,
+		Backend:    string(fabric.BackendSmolVM),
+		ExitCode:   0,
+		StdoutTail: "rehearsal passed via fabric",
+	}, nil
+}
+
+func (s *stubFabricJobClient) CancelJob(_ context.Context, _ string, _ string) error { return nil }
+
+func TestCIRehearsalExecutesViaFabricExecutor(t *testing.T) {
+	t.Parallel()
+
+	client := &stubFabricJobClient{}
+	exec, err := deliverable.NewFabricExecutor(client, time.Millisecond)
+	if err != nil {
+		t.Fatalf("NewFabricExecutor: %v", err)
+	}
+	runner, err := NewRunner(RunnerConfig{
+		WorkerID:       "worker-fab-1",
+		DeployEnv:      "prod",
+		Labels:         func() hatchet.WorkerLabels { return capableWorkerLabels("compat-fab") },
+		FabricExecutor: exec,
+		PackPaths:      map[string]string{DefaultPack: "/packs/sandbox.smolmachine"},
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	res, err := runner.Execute(t.Context(), RehearsalInput{
+		DeployEnv:          "prod",
+		TenantID:           "tenant-a",
+		Repository:         "acme/infra",
+		PRNumber:           12,
+		HeadSHA:            "1234567890abcdef1234567890abcdef12345678",
+		Pack:               DefaultPack,
+		Baseline:           DefaultBaseline,
+		BaselineCompatHash: "compat-fab",
+	})
+	if err != nil {
+		t.Fatalf("Execute via fabric: %v", err)
+	}
+	if res.Conclusion != ConclusionSuccess || !slices.Contains(res.CacheLevers, "compute_fabric") {
+		t.Fatalf("unexpected fabric rehearsal result: %+v", res)
+	}
+	if len(client.submitted) != 1 || client.submitted[0].TenantID != "tenant-a" || client.submitted[0].Env["ENV"] != TargetEnvVM {
+		t.Fatalf("unexpected ComputeJobSpec submitted: %+v", client.submitted)
 	}
 }

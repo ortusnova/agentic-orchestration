@@ -308,9 +308,9 @@ func TestFabricWiringAllFiveAdaptersAndACPGatewayFailsClosedWithoutMachineFactor
 	if err != nil {
 		t.Fatalf("NewHatchetRuntimeWith default: %v", err)
 	}
-	if rtDefault.FabricRegistry == nil || rtDefault.FabricCache == nil || rtDefault.FabricJobs == nil {
-		t.Fatalf("expected Track 4 FabricRegistry, FabricCache, and FabricJobs wired: reg=%v cache=%v jobs=%v",
-			rtDefault.FabricRegistry != nil, rtDefault.FabricCache != nil, rtDefault.FabricJobs != nil)
+	if rtDefault.FabricRegistry == nil || rtDefault.FabricCache == nil || rtDefault.FabricJobs == nil || rtDefault.FabricExecutor == nil {
+		t.Fatalf("expected Track 4 FabricRegistry, FabricCache, FabricJobs, and FabricExecutor wired: reg=%v cache=%v jobs=%v exec=%v",
+			rtDefault.FabricRegistry != nil, rtDefault.FabricCache != nil, rtDefault.FabricJobs != nil, rtDefault.FabricExecutor != nil)
 	}
 	if rtDefault.FabricCache.L2 != nil {
 		t.Fatalf("expected L2 cache nil when hatchet.cas_cache_url is unset, got %T", rtDefault.FabricCache.L2)

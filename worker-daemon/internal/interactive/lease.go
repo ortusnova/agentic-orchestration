@@ -252,8 +252,11 @@ func (m *LeaseManager) ActiveSessionIDs() []string {
 }
 
 // Touch resets the idle hibernation timer for an active interactive lease.
-func (m *LeaseManager) Touch(sessionID string) error {
-	return m.sendControl(context.Background(), sessionID, controlRequest{op: opTouch})
+func (m *LeaseManager) Touch(ctx context.Context, sessionID string) error {
+	if ctx == nil {
+		return errors.New("interactive: context is required")
+	}
+	return m.sendControl(ctx, sessionID, controlRequest{op: opTouch})
 }
 
 // Checkpoint syncs/checkpoints the workspaces of an active interactive lease,

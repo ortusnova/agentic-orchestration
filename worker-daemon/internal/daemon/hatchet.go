@@ -59,6 +59,8 @@ type HatchetRuntime struct {
 	FabricCache *fabric.TieredCache
 	// FabricJobs exposes the Track 4 in-process ComputeJob runner backed by FabricRegistry.
 	FabricJobs *InProcessJobClient
+	// FabricExecutor exposes the deliverable compute-fabric job executor backed by FabricJobs.
+	FabricExecutor *deliverable.FabricExecutor
 	// Interactive manages interactive:sandbox-lease Hatchet workflow runs.
 	Interactive *interactive.LeaseManager
 	// Checkpoints is the interactive workspace CheckpointStore (shared
@@ -321,6 +323,14 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 		}
 	}
 
+	var fabricExec *deliverable.FabricExecutor
+	if fabricJobs != nil {
+		fabricExec, err = deliverable.NewFabricExecutor(fabricJobs, 0)
+		if err != nil {
+			return nil, fmt.Errorf("daemon: init fabric executor: %w", err)
+		}
+	}
+
 	ckptStore := wopt.Checkpoints
 	if ckptStore == nil {
 		ckptStore, err = defaultCheckpointStore(cfg, cpHTTP, log)
@@ -355,14 +365,15 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 				}
 				return hatchet.WorkerLabels{}
 			},
-			Backend:     wopt.Backend,
-			HostCommand: slices.Clone(cfg.Hatchet.CIRehearsalCommand),
-			PackPaths:   cfg.Smolvm.Packs,
-			Cgroup:      defaultCgroupForConfig(cfg),
-			GuestUser:   cfg.Smolvm.User,
-			MinCPU:      int(cfg.SmallestJob.CPU),
-			MinMemGiB:   int(cfg.SmallestJob.MemGiB),
-			MinDiskGiB:  int(cfg.SmallestJob.DiskGiB),
+			Backend:        wopt.Backend,
+			FabricExecutor: fabricExec,
+			HostCommand:    slices.Clone(cfg.Hatchet.CIRehearsalCommand),
+			PackPaths:      cfg.Smolvm.Packs,
+			Cgroup:         defaultCgroupForConfig(cfg),
+			GuestUser:      cfg.Smolvm.User,
+			MinCPU:         int(cfg.SmallestJob.CPU),
+			MinMemGiB:      int(cfg.SmallestJob.MemGiB),
+			MinDiskGiB:     int(cfg.SmallestJob.DiskGiB),
 			LogSink: func(ctx context.Context, taskRunExternalID, message string) {
 				if worker == nil {
 					return
@@ -487,6 +498,11 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	}
 	if wopt.Steward != nil {
 		wopt.Steward.BindWorker(worker)
+		if fabricExec != nil {
+			if berr := wopt.Steward.BindFabric(fabricExec); berr != nil {
+				return nil, fmt.Errorf("daemon: bind fabric executor to steward: %w", berr)
+			}
+		}
 	}
 	backendLabel := "smolvm"
 	if cfg.Backend == config.BackendK8sSandbox {
@@ -501,6 +517,7 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 		FabricRegistry:  fabricReg,
 		FabricCache:     fabricCache,
 		FabricJobs:      fabricJobs,
+		FabricExecutor:  fabricExec,
 		Interactive:     intMgr,
 		Checkpoints:     ckptStore,
 		MachineFactory:  opt.MachineFactory,
@@ -630,6 +647,13 @@ func (r *HatchetRuntime) Run(ctx context.Context) error {
 	if stopGC != nil {
 		stopGC()
 		<-gcDone
+	}
+	if r.FabricJobs != nil {
+		closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		if cerr := r.FabricJobs.Close(closeCtx); cerr != nil && r.log != nil {
+			r.log.Warn("fabric in-process job client shutdown incomplete", slog.String("error", cerr.Error()))
+		}
+		closeCancel()
 	}
 	return err
 }

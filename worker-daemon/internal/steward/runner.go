@@ -371,6 +371,7 @@ type RunnerDependencies struct {
 	HTTPClient     *http.Client
 	TLS            *tls.Config
 	Transport      *hatchet.DialConfig
+	FabricExecutor *deliverable.FabricExecutor
 	Probe          hostinfo.Probe
 	Log            *slog.Logger
 	Clock          func() time.Time
@@ -418,6 +419,8 @@ type Runner struct {
 	plannerSteward       *PlannerSteward
 	plannerSpawnerCustom bool
 	plannerInboxCustom   bool
+	opsVerifierCustom    bool
+	fabricBridge         *FabricBridge
 	hatchetSvc           *workerHatchetServices
 	registry             *hatchet.Registry
 	worker               *hatchet.Worker
@@ -883,6 +886,7 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 		plannerSteward:       plannerSt,
 		plannerSpawnerCustom: deps.PlannerSpawner != nil,
 		plannerInboxCustom:   deps.PlannerInbox != nil,
+		opsVerifierCustom:    deps.OpsVerifier != nil,
 		hatchetSvc:           hatchetSvc,
 		registry:             hatchetReg,
 		worker:               worker,
@@ -894,7 +898,42 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 	if worker != nil {
 		r.BindWorker(worker)
 	}
+	if deps.FabricExecutor != nil {
+		if err := r.BindFabric(deps.FabricExecutor); err != nil {
+			return nil, fmt.Errorf("steward: bind fabric executor: %w", err)
+		}
+	}
 	return r, nil
+}
+
+// FabricBridge returns the bound least-privilege compute-fabric bridge, if any.
+func (r *Runner) FabricBridge() *FabricBridge {
+	if r == nil {
+		return nil
+	}
+	return r.fabricBridge
+}
+
+// BindFabric attaches a live deliverable.FabricExecutor to the steward runner,
+// creating a FabricBridge and wiring it as the default dev/ENV=vm verifier for
+// ops-repair when no custom OpsVerifier was supplied.
+func (r *Runner) BindFabric(exec *deliverable.FabricExecutor) error {
+	if r == nil || exec == nil {
+		return nil
+	}
+	bridge, err := NewFabricBridge(exec)
+	if err != nil {
+		return err
+	}
+	r.fabricBridge = bridge
+	if r.opsAdapter != nil && !r.opsVerifierCustom {
+		verifier := bridge.NewOpsDevVerifier(r.cfg.Workflows.DeployEnv, r.cfg.Workflows.Hatchet.TenantID, "")
+		r.opsAdapter.Verifier = verifier
+		if r.opsAdapter.Remediation != nil {
+			r.opsAdapter.Remediation.Verifier = verifier
+		}
+	}
+	return nil
 }
 
 // BindWorker associates a Hatchet worker with the runner so planner-steward's

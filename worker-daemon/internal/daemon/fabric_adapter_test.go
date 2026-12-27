@@ -409,3 +409,69 @@ func TestInProcessJobClientTimeoutEnforcementAndCleanup(t *testing.T) {
 			handle.stopCalls.Load(), handle.destroyCnt.Load())
 	}
 }
+
+func TestInProcessJobClientLifecycleContextAndPostCloseFailClosed(t *testing.T) {
+	t.Parallel()
+
+	started := make(chan struct{})
+	handle := &fakeSandboxHandle{
+		id: "sb-lifecycle",
+		execFn: func(ctx context.Context, _ fabric.SandboxExecSpec) (int, error) {
+			close(started)
+			<-ctx.Done()
+			return 143, ctx.Err()
+		},
+	}
+
+	reg := fabric.NewRuntimeRegistry()
+	if err := reg.Register(&fakeSandboxRuntime{
+		kind: fabric.BackendSmolVM,
+		caps: fabric.RuntimeCapabilities{Kind: fabric.BackendSmolVM},
+		provisionFn: func(context.Context, fabric.SandboxCreateSpec) (fabric.SandboxHandle, error) {
+			return handle, nil
+		},
+	}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	baseCtx, cancelBase := context.WithCancel(context.Background())
+	client, err := NewInProcessJobClient(InProcessJobClientConfig{
+		Registry:    reg,
+		BaseContext: baseCtx,
+	})
+	if err != nil {
+		t.Fatalf("NewInProcessJobClient: %v", err)
+	}
+
+	receipt, err := client.SubmitJob(context.Background(), fabric.ComputeJobSpec{
+		WorkstreamID: "ws-life",
+		PackOrImage:  "go-1.27",
+		Command:      []string{"sleep", "60"},
+	})
+	if err != nil {
+		t.Fatalf("SubmitJob: %v", err)
+	}
+	<-started
+
+	// Canceling the parent daemon BaseContext must cancel the running job and clean up its sandbox.
+	cancelBase()
+	final := waitForTerminalStatus(t, client, receipt.JobID)
+	if !final.State.IsTerminal() {
+		t.Fatalf("expected terminal state after BaseContext cancel, got %+v", final)
+	}
+	if handle.stopCalls.Load() != 1 || handle.destroyCnt.Load() != 1 {
+		t.Fatalf("expected Stop=1 Destroy=1 after BaseContext cancel, got Stop=%d Destroy=%d",
+			handle.stopCalls.Load(), handle.destroyCnt.Load())
+	}
+
+	if err := client.Close(context.Background()); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if _, err := client.SubmitJob(context.Background(), fabric.ComputeJobSpec{
+		WorkstreamID: "ws-after-close",
+		PackOrImage:  "go-1.27",
+		Command:      []string{"true"},
+	}); !errors.Is(err, ErrInProcessClientClosed) {
+		t.Fatalf("SubmitJob after Close err = %v, want ErrInProcessClientClosed", err)
+	}
+}

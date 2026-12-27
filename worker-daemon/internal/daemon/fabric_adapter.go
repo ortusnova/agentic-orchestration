@@ -26,6 +26,9 @@ const (
 // an unknown job ID.
 var ErrInProcessJobNotFound = errors.New("daemon: fabric job not found")
 
+// ErrInProcessClientClosed is returned when SubmitJob is called after Close.
+var ErrInProcessClientClosed = errors.New("daemon: fabric job client is closed")
+
 // InProcessJobClientConfig configures an InProcessJobClient backed by a local
 // fabric.RuntimeRegistry.
 type InProcessJobClientConfig struct {
@@ -33,7 +36,11 @@ type InProcessJobClientConfig struct {
 	WorkerID       string
 	DefaultMaxLogs int64
 	CleanupTimeout time.Duration
-	Now            func() time.Time
+	// BaseContext optionally binds all submitted jobs to a parent daemon/client
+	// lifecycle shutdown context. When nil, a cancellable background lifecycle
+	// context owned by Close is used.
+	BaseContext context.Context
+	Now         func() time.Time
 }
 
 // InProcessJobClient implements fabric.JobClient in-process by resolving a
@@ -47,11 +54,16 @@ type InProcessJobClient struct {
 	cleanupTimeout time.Duration
 	now            func() time.Time
 
+	lifeCtx    context.Context
+	lifeCancel context.CancelFunc
+	wg         sync.WaitGroup
+
 	seq atomic.Uint64
 
-	mu   sync.Mutex
-	jobs map[string]*inProcessJob
-	idem map[string]string
+	mu     sync.Mutex
+	closed bool
+	jobs   map[string]*inProcessJob
+	idem   map[string]string
 }
 
 var _ fabric.JobClient = (*InProcessJobClient)(nil)
@@ -98,12 +110,20 @@ func NewInProcessJobClient(cfg InProcessJobClientConfig) (*InProcessJobClient, e
 		workerID = "in-process"
 	}
 
+	baseCtx := cfg.BaseContext
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	lifeCtx, lifeCancel := context.WithCancel(baseCtx)
+
 	return &InProcessJobClient{
 		registry:       cfg.Registry,
 		workerID:       workerID,
 		defaultMaxLogs: maxLogs,
 		cleanupTimeout: cleanupTimeout,
 		now:            nowFn,
+		lifeCtx:        lifeCtx,
+		lifeCancel:     lifeCancel,
 		jobs:           make(map[string]*inProcessJob),
 		idem:           make(map[string]string),
 	}, nil
@@ -157,9 +177,9 @@ func (c *InProcessJobClient) SubmitJob(ctx context.Context, spec fabric.ComputeJ
 	var runCtx context.Context
 	var cancelRun context.CancelFunc
 	if spec.Resources.TimeoutSecs > 0 {
-		runCtx, cancelRun = context.WithTimeout(context.Background(), time.Duration(spec.Resources.TimeoutSecs)*time.Second)
+		runCtx, cancelRun = context.WithTimeout(c.lifeCtx, time.Duration(spec.Resources.TimeoutSecs)*time.Second)
 	} else {
-		runCtx, cancelRun = context.WithCancel(context.Background())
+		runCtx, cancelRun = context.WithCancel(c.lifeCtx)
 	}
 
 	// Defensively clone spec inputs before handing to the background goroutine.
@@ -185,6 +205,11 @@ func (c *InProcessJobClient) SubmitJob(ctx context.Context, spec fabric.ComputeJ
 	}
 
 	c.mu.Lock()
+	if c.closed || c.lifeCtx.Err() != nil {
+		c.mu.Unlock()
+		cancelRun()
+		return fabric.JobReceipt{}, ErrInProcessClientClosed
+	}
 	if idemKey != "" {
 		if existingID, ok := c.idem[idemKey]; ok {
 			if existing, exists := c.jobs[existingID]; exists {
@@ -203,6 +228,7 @@ func (c *InProcessJobClient) SubmitJob(ctx context.Context, spec fabric.ComputeJ
 		c.idem[idemKey] = jobID
 	}
 	c.jobs[jobID] = job
+	c.wg.Add(1)
 	c.mu.Unlock()
 
 	go c.runJob(job, rt, specCopy, runCtx, cancelRun)
@@ -297,7 +323,7 @@ func (c *InProcessJobClient) Close(ctx context.Context) error {
 		return nil
 	}
 	c.mu.Lock()
-	doneChans := make([]chan struct{}, 0, len(c.jobs))
+	c.closed = true
 	for _, job := range c.jobs {
 		if !job.status.State.IsTerminal() {
 			job.canceled = true
@@ -308,18 +334,25 @@ func (c *InProcessJobClient) Close(ctx context.Context) error {
 				job.cancel()
 			}
 		}
-		doneChans = append(doneChans, job.done)
 	}
+	lifeCancel := c.lifeCancel
 	c.mu.Unlock()
 
-	for _, ch := range doneChans {
-		select {
-		case <-ch:
-		case <-ctx.Done():
-			return ctx.Err()
-		}
+	if lifeCancel != nil {
+		lifeCancel()
 	}
-	return nil
+
+	done := make(chan struct{})
+	go func() {
+		c.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (c *InProcessJobClient) runJob(
@@ -329,8 +362,14 @@ func (c *InProcessJobClient) runJob(
 	runCtx context.Context,
 	cancelRun context.CancelFunc,
 ) {
+	defer c.wg.Done()
 	defer close(job.done)
 	defer cancelRun()
+	defer func() {
+		if r := recover(); r != nil {
+			c.finishJob(job, 1, fmt.Errorf("daemon: panic executing fabric job: %v", r), nil, runCtx, spec.Resources.TimeoutSecs)
+		}
+	}()
 
 	c.mu.Lock()
 	if job.canceled {
@@ -389,7 +428,7 @@ func (c *InProcessJobClient) runJob(
 }
 
 func (c *InProcessJobClient) cleanupSandbox(handle fabric.SandboxHandle) error {
-	cleanupCtx, cancel := context.WithTimeout(context.Background(), c.cleanupTimeout)
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(c.lifeCtx), c.cleanupTimeout)
 	defer cancel()
 	stopErr := handle.Stop(cleanupCtx)
 	destroyErr := handle.Destroy(cleanupCtx)
