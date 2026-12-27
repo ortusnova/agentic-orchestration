@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
@@ -148,6 +149,7 @@ func (e *RemoteTaskError) AsMap(redactor *SecretRedactor) map[string]any {
 // RemoteTaskConfig configures RemoteTaskService.
 type RemoteTaskConfig struct {
 	Store                  RemoteTaskStore
+	TaskService            *service.RemoteTaskService
 	Evaluator              *workclass.PolicyEvaluator
 	Catalog                *workclass.Catalog
 	WorkClassResolver      func(ctx context.Context, tenantID domain.TenantID) (*workclass.Catalog, error)
@@ -184,7 +186,7 @@ type tenantTaskKey struct {
 // capability routing, durable CNPG/SQLite task persistence, and live SSE event
 // streaming shared by `/api/v1/remote-tasks*`, `/mcp/remote`, and `/mcp/workstream`.
 type RemoteTaskService struct {
-	store             RemoteTaskStore
+	taskSvc           *service.RemoteTaskService
 	evaluator         *workclass.PolicyEvaluator
 	workClassResolver func(ctx context.Context, tenantID domain.TenantID) (*workclass.Catalog, error)
 	catalogErr        string
@@ -231,8 +233,12 @@ func NewRemoteTaskService(cfg RemoteTaskConfig) *RemoteTaskService {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
+	taskSvc := cfg.TaskService
+	if taskSvc == nil && cfg.Store != nil {
+		taskSvc = service.NewRemoteTaskService(cfg.Store)
+	}
 	return &RemoteTaskService{
-		store:             cfg.Store,
+		taskSvc:           taskSvc,
 		evaluator:         eval,
 		workClassResolver: cfg.WorkClassResolver,
 		catalogErr:        strings.TrimSpace(cfg.CatalogError),
@@ -318,7 +324,7 @@ func (s *RemoteTaskService) DispatchTask(
 	trace TraceContext,
 ) (map[string]any, error) {
 	start := s.now()
-	if s.store == nil {
+	if s.taskSvc == nil {
 		return nil, &RemoteTaskError{Status: http.StatusServiceUnavailable, Code: "store_unavailable", Message: "execution store is not configured"}
 	}
 	tenantID, err := tenantIDFromPrincipal(caller)
@@ -612,55 +618,46 @@ func (s *RemoteTaskService) DispatchTask(
 	goalID := stringArg(args, "goal_id")
 	storyID := stringArg(args, "story_id")
 
-	var ws domain.Workstream
-	err = s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-		var txErr error
-		ws, txErr = repos.Execution.UpsertWorkstream(ctx, domain.Workstream{
-			ID:                 domain.WorkstreamID(workstreamID),
-			Project:            project,
-			PlanKey:            planKey,
-			Kind:               string(wc.DeliverableAdapter),
-			Status:             normStatus,
-			Repository:         repo,
-			Branch:             branch,
-			WorkerHost:         receipt.WorkerHost,
-			SessionID:          domain.SessionID(receipt.SessionID),
-			FlowID:             domain.FlowID(flowID),
-			ParentWorkstreamID: domain.WorkstreamID(parentWSID),
-			CurrentStage:       currentStage,
-			GoalID:             goalID,
-			StoryID:            domain.StoryID(storyID),
-			Metadata:           metaDoc,
-		})
-		if txErr != nil {
-			return txErr
-		}
-		attemptStatus := domain.ExecutionAttemptQueued
-		if normStatus == domain.WorkstreamStatusRunning {
-			attemptStatus = domain.ExecutionAttemptRunning
-		}
-		_, txErr = repos.Execution.CreateExecutionAttempt(ctx, domain.ExecutionAttempt{
-			WorkstreamID:   domain.WorkstreamID(workstreamID),
-			StoryID:        domain.StoryID(storyID),
-			SessionID:      domain.SessionID(receipt.SessionID),
-			AttemptNumber:  1,
-			Status:         attemptStatus,
-			WorkflowRunID:  receipt.WorkflowRunID,
-			WorkerID:       receipt.WorkerHost,
-			SandboxRuntime: effectiveBackend,
-			WorkClass:      wc.ID,
-			StartedAt:      now,
-			Metadata: map[string]any{
-				"workclass_id":  wc.ID,
-				"backend":       effectiveBackend,
-				"current_stage": currentStage,
-				"provider":      resolvedProvider,
-				"model":         resolvedModel,
-				"acp_policy":    acpPolicy,
-				"delegated_by":  delegatedBy,
-			},
-		})
-		return txErr
+	attemptStatus := domain.ExecutionAttemptQueued
+	if normStatus == domain.WorkstreamStatusRunning {
+		attemptStatus = domain.ExecutionAttemptRunning
+	}
+	ws, err := s.taskSvc.RecordDispatchedTask(ctx, tenantID, domain.Workstream{
+		ID:                 domain.WorkstreamID(workstreamID),
+		Project:            project,
+		PlanKey:            planKey,
+		Kind:               string(wc.DeliverableAdapter),
+		Status:             normStatus,
+		Repository:         repo,
+		Branch:             branch,
+		WorkerHost:         receipt.WorkerHost,
+		SessionID:          domain.SessionID(receipt.SessionID),
+		FlowID:             domain.FlowID(flowID),
+		ParentWorkstreamID: domain.WorkstreamID(parentWSID),
+		CurrentStage:       currentStage,
+		GoalID:             goalID,
+		StoryID:            domain.StoryID(storyID),
+		Metadata:           metaDoc,
+	}, domain.ExecutionAttempt{
+		WorkstreamID:   domain.WorkstreamID(workstreamID),
+		StoryID:        domain.StoryID(storyID),
+		SessionID:      domain.SessionID(receipt.SessionID),
+		AttemptNumber:  1,
+		Status:         attemptStatus,
+		WorkflowRunID:  receipt.WorkflowRunID,
+		WorkerID:       receipt.WorkerHost,
+		SandboxRuntime: effectiveBackend,
+		WorkClass:      wc.ID,
+		StartedAt:      now,
+		Metadata: map[string]any{
+			"workclass_id":  wc.ID,
+			"backend":       effectiveBackend,
+			"current_stage": currentStage,
+			"provider":      resolvedProvider,
+			"model":         resolvedModel,
+			"acp_policy":    acpPolicy,
+			"delegated_by":  delegatedBy,
+		},
 	})
 	if err != nil {
 		return nil, err
@@ -750,20 +747,15 @@ func (s *RemoteTaskService) TaskStatus(
 				})
 				statusEv = &ev
 			}
-			var updated domain.Workstream
-			upErr := s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-				var txErr error
-				updated, txErr = repos.Execution.UpsertWorkstream(ctx, domain.Workstream{
-					ID:         ws.ID,
-					Kind:       ws.Kind,
-					Status:     nextStatus,
-					Branch:     live.Branch,
-					PRRef:      live.PRRef,
-					WorkerHost: live.WorkerHost,
-					SessionID:  domain.SessionID(live.SessionID),
-					Metadata:   meta,
-				})
-				return txErr
+			updated, upErr := s.taskSvc.UpdateTaskWorkstream(ctx, tenantID, domain.Workstream{
+				ID:         ws.ID,
+				Kind:       ws.Kind,
+				Status:     nextStatus,
+				Branch:     live.Branch,
+				PRRef:      live.PRRef,
+				WorkerHost: live.WorkerHost,
+				SessionID:  domain.SessionID(live.SessionID),
+				Metadata:   meta,
 			})
 			if upErr == nil {
 				ws = updated
@@ -919,16 +911,11 @@ func (s *RemoteTaskService) CancelTask(
 		"reason":       s.redactor.Scrub(cleanReason),
 	})
 
-	var updated domain.Workstream
-	err = s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-		var txErr error
-		updated, txErr = repos.Execution.UpsertWorkstream(ctx, domain.Workstream{
-			ID:       ws.ID,
-			Kind:     ws.Kind,
-			Status:   domain.WorkstreamStatusCancelled,
-			Metadata: meta,
-		})
-		return txErr
+	updated, err := s.taskSvc.UpdateTaskWorkstream(ctx, tenantID, domain.Workstream{
+		ID:       ws.ID,
+		Kind:     ws.Kind,
+		Status:   domain.WorkstreamStatusCancelled,
+		Metadata: meta,
 	})
 	if err != nil {
 		return nil, err
@@ -955,7 +942,7 @@ func (s *RemoteTaskService) CancelTask(
 // ListTasks returns durable remote tasks filtered by status, workclass, repo,
 // project, and nested flags.
 func (s *RemoteTaskService) ListTasks(ctx context.Context, filter ListTasksFilter) (map[string]any, error) {
-	if s.store == nil {
+	if s.taskSvc == nil {
 		return nil, &RemoteTaskError{Status: http.StatusServiceUnavailable, Code: "store_unavailable", Message: "execution store is not configured"}
 	}
 	limit := filter.Limit
@@ -978,14 +965,9 @@ func (s *RemoteTaskService) ListTasks(ctx context.Context, filter ListTasksFilte
 	if err != nil {
 		return nil, err
 	}
-	var rows []domain.Workstream
-	err = s.store.Read(ctx, tenantID, func(repos store.Repos) error {
-		var listErr error
-		rows, listErr = repos.Execution.ListWorkstreams(ctx, store.WorkstreamFilter{
-			Project: strings.TrimSpace(filter.Project),
-			Status:  statusFilter,
-		})
-		return listErr
+	rows, err := s.taskSvc.ListTaskWorkstreams(ctx, tenantID, store.WorkstreamFilter{
+		Project: strings.TrimSpace(filter.Project),
+		Status:  statusFilter,
 	})
 	if err != nil {
 		return nil, err
@@ -1028,19 +1010,14 @@ func (s *RemoteTaskService) loadRemoteWorkstream(ctx context.Context, taskID str
 	if cleanID == "" {
 		return domain.Workstream{}, &RemoteTaskError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "task_id is required"}
 	}
-	if s.store == nil {
+	if s.taskSvc == nil {
 		return domain.Workstream{}, &RemoteTaskError{Status: http.StatusServiceUnavailable, Code: "store_unavailable", Message: "execution store is not configured"}
 	}
 	tenantID, err := tenantIDFromContext(ctx)
 	if err != nil {
 		return domain.Workstream{}, err
 	}
-	var ws domain.Workstream
-	err = s.store.Read(ctx, tenantID, func(repos store.Repos) error {
-		var getErr error
-		ws, getErr = repos.Execution.GetWorkstream(ctx, cleanID)
-		return getErr
-	})
+	ws, err := s.taskSvc.GetTaskWorkstream(ctx, tenantID, cleanID)
 	if err != nil {
 		if domain.IsCode(err, domain.ErrCodeNotFound) {
 			return domain.Workstream{}, &RemoteTaskError{Status: http.StatusNotFound, Code: "task_not_found", Message: fmt.Sprintf("remote task %q was not found", cleanID)}

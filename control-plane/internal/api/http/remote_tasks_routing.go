@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
-	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
@@ -466,25 +465,7 @@ func (s *RemoteTaskService) countActiveTasksForWorkClass(ctx context.Context, wc
 	if err != nil {
 		return 0, err
 	}
-	var rows []domain.Workstream
-	err = s.store.Read(ctx, tenantID, func(repos store.Repos) error {
-		var listErr error
-		rows, listErr = repos.Execution.ListWorkstreams(ctx, store.WorkstreamFilter{})
-		return listErr
-	})
-	if err != nil {
-		return 0, err
-	}
-	count := 0
-	for _, row := range rows {
-		if !isRemoteTaskMetadata(row.Metadata) {
-			continue
-		}
-		if stringMeta(row.Metadata, "workclass_id") == wcID && !domain.IsTerminalWorkstreamStatus(row.Status) {
-			count++
-		}
-	}
-	return count, nil
+	return s.taskSvc.CountActiveWorkClassTasks(ctx, tenantID, wcID)
 }
 
 // ---------------------------------------------------------------------------
