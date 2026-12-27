@@ -29,6 +29,7 @@ const (
 	ProbeWorkstreamGoalApproveEngPR           = "probe.workstream.goal_approve_engineering_pr"
 	ProbeWorkstreamResearchSpikeHydrate       = "probe.workstream.research_spike_hydration"
 	ProbeInteractiveACPSessionAndProxy        = "probe.interactive.acp_session_and_proxy"
+	ProbeInteractiveProviderFallback          = "probe.interactive.provider_fallback"
 	ProbeEgressProviderFailover429            = "probe.egress.provider_failover_429"
 	ProbeMCPStdioDispatchAndROSecurity        = "probe.mcp.stdio_dispatch_and_readonly_security"
 	ProbeHITLEscalationSSEBudget              = "probe.hitl.escalation_sse_and_budget_override"
@@ -164,6 +165,7 @@ func DefaultProbeRegistry() map[string]ProbeFunc {
 		ProbeWorkstreamGoalApproveEngPR:           probeWorkstreamGoalApproveEngineeringPR,
 		ProbeWorkstreamResearchSpikeHydrate:       probeWorkstreamResearchSpikeHydration,
 		ProbeInteractiveACPSessionAndProxy:        probeInteractiveACPSessionAndProxy,
+		ProbeInteractiveProviderFallback:          probeInteractiveProviderFallback,
 		ProbeEgressProviderFailover429:            probeEgressProviderFailover429,
 		ProbeMCPStdioDispatchAndROSecurity:        probeMCPStdioDispatchAndReadonlySecurity,
 		ProbeHITLEscalationSSEBudget:              probeHITLEscalationSSEAndBudgetOverride,
