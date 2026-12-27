@@ -194,8 +194,8 @@ func buildEmbedder(env map[string]string, egressURL, model, embedDimRaw string, 
 	}
 	if tok.IsEmpty() {
 		tok, err = orgctx.ReadTokenFromEnvOrFile(
-			defaultVal(env["ORG_CONTEXT_CONTROL_PLANE_TOKEN"], env["ORG_CONTEXT_SORTIE_CONTROL_TOKEN"]),
-			defaultVal(env["ORG_CONTEXT_CONTROL_PLANE_TOKEN_FILE"], env["ORG_CONTEXT_SORTIE_CONTROL_TOKEN_FILE"]),
+			env["ORG_CONTEXT_CONTROL_PLANE_TOKEN"],
+			env["ORG_CONTEXT_CONTROL_PLANE_TOKEN_FILE"],
 		)
 		if err != nil {
 			return nil, 0, &orgctx.EmbeddingConfigError{Message: err.Error()}
@@ -423,9 +423,6 @@ func runServe(ctx context.Context, args []string, env map[string]string, _ io.Wr
 		controlPlaneURL     string
 		controlPlaneTok     string
 		controlPlaneFile    string
-		legacySortieURL     string
-		legacySortieTok     string
-		legacySortieFile    string
 		identityHeader      string
 		allowedFlowsRaw     string
 		operatorToken       string
@@ -463,12 +460,9 @@ func runServe(ctx context.Context, args []string, env map[string]string, _ io.Wr
 	fs.StringVar(&egressToken, "egress-token", "", "egress bearer token")
 	fs.StringVar(&egressTokFile, "egress-token-file", "", "egress bearer token file")
 	fs.BoolVar(&noEmbed, "no-embed", false, "disable embeddings")
-	fs.StringVar(&controlPlaneURL, "control-plane-url", defaultVal(env["ORG_CONTEXT_CONTROL_PLANE_URL"], env["ORG_CONTEXT_SORTIE_URL"]), "ao-control URL for worker token introspection")
+	fs.StringVar(&controlPlaneURL, "control-plane-url", env["ORG_CONTEXT_CONTROL_PLANE_URL"], "ao-control URL for worker token introspection")
 	fs.StringVar(&controlPlaneTok, "control-plane-token", "", "ao-control introspection bearer token")
 	fs.StringVar(&controlPlaneFile, "control-plane-token-file", "", "ao-control introspection bearer token file")
-	fs.StringVar(&legacySortieURL, "sortie-url", "", "deprecated alias for --control-plane-url")
-	fs.StringVar(&legacySortieTok, "sortie-control-token", "", "deprecated alias for --control-plane-token")
-	fs.StringVar(&legacySortieFile, "sortie-control-token-file", "", "deprecated alias for --control-plane-token-file")
 	fs.StringVar(&identityHeader, "identity-header", defaultVal(env["ORG_CONTEXT_IDENTITY_HEADER"], orgctx.DefaultIdentityHeader), "worker identity header")
 	fs.StringVar(&allowedFlowsRaw, "allowed-flows", defaultVal(env["ORG_CONTEXT_ALLOWED_FLOWS"], "mcp,egress"), "comma-separated allowed worker token flows")
 	fs.StringVar(&operatorToken, "operator-token", "", "tenant-pinned operator bearer token (<tenant_id>:<token>, or paired with --operator-token-tenant)")
@@ -497,12 +491,11 @@ func runServe(ctx context.Context, args []string, env map[string]string, _ io.Wr
 		return &orgctx.IndexerConfigError{Message: err.Error()}
 	}
 
-	effectiveCPURL := defaultVal(controlPlaneURL, legacySortieURL)
 	ctrlTok, err := resolveExclusiveToken(
-		defaultVal(controlPlaneTok, legacySortieTok),
-		defaultVal(controlPlaneFile, legacySortieFile),
-		defaultVal(env["ORG_CONTEXT_CONTROL_PLANE_TOKEN"], env["ORG_CONTEXT_SORTIE_CONTROL_TOKEN"]),
-		defaultVal(env["ORG_CONTEXT_CONTROL_PLANE_TOKEN_FILE"], env["ORG_CONTEXT_SORTIE_CONTROL_TOKEN_FILE"]),
+		controlPlaneTok,
+		controlPlaneFile,
+		env["ORG_CONTEXT_CONTROL_PLANE_TOKEN"],
+		env["ORG_CONTEXT_CONTROL_PLANE_TOKEN_FILE"],
 	)
 	if err != nil {
 		return &orgctx.IndexerConfigError{Message: err.Error()}
@@ -536,7 +529,7 @@ func runServe(ctx context.Context, args []string, env map[string]string, _ io.Wr
 		}
 	}
 	authCfg := orgctx.AuthConfig{
-		ControlPlaneURL:      effectiveCPURL,
+		ControlPlaneURL:      strings.TrimSpace(controlPlaneURL),
 		ControlPlaneToken:    ctrlTok,
 		IdentityHeader:       identityHeader,
 		AllowedFlows:         splitCSV(allowedFlowsRaw),
@@ -702,7 +695,7 @@ func serveWithBackground(
 	select {
 	case <-ctx.Done():
 		cancelRun()
-		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		shutCtx, shutCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer shutCancel()
 		_ = httpSrv.Shutdown(shutCtx)
 		serr := <-errCh
@@ -710,7 +703,7 @@ func serveWithBackground(
 		return serr
 	case serr := <-errCh:
 		cancelRun()
-		shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		shutCtx, shutCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer shutCancel()
 		_ = httpSrv.Shutdown(shutCtx)
 		bgWG.Wait()

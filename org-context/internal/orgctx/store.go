@@ -171,14 +171,14 @@ func OpenStore(ctx context.Context, databaseURL, sqlitePath string, embeddingDim
 			if u.Host == ":memory:" || path == "" || path == "/:memory:" {
 				path = ":memory:"
 			}
-			return NewSQLiteStore(path, embeddingDim)
+			return NewSQLiteStore(ctx, path, embeddingDim)
 		}
 		return nil, &StoreError{Message: fmt.Sprintf("unsupported database URL scheme in %q", dsn)}
 	}
 	if strings.TrimSpace(sqlitePath) == "" {
 		sqlitePath = ":memory:"
 	}
-	return NewSQLiteStore(sqlitePath, embeddingDim)
+	return NewSQLiteStore(ctx, sqlitePath, embeddingDim)
 }
 
 var reVectorType = regexp.MustCompile(`^vector\((\d+)\)$`)
@@ -240,7 +240,7 @@ func (s *PostgresContextStore) Migrate(ctx context.Context) ([]string, error) {
 		return nil, &StoreError{Message: "acquire migration advisory lock", Err: err}
 	}
 	defer func() {
-		unlockCtx, unlockCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		unlockCtx, unlockCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer unlockCancel()
 		_, _ = conn.Exec(unlockCtx, `SELECT pg_advisory_unlock(hashtext('org_context_migrations'))`)
 	}()

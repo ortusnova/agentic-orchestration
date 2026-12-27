@@ -502,7 +502,7 @@ func TestTwoWorkerCrossHostThroughHTTPStore(t *testing.T) {
 			transcripts := &transcript.HTTPStore{BaseURL: srv.URL, Token: secret.New(token), Client: srv.Client()}
 			snapshots := &HTTPSnapshotStore{BaseURL: srv.URL, Token: secret.New(token), Client: srv.Client()}
 
-			workerADir := initTestRepo(t)
+			workerADir := initTestRepo(ctx, t)
 			if err := transcripts.SaveMetadata(ctx, transcript.Metadata{
 				WorkstreamID: "ws-http-move", SessionID: "sess-h1", Harness: "fake",
 				SupportsSessionLoad: tc.supportsLoad, LastWorkerID: "worker-a",

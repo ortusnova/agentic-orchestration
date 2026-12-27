@@ -169,7 +169,7 @@ func TestProxyAuthFailClosedWithoutSecretAndEmptyGroups(t *testing.T) {
 
 func TestMultiTenantAuthAndCrossTenantMCPIsolation(t *testing.T) {
 	ctx := context.Background()
-	store, err := NewSQLiteStore(":memory:", 3)
+	store, err := NewSQLiteStore(ctx, ":memory:", 3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -499,7 +499,7 @@ func TestW3CTraceparentPropagationAndOTLPExport(t *testing.T) {
 	defer embedSrv.Close()
 
 	ctx := context.Background()
-	store, err := NewSQLiteStore(":memory:", 3)
+	store, err := NewSQLiteStore(ctx, ":memory:", 3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -650,7 +650,7 @@ func TestTelemetrySecurityScrubbingBoundedShutdownAndIndexerCorrelation(t *testi
 	}))
 	defer otlpSrv.Close()
 
-	baseStore, _ := NewSQLiteStore(":memory:", 3)
+	baseStore, _ := NewSQLiteStore(context.Background(), ":memory:", 3)
 	defer func() { _ = baseStore.Close() }()
 	_, _ = baseStore.Migrate(context.Background())
 

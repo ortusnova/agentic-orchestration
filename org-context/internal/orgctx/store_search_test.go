@@ -43,7 +43,7 @@ func (f *fakeEmbedder) Embed(_ context.Context, texts []string) ([][]float64, er
 
 func TestSQLiteHybridSearchAndACLIsolation(t *testing.T) {
 	ctx := context.Background()
-	store, err := NewSQLiteStore(":memory:", 3)
+	store, err := NewSQLiteStore(ctx, ":memory:", 3)
 	if err != nil {
 		t.Fatalf("NewSQLiteStore: %v", err)
 	}
@@ -174,12 +174,12 @@ func TestOpenAndMigrateWithRetry(t *testing.T) {
 	}
 
 	calls := 0
-	st, err := openAndMigrateWithRetry(context.Background(), 200*time.Millisecond, 5*time.Millisecond, func(context.Context) (ContextStore, error) {
+	st, err := openAndMigrateWithRetry(context.Background(), 200*time.Millisecond, 5*time.Millisecond, func(callCtx context.Context) (ContextStore, error) {
 		calls++
 		if calls < 3 {
 			return nil, &StoreError{Message: "ping postgres", Err: errors.New(`FATAL: database "org_context" does not exist`)}
 		}
-		return NewSQLiteStore(":memory:", 3)
+		return NewSQLiteStore(callCtx, ":memory:", 3)
 	})
 	if err != nil || st == nil || calls != 3 {
 		t.Fatalf("expected retry success on call 3, calls=%d err=%v", calls, err)

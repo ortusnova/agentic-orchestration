@@ -19,7 +19,7 @@ import (
 
 func TestGitRepository_FindsTheTopLevelOfAWorktree(t *testing.T) {
 	ctx := context.Background()
-	repo := initTestRepo(t)
+	repo := initTestRepo(ctx, t)
 	sub := t.TempDir()
 	// A linked worktree, the way smol-builder gives each session one.
 	if _, err := runGit(ctx, repo, "worktree", "add", "-b", "linked", sub, "HEAD"); err != nil {
@@ -46,7 +46,7 @@ func TestStore_RecordsTheKindItIsGiven(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	repo := initTestRepo(t)
+	repo := initTestRepo(ctx, t)
 	snap, bundle, dirty, err := Capture(ctx, "ws-kind", "sess-kind", "worker-a", repo)
 	if err != nil {
 		t.Fatal(err)
@@ -80,7 +80,7 @@ func TestRehydrate_UsesTheGivenSnapshotReference(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	repo := initTestRepo(t)
+	repo := initTestRepo(ctx, t)
 	if err := transcripts.SaveMetadata(ctx, transcript.Metadata{WorkstreamID: "ws-ref", SessionID: "sess-ref", LastWorkerID: "worker-a"}); err != nil {
 		t.Fatal(err)
 	}
@@ -268,7 +268,7 @@ func TestRehydrate_RejectsCrossWorkstreamAndUnsafeGitInputs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	repo := initTestRepo(t)
+	repo := initTestRepo(ctx, t)
 	if err := transcripts.SaveMetadata(ctx, transcript.Metadata{WorkstreamID: "ws-1", SessionID: "sess-1"}); err != nil {
 		t.Fatal(err)
 	}

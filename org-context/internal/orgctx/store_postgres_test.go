@@ -599,7 +599,7 @@ func TestSQLiteLegacyUpgradeAndMultiTenantIsolation(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "legacy.sqlite")
 
 	// Simulate a pre-003 SQLite database without tenant_id columns.
-	st, err := NewSQLiteStore(dbPath, 3)
+	st, err := NewSQLiteStore(ctx, dbPath, 3)
 	if err != nil {
 		t.Fatal(err)
 	}

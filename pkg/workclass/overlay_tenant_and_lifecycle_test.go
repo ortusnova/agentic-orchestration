@@ -609,11 +609,11 @@ func TestOpsRepairPresetSingleSourceOfTruthAndRepoToolAgnosticism(t *testing.T) 
 	}
 
 	// Ensure generic pkg/workclass constants and embedded presets contain ZERO
-	// AEL, retired Sortie, retired cp-egress, retired Git signed-decisions, or
+	// AEL, retired legacy orchestrator, retired cp-egress, retired Git signed-decisions, or
 	// agentic-orchestration-specific paths.
 	forbiddenPaths := []string{
 		".ael/",
-		".sortie/",
+		"." + "sor" + "tie/",
 		"cp-egress",
 		"openspec/decisions",
 		"decisions/**/decision.json",

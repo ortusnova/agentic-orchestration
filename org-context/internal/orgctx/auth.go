@@ -52,7 +52,6 @@ func pinnedOutboundHosts(rawURL string) []string {
 
 const (
 	DefaultIdentityHeader       = "X-AO-Worker-Identity"
-	LegacyIdentityHeader        = "X-Sortie-Worker-Identity"
 	DefaultOperatorUserHeader   = "X-Forwarded-User"
 	LegacyOperatorUserHeader    = "X-authentik-username"
 	DefaultOperatorGroupsHeader = "X-Forwarded-Groups"
@@ -86,12 +85,10 @@ type AuthenticatedCaller struct {
 
 // AuthConfig configures the org-context Authenticator.
 type AuthConfig struct {
-	ControlPlaneURL    string
-	ControlPlaneToken  secret.Secret
-	SortieURL          string        // Deprecated alias for ControlPlaneURL
-	SortieControlToken secret.Secret // Deprecated alias for ControlPlaneToken
-	IdentityHeader     string
-	AllowedFlows       []string
+	ControlPlaneURL   string
+	ControlPlaneToken secret.Secret
+	IdentityHeader    string
+	AllowedFlows      []string
 	// OperatorTokens accepts tenant-pinned operator bearer token specs in
 	// "<tenant_id>:<token>" format. Bare tokens without a tenant binding are
 	// rejected fail-closed so an operator token can never spoof another tenant.
@@ -203,8 +200,8 @@ type Authenticator struct {
 // invoke cfg.Validate() at startup; runtime Authenticate() additionally fails
 // closed on misconfigured proxy or operator token tenant bindings.
 func NewAuthenticator(cfg AuthConfig) *Authenticator {
-	cpURL := defaultStr(cfg.ControlPlaneURL, cfg.SortieURL)
-	cpTok := defaultStr(cfg.ControlPlaneToken.Expose(), cfg.SortieControlToken.Expose())
+	cpURL := strings.TrimSpace(cfg.ControlPlaneURL)
+	cpTok := strings.TrimSpace(cfg.ControlPlaneToken.Expose())
 	idHdr := defaultStr(cfg.IdentityHeader, DefaultIdentityHeader)
 	userHdr := defaultStr(cfg.OperatorUserHeader, DefaultOperatorUserHeader)
 	grpHdr := defaultStr(cfg.OperatorGroupsHeader, DefaultOperatorGroupsHeader)
@@ -309,16 +306,6 @@ func (a *Authenticator) resolveTenantID(candidate string) (string, error) {
 	return tid, nil
 }
 
-func (a *Authenticator) readHeaderWithFallback(r *http.Request, primary, defaultName, legacyName string) string {
-	if v := strings.TrimSpace(r.Header.Get(primary)); v != "" {
-		return v
-	}
-	if strings.EqualFold(primary, defaultName) {
-		return strings.TrimSpace(r.Header.Get(legacyName))
-	}
-	return ""
-}
-
 // Authenticate validates the incoming request fail-closed across worker token,
 // operator bearer token, and verified forward-auth proxy modes.
 func (a *Authenticator) Authenticate(ctx context.Context, r *http.Request) (AuthenticatedCaller, error) {
@@ -327,7 +314,7 @@ func (a *Authenticator) Authenticate(ctx context.Context, r *http.Request) (Auth
 	}
 
 	// Path 1: Worker token introspection when worker identity header is present.
-	if workerID := a.readHeaderWithFallback(r, a.identityHeader, DefaultIdentityHeader, LegacyIdentityHeader); workerID != "" {
+	if workerID := strings.TrimSpace(r.Header.Get(a.identityHeader)); workerID != "" {
 		tok, err := parseSingleBearer(r)
 		if err != nil {
 			return AuthenticatedCaller{}, err

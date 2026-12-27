@@ -8,10 +8,6 @@ import (
 
 // Neutral session environment variables passed to acp-broker by worker-daemon
 // and ao-control.
-//
-// Two legacy SORTIE_* fallbacks (SORTIE_RULE and SORTIE_DISPATCH_ID) remain
-// accepted until coordinated cross-component renames retire them in
-// deploy/pack/agent-acp and worker-daemon/internal/daemon/sandbox_tunnel.go.
 const (
 	EnvControlURL          = "AO_CONTROL_URL"
 	EnvSessionID           = "AO_SESSION_ID"
@@ -44,11 +40,6 @@ const (
 	EnvChainIDAlias        = "SESSION_CHAIN_ID"
 	EnvAttemptAlias        = "SESSION_ATTEMPT"
 	EnvDispatchIDAlias     = "SESSION_DISPATCH_ID"
-
-	// Legacy fallbacks still produced or consumed externally; keep until
-	// deploy/pack/agent-acp and worker-daemon complete their rename.
-	EnvLegacyRule       = "SORTIE_RULE"
-	EnvLegacyDispatchID = "SORTIE_DISPATCH_ID"
 )
 
 // Values of EnvSessionPurpose.
@@ -78,8 +69,7 @@ type Session struct {
 }
 
 // SessionFromEnv reads the session environment through getenv, preferring
-// neutral AO_* variables, then SESSION_* aliases, and finally the remaining
-// cross-component legacy fallbacks (SORTIE_RULE, SORTIE_DISPATCH_ID).
+// neutral AO_* variables and falling back to SESSION_* aliases.
 func SessionFromEnv(getenv func(string) string) Session {
 	id := firstTrimmed(getenv, EnvSessionID, EnvSessionIDAlias)
 	token := firstTrimmed(getenv, EnvSessionToken, EnvControlToken, EnvSessionTokenAlias)
@@ -94,10 +84,10 @@ func SessionFromEnv(getenv func(string) string) Session {
 		TraceParent:  firstTrimmed(getenv, EnvTraceParent, EnvTraceParentAlias),
 		Purpose:      firstTrimmed(getenv, EnvSessionPurpose, EnvSessionPurposeAlias),
 		Token:        secret.New(token),
-		Rule:         firstRaw(getenv, EnvRule, EnvRuleAlias, EnvLegacyRule),
+		Rule:         firstRaw(getenv, EnvRule, EnvRuleAlias),
 		ChainID:      firstRaw(getenv, EnvChainID, EnvChainIDAlias),
 		Attempt:      firstRaw(getenv, EnvAttempt, EnvAttemptAlias),
-		DispatchID:   firstTrimmed(getenv, EnvDispatchID, EnvDispatchIDAlias, EnvLegacyDispatchID),
+		DispatchID:   firstTrimmed(getenv, EnvDispatchID, EnvDispatchIDAlias),
 	}
 }
 

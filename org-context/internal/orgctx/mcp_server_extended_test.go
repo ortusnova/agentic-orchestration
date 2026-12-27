@@ -36,7 +36,7 @@ func (s *spyContextStore) ListSources(ctx context.Context, acl CallerACL, source
 
 func TestMCPServerExtendedProtocolACLNarrowingAndGetSource(t *testing.T) {
 	ctx := context.Background()
-	baseStore, err := NewSQLiteStore(":memory:", 3)
+	baseStore, err := NewSQLiteStore(ctx, ":memory:", 3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -569,7 +569,7 @@ func TestGitIndexAllRenameReuseDeleteAndNilTracer(t *testing.T) {
 	runGit("commit", "-m", "c1")
 
 	ctx := context.Background()
-	st, err := NewSQLiteStore(":memory:", 3)
+	st, err := NewSQLiteStore(ctx, ":memory:", 3)
 	if err != nil {
 		t.Fatal(err)
 	}

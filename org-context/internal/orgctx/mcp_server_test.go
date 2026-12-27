@@ -14,7 +14,7 @@ import (
 
 func TestMCPServerAuthToolsAndSecurityBoundaries(t *testing.T) {
 	ctx := context.Background()
-	store, err := NewSQLiteStore(":memory:", 3)
+	store, err := NewSQLiteStore(ctx, ":memory:", 3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -50,10 +50,10 @@ func TestMCPServerAuthToolsAndSecurityBoundaries(t *testing.T) {
 	defer introspectSrv.Close()
 
 	auth := NewAuthenticator(AuthConfig{
-		SortieURL:          introspectSrv.URL,
-		SortieControlToken: secret.New("ctrl-secret"),
-		OperatorTokens:     []secret.Secret{secret.New(testTenant + ":op-secret-token")},
-		HTTPClient:         introspectSrv.Client(),
+		ControlPlaneURL:   introspectSrv.URL,
+		ControlPlaneToken: secret.New("ctrl-secret"),
+		OperatorTokens:    []secret.Secret{secret.New(testTenant + ":op-secret-token")},
+		HTTPClient:        introspectSrv.Client(),
 	})
 	srv := NewMCPServer(ServerConfig{
 		Store:         store,

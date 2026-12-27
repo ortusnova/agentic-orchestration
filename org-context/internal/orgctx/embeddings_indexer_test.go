@@ -114,7 +114,7 @@ func TestGitIndexerDefaultExcludesAndSHAReuse(t *testing.T) {
 	runGit(originDir, "commit", "-m", "init")
 
 	ctx := context.Background()
-	store, err := NewSQLiteStore(":memory:", 3)
+	store, err := NewSQLiteStore(ctx, ":memory:", 3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,7 +282,7 @@ func TestWebDAVIndexerWalkSyncAndPruning(t *testing.T) {
 	defer srv.Close()
 
 	ctx := context.Background()
-	store, _ := NewSQLiteStore(":memory:", 3)
+	store, _ := NewSQLiteStore(ctx, ":memory:", 3)
 	defer func() { _ = store.Close() }()
 	_, _ = store.Migrate(ctx)
 
