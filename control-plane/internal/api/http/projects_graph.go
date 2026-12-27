@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/pkg/openspec"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
@@ -303,6 +304,7 @@ type MergedGraph struct {
 type ProjectRegistryConfig struct {
 	Projects          []ProjectConfig
 	Store             ProjectGraphStore
+	PlanningService   *service.PlanningService
 	PlanSyncStore     store.TenantTxRunner
 	Hatchet           HatchetReader
 	HeartbeatInterval time.Duration
@@ -326,7 +328,7 @@ type projectState struct {
 // ProjectRegistry manages declarative read-only projects, Go MergedGraph
 // computation, PlanSync retry triggers, and live SSE event fan-out.
 type ProjectRegistry struct {
-	store         ProjectGraphStore
+	planning      *service.PlanningService
 	planSyncStore store.TenantTxRunner
 	hatchet       HatchetReader
 	heartbeat     time.Duration
@@ -352,8 +354,12 @@ func NewProjectRegistry(cfg ProjectRegistryConfig) (*ProjectRegistry, error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
+	planningSvc := cfg.PlanningService
+	if planningSvc == nil && cfg.Store != nil {
+		planningSvc = service.NewPlanningService(cfg.Store)
+	}
 	reg := &ProjectRegistry{
-		store:         cfg.Store,
+		planning:      planningSvc,
 		planSyncStore: cfg.PlanSyncStore,
 		hatchet:       cfg.Hatchet,
 		heartbeat:     hb,
@@ -419,18 +425,8 @@ func (r *ProjectRegistry) GetConfig(slug string) (ProjectConfig, bool) {
 // mode before falling back to declarative store configs.
 func (r *ProjectRegistry) ResolveForTenant(ctx context.Context, tenantID domain.TenantID, slug string) (ProjectConfig, bool) {
 	trimmed := strings.TrimSpace(slug)
-	if r.store != nil {
-		var dbProjects []domain.ProjectRecord
-		var dbRepos []domain.RepositoryRecord
-		_ = r.store.Read(ctx, tenantID, func(repos store.Repos) error {
-			var err error
-			dbProjects, err = repos.Catalog.ListProjects(ctx, store.ProjectFilter{})
-			if err != nil {
-				return err
-			}
-			dbRepos, _ = repos.Catalog.ListRepositories(ctx, store.RepositoryFilter{})
-			return nil
-		})
+	if r.planning != nil {
+		dbProjects, dbRepos, _ := r.planning.ListTenantProjectsAndRepos(ctx, tenantID)
 		if len(dbProjects) > 0 {
 			for _, p := range dbProjects {
 				if trimmed == "" || p.Slug == trimmed || p.ID.String() == trimmed {
@@ -498,35 +494,21 @@ func (r *ProjectRegistry) buildMergedGraph(ctx context.Context, ps *projectState
 	var audits []domain.ApprovalRecord
 	var deps []domain.StoryDependency
 
-	if r.store != nil {
+	if r.planning != nil {
 		tenantID, err := tenantIDFromContext(ctx)
 		if err != nil {
 			return MergedGraph{}, err
 		}
-		if err := r.store.Read(ctx, tenantID, func(repos store.Repos) error {
-			var readErr error
-			if stories, readErr = repos.Work.ListStories(ctx, store.StoryFilter{Project: slug, Limit: 2000}); readErr != nil {
-				return readErr
-			}
-			if deliveries, readErr = repos.Execution.ListDeliveries(ctx, store.DeliveryFilter{Project: slug, Limit: 200}); readErr != nil {
-				return readErr
-			}
-			if workstreams, readErr = repos.Execution.ListWorkstreams(ctx, store.WorkstreamFilter{Project: slug}); readErr != nil {
-				return readErr
-			}
-			if attentionItems, readErr = repos.Execution.ListAttentionItems(ctx, store.AttentionFilter{Project: slug, IncludeResolved: false}); readErr != nil {
-				return readErr
-			}
-			if audits, readErr = repos.Approvals.ListApprovalAudit(ctx, store.ApprovalAuditFilter{Limit: 2000}); readErr != nil {
-				return readErr
-			}
-			if valRes == nil || valRes.Graph == nil {
-				deps, _ = repos.Work.ListStoryDependencies(ctx, "")
-			}
-			return nil
-		}); err != nil {
+		graphData, err := r.planning.LoadProjectGraphData(ctx, tenantID, slug, valRes == nil || valRes.Graph == nil)
+		if err != nil {
 			return MergedGraph{}, err
 		}
+		stories = graphData.Stories
+		deliveries = graphData.Deliveries
+		workstreams = graphData.Workstreams
+		attentionItems = graphData.AttentionItems
+		audits = graphData.Audits
+		deps = graphData.Dependencies
 	}
 
 	// Fetch live Hatchet workers & runs via HatchetReader (degrading gracefully on error).

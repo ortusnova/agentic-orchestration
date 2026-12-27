@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/pkg/openspec"
 )
@@ -48,6 +49,8 @@ type WorkLedgerStore interface {
 type WorkLedgerConfig struct {
 	Auth                  *Authenticator
 	Store                 WorkLedgerStore
+	PlanningService       *service.PlanningService
+	GovernanceService     *service.GovernanceService
 	PlanSyncStore         store.TenantTxRunner // optional runner for PlanSyncer sync/retry
 	Projects              *ProjectRegistry
 	ForgeSync             *ForgeSyncService
@@ -64,7 +67,8 @@ type WorkLedgerConfig struct {
 // planning snapshot, operator read, telemetry, and declarative project routes.
 type WorkLedgerRouter struct {
 	auth          *Authenticator
-	store         WorkLedgerStore
+	planning      *service.PlanningService
+	governance    *service.GovernanceService
 	projects      *ProjectRegistry
 	stories       *StoriesHandler
 	forgeSync     *ForgeSyncService
@@ -95,14 +99,23 @@ func NewWorkLedgerRouter(cfg WorkLedgerConfig) (*WorkLedgerRouter, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	planningSvc := cfg.PlanningService
+	if planningSvc == nil {
+		planningSvc = service.NewPlanningService(cfg.Store)
+	}
+	governanceSvc := cfg.GovernanceService
+	if governanceSvc == nil {
+		governanceSvc = service.NewGovernanceService(cfg.Store)
+	}
 	projects := cfg.Projects
 	if projects == nil {
 		var err error
 		projects, err = NewProjectRegistry(ProjectRegistryConfig{
-			Store:         cfg.Store,
-			PlanSyncStore: cfg.PlanSyncStore,
-			Now:           nowFn,
-			Logger:        log,
+			Store:           cfg.Store,
+			PlanningService: planningSvc,
+			PlanSyncStore:   cfg.PlanSyncStore,
+			Now:             nowFn,
+			Logger:          log,
 		})
 		if err != nil {
 			return nil, err
@@ -122,7 +135,8 @@ func NewWorkLedgerRouter(cfg WorkLedgerConfig) (*WorkLedgerRouter, error) {
 
 	return &WorkLedgerRouter{
 		auth:          cfg.Auth,
-		store:         cfg.Store,
+		planning:      planningSvc,
+		governance:    governanceSvc,
 		projects:      projects,
 		stories:       storiesHandler,
 		forgeSync:     cfg.ForgeSync,
@@ -502,14 +516,9 @@ func (rt *WorkLedgerRouter) buildGoalsResponse(ctx context.Context, statusFilter
 		}
 		stFilter = st
 	}
-	var goals []domain.Goal
-	err = rt.store.Read(ctx, tenantID, func(repos store.Repos) error {
-		var listErr error
-		goals, listErr = repos.Execution.ListGoals(ctx, store.GoalFilter{
-			Status:  stFilter,
-			Project: strings.TrimSpace(project),
-		})
-		return listErr
+	goals, err := rt.planning.ListGoals(ctx, tenantID, store.GoalFilter{
+		Status:  stFilter,
+		Project: strings.TrimSpace(project),
 	})
 	if err != nil {
 		return nil, err
@@ -563,25 +572,13 @@ func (rt *WorkLedgerRouter) buildPlanStatusResponse(ctx context.Context, project
 		limit = 100
 	}
 	proj := strings.TrimSpace(project)
-	var (
-		epics         []domain.Epic
-		stories       []domain.Story
-		deliveredKeys map[string]struct{}
-	)
-	err = rt.store.Read(ctx, tenantID, func(repos store.Repos) error {
-		var readErr error
-		if epics, readErr = repos.Work.ListEpics(ctx, store.EpicFilter{Project: proj}); readErr != nil {
-			return readErr
-		}
-		if stories, readErr = repos.Work.ListStories(ctx, store.StoryFilter{Project: proj, ChangeName: strings.TrimSpace(changeFilter), Limit: 2000}); readErr != nil {
-			return readErr
-		}
-		deliveredKeys, readErr = repos.Execution.DeliveredPlanKeys(ctx, proj)
-		return readErr
-	})
+	planData, err := rt.planning.LoadPlanStatusData(ctx, tenantID, proj, changeFilter)
 	if err != nil {
 		return nil, err
 	}
+	epics := planData.Epics
+	stories := planData.Stories
+	deliveredKeys := planData.DeliveredPlanKeys
 
 	changes := make([]map[string]any, 0, len(epics))
 	for _, ep := range epics {
@@ -730,15 +727,9 @@ func (rt *WorkLedgerRouter) reconcileBacklogs(ctx context.Context, project strin
 			}
 		}
 		var doc BacklogProjection
-		if err := rt.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-			var projErr error
-			doc, projErr = computeBacklogProjectionFromRepos(ctx, repos, pc.Slug, vr)
-			if projErr != nil {
-				return projErr
-			}
-			items := ProjectBacklogToAttentionItems(pc.Slug, doc)
-			_, recErr := repos.Execution.ReconcileBacklogItems(ctx, pc.Slug, items)
-			return recErr
+		if _, err := rt.planning.ReconcileProjectBacklog(ctx, tenantID, pc.Slug, func(snap service.BacklogSnapshot) ([]domain.AttentionItem, error) {
+			doc = computeBacklogProjectionFromSnapshot(snap, pc.Slug, vr)
+			return ProjectBacklogToAttentionItems(pc.Slug, doc), nil
 		}); err != nil {
 			return nil, err
 		}
@@ -802,23 +793,13 @@ func (rt *WorkLedgerRouter) handleListInbox(w http.ResponseWriter, r *http.Reque
 		filter.Severity = domain.NormalizeSeverity(sev)
 	}
 
-	var (
-		items            []domain.AttentionItem
-		waitingByBlocker map[string][]string
-	)
-	err := rt.store.Read(r.Context(), tenantID, func(repos store.Repos) error {
-		var readErr error
-		items, readErr = repos.Execution.ListAttentionItems(r.Context(), filter)
-		if readErr != nil {
-			return readErr
-		}
-		waitingByBlocker = loadWaitingStoriesByBlockerFromRepos(r.Context(), repos, project)
-		return nil
-	})
+	inboxData, err := rt.planning.ListInboxData(r.Context(), tenantID, filter, project)
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
+	items := inboxData.Items
+	waitingByBlocker := inboxData.WaitingByBlocker
 	inbox := GroupAttentionInbox(items)
 	if len(waitingByBlocker) > 0 {
 		itemsByID := make(map[string]domain.AttentionItem, len(items))
@@ -827,7 +808,7 @@ func (rt *WorkLedgerRouter) handleListInbox(w http.ResponseWriter, r *http.Reque
 		}
 		for i := range inbox.Items {
 			if rawItem, ok := itemsByID[inbox.Items[i].ID]; ok {
-				if waiting := waitingStoriesForAttentionItem(rawItem, waitingByBlocker); len(waiting) > 0 {
+				if waiting := service.WaitingStoriesForAttentionItem(rawItem, waitingByBlocker); len(waiting) > 0 {
 					if rev, ok := domain.ExtractBoundaryProposalReview(rawItem, waiting); ok {
 						dto := ToBoundaryProposalReviewDTO(rev)
 						inbox.Items[i].BoundaryProposal = &dto
@@ -838,7 +819,7 @@ func (rt *WorkLedgerRouter) handleListInbox(w http.ResponseWriter, r *http.Reque
 		for gi := range inbox.Groups {
 			for ii := range inbox.Groups[gi].Items {
 				if rawItem, ok := itemsByID[inbox.Groups[gi].Items[ii].ID]; ok {
-					if waiting := waitingStoriesForAttentionItem(rawItem, waitingByBlocker); len(waiting) > 0 {
+					if waiting := service.WaitingStoriesForAttentionItem(rawItem, waitingByBlocker); len(waiting) > 0 {
 						if rev, ok := domain.ExtractBoundaryProposalReview(rawItem, waiting); ok {
 							dto := ToBoundaryProposalReviewDTO(rev)
 							inbox.Groups[gi].Items[ii].BoundaryProposal = &dto
@@ -852,17 +833,21 @@ func (rt *WorkLedgerRouter) handleListInbox(w http.ResponseWriter, r *http.Reque
 }
 
 func (rt *WorkLedgerRouter) handleListBoundaryProposals(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := requirePrincipalTenant(w, r); !ok {
+	_, tenantID, ok := requirePrincipalTenant(w, r)
+	if !ok {
 		return
 	}
 	q := r.URL.Query()
 	project := strings.TrimSpace(q.Get("project"))
 	includeResolved := parseBoolParam(q.Get("include_resolved"))
-	svc := NewStoreBoundaryProposalService(rt.store)
-	proposals, err := svc.ListBoundaryProposals(r.Context(), project, includeResolved)
+	reviews, err := rt.governance.ListBoundaryProposalReviews(r.Context(), tenantID, project, includeResolved)
 	if err != nil {
 		writeDomainError(w, err)
 		return
+	}
+	proposals := make([]BoundaryProposalReviewDTO, 0, len(reviews))
+	for _, rev := range reviews {
+		proposals = append(proposals, ToBoundaryProposalReviewDTO(rev))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"proposals": proposals,
@@ -899,30 +884,22 @@ func (rt *WorkLedgerRouter) handleCreateInboxItem(w http.ResponseWriter, r *http
 	if !decodeRequestJSON(w, r, maxInboxCreateBodyBytes, &req, false) {
 		return
 	}
-	var (
-		item    domain.AttentionItem
-		created bool
-	)
-	err := rt.store.WithTx(r.Context(), tenantID, func(repos store.Repos) error {
-		var txErr error
-		item, created, txErr = repos.Execution.CreateAttentionItem(r.Context(), domain.AttentionItem{
-			ID:              strings.TrimSpace(req.ID),
-			Kind:            domain.AttentionKind(strings.ToLower(strings.TrimSpace(req.Kind))),
-			Title:           req.Title,
-			Summary:         req.Summary,
-			Source:          req.Source,
-			Severity:        domain.NormalizeSeverity(req.Severity),
-			DecisionMode:    domain.DecisionMode(strings.TrimSpace(req.DecisionMode)),
-			DecisionCommand: req.DecisionCommand,
-			WorkstreamID:    domain.WorkstreamID(req.WorkstreamID).Normalized(),
-			GateID:          req.GateID,
-			Project:         req.Project,
-			Environment:     req.Environment,
-			URL:             req.URL,
-			DedupKey:        req.DedupKey,
-			Metadata:        req.Metadata,
-		})
-		return txErr
+	item, created, err := rt.planning.CreateInboxItem(r.Context(), tenantID, domain.AttentionItem{
+		ID:              strings.TrimSpace(req.ID),
+		Kind:            domain.AttentionKind(strings.ToLower(strings.TrimSpace(req.Kind))),
+		Title:           req.Title,
+		Summary:         req.Summary,
+		Source:          req.Source,
+		Severity:        domain.NormalizeSeverity(req.Severity),
+		DecisionMode:    domain.DecisionMode(strings.TrimSpace(req.DecisionMode)),
+		DecisionCommand: req.DecisionCommand,
+		WorkstreamID:    domain.WorkstreamID(req.WorkstreamID).Normalized(),
+		GateID:          req.GateID,
+		Project:         req.Project,
+		Environment:     req.Environment,
+		URL:             req.URL,
+		DedupKey:        req.DedupKey,
+		Metadata:        req.Metadata,
 	})
 	if err != nil {
 		writeDomainError(w, err)
@@ -993,22 +970,13 @@ func (rt *WorkLedgerRouter) handleListDeliveries(w http.ResponseWriter, r *http.
 		filter.Limit = n
 	}
 
-	var (
-		deliveries []domain.Delivery
-		states     []domain.ForgeSyncState
-	)
-	err := rt.store.Read(r.Context(), tenantID, func(repos store.Repos) error {
-		var readErr error
-		if deliveries, readErr = repos.Execution.ListDeliveries(r.Context(), filter); readErr != nil {
-			return readErr
-		}
-		states, readErr = repos.Forge.ListForgeSyncStates(r.Context(), "", filter.Repository)
-		return readErr
-	})
+	delivData, err := rt.planning.ListDeliveriesWithSyncState(r.Context(), tenantID, filter)
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
+	deliveries := delivData.Deliveries
+	states := delivData.SyncStates
 
 	delivDTOs := make([]DeliveryDTO, 0, len(deliveries))
 	for _, d := range deliveries {
@@ -1090,12 +1058,7 @@ func (rt *WorkLedgerRouter) handleListWorkstreams(w http.ResponseWriter, r *http
 		}
 		filter.Status = st
 	}
-	var list []domain.Workstream
-	err := rt.store.Read(r.Context(), tenantID, func(repos store.Repos) error {
-		var listErr error
-		list, listErr = repos.Execution.ListWorkstreams(r.Context(), filter)
-		return listErr
-	})
+	list, err := rt.planning.ListWorkstreams(r.Context(), tenantID, filter)
 	if err != nil {
 		writeDomainError(w, err)
 		return

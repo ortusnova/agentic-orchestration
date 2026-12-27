@@ -104,11 +104,3 @@ func (s *StoreBoundaryProposalService) ListBoundaryProposals(ctx context.Context
 	}
 	return out, nil
 }
-
-func loadWaitingStoriesByBlockerFromRepos(ctx context.Context, repos store.Repos, project string) map[string][]string {
-	return service.LoadWaitingStoriesByBlockerFromRepos(ctx, repos, project)
-}
-
-func waitingStoriesForAttentionItem(it domain.AttentionItem, byBlocker map[string][]string) []string {
-	return service.WaitingStoriesForAttentionItem(it, byBlocker)
-}

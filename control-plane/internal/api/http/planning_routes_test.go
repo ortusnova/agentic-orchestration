@@ -309,7 +309,6 @@ func TestPlanningStoreSnapshot_NilAuthAndRoleRequiredStatus(t *testing.T) {
 
 	t.Run("nil auth fails closed with 401 without panicking", func(t *testing.T) {
 		rt := &WorkLedgerRouter{
-			store:    st,
 			projects: projects,
 		}
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/planning-store/snapshot", http.NoBody)

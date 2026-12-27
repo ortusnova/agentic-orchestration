@@ -149,19 +149,6 @@ func ComputeBacklogProjection(
 	return computeBacklogProjectionFromSnapshot(snap, project, validationResult), nil
 }
 
-func computeBacklogProjectionFromRepos(
-	ctx context.Context,
-	repos store.Repos,
-	project string,
-	validationResult *openspec.ValidationResult,
-) (BacklogProjection, error) {
-	snap, err := service.LoadBacklogSnapshotFromRepos(ctx, repos, project)
-	if err != nil {
-		return EmptyBacklog(project), err
-	}
-	return computeBacklogProjectionFromSnapshot(snap, project, validationResult), nil
-}
-
 func computeBacklogProjectionFromSnapshot(
 	snap service.BacklogSnapshot,
 	project string,
