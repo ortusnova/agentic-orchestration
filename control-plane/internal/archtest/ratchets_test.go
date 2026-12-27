@@ -773,13 +773,14 @@ func auditNoLegacySortieIdentifiers(fset *token.FileSet, info *types.Info, file 
 					}
 				}
 			}
-		case ast.Expr:
-			if info != nil {
-				if tv, ok := info.Types[node]; ok && tv.Value != nil && tv.Value.Kind() == constant.String {
-					val := constant.StringVal(tv.Value)
-					if pat, ok := findBannedLegacySortiePattern(val); ok {
-						record(node.Pos(), fmt.Sprintf("banned legacy Sortie constant string %q (matched %q)", val, pat))
-					}
+		}
+		// Always evaluate constant string expressions (including *ast.Ident and
+		// *ast.SelectorExpr references to aliased constants) outside the type switch.
+		if expr, ok := n.(ast.Expr); ok && info != nil {
+			if tv, ok := info.Types[expr]; ok && tv.Value != nil && tv.Value.Kind() == constant.String {
+				val := constant.StringVal(tv.Value)
+				if pat, ok := findBannedLegacySortiePattern(val); ok {
+					record(expr.Pos(), fmt.Sprintf("banned legacy Sortie constant string %q (matched %q)", val, pat))
 				}
 			}
 		}
@@ -851,6 +852,49 @@ const (
 		}
 		if strings.Contains(joined, "okAOHeader") || strings.Contains(joined, "okLegacyBranchPrefix") {
 			t.Errorf("synthetic audit falsely flagged allowed constants:\n%s", joined)
+		}
+
+		// Also prove that benignly-named aliased constant identifiers (*ast.Ident
+		// and *ast.SelectorExpr) whose evaluated constant value contains a banned
+		// Sortie pattern fail closed even when the audited file contains zero
+		// literal banned strings or banned identifier names.
+		const defSrc = `package defpkg
+const BenignHeader = "X-Sortie-Worker-Identity"
+`
+		const useSrc = `package usepkg
+import "defpkg"
+func UseBenignAlias() string {
+	const localAlias = defpkg.BenignHeader
+	return localAlias
+}
+`
+		fset2 := token.NewFileSet()
+		defFile, err := parser.ParseFile(fset2, "def.go", defSrc, 0)
+		if err != nil {
+			t.Fatalf("parse def: %v", err)
+		}
+		useFile, err := parser.ParseFile(fset2, "use.go", useSrc, 0)
+		if err != nil {
+			t.Fatalf("parse use: %v", err)
+		}
+		imp := &syntheticImporter{base: importer.Default(), pkgs: make(map[string]*types.Package)}
+		defPkg, err := (&types.Config{Importer: imp}).Check("defpkg", fset2, []*ast.File{defFile}, &types.Info{})
+		if err != nil {
+			t.Fatalf("typecheck defpkg: %v", err)
+		}
+		imp.pkgs["defpkg"] = defPkg
+		useInfo := &types.Info{
+			Types:      make(map[ast.Expr]types.TypeAndValue),
+			Defs:       make(map[*ast.Ident]types.Object),
+			Uses:       make(map[*ast.Ident]types.Object),
+			Selections: make(map[*ast.SelectorExpr]*types.Selection),
+		}
+		if _, err := (&types.Config{Importer: imp}).Check("usepkg", fset2, []*ast.File{useFile}, useInfo); err != nil {
+			t.Fatalf("typecheck usepkg: %v", err)
+		}
+		aliasViolations := auditNoLegacySortieIdentifiers(fset2, useInfo, useFile, "use.go")
+		if len(aliasViolations) == 0 || !strings.Contains(strings.Join(aliasViolations, "\n"), "x-sortie-") {
+			t.Fatalf("expected aliased constant ident/selector to fail closed, got: %v", aliasViolations)
 		}
 	})
 }
