@@ -49,15 +49,15 @@ var canonicalPatterns = []patternRule{
 		},
 	},
 	{
-		re: regexp.MustCompile(`(?i)\b(Bearer|Basic)([ \t]+)(\[REDACTED\]|[^\s"',;}\]]+)`),
+		re: regexp.MustCompile(`(?i)\b(Bearer|Basic)(\s+)(\[REDACTED\]|[^\s"',;}\]]+)`),
 		replace: func(match string) (string, bool) {
-			idx := strings.IndexAny(match, " \t")
+			idx := strings.IndexFunc(match, unicode.IsSpace)
 			if idx < 0 {
 				return match, false
 			}
 			scheme := match[:idx]
 			rest := match[idx:]
-			trimmed := strings.TrimLeft(rest, " \t")
+			trimmed := strings.TrimLeftFunc(rest, unicode.IsSpace)
 			sep := rest[:len(rest)-len(trimmed)]
 			if trimmed == "" || strings.EqualFold(trimmed, Redacted) {
 				return match, false

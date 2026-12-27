@@ -97,6 +97,12 @@ func TestRedactorScrubLiteralsAndCanonicalPatterns(t *testing.T) {
 			leaked:   "supersecretvalue",
 			expected: `{"client_secret":"[REDACTED]","ok":true}`,
 		},
+		{
+			name:     "bearer and basic with non-space whitespace",
+			input:    "auth1=Bearer\tabcdefgh12345678\nauth2=Basic\nsecretcred987654",
+			leaked:   "secretcred987654",
+			expected: "auth1=Bearer\t[REDACTED]\nauth2=Basic\n[REDACTED]",
+		},
 	}
 
 	for _, tc := range cases {
