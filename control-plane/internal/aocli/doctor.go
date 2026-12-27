@@ -88,7 +88,7 @@ func runDoctorCmd(ctx context.Context, args []string, g *globalFlags, opts Optio
 		})
 	} else {
 		who := firstNonEmpty(stringField(meDoc, "username", ""), stringField(meDoc, "email", ""), stringField(meDoc, "id", "operator"))
-		tid := stringField(meDoc, "tenant_id", "default")
+		tid := stringField(meDoc, "tenant_id", "unknown")
 		roles := extractAnyStringSlice(meDoc["roles"])
 		checks = append(checks, doctorCheckResult{
 			Name:   "identity",

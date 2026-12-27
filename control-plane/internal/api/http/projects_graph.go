@@ -304,7 +304,6 @@ type ProjectRegistryConfig struct {
 	Projects          []ProjectConfig
 	Store             ProjectGraphStore
 	PlanSyncStore     store.TenantTxRunner
-	TenantID          domain.TenantID
 	Hatchet           HatchetReader
 	HeartbeatInterval time.Duration
 	Now               func() time.Time
