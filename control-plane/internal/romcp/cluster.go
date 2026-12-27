@@ -254,7 +254,7 @@ func NewClusterServer(cfg ClusterConfig) (*Server, error) {
 	if maxResp <= 0 {
 		maxResp = DefaultMaxResponseBytes
 	}
-	maxRead := max(int64(maxResp)*4, 512<<10)
+	maxRead := max(int64(maxResp)*4, DefaultMaxUpstreamReadBytes)
 
 	redactor := NewRedactor(token)
 	cc := &clusterClient{
@@ -461,9 +461,12 @@ func (c *clusterClient) doGetRaw(ctx context.Context, apiPath string, query url.
 }
 
 func (c *clusterClient) doGetJSON(ctx context.Context, apiPath string, query url.Values, dst any) error {
-	raw, _, err := c.doGetRaw(ctx, apiPath, query, c.maxReadBytes)
+	raw, truncated, err := c.doGetRaw(ctx, apiPath, query, c.maxReadBytes)
 	if err != nil {
 		return err
+	}
+	if truncated {
+		return fmt.Errorf("kubernetes API response exceeded %d-byte read limit; narrow query with namespace, label_selector, field_selector, or limit", c.maxReadBytes)
 	}
 	if err := json.Unmarshal(raw, dst); err != nil {
 		return fmt.Errorf("kubernetes API returned invalid JSON: %w", err)

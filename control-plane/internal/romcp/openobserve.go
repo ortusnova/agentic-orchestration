@@ -283,7 +283,7 @@ func NewOpenObserveServer(cfg OpenObserveConfig) (*Server, error) {
 	if maxResp <= 0 {
 		maxResp = DefaultMaxResponseBytes
 	}
-	maxRead := max(int64(maxResp)*4, 512<<10)
+	maxRead := max(int64(maxResp)*4, DefaultMaxUpstreamReadBytes)
 
 	tenantLabelField := strings.TrimSpace(cfg.TenantLabelField)
 	if tenantLabelField == "" {

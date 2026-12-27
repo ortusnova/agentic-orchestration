@@ -6,6 +6,7 @@ import (
 	"encoding/pem"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -457,4 +458,88 @@ func TestClusterRO_LogTruncationTLSCAAndUnconfigured(t *testing.T) {
 	if rec.Code != http.StatusForbidden {
 		t.Errorf("unconfigured Secret read status=%d, want 403", rec.Code)
 	}
+}
+
+func TestClusterRO_LargePodListAndReadLimitError(t *testing.T) {
+	// Reproduce production Kubernetes PodList payloads exceeding 512 KiB
+	// (e.g., namespaces with 25+ pods carrying large managedFields/specs).
+	padding := strings.Repeat("x", 24*1024)
+	items := make([]any, 0, 32)
+	for i := range 32 {
+		items = append(items, map[string]any{
+			"metadata": map[string]any{
+				"name":        "pod-" + string(rune('a'+i%26)) + "-" + strings.Repeat("0", 3),
+				"namespace":   "homelab",
+				"annotations": map[string]any{"padding": padding},
+			},
+			"spec":   map[string]any{"nodeName": "node1"},
+			"status": map[string]any{"phase": "Running", "podIP": "10.244.0.10"},
+		})
+	}
+	payload, err := json.Marshal(map[string]any{"items": items})
+	if err != nil {
+		t.Fatalf("marshal large PodList: %v", err)
+	}
+	if len(payload) <= 512<<10 {
+		t.Fatalf("test fixture size %d must exceed legacy 512 KiB limit", len(payload))
+	}
+
+	fakeK8s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(payload)
+	}))
+	defer fakeK8s.Close()
+
+	auth := newTestAuth()
+	srv, err := NewClusterServer(ClusterConfig{
+		APIServerURL:     fakeK8s.URL,
+		DefaultNamespace: "homelab",
+		Authenticator:    auth.authenticator(),
+	})
+	if err != nil {
+		t.Fatalf("NewClusterServer: %v", err)
+	}
+
+	rec, rpc := doMCPRequest(t, srv, http.MethodPost, "/mcp/ro/cluster-ro", "p1", "valid-mcp-token", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "list_pods", "arguments": map[string]any{"namespace": "homelab", "limit": 20}},
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("list_pods status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	parsed, rawText, isErr := decodeToolResult(t, rpc)
+	if isErr {
+		t.Fatalf("list_pods failed on >512 KiB PodList: %s", rawText)
+	}
+	if got := len(parsed["pods"].([]any)); got != 20 {
+		t.Fatalf("list_pods returned %d pods, want 20", got)
+	}
+
+	// Verify explicit read-limit error when response exceeds maxReadBytes
+	// rather than feeding truncated bytes to json.Unmarshal.
+	cc := &clusterClient{
+		baseURL:      mustParseTestURL(t, fakeK8s.URL),
+		httpClient:   fakeK8s.Client(),
+		redactor:     NewRedactor(),
+		maxReadBytes: 1024,
+	}
+	var dst map[string]any
+	err = cc.doGetJSON(context.Background(), "/api/v1/namespaces/homelab/pods", nil, &dst)
+	if err == nil {
+		t.Fatal("expected read-limit error on truncated JSON response, got nil")
+	}
+	if !strings.Contains(err.Error(), "exceeded 1024-byte read limit") {
+		t.Fatalf("unexpected truncation error: %v", err)
+	}
+}
+
+func mustParseTestURL(t *testing.T, raw string) *url.URL {
+	t.Helper()
+	u, err := parseHTTPURL(raw)
+	if err != nil {
+		t.Fatalf("parseHTTPURL(%q): %v", raw, err)
+	}
+	return u
 }

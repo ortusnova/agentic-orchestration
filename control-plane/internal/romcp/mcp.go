@@ -28,6 +28,10 @@ const (
 	DefaultMaxRequestBytes = 1 << 20 // 1 MiB
 	// DefaultMaxResponseBytes bounds the serialized JSON payload of one tool call.
 	DefaultMaxResponseBytes = 64 << 10 // 64 KiB
+	// DefaultMaxUpstreamReadBytes bounds raw upstream JSON responses (e.g.
+	// Kubernetes PodList/EventList, OpenObserve search/PromQL, or Forge PR
+	// lists) before projection down to DefaultMaxResponseBytes.
+	DefaultMaxUpstreamReadBytes = 16 << 20 // 16 MiB
 	// DefaultRequestTimeout bounds a single tool call and its upstream HTTP calls.
 	DefaultRequestTimeout = 15 * time.Second
 	// DefaultIdentityHeader is Pomerium's worker identity header.
