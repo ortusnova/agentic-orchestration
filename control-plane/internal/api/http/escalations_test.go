@@ -178,3 +178,157 @@ func TestEscalationBackends_WebhookAndPushover(t *testing.T) {
 		t.Fatalf("unexpected pushover post: %+v", poPost)
 	}
 }
+
+func TestEscalationEmitter_ConcurrentTenantsDoNotStallOnSlowWebhook(t *testing.T) {
+	ctx := context.Background()
+	tenantABlocked := make(chan struct{})
+	releaseTenantA := make(chan struct{})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-AO-Dedup-Key") == "slow-key" {
+			close(tenantABlocked)
+			<-releaseTenantA
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	backend, err := BuildEscalationBackend(EscalationBackendConfig{
+		Kind: "webhook",
+		URL:  srv.URL + "/hook",
+	})
+	if err != nil {
+		t.Fatalf("BuildEscalationBackend: %v", err)
+	}
+	emitter, err := NewEscalationEmitter(EscalationEmitterConfig{
+		Backend:    backend,
+		HTTPClient: srv.Client(),
+		MaxRetries: 0,
+	})
+	if err != nil {
+		t.Fatalf("NewEscalationEmitter: %v", err)
+	}
+
+	escA := domain.Escalation{
+		ID:       "esc-a",
+		Kind:     domain.AttentionKindIncidentBrief,
+		Status:   domain.AttentionStatusPending,
+		Severity: domain.SeverityCritical,
+		Title:    "Slow tenant A",
+		DedupKey: "slow-key",
+	}
+	escB := domain.Escalation{
+		ID:       "esc-b",
+		Kind:     domain.AttentionKindIncidentBrief,
+		Status:   domain.AttentionStatusPending,
+		Severity: domain.SeverityCritical,
+		Title:    "Fast tenant B",
+		DedupKey: "fast-key",
+	}
+
+	doneA := make(chan EmitResult, 1)
+	go func() {
+		doneA <- emitter.Emit(ContextWithTenantID(ctx, "tenant-a"), escA, "created")
+	}()
+
+	select {
+	case <-tenantABlocked:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for tenant A webhook to enter handler")
+	}
+
+	// Tenant B must complete immediately while Tenant A's webhook is still blocked.
+	doneB := make(chan EmitResult, 1)
+	go func() {
+		doneB <- emitter.Emit(ContextWithTenantID(ctx, "tenant-b"), escB, "created")
+	}()
+
+	select {
+	case resB := <-doneB:
+		if !resB.Sent {
+			t.Fatalf("expected tenant B escalation to succeed concurrently, got %+v", resB)
+		}
+	case <-time.After(2 * time.Second):
+		close(releaseTenantA)
+		t.Fatal("tenant B escalation stalled behind tenant A webhook (mutex held during I/O)")
+	}
+
+	close(releaseTenantA)
+	resA := <-doneA
+	if !resA.Sent {
+		t.Fatalf("expected tenant A escalation to succeed after release, got %+v", resA)
+	}
+}
+
+func TestEscalationEmitter_SSRFAndRedirectBlocked(t *testing.T) {
+	ctx := context.Background()
+	var redirectTargetHits atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/redirect" {
+			http.Redirect(w, r, "/target", http.StatusFound)
+			return
+		}
+		redirectTargetHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	esc := domain.Escalation{
+		ID:       "esc-ssrf",
+		Kind:     domain.AttentionKindIncidentBrief,
+		Status:   domain.AttentionStatusPending,
+		Severity: domain.SeverityCritical,
+		Title:    "SSRF test",
+		DedupKey: "ssrf-test",
+	}
+
+	t.Run("default client blocks loopback SSRF", func(t *testing.T) {
+		backend, err := BuildEscalationBackend(EscalationBackendConfig{
+			Kind: "webhook",
+			URL:  srv.URL + "/target",
+		})
+		if err != nil {
+			t.Fatalf("BuildEscalationBackend: %v", err)
+		}
+		emitter, err := NewEscalationEmitter(EscalationEmitterConfig{
+			Backend:    backend,
+			MaxRetries: 0,
+		})
+		if err != nil {
+			t.Fatalf("NewEscalationEmitter: %v", err)
+		}
+		res := emitter.Emit(ctx, esc, "created")
+		if res.Sent {
+			t.Fatalf("expected default SSRF-guarded client to block loopback webhook, got %+v", res)
+		}
+		if redirectTargetHits.Load() != 0 {
+			t.Fatalf("loopback server was contacted despite SSRF dial filter: hits=%d", redirectTargetHits.Load())
+		}
+	})
+
+	t.Run("injected client blocks HTTP redirects", func(t *testing.T) {
+		backend, err := BuildEscalationBackend(EscalationBackendConfig{
+			Kind: "webhook",
+			URL:  srv.URL + "/redirect",
+		})
+		if err != nil {
+			t.Fatalf("BuildEscalationBackend: %v", err)
+		}
+		emitter, err := NewEscalationEmitter(EscalationEmitterConfig{
+			Backend:    backend,
+			HTTPClient: srv.Client(),
+			MaxRetries: 0,
+		})
+		if err != nil {
+			t.Fatalf("NewEscalationEmitter: %v", err)
+		}
+		res := emitter.Emit(ctx, esc, "created")
+		if res.Sent {
+			t.Fatalf("expected redirect to be blocked, got %+v", res)
+		}
+		if redirectTargetHits.Load() != 0 {
+			t.Fatalf("redirect target was contacted despite CheckRedirect block: hits=%d", redirectTargetHits.Load())
+		}
+	})
+}

@@ -885,3 +885,99 @@ func TestOIDCZitadelMapKeyedRolesAndOrgIDClaim(t *testing.T) {
 		t.Fatalf("expected org_id omitted when OrgIDClaim is empty, got %+v", noOrgMe["org_id"])
 	}
 }
+
+func TestOIDC_DiscoverySSRFValidationAndRedirectBlocking(t *testing.T) {
+	t.Run("validateOIDCDiscoveryEndpoint rejects scheme downgrade, private/metadata/loopback IPs, and userinfo", func(t *testing.T) {
+		const pubIssuer = "https://idp.example.com"
+		badCases := []struct {
+			name     string
+			endpoint string
+			issuer   string
+		}{
+			{"http downgrade", "http://idp.example.com/token", pubIssuer},
+			{"metadata IP", "https://169.254.169.254/latest/meta-data", pubIssuer},
+			{"private RFC1918", "https://10.0.0.5/jwks", pubIssuer},
+			{"loopback IP on public issuer", "https://127.0.0.1:8443/jwks", pubIssuer},
+			{"localhost on public issuer", "https://localhost/jwks", pubIssuer},
+			{"userinfo embedded", "https://user:pass@idp.example.com/token", pubIssuer},
+			{"metadata IP even on loopback issuer", "https://169.254.169.254/jwks", "http://127.0.0.1:8080"},
+			{"private IP even on loopback issuer", "https://192.168.1.1/token", "http://127.0.0.1:8080"},
+			{"cross-host http on loopback issuer", "http://other.local/token", "http://127.0.0.1:8080"},
+		}
+		for _, tc := range badCases {
+			if err := validateOIDCDiscoveryEndpoint("jwks_uri", tc.endpoint, tc.issuer); err == nil {
+				t.Errorf("%s: expected error for endpoint %q (issuer %q), got nil", tc.name, tc.endpoint, tc.issuer)
+			}
+		}
+
+		goodCases := []struct {
+			endpoint string
+			issuer   string
+		}{
+			{"https://idp.example.com/jwks", pubIssuer},
+			{"https://keys.example.net/jwks", pubIssuer},
+			{"http://127.0.0.1:8080/jwks", "http://127.0.0.1:8080"},
+		}
+		for _, tc := range goodCases {
+			if err := validateOIDCDiscoveryEndpoint("jwks_uri", tc.endpoint, tc.issuer); err != nil {
+				t.Errorf("expected valid endpoint %q (issuer %q), got err=%v", tc.endpoint, tc.issuer, err)
+			}
+		}
+	})
+
+	t.Run("discovery rejects private metadata jwks_uri and token_endpoint", func(t *testing.T) {
+		var srvURL string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":         srvURL,
+				"jwks_uri":       "https://169.254.169.254/jwks",
+				"token_endpoint": srvURL + "/token",
+			})
+		}))
+		defer srv.Close()
+		srvURL = srv.URL
+
+		cfg, err := normalizeOIDCConfig(&OIDCConfig{
+			Issuer:     srv.URL,
+			ClientID:   "cid",
+			HTTPClient: srv.Client(),
+		})
+		if err != nil {
+			t.Fatalf("normalizeOIDCConfig: %v", err)
+		}
+		client := newOIDCClient(cfg, time.Now)
+		if _, err := client.Discovery(t.Context()); err == nil {
+			t.Fatal("expected Discovery to reject metadata jwks_uri, got nil")
+		}
+	})
+
+	t.Run("oidcClient blocks HTTP redirects on discovery and token exchange", func(t *testing.T) {
+		var targetHits int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/.well-known/openid-configuration" {
+				http.Redirect(w, r, "/secret-target", http.StatusFound)
+				return
+			}
+			targetHits++
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		cfg, err := normalizeOIDCConfig(&OIDCConfig{
+			Issuer:     srv.URL,
+			ClientID:   "cid",
+			HTTPClient: srv.Client(),
+		})
+		if err != nil {
+			t.Fatalf("normalizeOIDCConfig: %v", err)
+		}
+		client := newOIDCClient(cfg, time.Now)
+		if _, err := client.Discovery(t.Context()); err == nil {
+			t.Fatal("expected Discovery to block 302 redirect, got nil")
+		}
+		if targetHits != 0 {
+			t.Fatalf("redirect target was hit %d times, want 0", targetHits)
+		}
+	})
+}

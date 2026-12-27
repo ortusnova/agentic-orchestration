@@ -411,7 +411,9 @@ func NewEscalationEmitter(cfg EscalationEmitterConfig) (*EscalationEmitter, erro
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: defaultEscalationTimeout}
+		client = newSSRFGuardedHTTPClient(defaultEscalationTimeout, false)
+	} else {
+		client = hardenInjectedHTTPClient(client)
 	}
 	nowFn := cfg.Now
 	if nowFn == nil {
@@ -456,12 +458,10 @@ func (e *EscalationEmitter) Emit(ctx context.Context, esc domain.Escalation, eve
 	}
 
 	e.mu.Lock()
-	defer e.mu.Unlock()
-
 	now := e.nowFn().UTC()
 	e.pruneLocked(now)
-
 	if prev, exists := e.delivered[memKey]; exists && e.dedupTTL > 0 && now.Sub(prev) < e.dedupTTL {
+		e.mu.Unlock()
 		return EmitResult{
 			Sent:         false,
 			Deduplicated: true,
@@ -470,13 +470,16 @@ func (e *EscalationEmitter) Emit(ctx context.Context, esc domain.Escalation, eve
 			DedupKey:     key,
 		}
 	}
+	e.mu.Unlock()
 
-	// Cross-restart deduplication backed by api_store attention_items: if a
-	// distinct earlier attention item carrying the same dedup_key was created
-	// within DedupTTL, suppress duplicate outbound notification.
+	// Cross-restart deduplication backed by api_store attention_items: perform
+	// DB read WITHOUT holding e.mu so one tenant's slow store/webhook never
+	// stalls other tenants.
 	if e.store != nil && e.dedupTTL > 0 && tidErr == nil {
 		if dup := e.hasStoreDuplicate(ctx, tenantID, esc, key, now); dup {
+			e.mu.Lock()
 			e.delivered[memKey] = now
+			e.mu.Unlock()
 			return EmitResult{
 				Sent:         false,
 				Deduplicated: true,
@@ -536,7 +539,9 @@ func (e *EscalationEmitter) Emit(ctx context.Context, esc domain.Escalation, eve
 		sc := statusCode
 		lastStatus = &sc
 		if statusCode >= 200 && statusCode < 300 {
+			e.mu.Lock()
 			e.delivered[memKey] = e.nowFn().UTC()
+			e.mu.Unlock()
 			e.log.Info("escalation delivered",
 				slog.String("backend", e.backend.Kind()),
 				slog.String("dedup_key", key),

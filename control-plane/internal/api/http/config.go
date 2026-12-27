@@ -553,7 +553,9 @@ func normalizeOIDCConfig(cfg *OIDCConfig) (*normalizedOIDCConfig, error) {
 	}
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 15 * time.Second}
+		httpClient = newSSRFGuardedHTTPClient(15*time.Second, isLoopbackHostname(parsedIssuer.Hostname()))
+	} else {
+		httpClient = hardenInjectedHTTPClient(httpClient)
 	}
 
 	rolesClaim := defaultString(cfg.RolesClaim, "groups")

@@ -151,8 +151,18 @@ func (c *oidcClient) Discovery(ctx context.Context) (*OIDCDiscovery, error) {
 	if strings.TrimRight(strings.TrimSpace(doc.Issuer), "/") != c.cfg.issuer {
 		return nil, errors.New("oidc discovery issuer mismatch")
 	}
-	if strings.TrimSpace(doc.JWKSURI) == "" {
-		return nil, errors.New("oidc discovery missing jwks_uri")
+	if err := validateOIDCDiscoveryEndpoint("jwks_uri", doc.JWKSURI, c.cfg.issuer); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(doc.TokenEndpoint) != "" {
+		if err := validateOIDCDiscoveryEndpoint("token_endpoint", doc.TokenEndpoint, c.cfg.issuer); err != nil {
+			return nil, err
+		}
+	}
+	if strings.TrimSpace(doc.DeviceAuthorizationEndpoint) != "" {
+		if err := validateOIDCDiscoveryEndpoint("device_authorization_endpoint", doc.DeviceAuthorizationEndpoint, c.cfg.issuer); err != nil {
+			return nil, err
+		}
 	}
 
 	c.discovery = &doc
@@ -199,8 +209,8 @@ func (c *oidcClient) ExchangeCode(ctx context.Context, code, codeVerifier, expec
 	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(doc.TokenEndpoint) == "" {
-		return nil, errors.New("oidc discovery missing token_endpoint")
+	if err := validateOIDCDiscoveryEndpoint("token_endpoint", doc.TokenEndpoint, c.cfg.issuer); err != nil {
+		return nil, err
 	}
 
 	form := url.Values{}
