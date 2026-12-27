@@ -17,32 +17,15 @@ import (
 	"golang.org/x/tools/go/packages"
 )
 
-// apiHTTPDirectStoreRatchet freezes the exact set of non-test files in
-// control-plane/internal/api/http that either call Store.WithTx / Store.Read /
-// Store.System directly OR import store/tenant or store/system, together with
-// each file's exact direct store call count.
-//
-// Phase 3 burns every entry down to 0 and removes it from this map. Adding a
-// new file, increasing any call count, OR cleaning up a file/call-site without
-// tightening this map fails closed immediately.
-var apiHTTPDirectStoreRatchet = map[string]int{
-	"ao_routes.go":            8,
-	"backlog.go":              1,
-	"boundary_proposals.go":   1,
-	"escalations.go":          1,
-	"forge_sync.go":           12,
-	"forge_sync_handlers.go":  1,
-	"planning_routes.go":      7,
-	"projects_graph.go":       2,
-	"provider_auth_routes.go": 4,
-	"remote_tasks.go":         5,
-	"remote_tasks_routing.go": 1,
-	"stories.go":              4,
-}
+// apiHTTPDirectStoreRatchet is burned down to empty (0 files / 0 calls),
+// enforcing an unconditional ban on direct Store.WithTx / Store.Read /
+// Store.System calls and store/{tenant,system} imports inside
+// control-plane/internal/api/http (PRODUCT.md Invariant #3).
+var apiHTTPDirectStoreRatchet = map[string]int{}
 
-// apiHTTPDirectStoreCallCeiling is the monotonic total call-site ceiling across
-// all files in control-plane/internal/api/http.
-const apiHTTPDirectStoreCallCeiling = 47
+// apiHTTPDirectStoreCallCeiling is burned down to 0 across all non-test files
+// in control-plane/internal/api/http.
+const apiHTTPDirectStoreCallCeiling = 0
 
 // multiTenantToggleRatchetFiles is burned down to empty (0 files), enforcing an
 // unconditional global AST ban across all non-test files in control-plane/...

@@ -44,7 +44,7 @@ func openServiceStoreWithClock(t *testing.T, clk func() time.Time) *store.Store 
 	return st
 }
 
-func seedServiceTenants(t *testing.T, st *store.Store, tenants ...domain.Tenant) {
+func seedInteractiveSessionTenants(t *testing.T, st *store.Store, tenants ...domain.Tenant) {
 	t.Helper()
 	if err := st.System(context.Background(), func(sys system.Repos) error {
 		for _, ten := range tenants {
@@ -63,7 +63,7 @@ func seedServiceTenants(t *testing.T, st *store.Store, tenants ...domain.Tenant)
 		}
 		return nil
 	}); err != nil {
-		t.Fatalf("seedServiceTenants: %v", err)
+		t.Fatalf("seedInteractiveSessionTenants: %v", err)
 	}
 }
 
@@ -91,7 +91,7 @@ func TestInteractiveSessionService_LifecycleBrokerMergeGrantsAndEvents(t *testin
 	ctx := context.Background()
 	clk := &serviceTestClock{now: time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)}
 	st := openServiceStoreWithClock(t, clk.Now)
-	seedServiceTenants(t, st, domain.Tenant{ID: "acme"})
+	seedInteractiveSessionTenants(t, st, domain.Tenant{ID: "acme"})
 
 	svc := service.NewInteractiveSessionService(service.InteractiveSessionServiceConfig{
 		Store: st,
@@ -273,8 +273,8 @@ func TestInteractiveSessionService_EscalationsSharedAndSeparateStores(t *testing
 	clk := &serviceTestClock{now: time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)}
 	primary := openServiceStoreWithClock(t, clk.Now)
 	secondary := openServiceStoreWithClock(t, clk.Now)
-	seedServiceTenants(t, primary, domain.Tenant{ID: "acme"})
-	seedServiceTenants(t, secondary, domain.Tenant{ID: "acme"})
+	seedInteractiveSessionTenants(t, primary, domain.Tenant{ID: "acme"})
+	seedInteractiveSessionTenants(t, secondary, domain.Tenant{ID: "acme"})
 
 	newSession := func(t *testing.T, svc *service.InteractiveSessionService, id domain.SessionID) {
 		t.Helper()
@@ -345,7 +345,7 @@ func TestInteractiveSessionService_IdleReaperCrossTenantIsolationAndRace(t *test
 	ctx := context.Background()
 	clk := &serviceTestClock{now: time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)}
 	st := openServiceStoreWithClock(t, clk.Now)
-	seedServiceTenants(t, st,
+	seedInteractiveSessionTenants(t, st,
 		domain.Tenant{ID: "acme", Status: domain.TenantStatusActive},
 		domain.Tenant{ID: "beta", Status: domain.TenantStatusActive},
 		domain.Tenant{ID: "frozen", Status: domain.TenantStatusSuspended},
