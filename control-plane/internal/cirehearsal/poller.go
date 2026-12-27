@@ -190,6 +190,12 @@ type Poller struct {
 	baselineTargetOSHash string
 	refreshInFlight      map[refreshFlightKey]time.Time
 	refreshBreakers      map[string]hashBreakerState
+
+	lifeCtx    context.Context
+	lifeCancel context.CancelFunc
+	bgMu       sync.Mutex
+	bgClosed   bool
+	bgWG       sync.WaitGroup
 }
 
 // NewPoller validates cfg and returns a ready Poller.
@@ -317,6 +323,8 @@ func NewPoller(cfg PollerConfig) (*Poller, error) {
 		log = slog.New(slog.DiscardHandler)
 	}
 
+	lifeCtx, lifeCancel := context.WithCancel(context.Background())
+
 	return &Poller{
 		deployEnv:          deployEnv,
 		repos:              repos,
@@ -343,7 +351,56 @@ func NewPoller(cfg PollerConfig) (*Poller, error) {
 		activeWaits:        map[string]struct{}{},
 		refreshInFlight:    map[refreshFlightKey]time.Time{},
 		refreshBreakers:    map[string]hashBreakerState{},
+		lifeCtx:            lifeCtx,
+		lifeCancel:         lifeCancel,
 	}, nil
+}
+
+// Close cancels all in-flight asynchronous waiters spawned by the Poller and
+// waits for them to exit cleanly.
+func (p *Poller) Close() {
+	if p == nil {
+		return
+	}
+	p.bgMu.Lock()
+	p.bgClosed = true
+	p.bgMu.Unlock()
+	if p.lifeCancel != nil {
+		p.lifeCancel()
+	}
+	p.bgWG.Wait()
+}
+
+// Wait blocks until all currently spawned asynchronous waiters exit.
+func (p *Poller) Wait() {
+	if p == nil {
+		return
+	}
+	p.bgWG.Wait()
+}
+
+func (p *Poller) spawnBackground(task string, fn func(ctx context.Context)) bool {
+	p.bgMu.Lock()
+	if p.bgClosed || p.lifeCtx == nil || p.lifeCtx.Err() != nil {
+		p.bgMu.Unlock()
+		return false
+	}
+	p.bgWG.Add(1)
+	p.bgMu.Unlock()
+
+	go func() {
+		defer p.bgWG.Done()
+		defer func() {
+			if rec := recover(); rec != nil {
+				p.log.Error("cirehearsal: panic recovered in background waiter",
+					slog.String("task", task),
+					slog.Any("panic", rec),
+				)
+			}
+		}()
+		fn(p.lifeCtx)
+	}()
+	return true
 }
 
 // RegisterRoutes mounts POST /api/v1/ci/rehearse behind constant-time bearer
@@ -387,8 +444,10 @@ func (p *Poller) authorized(tok string) bool {
 	return matched == 1
 }
 
-// Run polls configured repositories outbound on PollInterval until ctx ends.
+// Run polls configured repositories outbound on PollInterval until ctx ends,
+// then cancels and drains any in-flight asynchronous waiters.
 func (p *Poller) Run(ctx context.Context) error {
+	defer p.Close()
 	_ = p.PollOnce(ctx)
 	ticker := time.NewTicker(p.pollInterval)
 	defer ticker.Stop()
@@ -623,10 +682,14 @@ func (p *Poller) processPRWithCoord(ctx context.Context, rc RepoConfig, pr PullR
 							timeout = p.rehearsalTimeout
 						}
 						if p.asyncWait {
-							waitParent := context.WithoutCancel(ctx)
-							go func(repo string, checkRunID int64, r DispatchReceipt, waitTimeout time.Duration, hasApproval bool) {
+							repo := rc.Repository
+							checkRunID := latest.ID
+							r := adoptedReceipt
+							waitTimeout := timeout
+							hasApproval := approved
+							if !p.spawnBackground("adopted_rehearsal_wait", func(waitCtx context.Context) {
 								defer p.releaseWait(r.WorkflowRunID)
-								if _, _, wErr := p.awaitAndComplete(waitParent, repo, checkRunID, r, waitTimeout, hasApproval); wErr != nil {
+								if _, _, wErr := p.awaitAndComplete(waitCtx, repo, checkRunID, r, waitTimeout, hasApproval); wErr != nil {
 									p.log.Warn("adopted ci rehearsal background wait completed with error",
 										slog.String("repo", repo),
 										slog.Int64("check_run_id", checkRunID),
@@ -634,7 +697,9 @@ func (p *Poller) processPRWithCoord(ctx context.Context, rc RepoConfig, pr PullR
 										slog.String("error", wErr.Error()),
 									)
 								}
-							}(rc.Repository, latest.ID, adoptedReceipt, timeout, approved)
+							}) {
+								p.releaseWait(r.WorkflowRunID)
+							}
 							return res, nil
 						}
 						defer p.releaseWait(adoptedReceipt.WorkflowRunID)
@@ -897,12 +962,17 @@ func (p *Poller) processPRWithCoord(ctx context.Context, rc RepoConfig, pr PullR
 	if p.waiter != nil {
 		claimed := p.claimWait(receipt.WorkflowRunID)
 		if p.asyncWait {
-			waitParent := context.WithoutCancel(ctx)
-			go func(repo string, checkRunID int64, r DispatchReceipt, waitTimeout time.Duration, hasApproval, release bool) {
+			repo := rc.Repository
+			checkRunID := queuedCR.ID
+			r := receipt
+			waitTimeout := timeout
+			hasApproval := approved
+			release := claimed
+			if !p.spawnBackground("rehearsal_wait", func(waitCtx context.Context) {
 				if release {
 					defer p.releaseWait(r.WorkflowRunID)
 				}
-				if _, _, wErr := p.awaitAndComplete(waitParent, repo, checkRunID, r, waitTimeout, hasApproval); wErr != nil {
+				if _, _, wErr := p.awaitAndComplete(waitCtx, repo, checkRunID, r, waitTimeout, hasApproval); wErr != nil {
 					p.log.Warn("ci rehearsal background wait completed with error",
 						slog.String("repo", repo),
 						slog.Int64("check_run_id", checkRunID),
@@ -910,7 +980,9 @@ func (p *Poller) processPRWithCoord(ctx context.Context, rc RepoConfig, pr PullR
 						slog.String("error", wErr.Error()),
 					)
 				}
-			}(rc.Repository, queuedCR.ID, receipt, timeout, approved, claimed)
+			}) && release {
+				p.releaseWait(r.WorkflowRunID)
+			}
 			return res, nil
 		}
 		if claimed {

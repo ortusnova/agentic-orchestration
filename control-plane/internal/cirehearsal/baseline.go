@@ -308,22 +308,33 @@ func (p *Poller) dispatchTrackedRefresh(ctx context.Context, req BaselineRefresh
 
 	if p.waiter != nil {
 		waitFn := func(wctx context.Context) {
+			recorded := false
+			defer func() {
+				if !recorded {
+					p.recordRefreshOutcome(key, false, "warm-baseline-refresh aborted")
+				}
+			}()
 			waitTimeout := 90 * time.Minute
 			tctx, cancel := context.WithTimeout(wctx, waitTimeout)
 			defer cancel()
 			outcome, werr := p.waiter.WaitCIRehearsal(tctx, receipt.WorkflowRunID)
 			if werr != nil {
+				recorded = true
 				p.recordRefreshOutcome(key, false, werr.Error())
 				return
 			}
 			if outcome.Conclusion != ConclusionSuccess || strings.TrimSpace(outcome.Error) != "" {
+				recorded = true
 				p.recordRefreshOutcome(key, false, firstNonEmpty(outcome.Error, outcome.Summary, "warm-baseline-refresh failed"))
 				return
 			}
+			recorded = true
 			p.recordRefreshOutcome(key, true, "")
 		}
 		if p.asyncWait {
-			go waitFn(context.WithoutCancel(ctx))
+			if !p.spawnBackground("baseline_refresh_wait", waitFn) {
+				p.recordRefreshOutcome(key, false, "poller shutting down")
+			}
 		} else {
 			waitFn(ctx)
 		}
