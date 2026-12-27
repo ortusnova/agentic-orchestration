@@ -781,3 +781,164 @@ func TestTelemetrySecurityScrubbingBoundedShutdownAndIndexerCorrelation(t *testi
 		t.Fatalf("expected embedder correlation tenants [tenant-git tenant-dav], got %v", gotTenants)
 	}
 }
+
+func TestDuplicateTenantHeadersRejectedAcrossAllAuthPaths(t *testing.T) {
+	introspectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"tenant_id": "tenant-a", "flow": "mcp", "job": "JOB-1", "allowed_mcp": []string{"org-context"},
+		})
+	}))
+	defer introspectSrv.Close()
+
+	auth := NewAuthenticator(AuthConfig{
+		ControlPlaneURL:     introspectSrv.URL,
+		ControlPlaneToken:   "ctrl-tok",
+		OperatorTokens:      []string{"tenant-a:op-tok-a"},
+		TrustOperatorProxy:  true,
+		TrustUserProxy:      true,
+		OperatorProxyGroups: []string{"operators"},
+		OperatorProxySecret: "proxy-secret",
+		HTTPClient:          introspectSrv.Client(),
+	})
+
+	cases := []struct {
+		name    string
+		setup   func(*http.Request)
+		tenants []string
+	}{
+		{
+			name: "worker_empty_then_spoofed",
+			setup: func(r *http.Request) {
+				r.Header.Set(DefaultIdentityHeader, "w1")
+				r.Header.Set("Authorization", "Bearer worker-tok-a")
+			},
+			tenants: []string{"", "tenant-b"},
+		},
+		{
+			name: "worker_valid_then_spoofed",
+			setup: func(r *http.Request) {
+				r.Header.Set(DefaultIdentityHeader, "w1")
+				r.Header.Set("Authorization", "Bearer worker-tok-a")
+			},
+			tenants: []string{"tenant-a", "tenant-b"},
+		},
+		{
+			name: "operator_empty_then_spoofed",
+			setup: func(r *http.Request) {
+				r.Header.Set("Authorization", "Bearer op-tok-a")
+			},
+			tenants: []string{"", "tenant-b"},
+		},
+		{
+			name: "operator_valid_then_spoofed",
+			setup: func(r *http.Request) {
+				r.Header.Set("Authorization", "Bearer op-tok-a")
+			},
+			tenants: []string{"tenant-a", "tenant-b"},
+		},
+		{
+			name: "operator_proxy_duplicate",
+			setup: func(r *http.Request) {
+				r.Header.Set(DefaultProxySecretHeader, "proxy-secret")
+				r.Header.Set(DefaultOperatorUserHeader, "alice")
+				r.Header.Set(DefaultOperatorGroupsHeader, "operators")
+			},
+			tenants: []string{"tenant-a", "tenant-b"},
+		},
+		{
+			name: "user_proxy_empty_then_valid",
+			setup: func(r *http.Request) {
+				r.Header.Set(DefaultProxySecretHeader, "proxy-secret")
+				r.Header.Set(DefaultOperatorUserHeader, "dave")
+				r.Header.Set(DefaultOperatorGroupsHeader, "users")
+			},
+			tenants: []string{"", "tenant-a"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/mcp/org-context", http.NoBody)
+			tc.setup(req)
+			for _, tid := range tc.tenants {
+				req.Header.Add(DefaultTenantHeader, tid)
+			}
+			_, err := auth.Authenticate(context.Background(), req)
+			var authErr *AuthError
+			if !errors.As(err, &authErr) || authErr.HTTPStatus != http.StatusForbidden {
+				t.Fatalf("Authenticate(%s) err = %v, want 403 AuthError", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestOperatorTokenDuplicateBindingsAndSecretSafeValidation(t *testing.T) {
+	// 1. Conflicting/duplicate token digest within OperatorTokens must fail closed.
+	dupSliceCfg := AuthConfig{
+		OperatorTokens: []string{"tenant-a:shared-secret-tok", "tenant-b:shared-secret-tok"},
+	}
+	if err := dupSliceCfg.Validate(); err == nil {
+		t.Fatal("expected duplicate token in OperatorTokens to fail Validate()")
+	}
+	dupSliceAuth := NewAuthenticator(dupSliceCfg)
+	req := httptest.NewRequest(http.MethodPost, "/mcp/org-context", http.NoBody)
+	req.Header.Set("Authorization", "Bearer shared-secret-tok")
+	if _, err := dupSliceAuth.Authenticate(context.Background(), req); err == nil {
+		t.Fatal("expected duplicate OperatorTokens config to fail closed in Authenticate()")
+	}
+
+	// 2. Conflicting/duplicate token digest across OperatorTokens and OperatorTokenTenants must fail closed.
+	dupCrossCfg := AuthConfig{
+		OperatorTokens:       []string{"tenant-a:cross-secret-tok"},
+		OperatorTokenTenants: map[string]string{"cross-secret-tok": "tenant-b"},
+	}
+	if err := dupCrossCfg.Validate(); err == nil {
+		t.Fatal("expected duplicate token across OperatorTokens and OperatorTokenTenants to fail Validate()")
+	}
+	dupCrossAuth := NewAuthenticator(dupCrossCfg)
+	req2 := httptest.NewRequest(http.MethodPost, "/mcp/org-context", http.NoBody)
+	req2.Header.Set("Authorization", "Bearer cross-secret-tok")
+	if _, err := dupCrossAuth.Authenticate(context.Background(), req2); err == nil {
+		t.Fatal("expected cross-source duplicate operator token config to fail closed in Authenticate()")
+	}
+
+	// 3. Invalid tenant prefix on a bare colon-containing secret must NEVER echo the prefix in errors.
+	const sensitivePrefix = "sk/secret-prefix-do-not-echo"
+	badPrefixCfg := AuthConfig{
+		OperatorTokens: []string{sensitivePrefix + ":super-secret-suffix"},
+	}
+	err := badPrefixCfg.Validate()
+	if err == nil {
+		t.Fatal("expected invalid tenant prefix to fail Validate()")
+	}
+	if strings.Contains(err.Error(), sensitivePrefix) || strings.Contains(err.Error(), "super-secret-suffix") {
+		t.Fatalf("Validate() error leaked raw token material: %q", err.Error())
+	}
+
+	// 4. Valid colon-containing tokens work cleanly via both <tenant>:<token:with:colon> and OperatorTokenTenants.
+	colonCfg := AuthConfig{
+		OperatorTokens: []string{"tenant-a:tok:with:colon:a"},
+		OperatorTokenTenants: map[string]string{
+			"tok:with:colon:b": "tenant-b",
+		},
+	}
+	if err := colonCfg.Validate(); err != nil {
+		t.Fatalf("valid colon-containing tokens failed Validate(): %v", err)
+	}
+	colonAuth := NewAuthenticator(colonCfg)
+	for _, tc := range []struct {
+		tok        string
+		wantTenant string
+	}{
+		{"tok:with:colon:a", "tenant-a"},
+		{"tok:with:colon:b", "tenant-b"},
+	} {
+		r := httptest.NewRequest(http.MethodPost, "/mcp/org-context", http.NoBody)
+		r.Header.Set("Authorization", "Bearer "+tc.tok)
+		caller, aerr := colonAuth.Authenticate(context.Background(), r)
+		if aerr != nil || caller.TenantID != tc.wantTenant {
+			t.Fatalf("Authenticate(%q) = (%+v, %v), want TenantID=%s", tc.tok, caller, aerr, tc.wantTenant)
+		}
+	}
+}

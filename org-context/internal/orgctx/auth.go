@@ -118,6 +118,7 @@ func parseOperatorTokenBindings(cfg AuthConfig) ([]pinnedOperatorToken, []string
 		bindings []pinnedOperatorToken
 		secrets  []string
 	)
+	seenDigests := make(map[[32]byte]string)
 	for _, entry := range cfg.OperatorTokens {
 		raw := strings.TrimSpace(entry)
 		if raw == "" {
@@ -130,10 +131,15 @@ func parseOperatorTokenBindings(cfg AuthConfig) ([]pinnedOperatorToken, []string
 		}
 		tid, err := ValidateTenantID(tenantRaw)
 		if err != nil {
-			return nil, nil, &ACLError{Message: fmt.Sprintf("operator token tenant binding: %v", err)}
+			return nil, nil, &ACLError{Message: "operator token tenant binding has invalid tenant_id"}
 		}
+		digest := sha256.Sum256([]byte(tok))
+		if _, exists := seenDigests[digest]; exists {
+			return nil, nil, &ACLError{Message: "duplicate operator token tenant binding"}
+		}
+		seenDigests[digest] = tid
 		bindings = append(bindings, pinnedOperatorToken{
-			digest:   sha256.Sum256([]byte(tok)),
+			digest:   digest,
 			tenantID: tid,
 		})
 		secrets = append(secrets, tok, raw)
@@ -145,10 +151,15 @@ func parseOperatorTokenBindings(cfg AuthConfig) ([]pinnedOperatorToken, []string
 		}
 		tid, err := ValidateTenantID(tenantRaw)
 		if err != nil {
-			return nil, nil, &ACLError{Message: fmt.Sprintf("operator token tenant binding: %v", err)}
+			return nil, nil, &ACLError{Message: "operator token tenant binding has invalid tenant_id"}
 		}
+		digest := sha256.Sum256([]byte(tok))
+		if _, exists := seenDigests[digest]; exists {
+			return nil, nil, &ACLError{Message: "duplicate operator token tenant binding"}
+		}
+		seenDigests[digest] = tid
 		bindings = append(bindings, pinnedOperatorToken{
-			digest:   sha256.Sum256([]byte(tok)),
+			digest:   digest,
 			tenantID: tid,
 		})
 		secrets = append(secrets, tok)
@@ -320,7 +331,11 @@ func (a *Authenticator) Authenticate(ctx context.Context, r *http.Request) (Auth
 		if err != nil {
 			return AuthenticatedCaller{}, err
 		}
-		return a.authenticateWorkerToken(ctx, workerID, tok, strings.TrimSpace(r.Header.Get(a.tenantHeader)))
+		claimedTenant, err := parseSingleTenantHeader(r, a.tenantHeader)
+		if err != nil {
+			return AuthenticatedCaller{}, err
+		}
+		return a.authenticateWorkerToken(ctx, workerID, tok, claimedTenant)
 	}
 
 	// Path 2: Tenant-pinned Operator Bearer token (when Authorization header is present).
@@ -333,9 +348,13 @@ func (a *Authenticator) Authenticate(ctx context.Context, r *http.Request) (Auth
 		if !ok || boundTenantID == "" {
 			return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusUnauthorized, RPCCode: -32001, Message: "invalid operator bearer token"}
 		}
-		// Never allow a caller-supplied tenant header to override or spoof the
-		// operator token's pinned tenant binding.
-		if claimed := strings.TrimSpace(r.Header.Get(a.tenantHeader)); claimed != "" {
+		// Never allow duplicate or mismatched tenant headers to override or spoof
+		// the operator token's pinned tenant binding.
+		claimed, err := parseSingleTenantHeader(r, a.tenantHeader)
+		if err != nil {
+			return AuthenticatedCaller{}, err
+		}
+		if claimed != "" {
 			claimedTID, cerr := ValidateTenantID(claimed)
 			if cerr != nil {
 				return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusForbidden, RPCCode: -32003, Message: cerr.Error()}
@@ -392,7 +411,11 @@ func (a *Authenticator) Authenticate(ctx context.Context, r *http.Request) (Auth
 		if user == "" {
 			return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusUnauthorized, RPCCode: -32001, Message: "authentication required"}
 		}
-		tenantID, err := a.resolveTenantID(r.Header.Get(a.tenantHeader))
+		rawTenant, err := parseSingleTenantHeader(r, a.tenantHeader)
+		if err != nil {
+			return AuthenticatedCaller{}, err
+		}
+		tenantID, err := a.resolveTenantID(rawTenant)
 		if err != nil {
 			return AuthenticatedCaller{}, err
 		}
@@ -570,18 +593,33 @@ func (a *Authenticator) matchOperatorToken(tok string) (string, bool) {
 		return "", false
 	}
 	cand := sha256.Sum256([]byte(tok))
-	matched := 0
+	matches := 0
 	var tenantID string
 	for _, entry := range a.operatorTokens {
 		if subtle.ConstantTimeCompare(cand[:], entry.digest[:]) == 1 {
-			matched = 1
+			matches++
 			tenantID = entry.tenantID
 		}
 	}
-	if matched != 1 || tenantID == "" {
+	if matches != 1 || tenantID == "" {
 		return "", false
 	}
 	return tenantID, true
+}
+
+func parseSingleTenantHeader(r *http.Request, headerName string) (string, error) {
+	vals := r.Header.Values(headerName)
+	if len(vals) > 1 {
+		return "", &AuthError{
+			HTTPStatus: http.StatusForbidden,
+			RPCCode:    -32003,
+			Message:    "multiple tenant headers are not allowed",
+		}
+	}
+	if len(vals) == 0 {
+		return "", nil
+	}
+	return strings.TrimSpace(vals[0]), nil
 }
 
 func parseSingleBearer(r *http.Request) (string, error) {
