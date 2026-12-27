@@ -93,15 +93,15 @@ func probeInteractiveProviderFallback(ctx context.Context, r *Runner, _ FlowSpec
 	//    X-Ortus-Probe-Fallback: quota_exceeded and verify gateway/fallback
 	//    detaches and preserves the live sandbox tunnel.
 	sess1, err := dialProbeACPSession(ctx, r.cfg.ACPURL+"/v1/acp/session", http.Header{
-		"Authorization":           {"Bearer " + ctrlTok},
-		"X-Ortus-Dispatch-ID":     {dispatchID},
-		"X-Ortus-Job-ID":          {jobID},
-		"X-Ortus-Attempt":         {"1"},
-		"X-Ortus-Policy":          {"build"},
-		"X-Ortus-Provider":        {"agy"},
-		"X-Ortus-Probe-Fallback":  {"quota_exceeded"},
-		"X-Ortus-Principal":       {"user:e2e-provider-fallback"},
-		"X-Ortus-Workstream-ID":   {jobID},
+		"Authorization":          {"Bearer " + ctrlTok},
+		"X-Ortus-Dispatch-ID":    {dispatchID},
+		"X-Ortus-Job-ID":         {jobID},
+		"X-Ortus-Attempt":        {"1"},
+		"X-Ortus-Policy":         {"build"},
+		"X-Ortus-Provider":       {"agy"},
+		"X-Ortus-Probe-Fallback": {"quota_exceeded"},
+		"X-Ortus-Principal":      {"user:e2e-provider-fallback"},
+		"X-Ortus-Workstream-ID":  {jobID},
 	})
 	if err != nil {
 		return ProbeResult{}, fmt.Errorf("session 1 (agy probe fallback): %w", err)
