@@ -198,6 +198,7 @@ ext.Module("api_http") {
     ]
     uses = [
         ael.Use(ref.component("api_domain")) { purpose = "Resolve canonical Principal identities, TenantID, normalize RBAC roles, and enforce fail-closed role and MFA checks." }
+        ael.Use(ref.component("pkg_httpx")) { purpose = "Enforce canonical post-DNS SSRF filtering, TLS 1.2+, and redirect rejection on OIDC and escalation webhook clients." }
         ael.Use(ref.component("api_service")) { purpose = "Delegate tenant, catalog, WorkClass policy, and onboarding business logic to DI-injectable core domain services." }
         ael.Use(ref.component("cp_ports")) { purpose = "Depend on pluggable Orchestrator, IdentityProvider, ForgeProvider, and ObservabilityProvider interfaces." }
         ael.Use(ref.component("cp_forge")) { purpose = "Delegate GitHub/Forgejo API clients and HMAC webhook verification to internal/forge providers." }

@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpclient"
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
 )
 
 const (
@@ -162,14 +163,20 @@ func (rt *piHTTPMultiplexRuntime) openHandle(opts DriverStartOptions, egressURL 
 		logger = slog.New(slog.DiscardHandler)
 	}
 	return &piHTTPSession{
-		rt:          rt,
-		opts:        opts,
-		egressURL:   egressURL,
-		protocol:    cmp.Or(opts.Agent.Protocol, rt.protocol, piProtocolOpenAIChat),
-		model:       opts.Model,
-		logger:      logger,
-		sessions:    make(map[string]*piSessionState),
-		mcpHTTP:     &http.Client{Timeout: 2 * time.Minute},
+		rt:        rt,
+		opts:      opts,
+		egressURL: egressURL,
+		protocol:  cmp.Or(opts.Agent.Protocol, rt.protocol, piProtocolOpenAIChat),
+		model:     opts.Model,
+		logger:    logger,
+		sessions:  make(map[string]*piSessionState),
+		mcpHTTP: httpx.NewOutboundClient(httpx.OutboundPolicy{
+			AllowLoopback:       true,
+			AllowedHosts:        []string{"127.0.0.1", "localhost", "::1"},
+			RequireAllowedHosts: true,
+			RedirectMode:        httpx.RedirectReject,
+			Timeout:             2 * time.Minute,
+		}),
 		releaseSlot: func() { rt.activeCount.Add(-1); <-rt.sem },
 	}, nil
 }

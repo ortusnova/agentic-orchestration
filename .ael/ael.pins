@@ -128,7 +128,7 @@
         "control-plane::internal::api::store::postgres_rls_all_tables_test::TestPostgresRLSAll24TenantTablesAndImmutability": {
           "file": "control-plane/internal/api/store/postgres_rls_all_tables_test.go",
           "signature_hash": "e30066ebf5a1bf9f5b126afdb8295226440b5d714fb2a32c37649b8b3f036cb8",
-          "body_hash": "8cef5c6252491ef8307f0b75916255a378f8b8fbae8e2a9a86643e26764422a2"
+          "body_hash": "cb00b812871a0218279cb6fad97098d3fcacbafc034a62786f84bb1a09bffe72"
         },
         "control-plane::internal::api::store::store_test::TestCrossTenantIsolation": {
           "file": "control-plane/internal/api/store/store_test.go",
