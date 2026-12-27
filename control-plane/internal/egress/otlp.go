@@ -104,13 +104,14 @@ type otlpExporter struct {
 	requestTimeout time.Duration
 	drainTimeout   time.Duration
 
-	shutdownCtx    context.Context
-	shutdownCancel context.CancelFunc
+	shutdownCancel  context.CancelFunc
+	stopParentWatch func() bool
 
-	ch     chan otlpEvent
-	wg     sync.WaitGroup
-	mu     sync.Mutex
-	closed bool
+	ch          chan otlpEvent
+	wg          sync.WaitGroup
+	mu          sync.Mutex
+	closed      bool
+	parentTimer *time.Timer
 }
 
 func newOTLPExporter(ctx context.Context, endpoint, deployEnv string, log *slog.Logger) *otlpExporter {
@@ -124,7 +125,7 @@ func newOTLPExporter(ctx context.Context, endpoint, deployEnv string, log *slog.
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	shutdownCtx, shutdownCancel := context.WithCancel(ctx)
+	shutdownCtx, shutdownCancel := context.WithCancel(context.WithoutCancel(ctx))
 	e := &otlpExporter{
 		endpoint:       ep,
 		deployEnv:      deployEnv,
@@ -132,10 +133,21 @@ func newOTLPExporter(ctx context.Context, endpoint, deployEnv string, log *slog.
 		log:            log,
 		requestTimeout: defaultOTLPRequestTimeout,
 		drainTimeout:   defaultOTLPDrainTimeout,
-		shutdownCtx:    shutdownCtx,
 		shutdownCancel: shutdownCancel,
 		ch:             make(chan otlpEvent, 256),
 	}
+	e.stopParentWatch = context.AfterFunc(ctx, func() {
+		e.mu.Lock()
+		defer e.mu.Unlock()
+		if e.closed || e.parentTimer != nil {
+			return
+		}
+		drain := e.drainTimeout
+		if drain <= 0 {
+			drain = defaultOTLPDrainTimeout
+		}
+		e.parentTimer = time.AfterFunc(drain, e.shutdownCancel)
+	})
 	e.wg.Add(1)
 	go e.loop(shutdownCtx)
 	return e
@@ -165,20 +177,29 @@ func (e *otlpExporter) close() {
 	if e == nil {
 		return
 	}
+	if e.stopParentWatch != nil {
+		e.stopParentWatch()
+	}
 	e.mu.Lock()
 	if !e.closed {
 		e.closed = true
 		close(e.ch)
 	}
+	drain := e.drainTimeout
 	e.mu.Unlock()
 
-	drain := e.drainTimeout
 	if drain <= 0 {
 		drain = defaultOTLPDrainTimeout
 	}
 	timer := time.AfterFunc(drain, e.shutdownCancel)
 	e.wg.Wait()
 	timer.Stop()
+	e.mu.Lock()
+	if e.parentTimer != nil {
+		e.parentTimer.Stop()
+		e.parentTimer = nil
+	}
+	e.mu.Unlock()
 	e.shutdownCancel()
 }
 
@@ -189,11 +210,19 @@ func (e *otlpExporter) loop(ctx context.Context) {
 		}
 		e.wg.Done()
 	}()
-	for ev := range e.ch {
-		if ctx.Err() != nil {
+	for {
+		select {
+		case <-ctx.Done():
 			return
+		case ev, ok := <-e.ch:
+			if !ok {
+				return
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			e.sendEvent(ctx, ev)
 		}
-		e.sendEvent(ctx, ev)
 	}
 }
 

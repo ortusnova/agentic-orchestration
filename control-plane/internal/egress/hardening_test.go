@@ -259,3 +259,74 @@ func TestOTLPExporter_ShutdownCancelsHangingCollector(t *testing.T) {
 		t.Fatal("expected at least one OTLP request attempt before drain cancel")
 	}
 }
+
+func TestOTLPExporter_ParentCancelDrainsWithinTimeoutAndCancelsHang(t *testing.T) {
+	t.Parallel()
+
+	t.Run("flushes_post_cancel_events_within_drain_timeout", func(t *testing.T) {
+		t.Parallel()
+
+		var metricsHits, tracesHits atomic.Int32
+		collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/v1/metrics"):
+				metricsHits.Add(1)
+			case strings.HasSuffix(r.URL.Path, "/v1/traces"):
+				tracesHits.Add(1)
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer collector.Close()
+
+		parentCtx, cancel := context.WithCancel(t.Context())
+		exp := newOTLPExporter(parentCtx, collector.URL, "test", nil)
+		exp.drainTimeout = 1 * time.Second
+
+		// Simulate SIGTERM cancelling parent context BEFORE final billing events are emitted and flushed.
+		cancel()
+		exp.emit(otlpEvent{TenantID: "tenant-sigterm", JobID: "job-final-1"})
+		exp.close()
+
+		if metricsHits.Load() == 0 || tracesHits.Load() == 0 {
+			t.Fatalf("expected post-cancel OTLP flush to succeed within drainTimeout, got metrics=%d traces=%d",
+				metricsHits.Load(), tracesHits.Load())
+		}
+	})
+
+	t.Run("cancels_hanging_collector_after_parent_cancel_drain_timeout", func(t *testing.T) {
+		t.Parallel()
+
+		var started atomic.Int32
+		blockCh := make(chan struct{})
+		hangingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			started.Add(1)
+			select {
+			case <-r.Context().Done():
+			case <-blockCh:
+			}
+		}))
+		defer func() {
+			close(blockCh)
+			hangingSrv.Close()
+		}()
+
+		parentCtx, cancel := context.WithCancel(t.Context())
+		exp := newOTLPExporter(parentCtx, hangingSrv.URL, "test", nil)
+		exp.requestTimeout = 30 * time.Second
+		exp.drainTimeout = 150 * time.Millisecond
+
+		cancel()
+		exp.emit(otlpEvent{TenantID: "tenant-hang", JobID: "job-hang-post-cancel"})
+
+		start := time.Now()
+		exp.close()
+		elapsed := time.Since(start)
+
+		if elapsed > 2*time.Second {
+			t.Fatalf("egress otlpExporter.close() took %v after parent cancel on hanging collector, want bounded drain", elapsed)
+		}
+		if started.Load() == 0 {
+			t.Fatal("expected at least one OTLP request attempt before parent drain timeout")
+		}
+	})
+}

@@ -450,7 +450,9 @@ func (g *Gateway) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			g.CloseContext(ctx)
+			closeCtx, cancelClose := context.WithTimeout(context.WithoutCancel(ctx), defaultRetireSyncTimeout)
+			g.CloseContext(closeCtx)
+			cancelClose()
 			return
 		case <-ticker.C:
 			now := g.now()
@@ -466,7 +468,9 @@ func (g *Gateway) Run(ctx context.Context) {
 // CONNECT proxy, in-memory sandbox registrations/tokens, and flushes OTLP
 // telemetry.
 func (g *Gateway) Close() {
-	g.CloseContext(g.baseCtx)
+	closeCtx, cancelClose := context.WithTimeout(context.WithoutCancel(g.baseCtx), defaultRetireSyncTimeout)
+	defer cancelClose()
+	g.CloseContext(closeCtx)
 }
 
 // CloseContext tears down active sessions, pooled acp-sub processes, the
@@ -485,7 +489,9 @@ func (g *Gateway) CloseContext(ctx context.Context) {
 		g.baseCancel()
 		g.sessionsWG.Wait()
 		if g.acpSubPool != nil {
-			g.acpSubPool.CloseContext(ctx)
+			poolCtx, cancelPool := context.WithTimeout(context.WithoutCancel(ctx), defaultRetireSyncTimeout)
+			g.acpSubPool.CloseContext(poolCtx)
+			cancelPool()
 		}
 		_ = g.proxy.Close()
 		g.sandboxes.Close()

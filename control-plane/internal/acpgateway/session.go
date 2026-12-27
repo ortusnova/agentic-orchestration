@@ -613,7 +613,7 @@ func (s *acpBridgeSession) run(parentCtx context.Context) {
 		if sid := s.activeSessionID(); sid != "" && s.poolLease != nil {
 			s.poolLease.UnregisterPermissionScope(sid)
 			if !s.poolFatal && s.agent != nil {
-				closeCtx, closeCancel := context.WithTimeout(cleanupCtx, 2*time.Second)
+				closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(cleanupCtx), 2*time.Second)
 				if cerr := s.agent.CloseSession(closeCtx, sid); errors.Is(cerr, acpclient.ErrProcess) {
 					s.poolFatal = true
 				}
@@ -622,7 +622,7 @@ func (s *acpBridgeSession) run(parentCtx context.Context) {
 		}
 		s.permScope.Clear()
 		if s.poolLease != nil {
-			relCtx, relCancel := context.WithTimeout(cleanupCtx, 10*time.Second)
+			relCtx, relCancel := context.WithTimeout(context.WithoutCancel(cleanupCtx), 10*time.Second)
 			s.poolLease.Release(relCtx, s.poolFatal)
 			relCancel()
 		} else if s.agent != nil {

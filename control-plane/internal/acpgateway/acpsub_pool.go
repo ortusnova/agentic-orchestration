@@ -459,7 +459,7 @@ func (p *ACPSubPool) AcquireForTenant(ctx context.Context, tenantID, uid string,
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
-		retireCtx, cancelRetire := p.retireContext(ctx)
+		retireCtx, cancelRetire := p.retireContext(context.WithoutCancel(ctx))
 		p.retireProcess(retireCtx, proc, "shutdown")
 		cancelRetire()
 		return nil, errors.New("acp-gateway pool: shutting down")

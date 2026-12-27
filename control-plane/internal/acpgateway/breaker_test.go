@@ -70,7 +70,7 @@ func TestOTLPExporterAttributesAndRedaction(t *testing.T) {
 	}))
 	defer collector.Close()
 
-	exp := newOTLPExporter(t.Context(), collector.URL, "prod", nil)
+	exp := newOTLPExporter(t.Context(), collector.URL, "prod")
 	now := time.Now().UTC()
 	exp.emit(OTLPEvent{
 		Start:         now.Add(-250 * time.Millisecond),

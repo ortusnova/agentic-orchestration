@@ -3,12 +3,15 @@ package acpgateway
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -433,7 +436,7 @@ func TestOTLPExporter_ShutdownCancelsHangingCollector(t *testing.T) {
 		hangingSrv.Close()
 	}()
 
-	exp := newOTLPExporter(t.Context(), hangingSrv.URL, "test", nil)
+	exp := newOTLPExporter(t.Context(), hangingSrv.URL, "test")
 	exp.requestTimeout = 30 * time.Second
 	exp.drainTimeout = 120 * time.Millisecond
 
@@ -450,5 +453,395 @@ func TestOTLPExporter_ShutdownCancelsHangingCollector(t *testing.T) {
 	}
 	if started.Load() == 0 {
 		t.Fatal("expected at least one OTLP request attempt before drain cancel")
+	}
+}
+
+func TestOTLPExporter_ParentCancelDrainsWithinTimeoutAndCancelsHang(t *testing.T) {
+	t.Parallel()
+
+	t.Run("flushes_post_cancel_events_within_drain_timeout", func(t *testing.T) {
+		t.Parallel()
+
+		var metricsHits, tracesHits atomic.Int32
+		collector := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case strings.HasSuffix(r.URL.Path, "/v1/metrics"):
+				metricsHits.Add(1)
+			case strings.HasSuffix(r.URL.Path, "/v1/traces"):
+				tracesHits.Add(1)
+			}
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer collector.Close()
+
+		parentCtx, cancel := context.WithCancel(t.Context())
+		exp := newOTLPExporter(parentCtx, collector.URL, "test")
+		exp.drainTimeout = 1 * time.Second
+
+		// Simulate SIGTERM cancelling parent context BEFORE final session events are emitted and flushed.
+		cancel()
+		exp.emit(OTLPEvent{TenantID: "tenant-sigterm", JobID: "job-final-1"})
+		exp.close()
+
+		if metricsHits.Load() == 0 || tracesHits.Load() == 0 {
+			t.Fatalf("expected post-cancel OTLP flush to succeed within drainTimeout, got metrics=%d traces=%d",
+				metricsHits.Load(), tracesHits.Load())
+		}
+	})
+
+	t.Run("cancels_hanging_collector_after_parent_cancel_drain_timeout", func(t *testing.T) {
+		t.Parallel()
+
+		var started atomic.Int32
+		blockCh := make(chan struct{})
+		hangingSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			started.Add(1)
+			select {
+			case <-r.Context().Done():
+			case <-blockCh:
+			}
+		}))
+		defer func() {
+			close(blockCh)
+			hangingSrv.Close()
+		}()
+
+		parentCtx, cancel := context.WithCancel(t.Context())
+		exp := newOTLPExporter(parentCtx, hangingSrv.URL, "test")
+		exp.requestTimeout = 30 * time.Second
+		exp.drainTimeout = 150 * time.Millisecond
+
+		cancel()
+		exp.emit(OTLPEvent{TenantID: "tenant-hang", JobID: "job-hang-post-cancel"})
+
+		start := time.Now()
+		exp.close()
+		elapsed := time.Since(start)
+
+		if elapsed > 2*time.Second {
+			t.Fatalf("acpgateway otlpExporter.close() took %v after parent cancel on hanging collector, want bounded drain", elapsed)
+		}
+		if started.Load() == 0 {
+			t.Fatal("expected at least one OTLP request attempt before parent drain timeout")
+		}
+	})
+}
+
+type closeTrackingPoolDriver struct {
+	mu               sync.Mutex
+	closeSessionErrs []error
+	closedSIDs       []string
+	closeCalled      atomic.Int32
+}
+
+func (d *closeTrackingPoolDriver) Name() string                      { return DriverNameAgy }
+func (d *closeTrackingPoolDriver) ValidateAgent(_ AgentConfig) error { return nil }
+
+func (d *closeTrackingPoolDriver) Start(_ context.Context, _ DriverStartOptions) (ACPAgentSession, error) {
+	return &closeTrackingPoolAgent{
+		fakePoolSession: &fakePoolSession{
+			driver:   &fakePoolDriver{name: DriverNameAgy},
+			pid:      4242,
+			sessions: make(map[string]acpclient.NewSessionOptions),
+		},
+		drv: d,
+	}, nil
+}
+
+type closeTrackingPoolAgent struct {
+	*fakePoolSession
+	drv *closeTrackingPoolDriver
+}
+
+func (a *closeTrackingPoolAgent) CloseSession(ctx context.Context, sid string) error {
+	a.drv.closeCalled.Add(1)
+	a.drv.mu.Lock()
+	a.drv.closedSIDs = append(a.drv.closedSIDs, sid)
+	a.drv.closeSessionErrs = append(a.drv.closeSessionErrs, ctx.Err())
+	a.drv.mu.Unlock()
+	return ctx.Err()
+}
+
+func TestACPSessionTeardownOnParentCancel_CloseSessionAndWriteBackSucceed(t *testing.T) {
+	t.Parallel()
+
+	bao := newFakeOpenBaoServer(t, "s.bao-teardown-tok")
+	bao.PutForTenant("tenant-teardown", "alice", "agy", map[string]any{
+		"files": map[string]any{"oauth_creds.json": `{"access_token":"tok-v1"}`},
+	})
+
+	sandboxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer sandboxSrv.Close()
+
+	drv := &closeTrackingPoolDriver{}
+	reg := DefaultDrivers()
+	reg.Register(drv)
+
+	agentCfg := AgentConfig{
+		Name:        "agy",
+		Provider:    "agy",
+		Driver:      DriverNameAgy,
+		Adapter:     AdapterTypeACPSub,
+		Scope:       ScopePersonal,
+		Multiplexed: true,
+		IdleTimeout: 5 * time.Minute,
+		MaxUptime:   30 * time.Minute,
+		MaxSessions: 4,
+	}
+	pol := &Policy{
+		Version:       1,
+		DefaultPolicy: "default",
+		Agents:        map[string]AgentConfig{"agy": agentCfg},
+		Policies:      map[string]PolicyTarget{"default": {Agent: "agy"}},
+	}
+
+	gw, err := NewContext(t.Context(), Config{
+		PolicyStore:             NewPolicyStore(pol, reg),
+		Drivers:                 reg,
+		ControlPlaneURL:         "http://127.0.0.1:1",
+		ControlToken:            secret.New("ctrl-tok"),
+		AllowLoopbackSandboxURL: true,
+		OpenBao: OpenBaoConfig{
+			Addr:             bao.srv.URL,
+			Token:            secret.New("s.bao-teardown-tok"),
+			AllowHTTP:        true,
+			HydrationBaseDir: filepath.Join(t.TempDir(), "creds"),
+		},
+	}, nil)
+	if err != nil {
+		t.Fatalf("NewContext: %v", err)
+	}
+	defer gw.Close()
+
+	key := SandboxKey{
+		TenantID:   "tenant-teardown",
+		DispatchID: "disp-teardown",
+		JobID:      "job-teardown",
+		Attempt:    1,
+	}
+	if err := gw.sandboxes.RegisterHTTPForTenant(key, sandboxSrv.URL, "sb-tok", "tenant-teardown", time.Minute); err != nil {
+		t.Fatalf("sandboxes.RegisterHTTPForTenant: %v", err)
+	}
+	sbLease, err := gw.sandboxes.ClaimContext(t.Context(), key)
+	if err != nil {
+		t.Fatalf("sandboxes.ClaimContext: %v", err)
+	}
+
+	serverConn, clientConn := net.Pipe()
+	defer func() { _ = clientConn.Close() }()
+
+	parentCtx, cancelParent := context.WithCancel(t.Context())
+	defer cancelParent()
+	sess := &acpBridgeSession{
+		gw:       gw,
+		key:      key,
+		tenantID: "tenant-teardown",
+		conn:     serverConn,
+		reader:   bufio.NewReader(serverConn),
+		lease:    sbLease,
+		driver:   drv,
+		principal: PrincipalContext{
+			TenantID:  "tenant-teardown",
+			Principal: "user:alice",
+		},
+		credAccess: CredentialAccess{
+			CredentialOwnerUID: "alice",
+		},
+		resolved: ResolvedPolicy{
+			AgentName: "agy",
+			Provider:  "agy",
+			Adapter:   AdapterTypeACPSub,
+			Agent:     agentCfg,
+		},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		sess.run(parentCtx)
+	}()
+
+	// Drive real initialize + session/new RPCs so the pooled process is acquired,
+	// credentials are hydrated, and an active sessionID is registered.
+	clientReader := bufio.NewReader(clientConn)
+	sendRPC := func(line string) map[string]any {
+		t.Helper()
+		if _, werr := clientConn.Write([]byte(line + "\n")); werr != nil {
+			t.Fatalf("write RPC %s: %v", line, werr)
+		}
+		respLine, rerr := clientReader.ReadString('\n')
+		if rerr != nil {
+			t.Fatalf("read RPC response: %v", rerr)
+		}
+		var doc map[string]any
+		if uerr := json.Unmarshal([]byte(respLine), &doc); uerr != nil {
+			t.Fatalf("unmarshal RPC response %q: %v", respLine, uerr)
+		}
+		return doc
+	}
+	_ = sendRPC(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)
+	newSessResp := sendRPC(`{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/work"}}`)
+	resObj, _ := newSessResp["result"].(map[string]any)
+	activeSID, _ := resObj["sessionId"].(string)
+	if activeSID == "" {
+		t.Fatalf("session/new did not return sessionId: %+v", newSessResp)
+	}
+
+	// Simulate an in-session OAuth token refresh on disk before parentCtx cancels.
+	credFile := filepath.Join(sess.poolLease.proc.cred.Dir, "oauth_creds.json")
+	if err := os.WriteFile(credFile, []byte(`{"access_token":"tok-v2-refreshed"}`), 0o600); err != nil {
+		t.Fatalf("write refreshed cred: %v", err)
+	}
+
+	// Cancel parentCtx while the session is active, then close the peer pipe so
+	// sess.run exits into its teardown defer with parentCtx already canceled.
+	cancelParent()
+	_ = clientConn.Close()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("sess.run did not exit after parentCtx cancellation")
+	}
+
+	if drv.closeCalled.Load() != 1 {
+		t.Fatalf("CloseSession call count = %d, want 1", drv.closeCalled.Load())
+	}
+	drv.mu.Lock()
+	gotCloseErr := drv.closeSessionErrs[0]
+	gotSID := drv.closedSIDs[0]
+	drv.mu.Unlock()
+	if gotCloseErr != nil {
+		t.Fatalf("CloseSession saw canceled context: %v (want nil)", gotCloseErr)
+	}
+	if gotSID != activeSID {
+		t.Fatalf("CloseSession sid = %q, want %q", gotSID, activeSID)
+	}
+
+	entry, ok := bao.GetForTenant("tenant-teardown", "alice", "agy")
+	if !ok {
+		t.Fatal("expected OpenBao entry for tenant-teardown/alice/agy")
+	}
+	if entry.version < 2 {
+		t.Fatalf("OpenBao credential version = %d, want >= 2 (SyncWriteBack must succeed after parentCtx cancel)", entry.version)
+	}
+	files, _ := entry.data["files"].(map[string]any)
+	rawCred, _ := files["oauth_creds.json"].(string)
+	decodedCred, decErr := base64.StdEncoding.DecodeString(strings.TrimPrefix(rawCred, "base64:"))
+	if decErr != nil {
+		decodedCred = []byte(rawCred)
+	}
+	if !strings.Contains(string(decodedCred), "tok-v2-refreshed") {
+		t.Fatalf("OpenBao persisted oauth_creds.json = %q (decoded %q), want refreshed token", rawCred, string(decodedCred))
+	}
+}
+
+func TestGatewayShutdownWriteBackOnCloseAndRunCancel(t *testing.T) {
+	t.Parallel()
+
+	for _, mode := range []string{"gateway_close", "gateway_run_cancel"} {
+		t.Run(mode, func(t *testing.T) {
+			t.Parallel()
+
+			bao := newFakeOpenBaoServer(t, "s.bao-gw-shut-tok")
+			bao.PutForTenant("tenant-shut", "bob", "agy", map[string]any{
+				"files": map[string]any{"oauth_creds.json": `{"access_token":"bob-v1"}`},
+			})
+
+			drv := &closeTrackingPoolDriver{}
+			reg := DefaultDrivers()
+			reg.Register(drv)
+
+			pol := &Policy{
+				Version:       1,
+				DefaultPolicy: "default",
+				Agents: map[string]AgentConfig{
+					"agy": {
+						Name:        "agy",
+						Provider:    "agy",
+						Driver:      DriverNameAgy,
+						Adapter:     AdapterTypeACPSub,
+						Scope:       ScopePersonal,
+						Multiplexed: true,
+						IdleTimeout: 5 * time.Minute,
+						MaxUptime:   30 * time.Minute,
+						MaxSessions: 4,
+					},
+				},
+				Policies: map[string]PolicyTarget{
+					"default": {Agent: "agy"},
+				},
+			}
+
+			runCtx, cancelRun := context.WithCancel(t.Context())
+			defer cancelRun()
+			gw, err := NewContext(runCtx, Config{
+				PolicyStore:     NewPolicyStore(pol, reg),
+				Drivers:         reg,
+				ControlPlaneURL: "http://127.0.0.1:1",
+				ControlToken:    secret.New("ctrl-tok"),
+				OpenBao: OpenBaoConfig{
+					Addr:             bao.srv.URL,
+					Token:            secret.New("s.bao-gw-shut-tok"),
+					AllowHTTP:        true,
+					HydrationBaseDir: filepath.Join(t.TempDir(), "creds"),
+				},
+			}, nil)
+			if err != nil {
+				t.Fatalf("NewContext: %v", err)
+			}
+
+			// Acquire and release a pooled process so it remains warm in the pool,
+			// then mutate its credential file to simulate a background token refresh.
+			lease, err := gw.ACPSubPool().AcquireForTenant(runCtx, "tenant-shut", "bob", pol.Agents["agy"], drv, gw.ProxyURL())
+			if err != nil {
+				gw.Close()
+				t.Fatalf("AcquireForTenant: %v", err)
+			}
+			credFile := filepath.Join(lease.proc.cred.Dir, "oauth_creds.json")
+			lease.Release(runCtx, false)
+
+			if err := os.WriteFile(credFile, []byte(`{"access_token":"bob-v2-on-shutdown"}`), 0o600); err != nil {
+				gw.Close()
+				t.Fatalf("write refreshed cred: %v", err)
+			}
+
+			switch mode {
+			case "gateway_close":
+				gw.Close()
+				cancelRun()
+			case "gateway_run_cancel":
+				runDone := make(chan struct{})
+				go func() {
+					defer close(runDone)
+					gw.Run(runCtx)
+				}()
+				cancelRun()
+				select {
+				case <-runDone:
+				case <-time.After(3 * time.Second):
+					t.Fatal("Gateway.Run did not exit after runCtx cancellation")
+				}
+			}
+
+			entry, ok := bao.GetForTenant("tenant-shut", "bob", "agy")
+			if !ok {
+				t.Fatal("expected OpenBao entry for tenant-shut/bob/agy")
+			}
+			if entry.version < 2 {
+				t.Fatalf("%s: OpenBao credential version = %d, want >= 2 (SyncWriteBack must succeed on shutdown)", mode, entry.version)
+			}
+			files, _ := entry.data["files"].(map[string]any)
+			rawCred, _ := files["oauth_creds.json"].(string)
+			decodedCred, decErr := base64.StdEncoding.DecodeString(strings.TrimPrefix(rawCred, "base64:"))
+			if decErr != nil {
+				decodedCred = []byte(rawCred)
+			}
+			if !strings.Contains(string(decodedCred), "bob-v2-on-shutdown") {
+				t.Fatalf("%s: OpenBao persisted oauth_creds.json = %q (decoded %q), want refreshed token", mode, rawCred, string(decodedCred))
+			}
+		})
 	}
 }

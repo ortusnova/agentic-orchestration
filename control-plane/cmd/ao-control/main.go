@@ -218,7 +218,9 @@ func runWithForgeClient(ctx context.Context, args []string, stderr io.Writer, si
 			egGate.Close()
 		}
 		if acpGW != nil {
-			acpGW.CloseContext(closeCtx)
+			acpCloseCtx, acpCancel := context.WithTimeout(context.WithoutCancel(closeCtx), 5*time.Second)
+			acpGW.CloseContext(acpCloseCtx)
+			acpCancel()
 		}
 		bgWG.Wait()
 	}
