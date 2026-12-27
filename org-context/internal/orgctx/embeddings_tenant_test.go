@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"sync"
 	"testing"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestEgressEmbeddingClientPropagatesTenantHeader(t *testing.T) {
@@ -24,32 +26,33 @@ func TestEgressEmbeddingClientPropagatesTenantHeader(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	t.Setenv("ORG_CONTEXT_DEFAULT_TENANT_ID", "should-be-ignored")
+
 	client, err := NewEgressEmbeddingClient(EmbeddingConfig{
-		EgressURL:       srv.URL,
-		ModelAlias:      "embed",
-		Dimensions:      3,
-		Token:           "internal-tok",
-		DefaultTenantID: "tenant-default",
-		HTTPClient:      srv.Client(),
+		EgressURL:  srv.URL,
+		ModelAlias: "embed",
+		Dimensions: 3,
+		Token:      secret.New("internal-tok"),
+		HTTPClient: srv.Client(),
 	})
 	if err != nil {
 		t.Fatalf("NewEgressEmbeddingClient: %v", err)
 	}
 
-	// 1. Explicit verified tenant_id from context takes precedence.
+	// 1. Explicit verified tenant_id from context is propagated.
 	ctxA := WithCorrelation(context.Background(), CorrelationAttrs{TenantID: "tenant-a"})
 	if _, err := client.Embed(ctxA, []string{"hello"}); err != nil {
 		t.Fatalf("Embed(tenant-a): %v", err)
 	}
 
-	// 2. Missing context tenant falls back to configured DefaultTenantID.
-	if _, err := client.Embed(context.Background(), []string{"world"}); err != nil {
-		t.Fatalf("Embed(default): %v", err)
+	// 2. Missing context tenant fails closed (never falls back to ambient env or "default").
+	if _, err := client.Embed(context.Background(), []string{"world"}); err == nil {
+		t.Fatal("Embed without tenant_id in context must fail closed")
 	}
 
 	mu.Lock()
 	defer mu.Unlock()
-	if len(seenTenants) != 2 || seenTenants[0] != "tenant-a" || seenTenants[1] != "tenant-default" {
-		t.Fatalf("seen X-Tenant-ID headers = %v, want [tenant-a tenant-default]", seenTenants)
+	if len(seenTenants) != 1 || seenTenants[0] != "tenant-a" {
+		t.Fatalf("seen X-Tenant-ID headers = %v, want [tenant-a]", seenTenants)
 	}
 }

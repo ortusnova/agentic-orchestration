@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strconv"
@@ -12,7 +13,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
-	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/filespolicy"
 )
 
@@ -44,7 +45,7 @@ func (m *InteractiveSessionManager) Grant(ctx context.Context, principal domain.
 		cg, cerr := m.filesPolicy.MintCapabilityGrant(filespolicy.MintGrantRequest{
 			Caller:    callerFromPrincipal(principal),
 			Profile:   sess.Profile,
-			SessionID: sess.ID,
+			SessionID: sess.ID.String(),
 			Bindings:  bindings,
 			FilesOnly: len(bindings) > 0 && strings.HasPrefix(strings.ToLower(strings.TrimSpace(bindings[0].URI)), "files://"),
 		})
@@ -77,47 +78,31 @@ func (m *InteractiveSessionManager) Grant(ctx context.Context, principal domain.
 	}
 
 	now := m.clock().UTC()
-	var (
-		rec     domain.SessionGrant
-		active  []domain.SessionGrant
-		grantEv domain.SessionEvent
-	)
-	err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-		var txErr error
-		rec, txErr = repos.Sessions.RecordSessionGrant(ctx, domain.SessionGrant{
-			SessionID: sess.ID,
-			GrantKind: storeKind,
-			Target:    strings.TrimSpace(req.Target),
-			GrantedBy: principal.Key(),
-			Reason:    strings.TrimSpace(req.Reason),
-			ExpiresAt: now.Add(time.Duration(ttl) * time.Second),
-		})
-		if txErr != nil {
-			return txErr
-		}
-		active, txErr = repos.Sessions.ListSessionGrants(ctx, sess.ID, true, now)
-		if txErr != nil {
-			return txErr
-		}
-		grantEv, _ = repos.Sessions.AppendSessionEvent(ctx, sess.ID, "grant", map[string]any{
-			"type":      "grant",
-			"sessionId": sess.ACPSessionID,
-			"grant":     grantToDTO(rec),
-		})
-		return nil
+	outcome, err := m.svc.RecordGrant(ctx, tenantID, service.RecordSessionGrantInput{
+		SessionID:    sess.ID,
+		ACPSessionID: sess.ACPSessionID,
+		GrantKind:    storeKind,
+		Target:       strings.TrimSpace(req.Target),
+		GrantedBy:    principal.Key(),
+		Reason:       strings.TrimSpace(req.Reason),
+		Now:          now,
+		ExpiresAt:    now.Add(time.Duration(ttl) * time.Second),
+		FormatGrantEvent: func(g domain.SessionGrant) any {
+			return grantToDTO(g)
+		},
 	})
 	if err != nil {
 		return GrantSessionResponse{}, mapPolicyOrStoreErr(err)
 	}
-	grantDTO := grantToDTO(rec)
-	activeDTOs := grantsToDTOs(active)
-	if grantEv.Seq > 0 {
-		m.broadcastEvent(sess.ID, grantEv)
+	grantDTO := grantToDTO(outcome.Grant)
+	activeDTOs := grantsToDTOs(outcome.ActiveGrants)
+	if outcome.Event.Seq > 0 {
+		m.broadcastEvent(sess.ID.String(), outcome.Event)
 	}
 	return GrantSessionResponse{
 		Grant:           grantDTO,
 		ActiveGrants:    activeDTOs,
-		SessionID:       sess.ID,
+		SessionID:       sess.ID.String(),
 		CapabilityGrant: issuedCapGrant,
 	}, nil
 }
@@ -125,17 +110,12 @@ func (m *InteractiveSessionManager) Grant(ctx context.Context, principal domain.
 // CheckCapability evaluates a tool/path/external_scope request against the
 // session's capability grant and active runtime grants fail-closed.
 func (m *InteractiveSessionManager) CheckCapability(ctx context.Context, sess domain.Session, tool, targetPath, externalScope string) (bool, string) {
-	tenantID, err := tenantIDFromContext(ctx, m.defaultTenantID)
+	tenantID, err := tenantIDFromContext(ctx)
 	if err != nil {
 		return false, "tenant context is required"
 	}
 	now := m.clock().UTC()
-	var grants []domain.SessionGrant
-	err = m.store.Read(ctx, tenantID, func(repos store.Repos) error {
-		var listErr error
-		grants, listErr = repos.Sessions.ListSessionGrants(ctx, sess.ID, true, now)
-		return listErr
-	})
+	grants, err := m.svc.ListActiveGrants(ctx, tenantID, sess.ID.String(), now)
 	if err != nil {
 		return false, "failed to load active session grants"
 	}
@@ -198,21 +178,12 @@ func (m *InteractiveSessionManager) SetConfigOption(
 		if p, _, ok := strings.Cut(modelVal, "/"); ok {
 			prov = p
 		}
-		var updated domain.Session
-		err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-			var txErr error
-			updated, txErr = repos.Sessions.UpdateSession(ctx, sess.ID, store.InteractiveSessionUpdate{
-				Model:         &modelVal,
-				Provider:      &prov,
-				TouchActivity: true,
-			})
-			return txErr
-		})
+		updated, err := m.svc.UpdateSessionModel(ctx, tenantID, sess.ID.String(), modelVal, prov)
 		if err != nil {
 			return nil, mapPolicyOrStoreErr(err)
 		}
 		opts := m.ConfigOptions(updated, catalogModels)
-		m.emitEvent(ctx, tenantID, sess.ID, "update", map[string]any{
+		m.emitEvent(ctx, tenantID, sess.ID.String(), "update", map[string]any{
 			"sessionId": updated.ACPSessionID,
 			"update": map[string]any{
 				"sessionUpdate": "config_option_update",
@@ -226,15 +197,7 @@ func (m *InteractiveSessionManager) SetConfigOption(
 		if !ok || secs <= 0 {
 			return nil, newSessionError(http.StatusBadRequest, "invalid_idle_timeout", "idle_timeout_seconds must be a positive integer")
 		}
-		var updated domain.Session
-		err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-			var txErr error
-			updated, txErr = repos.Sessions.UpdateSession(ctx, sess.ID, store.InteractiveSessionUpdate{
-				IdleTimeoutSeconds: &secs,
-				TouchActivity:      true,
-			})
-			return txErr
-		})
+		updated, err := m.svc.UpdateSessionIdleTimeout(ctx, tenantID, sess.ID.String(), secs)
 		if err != nil {
 			return nil, mapPolicyOrStoreErr(err)
 		}
@@ -351,7 +314,7 @@ func capabilityClaimsFromSummary(summary map[string]any, sess domain.Session) *f
 	}
 	return &filespolicy.CapabilityGrantClaims{
 		GrantID:                 asString(summary["grant_id"]),
-		SessionID:               firstNonEmpty(asString(summary["session_id"]), sess.ID),
+		SessionID:               firstNonEmpty(asString(summary["session_id"]), sess.ID.String()),
 		Profile:                 firstNonEmpty(asString(summary["profile"]), sess.Profile),
 		WorkClass:               firstNonEmpty(asString(summary["workclass"]), sess.WorkClass),
 		Principal:               firstNonEmpty(asString(summary["principal"]), sess.OwnerPrincipal),
@@ -423,9 +386,9 @@ func sessionToDTO(s domain.Session, activeGrants []domain.SessionGrant) SessionD
 		mode = domain.SessionModeInteractive
 	}
 	dto := SessionDTO{
-		ID:                 s.ID,
+		ID:                 s.ID.String(),
 		Mode:               mode,
-		WorkstreamID:       s.WorkstreamID,
+		WorkstreamID:       s.WorkstreamID.String(),
 		OwnerPrincipal:     s.OwnerPrincipal,
 		OwnerKey:           s.OwnerKey,
 		OwnerGroups:        groups,
@@ -462,7 +425,7 @@ func sessionToDTO(s domain.Session, activeGrants []domain.SessionGrant) SessionD
 func grantToDTO(g domain.SessionGrant) GrantDTO {
 	return GrantDTO{
 		ID:        g.ID,
-		SessionID: g.SessionID,
+		SessionID: g.SessionID.String(),
 		GrantKind: string(g.GrantKind),
 		Target:    g.Target,
 		GrantedBy: g.GrantedBy,
@@ -501,6 +464,22 @@ func mapPolicyOrStoreErr(err error) error {
 		return nil
 	}
 	if se, ok := errors.AsType[*InteractiveSessionError](err); ok {
+		status := se.Status
+		if status < 400 || status > 599 {
+			status = http.StatusInternalServerError
+		}
+		if status >= http.StatusInternalServerError {
+			slog.Error("api_http session 5xx error",
+				slog.Int("status", status),
+				slog.String("code", se.Code),
+				slog.String("error", defaultErrorRedactor.Scrub(se.Message)),
+			)
+			code := se.Code
+			if code == "" {
+				code = "internal_error"
+			}
+			return newSessionError(status, code, clientSafe5xxMessage(status))
+		}
 		return se
 	}
 	if pe, ok := errors.AsType[*filespolicy.PolicyError](err); ok {
@@ -508,25 +487,31 @@ func mapPolicyOrStoreErr(err error) error {
 		if status == 0 {
 			status = http.StatusForbidden
 		}
-		return newSessionError(status, pe.Code, pe.Message)
+		return newSessionError(status, pe.Code, defaultErrorRedactor.Scrub(pe.Message))
 	}
 	if de, ok := errors.AsType[*domain.Error](err); ok {
-		switch de.Code {
-		case domain.ErrCodeNotFound:
-			return newSessionError(http.StatusNotFound, "session_not_found", de.Message)
-		case domain.ErrCodeConflict, domain.ErrCodeInvalidTransition:
-			return newSessionError(http.StatusConflict, string(de.Code), de.Message)
-		case domain.ErrCodeValidation:
-			return newSessionError(http.StatusBadRequest, string(de.Code), de.Message)
-		case domain.ErrCodeUnauthorized:
-			return newSessionError(http.StatusUnauthorized, string(de.Code), de.Message)
-		case domain.ErrCodeForbidden:
-			return newSessionError(http.StatusForbidden, string(de.Code), de.Message)
-		default:
-			return newSessionError(http.StatusInternalServerError, string(de.Code), de.Message)
+		status := mapDomainErrorStatus(de.Code)
+		if status == http.StatusInternalServerError {
+			slog.Error("api_http internal session domain error",
+				slog.String("code", string(de.Code)),
+				slog.String("error", defaultErrorRedactor.Scrub(err.Error())),
+			)
+			return newSessionError(http.StatusInternalServerError, "internal_error", "internal server error")
 		}
+		code := string(de.Code)
+		if de.Code == domain.ErrCodeNotFound {
+			code = "session_not_found"
+		}
+		msg := de.Message
+		if msg == "" {
+			msg = code
+		}
+		return newSessionError(status, code, defaultErrorRedactor.Scrub(msg))
 	}
-	return newSessionError(http.StatusInternalServerError, "internal_error", err.Error())
+	slog.Error("api_http internal session error",
+		slog.String("error", defaultErrorRedactor.Scrub(err.Error())),
+	)
+	return newSessionError(http.StatusInternalServerError, "internal_error", "internal server error")
 }
 
 func nonEmptyStringSlice(in []string) []string {

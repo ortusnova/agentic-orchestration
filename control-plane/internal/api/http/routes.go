@@ -3,7 +3,7 @@ package apihttp
 import (
 	"crypto/subtle"
 	"encoding/json"
-	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -36,13 +36,17 @@ func (a *Authenticator) RegisterAuthRoutes(mux *http.ServeMux) {
 
 // RegisterAuthRoutes mounts all authentication routes on mux.
 func (rt *AuthRouter) RegisterAuthRoutes(mux *http.ServeMux) {
-	mux.Handle("GET /api/auth/mode", http.HandlerFunc(rt.handleAuthMode))
-	mux.Handle("GET /api/about", http.HandlerFunc(rt.handleAbout))
-	mux.Handle("GET /api/me", rt.auth.RequireAuthenticated(http.HandlerFunc(rt.handleMe)))
-	mux.Handle("POST /api/login", rt.auth.RequireOrigin(http.HandlerFunc(rt.handleLogin)))
-	mux.Handle("POST /api/logout", rt.auth.RequireOrigin(http.HandlerFunc(rt.handleLogout)))
-	mux.Handle("GET /api/auth/login", http.HandlerFunc(rt.handleOIDCLogin))
-	mux.Handle("GET /api/auth/callback", http.HandlerFunc(rt.handleOIDCCallback))
+	tr := NewTypedRouter(mux, rt.auth)
+	tr.HandlePublicFunc("GET /api/auth/mode", "public auth mode discovery", rt.handleAuthMode)
+	tr.HandlePublicFunc("GET /api/about", "public version/about metadata", rt.handleAbout)
+	tr.HandleTenantFunc("GET /api/me", RouteSecurity{
+		SkipTenantContext: true,
+		AuditAction:       "auth.me",
+	}, rt.handleMe)
+	tr.HandlePublic("POST /api/login", "public password login endpoint (RequireOrigin CSRF enforced)", rt.auth.RequireOrigin(http.HandlerFunc(rt.handleLogin)))
+	tr.HandlePublic("POST /api/logout", "public session logout endpoint (RequireOrigin CSRF enforced)", rt.auth.RequireOrigin(http.HandlerFunc(rt.handleLogout)))
+	tr.HandlePublicFunc("GET /api/auth/login", "public OIDC login initiation", rt.handleOIDCLogin)
+	tr.HandlePublicFunc("GET /api/auth/callback", "public OIDC authorization code callback", rt.handleOIDCCallback)
 }
 
 // Handler returns a standalone http.Handler serving all auth routes.
@@ -262,16 +266,10 @@ func (rt *AuthRouter) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	bodyBytes, err := io.ReadAll(io.LimitReader(r.Body, maxLoginBodyBytes))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "failed to read login request")
-		return
-	}
 	var req struct {
 		Password string `json:"password"`
 	}
-	if err := json.Unmarshal(bodyBytes, &req); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", "invalid login JSON payload")
+	if !decodeRequestJSON(w, r, maxLoginBodyBytes, &req, false) {
 		return
 	}
 
@@ -281,7 +279,7 @@ func (rt *AuthRouter) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	lc := rt.auth.cfg.local
-	principal := domain.Principal{
+	principal, err := domain.NewVerifiedPrincipal(domain.VerifiedPrincipalClaims{
 		TenantID:   lc.tenantID,
 		Issuer:     LocalIssuer,
 		Subject:    lc.username,
@@ -291,6 +289,10 @@ func (rt *AuthRouter) handleLogin(w http.ResponseWriter, r *http.Request) {
 		UID:        lc.username,
 		Roles:      lc.roles,
 		AuthMethod: domain.AuthMethodLocalScrypt,
+	})
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "invalid local account configuration")
+		return
 	}
 	resolved, status, code, msg := rt.auth.resolveTenantContext(r.Context(), r, principal, false)
 	if status != 0 {
@@ -346,7 +348,8 @@ func (rt *AuthRouter) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 
 	authURL, err := rt.auth.oidc.AuthorizeURL(r.Context(), state, nonce, challenge)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "provider_unavailable", "the identity provider is unavailable: "+err.Error())
+		slog.Error("oidc authorize url failed", slog.String("error", defaultErrorRedactor.Scrub(err.Error())))
+		writeError(w, http.StatusBadGateway, "provider_unavailable", "the identity provider is unavailable")
 		return
 	}
 

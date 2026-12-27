@@ -2,6 +2,7 @@ package workstream
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -62,13 +63,10 @@ type RuntimeStateProvider interface {
 
 // SpawnRecorder is an optional extension of RuntimeStateProvider that updates
 // local active-run accounting when a child workstream is submitted or ends.
-type SpawnRecorder interface {
-	RecordSpawn(workstreamID, workClassID string)
-	RecordComplete(workstreamID string)
-}
-
-// TenantSpawnRecorder is the tenant-scoped extension of SpawnRecorder so
-// concurrent runs in different tenants never collide or starve each other.
+// TenantSpawnRecorder is an optional extension of RuntimeStateProvider that
+// updates per-(tenant_id, workclass_id) active-run counters when children are
+// spawned or completed so concurrent runs in different tenants never collide
+// or starve each other.
 type TenantSpawnRecorder interface {
 	RecordSpawnForTenant(tenantID, workstreamID, workClassID string)
 	RecordCompleteForTenant(tenantID, workstreamID string)
@@ -79,14 +77,7 @@ type runtimeTenantKey struct {
 	key      string
 }
 
-func normalizeRuntimeTenant(tid string) string {
-	if clean := strings.TrimSpace(tid); clean != "" {
-		return clean
-	}
-	return DefaultTenantID
-}
-
-// InMemoryRuntimeState is a thread-safe RuntimeStateProvider + SpawnRecorder +
+// InMemoryRuntimeState is a thread-safe RuntimeStateProvider +
 // TenantSpawnRecorder tracking active child runs and open PR counts per
 // (tenant_id, workclass_id).
 type InMemoryRuntimeState struct {
@@ -108,9 +99,12 @@ func NewInMemoryRuntimeState() *InMemoryRuntimeState {
 }
 
 // WorkClassMetrics returns current active runs and open PRs for workClassID
-// scoped to TenantIDFromContext(ctx) (defaulting to DefaultTenantID).
+// scoped to TenantIDFromContext(ctx). Missing tenant_id fails closed.
 func (s *InMemoryRuntimeState) WorkClassMetrics(ctx context.Context, workClassID, _ string) (WorkClassMetrics, error) {
-	tid := normalizeRuntimeTenant(TenantIDFromContext(ctx))
+	tid := TenantIDFromContext(ctx)
+	if tid == "" {
+		return WorkClassMetrics{}, errors.New("workstream: missing tenant_id in context")
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	k := runtimeTenantKey{tenantID: tid, key: workClassID}
@@ -121,14 +115,12 @@ func (s *InMemoryRuntimeState) WorkClassMetrics(ctx context.Context, workClassID
 	}, nil
 }
 
-// RecordSpawn records a newly spawned active workstream in DefaultTenantID.
-func (s *InMemoryRuntimeState) RecordSpawn(workstreamID, workClassID string) {
-	s.RecordSpawnForTenant(DefaultTenantID, workstreamID, workClassID)
-}
-
 // RecordSpawnForTenant records a newly spawned active workstream for tenantID.
 func (s *InMemoryRuntimeState) RecordSpawnForTenant(tenantID, workstreamID, workClassID string) {
-	tid := normalizeRuntimeTenant(tenantID)
+	tid := strings.TrimSpace(tenantID)
+	if tid == "" {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	wsKey := runtimeTenantKey{tenantID: tid, key: workstreamID}
@@ -139,17 +131,11 @@ func (s *InMemoryRuntimeState) RecordSpawnForTenant(tenantID, workstreamID, work
 	s.activeByWC[runtimeTenantKey{tenantID: tid, key: workClassID}]++
 }
 
-// RecordComplete marks a workstream as finished and releases its active run
-// slot in DefaultTenantID (or the unique tenant holding workstreamID).
+// RecordComplete marks a workstream as finished when workstreamID uniquely
+// identifies a single tenant's active run. Prefer RecordCompleteForTenant.
 func (s *InMemoryRuntimeState) RecordComplete(workstreamID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	defKey := runtimeTenantKey{tenantID: DefaultTenantID, key: workstreamID}
-	if wc, ok := s.activeByWS[defKey]; ok {
-		delete(s.activeByWS, defKey)
-		s.decrementWCLocked(DefaultTenantID, wc)
-		return
-	}
 	var matchKey runtimeTenantKey
 	matches := 0
 	for k := range s.activeByWS {
@@ -168,7 +154,10 @@ func (s *InMemoryRuntimeState) RecordComplete(workstreamID string) {
 // RecordCompleteForTenant marks a workstream as finished in tenantID and
 // releases its active run slot.
 func (s *InMemoryRuntimeState) RecordCompleteForTenant(tenantID, workstreamID string) {
-	tid := normalizeRuntimeTenant(tenantID)
+	tid := strings.TrimSpace(tenantID)
+	if tid == "" {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	wsKey := runtimeTenantKey{tenantID: tid, key: workstreamID}
@@ -189,27 +178,23 @@ func (s *InMemoryRuntimeState) decrementWCLocked(tenantID, workClassID string) {
 	}
 }
 
-// SetActiveRuns sets the active run count for workClassID in DefaultTenantID.
-func (s *InMemoryRuntimeState) SetActiveRuns(workClassID string, count int) {
-	s.SetActiveRunsForTenant(DefaultTenantID, workClassID, count)
-}
-
 // SetActiveRunsForTenant sets the active run count for (tenantID, workClassID).
 func (s *InMemoryRuntimeState) SetActiveRunsForTenant(tenantID, workClassID string, count int) {
-	tid := normalizeRuntimeTenant(tenantID)
+	tid := strings.TrimSpace(tenantID)
+	if tid == "" {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.activeByWC[runtimeTenantKey{tenantID: tid, key: workClassID}] = count
 }
 
-// SetOpenPRs sets the open PR count for workClassID in DefaultTenantID.
-func (s *InMemoryRuntimeState) SetOpenPRs(workClassID string, count int) {
-	s.SetOpenPRsForTenant(DefaultTenantID, workClassID, count)
-}
-
 // SetOpenPRsForTenant sets the open PR count for (tenantID, workClassID).
 func (s *InMemoryRuntimeState) SetOpenPRsForTenant(tenantID, workClassID string, count int) {
-	tid := normalizeRuntimeTenant(tenantID)
+	tid := strings.TrimSpace(tenantID)
+	if tid == "" {
+		return
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.openPRsByWC[runtimeTenantKey{tenantID: tid, key: workClassID}] = count
@@ -370,8 +355,6 @@ type SpawnerConfig struct {
 	AllowedCallerWorkClasses []string
 	CallerTargetAllowlist    map[string][]string
 	VerifySignedApproval     SignedApprovalVerifier
-	MultiTenant              bool
-	DefaultTenantID          string
 	DeployEnv                string
 	Now                      func() time.Time
 	Logger                   *slog.Logger
@@ -391,8 +374,6 @@ type Spawner struct {
 	allowedCallers        []string
 	callerTargetAllowlist map[string][]string
 	verifySigned          SignedApprovalVerifier
-	multiTenant           bool
-	defaultTenantID       string
 	deployEnv             string
 	nowFn                 func() time.Time
 	log                   *slog.Logger
@@ -454,8 +435,6 @@ func NewSpawner(cfg SpawnerConfig) *Spawner {
 		allowedCallers:        allowedCallers,
 		callerTargetAllowlist: targetAllow,
 		verifySigned:          cfg.VerifySignedApproval,
-		multiTenant:           cfg.MultiTenant,
-		defaultTenantID:       strings.TrimSpace(cfg.DefaultTenantID),
 		deployEnv:             strings.TrimSpace(cfg.DeployEnv),
 		nowFn:                 nowFn,
 		log:                   log,
@@ -496,7 +475,7 @@ func (s *Spawner) Spawn(ctx context.Context, caller CallerIdentity, req SpawnWor
 	if candidateTenant == "" {
 		candidateTenant = TenantIDFromContext(ctx)
 	}
-	tenantID, ok := resolveTenantID(candidateTenant, s.multiTenant, s.defaultTenantID)
+	tenantID, ok := resolveTenantID(candidateTenant)
 	if !ok {
 		return SpawnWorkstreamResponse{}, newTypedError(http.StatusForbidden, ErrCodeUnauthorizedCaller, "caller token lacks required tenant_id")
 	}
@@ -917,8 +896,6 @@ func (s *Spawner) Spawn(ctx context.Context, caller CallerIdentity, req SpawnWor
 	s.mu.Lock()
 	if trec, ok := s.runtimeState.(TenantSpawnRecorder); ok {
 		trec.RecordSpawnForTenant(tenantID, childWSID, targetID)
-	} else if rec, ok := s.runtimeState.(SpawnRecorder); ok {
-		rec.RecordSpawn(childWSID, targetID)
 	}
 	if s.inFlightSpawns[inFlightKey] > 1 {
 		s.inFlightSpawns[inFlightKey]--
@@ -1057,6 +1034,8 @@ func typedErrorFromSpawnDecision(dec workclass.Decision, depth, activeRuns, open
 	case workclass.ReasonUnknownWorkClass:
 		code = ErrCodeUnknownWorkClass
 		status = http.StatusForbidden
+	default:
+		// All other denial reasons map to ErrCodeInvalidRequest / 403.
 	}
 	return &TypedError{
 		Code:         code,

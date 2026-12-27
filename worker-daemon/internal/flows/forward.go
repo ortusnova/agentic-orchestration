@@ -20,8 +20,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/secret"
 )
 
 // Egress is the guest's HTTP proxy. It carries each CONNECT tunnel to
@@ -35,7 +35,7 @@ import (
 // carried, so the daemon knows whether a run made model requests.
 type Egress struct {
 	Upstream *url.URL
-	Token    secret.Token
+	Token    secret.Secret
 	TLS      *tls.Config
 	// Job is the job's identifier, which the forwarder names on each
 	// CONNECT so the egress gate can log the job of a refused token.
@@ -50,10 +50,10 @@ type Egress struct {
 func (e *Egress) Requests() int64 { return e.requests.Load() }
 
 func (e *Egress) proxyAuth() string {
-	if e.Token.Empty() {
+	if e.Token.IsEmpty() {
 		return ""
 	}
-	return "Bearer " + e.Token.Reveal()
+	return "Bearer " + e.Token.Expose()
 }
 
 func (e *Egress) upstreamAddr() (string, bool) {
@@ -285,8 +285,8 @@ func (m *MCP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				pr.Out.URL = u
 				pr.Out.Host = u.Host
 				pr.Out.Header.Del("Authorization")
-				if !a.Token.Empty() {
-					pr.Out.Header.Set("Authorization", "Bearer "+a.Token.Reveal())
+				if !a.Token.IsEmpty() {
+					pr.Out.Header.Set("Authorization", "Bearer "+a.Token.Expose())
 				}
 				pr.Out.Header.Set(protocol.ProtocolHeader, strconv.Itoa(protocol.Version))
 			},
@@ -346,7 +346,7 @@ func (l *LLM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		base := httpScheme(a.URL)
-		tr := http.DefaultTransport
+		var tr http.RoundTripper = defaultFlowsTransport
 		if l.Job.HTTP != nil && l.Job.HTTP.Transport != nil {
 			tr = l.Job.HTTP.Transport
 		}
@@ -360,8 +360,8 @@ func (l *LLM) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				stripLLMGuestHeaders(pr.Out.Header)
 				idHdr := cmp.Or(strings.TrimSpace(l.IdentityHeader), protocol.DefaultIdentityHeader)
 				pr.Out.Header.Del(idHdr)
-				if !a.Token.Empty() {
-					pr.Out.Header.Set("Authorization", "Bearer "+a.Token.Reveal())
+				if !a.Token.IsEmpty() {
+					pr.Out.Header.Set("Authorization", "Bearer "+a.Token.Expose())
 				}
 				if target.Scheme == "http" && strings.TrimSpace(l.WorkerID) != "" {
 					pr.Out.Header.Set(idHdr, strings.TrimSpace(l.WorkerID))
@@ -466,9 +466,14 @@ type Server struct {
 
 // Serve listens on a Unix socket at path, readable only by this user.
 func Serve(path string, h http.Handler) (*Server, error) {
+	return ServeContext(context.Background(), path, h)
+}
+
+// ServeContext serves h on the Unix socket at path using ctx for the listen call.
+func ServeContext(ctx context.Context, path string, h http.Handler) (*Server, error) {
 	_ = os.Remove(path)
 	var lc net.ListenConfig
-	ln, err := lc.Listen(context.Background(), "unix", path)
+	ln, err := lc.Listen(ctx, "unix", path)
 	if err != nil {
 		return nil, fmt.Errorf("flows: listen %s: %w", path, err)
 	}

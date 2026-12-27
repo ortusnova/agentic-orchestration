@@ -70,7 +70,7 @@ func (OCIArchiveTarget) Package(ctx context.Context, req PackageRequest) (*Packa
 		return nil, fmt.Errorf("oci-archive: metadata path %s is a directory", metaPath)
 	}
 
-	src, err := os.Open(req.ArchivePath) //nolint:gosec // archive path produced by the build step
+	src, err := os.Open(req.ArchivePath)
 	if err != nil {
 		return nil, fmt.Errorf("oci-archive: opening archive %s: %w", req.ArchivePath, err)
 	}
@@ -192,7 +192,7 @@ func (OCIArchiveTarget) Package(ctx context.Context, req PackageRequest) (*Packa
 	committedMeta = true
 
 	if req.Log != nil {
-		fmt.Fprintf(req.Log, "smol-builder: packaged oci-archive %s (%d bytes)\n", req.OutputPath, size)
+		_, _ = fmt.Fprintf(req.Log, "smol-builder: packaged oci-archive %s (%d bytes)\n", req.OutputPath, size)
 	}
 
 	return &PackageResult{
@@ -209,12 +209,12 @@ func (OCIArchiveTarget) Package(ctx context.Context, req PackageRequest) (*Packa
 var commitMetaRename = os.Rename
 
 func copyFileExact(dstPath, srcPath string) error {
-	src, err := os.Open(srcPath) //nolint:gosec // operator output path
+	src, err := os.Open(srcPath) //nolint:gosec // G304: operator output path
 	if err != nil {
 		return err
 	}
 	defer src.Close()                                                          //nolint:errcheck // read-only
-	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) //nolint:gosec // temp backup path in outDir
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600) //nolint:gosec // G304: temp backup path in outDir
 	if err != nil {
 		return err
 	}

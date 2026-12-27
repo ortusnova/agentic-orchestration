@@ -35,6 +35,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
 )
 
@@ -90,7 +91,7 @@ type Options struct {
 	// Machine runs every tool call. It is required.
 	Machine machine.Machine
 	// Token is the job's bearer token. It is required.
-	Token string
+	Token secret.Secret
 	// MaxOutput, MaxReadFile, MaxWriteFile, MaxListFiles and
 	// CommandTimeout override the defaults when positive.
 	MaxOutput      int
@@ -124,7 +125,7 @@ func New(opts Options) (*Server, error) {
 	if opts.Machine == nil {
 		return nil, errors.New("sandboxmcp: no machine")
 	}
-	if opts.Token == "" {
+	if opts.Token.IsEmpty() {
 		return nil, errors.New("sandboxmcp: no token")
 	}
 	return newServer(opts), nil
@@ -144,7 +145,7 @@ func StartListen(ctx context.Context, network, addr string, opts Options) (*Serv
 	if opts.Machine == nil {
 		return nil, errors.New("sandboxmcp: no machine")
 	}
-	if opts.Token == "" {
+	if opts.Token.IsEmpty() {
 		return nil, errors.New("sandboxmcp: no token")
 	}
 	var lc net.ListenConfig
@@ -220,9 +221,9 @@ func newServer(opts Options) *Server {
 	if opts.CommandTimeout <= 0 {
 		opts.CommandTimeout = DefaultCommandTimeout
 	}
-	digest := sha256.Sum256([]byte(opts.Token))
+	digest := sha256.Sum256([]byte(opts.Token.Expose()))
 	// Never retain the plaintext bearer token in memory after hashing.
-	opts.Token = ""
+	opts.Token = secret.Secret{}
 	return &Server{
 		opts:        opts,
 		tokenDigest: digest,
@@ -1070,15 +1071,15 @@ func (l *limitedWriter) cutLines(p []byte) []byte {
 func toolDescriptors() []map[string]any {
 	str := func(desc string) map[string]any { return map[string]any{"type": "string", "description": desc} }
 	tool := func(name, desc string, props map[string]any, required ...string) map[string]any {
-		t := map[string]any{
+		schema := map[string]any{"type": "object", "properties": props}
+		if len(required) > 0 {
+			schema["required"] = required
+		}
+		return map[string]any{
 			"name":        name,
 			"description": desc,
-			"inputSchema": map[string]any{"type": "object", "properties": props},
+			"inputSchema": schema,
 		}
-		if len(required) > 0 {
-			t["inputSchema"].(map[string]any)["required"] = required
-		}
-		return t
 	}
 	return []map[string]any{
 		tool(ToolReadFile, "Read a UTF-8 file in the job's workspace ("+machine.GuestWorkspace+").",

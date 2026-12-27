@@ -20,6 +20,9 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
@@ -51,7 +54,7 @@ type GitHubAppConfig struct {
 	// InstallationID is the GitHub App installation ID targeted by access_tokens.
 	InstallationID int64
 	// PrivateKeyPEM optionally supplies the PEM-encoded RSA private key directly.
-	PrivateKeyPEM string
+	PrivateKeyPEM secret.Secret
 	// PrivateKeyFile optionally points to a PEM-encoded RSA private key file on
 	// disk (read when PrivateKeyPEM is empty).
 	PrivateKeyFile string
@@ -85,7 +88,7 @@ func NewGitHubAppMinter(cfg GitHubAppConfig) (*GitHubAppMinter, error) {
 		return nil, errors.New("tokens: github installation_id must be positive")
 	}
 
-	pemRaw := strings.TrimSpace(cfg.PrivateKeyPEM)
+	pemRaw := strings.TrimSpace(cfg.PrivateKeyPEM.Expose())
 	if pemRaw == "" {
 		if strings.TrimSpace(cfg.PrivateKeyFile) == "" {
 			return nil, errors.New("tokens: github private_key or private_key_file is required")
@@ -105,14 +108,25 @@ func NewGitHubAppMinter(cfg GitHubAppConfig) (*GitHubAppMinter, error) {
 	if rawBase == "" {
 		rawBase = DefaultGitHubAPIBaseURL
 	}
-	baseURL, err := url.Parse(rawBase)
-	if err != nil || (baseURL.Scheme != "http" && baseURL.Scheme != "https") || baseURL.Host == "" || baseURL.User != nil {
-		return nil, fmt.Errorf("tokens: invalid github base_url %q", rawBase)
+	baseURL, err := httpx.ValidateOutboundURL(rawBase, true)
+	if err != nil {
+		return nil, fmt.Errorf("tokens: invalid github base_url %q: %w", rawBase, err)
 	}
 
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
+		client = httpx.NewOutboundClient(httpx.OutboundPolicy{
+			Timeout:              15 * time.Second,
+			AllowPrivateNetworks: httpx.IsClusterInternalHost(baseURL.Hostname()),
+			AllowLoopback:        false,
+			RedirectMode:         httpx.RedirectReject,
+		})
+	} else {
+		cloned := *client
+		if cloned.CheckRedirect == nil {
+			cloned.CheckRedirect = httpx.RejectRedirect
+		}
+		client = &cloned
 	}
 	nowFn := cfg.Now
 	if nowFn == nil {

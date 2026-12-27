@@ -1,5 +1,5 @@
 // Package fakecp is a fake control plane for tests. It serves worker
-// API protocol 1 as Sortie does under environment.kind remote (the same
+// API protocol 1 (the same
 // routes, bodies, header checks and 400, 401, 409 and 410 answers), and the
 // five data-plane flows of each job it offers, each behind that job's
 // flow token. It records every request in order.
@@ -77,11 +77,11 @@ type Job struct {
 	// (defaults to protocol.FlowSandbox).
 	SandboxFlowName string
 	// AskFilesAfter, once the agent's standard output holds it, has the
-	// fake ask a sortie-stdio/2+ worker for the agent's .sortie files (S),
-	// as Sortie does after a turn; on the answer (F) it closes the input.
+	// fake ask an ao-stdio/2+ worker for the agent's .ao files (S),
+	// after a turn; on the answer (F) it closes the input.
 	AskFilesAfter string
 	// AskWorkspaceAfter, once the agent's standard output holds it, has
-	// the fake ask a sortie-stdio/3 worker for a /workspace state probe
+	// the fake ask an ao-stdio/3 worker for a /workspace state probe
 	// (W); on the answer (P) it closes the input unless AlwaysKeepInputOpen
 	// or AskFilesAfter is also set.
 	AskWorkspaceAfter string
@@ -92,7 +92,7 @@ type lease struct {
 	expires time.Time
 	ended   bool
 	lost    bool
-	// gone is an attempt Sortie cancelled: its heartbeat, report and
+	// gone is an attempt the control plane cancelled: its heartbeat, report and
 	// flows answer 410 job_gone.
 	gone bool
 }
@@ -102,9 +102,9 @@ type Fake struct {
 	Server *httptest.Server
 	// LeaseMS is the lease; heartbeat_ms is a third of it.
 	LeaseMS int64
-	// IdentityHeader names the worker; default X-Sortie-Worker-Identity.
+	// IdentityHeader names the worker; default X-AO-Worker-Identity.
 	IdentityHeader string
-	// NoResume answers the resume route 404, as a Sortie that has none.
+	// NoResume answers the resume route 404.
 	NoResume bool
 	// RejectWIPPatch makes POST /result answer HTTP 400 on the wip_patch
 	// part, simulating an older control plane that only knows bundle, pr,
@@ -130,11 +130,11 @@ type Fake struct {
 	workers  map[string]protocol.Declaration
 	answer   map[string]int // job key → status the heartbeat answers
 	attempts map[string]*attemptData
-	// down answers every request 502, as a proxy in front of a Sortie
+	// down answers every request 502, as a proxy in front of a control plane
 	// that is restarting does.
 	down bool
 	// unserved holds the attempts whose stdio stream is answered 404,
-	// as an attempt Sortie has not opened, while their lease is kept.
+	// as an attempt the control plane has not opened, while their lease is kept.
 	unserved map[string]bool
 }
 
@@ -145,13 +145,13 @@ type attemptData struct {
 	streamOpened   bool
 	streamEnded    bool
 	// stream is the open stdio stream; breaks counts the streams the
-	// fake broke, as a Sortie that restarts breaks them.
+	// fake broke on restart.
 	stream *stdio.Conn
 	breaks int
 	result *Result
 	usage  []protocol.Usage
-	// sortieFiles is the worker's answer to the files request.
-	sortieFiles map[string][]byte
+	// controlFiles is the worker's answer to the files request.
+	controlFiles map[string][]byte
 	// workspaceState is the worker's latest answer to a W workspace probe.
 	workspaceState *protocol.WorkspaceState
 	// stdioProtocol is the negotiated stdio Upgrade token.
@@ -263,11 +263,10 @@ func (f *Fake) Offer(j Job) {
 	f.pending = append(f.pending, j)
 }
 
-// Restart breaks the attempt's open stdio stream as a Sortie that stops
-// breaks it, without the C frame, and answers every request 502 until
-// [Fake.Up]; the next stream is then accepted, and its input closed
-// after StdioInput whatever KeepInputOpen says. The lease and the tokens
-// stay, as a restarted Sortie restores them.
+// Restart breaks the attempt's open stdio stream without the C frame,
+// and answers every request 502 until [Fake.Up]; the next stream is then
+// accepted, and its input closed after StdioInput whatever KeepInputOpen
+// says. The lease and the tokens stay across restart.
 func (f *Fake) Restart(job string, attempt int) {
 	f.mu.Lock()
 	a := f.data(key(job, attempt))
@@ -282,7 +281,7 @@ func (f *Fake) Restart(job string, attempt int) {
 }
 
 // Up ends a [Fake.Restart]: requests are served again, and each lease
-// lasts LeaseMS from now, as a restarted Sortie restores it.
+// lasts LeaseMS from now.
 func (f *Fake) Up() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -294,8 +293,8 @@ func (f *Fake) Up() {
 	}
 }
 
-// Cancel ends the attempt as a Sortie that no longer wants the job
-// does: its heartbeat, report and flows answer 410 job_gone from now on,
+// Cancel ends the attempt when the control plane no longer wants the job:
+// its heartbeat, report and flows answer 410 job_gone from now on,
 // and its open stdio stream, if any, is closed without the C frame.
 func (f *Fake) Cancel(job string, attempt int) {
 	f.mu.Lock()
@@ -312,9 +311,8 @@ func (f *Fake) Cancel(job string, attempt int) {
 	}
 }
 
-// Unserve answers the attempt's stdio stream 404, as an attempt Sortie
-// has not opened, while its heartbeats keep the lease: the worker never
-// gets its stream back.
+// Unserve answers the attempt's stdio stream 404, as an unopened attempt,
+// while its heartbeats keep the lease: the worker never gets its stream back.
 func (f *Fake) Unserve(job string, attempt int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -412,12 +410,12 @@ func (f *Fake) Result(job string, attempt int) (Result, bool) {
 	return Result{}, false
 }
 
-// SortieFiles is the worker's answer to the request for the agent's
-// .sortie files, by file name.
-func (f *Fake) SortieFiles(job string, attempt int) (map[string][]byte, bool) {
+// ControlFiles is the worker's answer to the request for the agent's
+// .ao files, by file name.
+func (f *Fake) ControlFiles(job string, attempt int) (map[string][]byte, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	files := f.data(key(job, attempt)).sortieFiles
+	files := f.data(key(job, attempt)).controlFiles
 	if files == nil {
 		return nil, false
 	}
@@ -436,21 +434,21 @@ func (f *Fake) StdioOpen(job string, attempt int) bool {
 	return a.stream != nil && a.streamOpened
 }
 
-// RequestSortieFiles sends an S frame on the attempt's open sortie-stdio/2+
-// stream to snapshot .sortie/{pr.json,status,criteria.json}.
-func (f *Fake) RequestSortieFiles(job string, attempt int) error {
+// RequestControlFiles sends an S frame on the attempt's open ao-stdio/2+
+// stream to snapshot .ao/{pr.json,status,criteria.json}.
+func (f *Fake) RequestControlFiles(job string, attempt int) error {
 	f.mu.Lock()
 	a := f.data(key(job, attempt))
-	a.sortieFiles = nil
+	a.controlFiles = nil
 	c := a.stream
 	f.mu.Unlock()
 	if c == nil {
 		return errors.New("fakecp: stdio stream is not open")
 	}
-	return c.WriteFrame(stdio.SortieFilesRequest, nil)
+	return c.WriteFrame(stdio.ControlFilesRequest, nil)
 }
 
-// RequestWorkspaceProbe sends a W frame on the attempt's open sortie-stdio/3
+// RequestWorkspaceProbe sends a W frame on the attempt's open ao-stdio/3
 // stream to request a /workspace state probe.
 func (f *Fake) RequestWorkspaceProbe(job string, attempt int) error {
 	f.mu.Lock()
@@ -619,7 +617,7 @@ func (f *Fake) workerAPI(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-// checkIn validates a declaration as Sortie does: every field present,
+// checkIn validates a declaration: every field present,
 // non-null, of its type, and no negative number.
 func (f *Fake) checkIn(w http.ResponseWriter, id string, body []byte) {
 	var raw map[string]json.RawMessage
@@ -662,7 +660,7 @@ func (f *Fake) checkIn(w http.ResponseWriter, id string, body []byte) {
 			invalid = append(invalid, n.p)
 		}
 	}
-	// Used and unmanaged are optional, as Sortie ignores what it does not know.
+	// Used and unmanaged are optional; unknown fields are ignored.
 	if v, ok := raw["used"]; ok {
 		_ = json.Unmarshal(v, &d.Used)
 	}
@@ -793,7 +791,7 @@ func (f *Fake) poll(w http.ResponseWriter, id string) {
 	f.record(Event{Kind: "poll", Worker: id, Status: 200, Job: j.ID, Attempt: j.Attempt, Body: run.Egress})
 }
 
-// wireEgress is e as Sortie sends it: a source, both policies, and
+// wireEgress normalizes e for the wire: a source, both policies, and
 // every list empty, never null.
 func wireEgress(e protocol.Egress) protocol.Egress {
 	if e.Source == nil {
@@ -845,7 +843,7 @@ func (f *Fake) heartbeat(w http.ResponseWriter, id, job string, attempt int, bod
 	}
 	if l := f.leases[k]; l != nil && l.gone {
 		f.mu.Unlock()
-		problem(w, http.StatusGone, "job_gone", "worker: job attempt gone: Sortie withdrew attempt "+strconv.Itoa(attempt)+" of job "+job)
+		problem(w, http.StatusGone, "job_gone", "worker: job attempt gone: control plane withdrew attempt "+strconv.Itoa(attempt)+" of job "+job)
 		f.record(Event{Kind: "heartbeat", Job: job, Attempt: attempt, Status: http.StatusGone})
 		return
 	}
@@ -864,7 +862,7 @@ func (f *Fake) heartbeat(w http.ResponseWriter, id, job string, attempt int, bod
 }
 
 // resume hands the worker that holds the attempt's live lease its offer
-// again with new tokens, as Sortie does; the earlier tokens end.
+// again with new tokens; the earlier tokens end.
 func (f *Fake) resume(w http.ResponseWriter, id, job string, attempt int) {
 	k := key(job, attempt)
 	f.mu.Lock()
@@ -956,8 +954,8 @@ func (f *Fake) tokenJob(flow, header string) (string, int, bool) {
 	return "", 0, false
 }
 
-// flow serves /flows/{flow}/jobs/{job}/attempts/{n}[/rest] as Sortie's
-// data plane does: each request needs the protocol header and its
+// flow serves /flows/{flow}/jobs/{job}/attempts/{n}[/rest] for the
+// data plane: each request needs the protocol header and its
 // flow's live token for that attempt.
 func (f *Fake) flow(w http.ResponseWriter, r *http.Request) {
 	parts := strings.SplitN(strings.TrimPrefix(r.URL.Path, "/flows/"), "/", 6)
@@ -996,7 +994,7 @@ func (f *Fake) flow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !f.authorized(flow, job, attempt, r.Header.Get("Authorization")) {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="sortie-job"`)
+		w.Header().Set("WWW-Authenticate", `Bearer realm="ao-job"`)
 		problem(w, http.StatusUnauthorized, "invalid_token", "the request carries no live "+flow+" token of this job's attempt")
 		f.record(Event{Kind: flow, Job: job, Attempt: attempt, Status: 401})
 		return
@@ -1164,7 +1162,7 @@ func (f *Fake) usageReport(w http.ResponseWriter, r *http.Request, job string, a
 	f.record(Event{Kind: "usage", Job: job, Attempt: attempt, Status: 204, Body: b})
 }
 
-// stdio upgrades to sortie-stdio/2 (or 1), sends the job's StdioInput as I
+// stdio upgrades to ao-stdio/2 (or 1), sends the job's StdioInput as I
 // frames and then C, unless KeepInputOpen, and reads the worker's O, E
 // and X frames. A stream that ends before X is broken.
 func (f *Fake) stdio(w http.ResponseWriter, r *http.Request, job string, attempt int) {
@@ -1223,7 +1221,7 @@ func (f *Fake) stdio(w http.ResponseWriter, r *http.Request, job string, attempt
 		a.streamEnded = true
 		if a.exit == nil && a.stream == c {
 			// The worker broke the stream, as a daemon that restarts
-			// breaks it: as Sortie does, the attempt is served again, and
+			// breaks it: the attempt is served again, and
 			// the next stream's input closes after StdioInput.
 			a.stream, a.streamOpened = nil, false
 			a.breaks++
@@ -1240,10 +1238,10 @@ func (f *Fake) stdio(w http.ResponseWriter, r *http.Request, job string, attempt
 		}
 		f.mu.Lock()
 		switch typ {
-		case stdio.SortieFiles:
+		case stdio.ControlFiles:
 			files := map[string][]byte{}
 			if json.Unmarshal(payload, &files) == nil {
-				a.sortieFiles = files
+				a.controlFiles = files
 			}
 		case stdio.WorkspaceProbe:
 			var ws protocol.WorkspaceState
@@ -1254,7 +1252,7 @@ func (f *Fake) stdio(w http.ResponseWriter, r *http.Request, job string, attempt
 			a.stdout.Write(payload)
 			if j.AskFilesAfter != "" && !askedFiles && c.Files() && strings.Contains(a.stdout.String(), j.AskFilesAfter) {
 				askedFiles = true
-				_ = c.WriteFrame(stdio.SortieFilesRequest, nil)
+				_ = c.WriteFrame(stdio.ControlFilesRequest, nil)
 			}
 			if j.AskWorkspaceAfter != "" && !askedWorkspace && c.WorkspaceProbe() && strings.Contains(a.stdout.String(), j.AskWorkspaceAfter) {
 				askedWorkspace = true
@@ -1272,7 +1270,7 @@ func (f *Fake) stdio(w http.ResponseWriter, r *http.Request, job string, attempt
 		if typ == stdio.Exit {
 			return
 		}
-		if typ == stdio.SortieFiles && c.Files() {
+		if typ == stdio.ControlFiles && c.Files() {
 			if !j.AlwaysKeepInputOpen {
 				_ = c.WriteFrame(stdio.StdinClosed, nil)
 			}
@@ -1296,7 +1294,7 @@ func (f *Fake) stdio(w http.ResponseWriter, r *http.Request, job string, attempt
 func (f *Fake) egress(w http.ResponseWriter, r *http.Request) {
 	job, attempt, ok := f.tokenJob(protocol.FlowEgress, r.Header.Get("Proxy-Authorization"))
 	if !ok {
-		w.Header().Set("Proxy-Authenticate", `Bearer realm="sortie-job"`)
+		w.Header().Set("Proxy-Authenticate", `Bearer realm="ao-job"`)
 		http.Error(w, "egress needs a job token", http.StatusProxyAuthRequired)
 		f.record(Event{Kind: "egress", Status: 407})
 		return
@@ -1345,7 +1343,7 @@ func (f *Fake) llm(w http.ResponseWriter, r *http.Request) {
 	}
 	job, attempt, ok := f.tokenJob(protocol.FlowLLM, r.Header.Get("Authorization"))
 	if !ok {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="sortie-job"`)
+		w.Header().Set("WWW-Authenticate", `Bearer realm="ao-job"`)
 		problem(w, http.StatusUnauthorized, "invalid_token", "the request carries no live llm token of this job's attempt")
 		f.record(Event{Kind: "llm", Status: http.StatusUnauthorized})
 		return

@@ -28,7 +28,7 @@ func probeRuntimeSessionReaperAndAuthModes(ctx context.Context, r *Runner, _ Flo
 	if !localAuth {
 		loginSt, _, _, lerr := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/login", nil, map[string]string{
 			"Origin": r.cfg.ControlURL,
-		}, map[string]any{ //nolint:gosec // synthetic e2e test fixture
+		}, map[string]any{ //nolint:gosec // G101: synthetic e2e test fixture
 			"password": "invalid-e2e-password",
 		})
 		if lerr != nil {
@@ -61,9 +61,7 @@ func probeRuntimeSessionReaperAndAuthModes(ctx context.Context, r *Runner, _ Flo
 	if sessionID == "" {
 		return ProbeResult{}, errors.New("POST /api/v1/sessions did not return session id")
 	}
-	defer func() {
-		_, _, _, _ = r.doJSON(context.Background(), http.MethodDelete, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID), operator, nil, nil)
-	}()
+	defer r.cleanupJSON(ctx, http.MethodDelete, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID), operator, nil)
 
 	deadline := time.Now().Add(20 * time.Second)
 	var finalStatus string

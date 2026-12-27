@@ -1,13 +1,13 @@
 package sessionclient
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
+)
 
 // Neutral session environment variables passed to acp-broker by worker-daemon
 // and ao-control.
-//
-// Two legacy SORTIE_* fallbacks (SORTIE_RULE and SORTIE_DISPATCH_ID) remain
-// accepted until coordinated cross-component renames retire them in
-// deploy/pack/agent-acp and worker-daemon/internal/daemon/sandbox_tunnel.go.
 const (
 	EnvControlURL          = "AO_CONTROL_URL"
 	EnvSessionID           = "AO_SESSION_ID"
@@ -17,11 +17,11 @@ const (
 	EnvTenantID            = "AO_TENANT_ID"
 	EnvTraceParent         = "TRACEPARENT"
 	EnvTraceParentAlias    = "AO_TRACEPARENT"
-	EnvOTLPBearerToken     = "AO_OTLP_BEARER_TOKEN"      //nolint:gosec // a variable name, not a credential
-	EnvOTLPBearerTokenFile = "AO_OTLP_BEARER_TOKEN_FILE" //nolint:gosec // a variable name, not a credential
+	EnvOTLPBearerToken     = "AO_OTLP_BEARER_TOKEN"      //nolint:gosec // G101: a variable name, not a credential
+	EnvOTLPBearerTokenFile = "AO_OTLP_BEARER_TOKEN_FILE" //nolint:gosec // G101: a variable name, not a credential
 	EnvSessionPurpose      = "AO_SESSION_PURPOSE"
-	EnvSessionToken        = "AO_SESSION_TOKEN" //nolint:gosec // a variable name, not a credential
-	EnvControlToken        = "AO_CONTROL_TOKEN" //nolint:gosec // a variable name, not a credential
+	EnvSessionToken        = "AO_SESSION_TOKEN"
+	EnvControlToken        = "AO_CONTROL_TOKEN"
 	EnvRule                = "AO_RULE"
 	EnvChainID             = "AO_CHAIN_ID"
 	EnvAttempt             = "AO_ATTEMPT"
@@ -35,23 +35,18 @@ const (
 	EnvDeployEnvAlias      = "DEPLOY_ENV"
 	EnvTenantIDAlias       = "TENANT_ID"
 	EnvSessionPurposeAlias = "SESSION_PURPOSE"
-	EnvSessionTokenAlias   = "SESSION_TOKEN" //nolint:gosec // a variable name, not a credential
+	EnvSessionTokenAlias   = "SESSION_TOKEN"
 	EnvRuleAlias           = "SESSION_RULE"
 	EnvChainIDAlias        = "SESSION_CHAIN_ID"
 	EnvAttemptAlias        = "SESSION_ATTEMPT"
 	EnvDispatchIDAlias     = "SESSION_DISPATCH_ID"
-
-	// Legacy fallbacks still produced or consumed externally; keep until
-	// deploy/pack/agent-acp and worker-daemon complete their rename.
-	EnvLegacyRule       = "SORTIE_RULE"
-	EnvLegacyDispatchID = "SORTIE_DISPATCH_ID"
 )
 
 // Values of EnvSessionPurpose.
 const (
 	PurposeWork            = "work"
 	PurposeInteractive     = "interactive"
-	PurposeCredentialCheck = "credential-check" //nolint:gosec // a purpose label, not a credential
+	PurposeCredentialCheck = "credential-check" //nolint:gosec // G101: a purpose label, not a credential
 )
 
 // Session is what the broker learns about its supervised session from the
@@ -66,7 +61,7 @@ type Session struct {
 	TenantID     string
 	TraceParent  string
 	Purpose      string
-	Token        string
+	Token        secret.Secret
 	Rule         string
 	ChainID      string
 	Attempt      string
@@ -74,8 +69,7 @@ type Session struct {
 }
 
 // SessionFromEnv reads the session environment through getenv, preferring
-// neutral AO_* variables, then SESSION_* aliases, and finally the remaining
-// cross-component legacy fallbacks (SORTIE_RULE, SORTIE_DISPATCH_ID).
+// neutral AO_* variables and falling back to SESSION_* aliases.
 func SessionFromEnv(getenv func(string) string) Session {
 	id := firstTrimmed(getenv, EnvSessionID, EnvSessionIDAlias)
 	token := firstTrimmed(getenv, EnvSessionToken, EnvControlToken, EnvSessionTokenAlias)
@@ -89,11 +83,11 @@ func SessionFromEnv(getenv func(string) string) Session {
 		TenantID:     firstTrimmed(getenv, EnvTenantID, EnvTenantIDAlias),
 		TraceParent:  firstTrimmed(getenv, EnvTraceParent, EnvTraceParentAlias),
 		Purpose:      firstTrimmed(getenv, EnvSessionPurpose, EnvSessionPurposeAlias),
-		Token:        token,
-		Rule:         firstRaw(getenv, EnvRule, EnvRuleAlias, EnvLegacyRule),
+		Token:        secret.New(token),
+		Rule:         firstRaw(getenv, EnvRule, EnvRuleAlias),
 		ChainID:      firstRaw(getenv, EnvChainID, EnvChainIDAlias),
 		Attempt:      firstRaw(getenv, EnvAttempt, EnvAttemptAlias),
-		DispatchID:   firstTrimmed(getenv, EnvDispatchID, EnvDispatchIDAlias, EnvLegacyDispatchID),
+		DispatchID:   firstTrimmed(getenv, EnvDispatchID, EnvDispatchIDAlias),
 	}
 }
 
@@ -123,7 +117,7 @@ func (s Session) CredentialCheck() bool { return s.Purpose == PurposeCredentialC
 // metadata to ao-control: it runs a work or interactive session and every
 // required coordinate is present.
 func (s Session) Supervised() bool {
-	if s.APIURL == "" || s.SessionID == "" || s.Token == "" {
+	if s.APIURL == "" || s.SessionID == "" || s.Token.IsEmpty() {
 		return false
 	}
 	return s.Purpose == PurposeWork || s.Purpose == PurposeInteractive

@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestServeSandboxAgentHandshakeAndPrompt(t *testing.T) {
@@ -227,7 +229,7 @@ func TestServeSandboxAgentExecutesRealLLMTurnAndWorkspaceTool(t *testing.T) {
 		done <- serveSandboxAgentWithConfig(ctx, inR, outW, sandboxAgentConfig{
 			SessionID:    "sess-llm-1",
 			EgressURL:    egressSrv.URL,
-			SessionToken: "sess-tok-abc",
+			SessionToken: secret.New("sess-tok-abc"),
 			Model:        "claude-sonnet",
 			Workdir:      workdir,
 		})

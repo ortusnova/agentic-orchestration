@@ -16,6 +16,7 @@ import (
 	apihttp "github.com/ortusnova/agentic-orchestration/control-plane/internal/api/http"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
@@ -121,13 +122,12 @@ func TestSubagentDelegationMultiTenantAndPerUserIsolation(t *testing.T) {
 	}
 	acpGW, err := acpgateway.New(acpgateway.Config{
 		ControlPlaneURL: "http://127.0.0.1:8793",
-		ControlToken:    "ctrl-secret",
+		ControlToken:    secret.New("ctrl-secret"),
 		PolicyStore:     acpgateway.NewPolicyStore(pol, nil),
 		OpenBao: acpgateway.OpenBaoConfig{
 			Addr:             baoSrv.URL,
-			Token:            "test-bao-token",
+			Token:            secret.New("test-bao-token"),
 			AllowHTTP:        true,
-			MultiTenant:      true,
 			HydrationBaseDir: t.TempDir(),
 		},
 	}, nil)
@@ -172,7 +172,6 @@ func TestSubagentDelegationMultiTenantAndPerUserIsolation(t *testing.T) {
 	}
 
 	auth, err := apihttp.NewAuthenticator(apihttp.AuthConfig{
-		MultiTenant:       true,
 		TrustProxyHeaders: true,
 		TrustedProxyCIDRs: []string{"127.0.0.1/32", "192.0.2.0/24"},
 		Proxy: apihttp.ProxyAuthConfig{
@@ -197,7 +196,6 @@ func TestSubagentDelegationMultiTenantAndPerUserIsolation(t *testing.T) {
 		Catalog:         wcCat,
 		Dispatcher:      disp,
 		ProviderCatalog: acpClient,
-		MultiTenant:     true,
 	})
 
 	mux := http.NewServeMux()

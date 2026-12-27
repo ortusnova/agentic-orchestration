@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/org-context/internal/orgctx"
 )
 
 func TestCLIMigrateAndForbiddenProviderKey(t *testing.T) {
@@ -161,17 +163,17 @@ func TestCLIIndexSubcommandAndConfigValidation(t *testing.T) {
 		t.Fatalf("expected exit 2 refusing proxy without secret, got %d (%s)", code, errBuf.String())
 	}
 
-	// Serve fails closed (exit 2) on invalid --default-tenant-id.
+	// Serve fails closed (exit 2) when --operator-token is unbound (no tenant binding).
 	out.Reset()
 	errBuf.Reset()
 	code = run(context.Background(), []string{
 		"serve",
 		"--sqlite-path", dbPath,
 		"--no-embed",
-		"--default-tenant-id", "../evil",
+		"--operator-token", "bare-unbound-token",
 	}, map[string]string{}, &out, &errBuf)
-	if code != 2 {
-		t.Fatalf("expected exit 2 on invalid default-tenant-id, got %d (%s)", code, errBuf.String())
+	if code != 2 || !strings.Contains(errBuf.String(), "explicit tenant") {
+		t.Fatalf("expected exit 2 refusing unbound operator token, got %d (%s)", code, errBuf.String())
 	}
 
 	// Serve & index fail closed (exit 2) when --otlp-endpoint embeds userinfo credentials.
@@ -192,6 +194,7 @@ func TestCLIIndexSubcommandAndConfigValidation(t *testing.T) {
 		"index",
 		"--sqlite-path", dbPath,
 		"--workdir", workdir,
+		"--tenant-id", "acme",
 		"--source", "demo=" + repoDir,
 		"--no-embed",
 		"--otlp-endpoint", "https://user:secret@otlp.example:4318",
@@ -239,10 +242,10 @@ func TestCLIHelpers(t *testing.T) {
 	}
 	tokFile := filepath.Join(t.TempDir(), "secret.txt")
 	_ = os.WriteFile(tokFile, []byte("from-file\n"), 0o600)
-	if tok, err := resolveExclusiveToken("direct", tokFile, "", ""); err != nil || tok != "from-file" {
+	if tok, err := resolveExclusiveToken("direct", tokFile, "", ""); err != nil || tok.Expose() != "from-file" {
 		t.Fatalf("resolveExclusiveToken(file priority) = %q, %v", tok, err)
 	}
-	if tok, err := resolveExclusiveToken("direct", "", "env", ""); err != nil || tok != "direct" {
+	if tok, err := resolveExclusiveToken("direct", "", "env", ""); err != nil || tok.Expose() != "direct" {
 		t.Fatalf("resolveExclusiveToken(direct) = %q, %v", tok, err)
 	}
 	_ = newLogger(&bytes.Buffer{}, "ERROR")
@@ -313,7 +316,7 @@ func TestCLIServeOneShotAndBackgroundIndex(t *testing.T) {
 			"--webdav-config", davCfg,
 			"--index-interval", "0",
 			"--no-embed",
-			"--operator-token", "op-tok",
+			"--operator-token", "tenant-a:op-tok",
 		}, map[string]string{}, &sOut, &sErr)
 	}()
 
@@ -357,8 +360,8 @@ func TestCLIServeBindsHealthzImmediately(t *testing.T) {
 			"--port", strconv.Itoa(port),
 			"--sqlite-path", filepath.Join(t.TempDir(), "serve.sqlite"),
 			"--no-embed",
-			"--multi-tenant",
 			"--operator-token", "test-op-tok",
+			"--operator-token-tenant", "tenant-a",
 			"--trust-operator-proxy",
 			"--operator-proxy-secret", "test-proxy-secret",
 		}, map[string]string{}, &out, &errBuf)
@@ -385,5 +388,59 @@ func TestCLIServeBindsHealthzImmediately(t *testing.T) {
 	}
 	if code != 0 {
 		t.Fatalf("serve exited %d on clean cancel (stderr=%s)", code, errBuf.String())
+	}
+}
+
+func TestHardenedServerTimeoutsEgressTokenRedactionAndServeErrorShutdown(t *testing.T) {
+	// 1. Verify hardened JSON-RPC http.Server timeouts and header limits.
+	srv := newMCPHTTPServer(http.NotFoundHandler())
+	if srv.ReadHeaderTimeout <= 0 || srv.ReadTimeout <= 0 || srv.WriteTimeout <= 0 || srv.IdleTimeout <= 0 || srv.MaxHeaderBytes <= 0 {
+		t.Fatalf("newMCPHTTPServer missing hardened defaults: %+v", srv)
+	}
+
+	// 2. Verify --egress-token-file secret is registered with SecretRedactor.
+	tokFile := filepath.Join(t.TempDir(), "egress.tok")
+	const fileSecret = "egress-file-secret-value-999"
+	if err := os.WriteFile(tokFile, []byte(fileSecret+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	redactor := orgctx.NewSecretRedactor()
+	if _, _, err := buildEmbedder(map[string]string{}, "http://127.0.0.1:7691", "embed", "3", 8, 5.0, "", tokFile, false, redactor, nil); err != nil {
+		t.Fatalf("buildEmbedder: %v", err)
+	}
+	if scrubbed := redactor.ScrubText("error with " + fileSecret); strings.Contains(scrubbed, fileSecret) {
+		t.Fatalf("file-loaded egress token was not redacted: %q", scrubbed)
+	}
+
+	// 3. Verify serveWithBackground cancels background indexer and returns promptly
+	// without deadlocking when httpSrv.Serve(ln) fails with an error.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = ln.Close() // Force httpSrv.Serve(ln) to fail immediately.
+
+	done := make(chan error, 1)
+	go func() {
+		done <- serveWithBackground(
+			context.Background(),
+			ln,
+			newMCPHTTPServer(http.NotFoundHandler()),
+			true,
+			60.0,
+			func(passCtx context.Context) {
+				<-passCtx.Done()
+			},
+			nil,
+		)
+	}()
+
+	select {
+	case serr := <-done:
+		if serr == nil {
+			t.Fatal("expected serve error from closed listener, got nil")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("serveWithBackground deadlocked on httpSrv.Serve error!")
 	}
 }

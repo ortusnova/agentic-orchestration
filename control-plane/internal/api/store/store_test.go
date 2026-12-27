@@ -14,14 +14,15 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/tenant"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
 )
 
-func openTestStore(t *testing.T) *Store {
+func openTestStore(ctx context.Context, t *testing.T) *Store {
 	t.Helper()
 	nowFn := func() time.Time {
 		return time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 	}
-	st, err := Open(context.Background(), Config{
+	st, err := Open(ctx, Config{
 		SQLitePath: filepath.Join(t.TempDir(), "ao.db"),
 		Now:        nowFn,
 	})
@@ -33,7 +34,7 @@ func openTestStore(t *testing.T) *Store {
 }
 
 func testApprover(tenantID domain.TenantID) domain.Principal {
-	return domain.Principal{
+	return authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
 		TenantID:   tenantID,
 		Issuer:     "https://auth.example.com",
 		Subject:    "approver-1",
@@ -42,21 +43,21 @@ func testApprover(tenantID domain.TenantID) domain.Principal {
 		Roles:      []domain.Role{domain.RoleOperator, domain.RolePlanner, domain.RoleApprover},
 		AuthMethod: domain.AuthMethodOIDC,
 		AMR:        []string{"mfa", "hwk"},
-	}
+	})
 }
 
 func TestMigrationsIdempotencyAndFiveVersions(t *testing.T) {
 	ctx := context.Background()
-	st := openTestStore(t)
+	st := openTestStore(ctx, t)
 
 	applied, err := st.AppliedMigrations(ctx)
 	if err != nil {
 		t.Fatalf("AppliedMigrations: %v", err)
 	}
-	if len(applied) != 7 {
-		t.Fatalf("applied migrations = %d, want 7: %+v", len(applied), applied)
+	if len(applied) != 9 {
+		t.Fatalf("applied migrations = %d, want 9: %+v", len(applied), applied)
 	}
-	for i, want := range []int{1, 2, 3, 4, 5, 6, 7} {
+	for i, want := range []int{1, 2, 3, 4, 5, 6, 7, 8, 9} {
 		if applied[i].Version != want {
 			t.Fatalf("applied[%d].Version = %d, want %d", i, applied[i].Version, want)
 		}
@@ -70,17 +71,18 @@ func TestMigrationsIdempotencyAndFiveVersions(t *testing.T) {
 		t.Fatalf("Ping: %v", err)
 	}
 
-	// Verify default tenant is seeded by 005_multi_tenant.sql.
-	var def domain.Tenant
+	// Fresh installations must NOT seed a default tenant in migrations;
+	// the sole superadmin platform tenant is provisioned pre-HTTP via `ao-control install`.
+	var tenants []domain.Tenant
 	if err := st.System(ctx, func(sys system.Repos) error {
-		var getErr error
-		def, getErr = sys.Tenants.GetTenant(ctx, domain.DefaultTenantID)
-		return getErr
+		var listErr error
+		tenants, listErr = sys.Tenants.ListTenants(ctx)
+		return listErr
 	}); err != nil {
-		t.Fatalf("GetTenant(default): %v", err)
+		t.Fatalf("ListTenants: %v", err)
 	}
-	if def.ID != domain.DefaultTenantID || def.Status != domain.TenantStatusActive {
-		t.Fatalf("unexpected default tenant: %+v", def)
+	if len(tenants) != 0 {
+		t.Fatalf("fresh DB seeded %d tenant(s) in migrations, want 0: %+v", len(tenants), tenants)
 	}
 }
 
@@ -89,8 +91,8 @@ func TestPostgresMigrationsParseAndIncludeRLS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations(postgres): %v", err)
 	}
-	if len(migs) != 7 {
-		t.Fatalf("postgres migration count = %d, want 7", len(migs))
+	if len(migs) != 9 {
+		t.Fatalf("postgres migration count = %d, want 9", len(migs))
 	}
 	var mig5, mig6 Migration
 	for _, m := range migs {
@@ -200,7 +202,8 @@ func TestUpgradeFromPre005DatabaseBackfillsDefaultTenantAndPreservesTriggers(t *
 	}
 	defer func() { _ = st.Close() }()
 
-	if err := st.Read(ctx, domain.DefaultTenantID, func(repos tenant.Repos) error {
+	const legacyBackfillTenant = domain.TenantID("default")
+	if err := st.Read(ctx, legacyBackfillTenant, func(repos tenant.Repos) error {
 		s, err := repos.Work.GetStory(ctx, "s-legacy")
 		if err != nil || s.Title != "Legacy story" {
 			return errors.New("legacy story missing after 005 upgrade")
@@ -224,7 +227,7 @@ func TestUpgradeFromPre005DatabaseBackfillsDefaultTenantAndPreservesTriggers(t *
 
 	if err := st.System(ctx, func(sys system.Repos) error {
 		rec, err := sys.Tokens.Lookup(ctx, "hash-legacy", 20)
-		if err != nil || rec == nil || rec.TenantID != domain.DefaultTenantID {
+		if err != nil || rec == nil || rec.TenantID != legacyBackfillTenant {
 			return errors.New("legacy control_token not backfilled to default tenant")
 		}
 		return nil
@@ -243,7 +246,14 @@ func TestUpgradeFromPre005DatabaseBackfillsDefaultTenantAndPreservesTriggers(t *
 
 func TestUoWAtomicityPanicRollbackAndNonReentrancy(t *testing.T) {
 	ctx := context.Background()
-	st := openTestStore(t)
+	st := openTestStore(ctx, t)
+	const testTenant = domain.TenantID("tenant-uow")
+	if err := st.System(ctx, func(sys system.Repos) error {
+		_, err := sys.Tenants.UpsertTenant(ctx, domain.Tenant{ID: testTenant, Slug: "tenant-uow", Name: "UoW Tenant", Status: domain.TenantStatusActive})
+		return err
+	}); err != nil {
+		t.Fatalf("provision test tenant: %v", err)
+	}
 
 	// Empty TenantID fails closed without opening a transaction.
 	if err := st.Read(ctx, "", func(tenant.Repos) error { return nil }); !domain.IsCode(err, domain.ErrCodeValidation) {
@@ -255,7 +265,7 @@ func TestUoWAtomicityPanicRollbackAndNonReentrancy(t *testing.T) {
 
 	// Multi-repo write rollback on error leaves zero partial state.
 	errBoom := errors.New("simulated audit failure")
-	if err := st.WithTx(ctx, domain.DefaultTenantID, func(repos tenant.Repos) error {
+	if err := st.WithTx(ctx, testTenant, func(repos tenant.Repos) error {
 		if _, err := repos.Work.CreateStory(ctx, domain.Story{ID: "s-rollback", Title: "Should roll back", Source: domain.StorySourceNative}); err != nil {
 			return err
 		}
@@ -263,7 +273,7 @@ func TestUoWAtomicityPanicRollbackAndNonReentrancy(t *testing.T) {
 	}); !errors.Is(err, errBoom) {
 		t.Fatalf("WithTx rollback err = %v, want errBoom", err)
 	}
-	if err := st.Read(ctx, domain.DefaultTenantID, func(repos tenant.Repos) error {
+	if err := st.Read(ctx, testTenant, func(repos tenant.Repos) error {
 		_, err := repos.Work.GetStory(ctx, "s-rollback")
 		if !domain.IsCode(err, domain.ErrCodeNotFound) {
 			t.Fatalf("expected s-rollback to be rolled back, got err=%v", err)
@@ -281,12 +291,12 @@ func TestUoWAtomicityPanicRollbackAndNonReentrancy(t *testing.T) {
 				t.Fatalf("expected re-panic 'boom-panic', got %v", r)
 			}
 		}()
-		_ = st.WithTx(ctx, domain.DefaultTenantID, func(repos tenant.Repos) error {
+		_ = st.WithTx(ctx, testTenant, func(repos tenant.Repos) error {
 			_, _ = repos.Work.CreateStory(ctx, domain.Story{ID: "s-panic", Title: "Panic story", Source: domain.StorySourceNative})
 			panic("boom-panic")
 		})
 	}()
-	if err := st.Read(ctx, domain.DefaultTenantID, func(repos tenant.Repos) error {
+	if err := st.Read(ctx, testTenant, func(repos tenant.Repos) error {
 		_, err := repos.Work.GetStory(ctx, "s-panic")
 		if !domain.IsCode(err, domain.ErrCodeNotFound) {
 			t.Fatalf("expected s-panic to be rolled back, got err=%v", err)
@@ -297,21 +307,31 @@ func TestUoWAtomicityPanicRollbackAndNonReentrancy(t *testing.T) {
 	}
 
 	// Non-reentrancy fails fast instead of deadlocking SQLite SetMaxOpenConns(1).
-	if err := st.WithTx(ctx, domain.DefaultTenantID, func(tenant.Repos) error {
-		return st.Read(ctx, domain.DefaultTenantID, func(tenant.Repos) error { return nil })
+	if err := st.WithTx(ctx, testTenant, func(tenant.Repos) error {
+		return st.Read(ctx, testTenant, func(tenant.Repos) error { return nil })
 	}); !domain.IsCode(err, domain.ErrCodeValidation) {
 		t.Fatalf("nested Read inside WithTx = %v, want ErrCodeValidation", err)
+	}
+	if err := st.Read(ctx, testTenant, func(tenant.Repos) error {
+		return st.WithTx(ctx, testTenant, func(tenant.Repos) error { return nil })
+	}); !domain.IsCode(err, domain.ErrCodeValidation) {
+		t.Fatalf("nested WithTx inside Read = %v, want ErrCodeValidation", err)
 	}
 	if err := st.System(ctx, func(system.Repos) error {
 		return st.System(ctx, func(system.Repos) error { return nil })
 	}); !domain.IsCode(err, domain.ErrCodeValidation) {
 		t.Fatalf("nested System inside System = %v, want ErrCodeValidation", err)
 	}
+	if err := st.System(ctx, func(system.Repos) error {
+		return st.Read(ctx, testTenant, func(tenant.Repos) error { return nil })
+	}); !domain.IsCode(err, domain.ErrCodeValidation) {
+		t.Fatalf("nested Read inside System = %v, want ErrCodeValidation", err)
+	}
 }
 
 func TestTryAdvisoryLockSQLiteMutualExclusion(t *testing.T) {
 	ctx := context.Background()
-	st := openTestStore(t)
+	st := openTestStore(ctx, t)
 
 	rel1, ok1, err := st.TryAdvisoryLock(ctx, 42)
 	if err != nil || !ok1 || rel1 == nil {
@@ -346,12 +366,28 @@ func TestRetryPostgresStartup(t *testing.T) {
 	if attempts != 3 {
 		t.Fatalf("attempts = %d, want 3", attempts)
 	}
+
+	// Permanent auth/config errors MUST fail fast on attempt 1 instead of retrying.
+	for _, permErr := range []string{
+		`failed to connect: FATAL: password authentication failed for user "ao_app" (SQLSTATE 28P01)`,
+		`failed to connect: FATAL: database "ao_missing" does not exist (SQLSTATE 3D000)`,
+		`failed to connect: FATAL: no pg_hba.conf entry for host (SQLSTATE 28000)`,
+	} {
+		permAttempts := 0
+		gotErr := retryPostgresStartup(ctx, 2*time.Second, 10*time.Millisecond, func(context.Context) error {
+			permAttempts++
+			return errors.New(permErr)
+		})
+		if gotErr == nil || permAttempts != 1 {
+			t.Fatalf("permanent error %q: attempts=%d err=%v, want 1 attempt fail-fast", permErr, permAttempts, gotErr)
+		}
+	}
 }
 
 func TestCrossTenantIsolation(t *testing.T) {
 	ctx := context.Background()
 	t.Run("sqlite", func(t *testing.T) {
-		st := openTestStore(t)
+		st := openTestStore(ctx, t)
 		runCrossTenantIsolationSuite(t, ctx, st, false)
 	})
 
@@ -386,11 +422,13 @@ func runCrossTenantIsolationSuite(t *testing.T, ctx context.Context, st *Store, 
 	}
 
 	// Seed identical IDs in Tenant A and Tenant B (proving composite PKs allow independent ID spaces).
-	storyID := "story-shared-id"
-	sessionID := "sess-shared-id"
-	flowID := "flow-shared-id"
-	projectID := "proj-shared-id"
-	usageID := "usg-shared-id"
+	const (
+		storyID   = "story-shared-id"
+		sessionID = "sess-shared-id"
+		flowID    = "flow-shared-id"
+		projectID = "proj-shared-id"
+		usageID   = "usg-shared-id"
+	)
 	if err := st.WithTx(ctx, tenantA, func(repos tenant.Repos) error {
 		if _, err := repos.Work.CreateStory(ctx, domain.Story{
 			ID: storyID, Project: "proj", PlanKey: "c1/s1", Title: "Tenant A Story", Source: domain.StorySourceNative,
@@ -603,5 +641,111 @@ func runCrossTenantIsolationSuite(t *testing.T, ctx context.Context, st *Store, 
 		if _, err := tx2.ExecContext(ctx, "INSERT INTO workstream_flows (tenant_id, id, slug, name, created_at, updated_at) VALUES ($1, $2, 'spoof', 'Spoof', 1.0, 1.0)", string(tenantB), "rls-spoof-flow"); err == nil {
 			t.Fatal("Postgres FORCE RLS WITH CHECK on workstream_flows failed to reject mismatched tenant_id insert")
 		}
+	}
+}
+
+func TestActiveTxGuardSQLiteOnlyAndPostgresZeroOverhead(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("sqlite_nested_tx_rejected", func(t *testing.T) {
+		st := openTestStore(ctx, t)
+		const tid domain.TenantID = "sqlite-nested"
+		if err := st.System(ctx, func(sys system.Repos) error {
+			if st.activeTxCount.Load() != 1 || !st.isSameGoroutineActiveTx() {
+				t.Fatalf("expected activeTxCount=1 and same-goroutine guard active inside SQLite System tx")
+			}
+			if nestedErr := st.System(ctx, func(system.Repos) error { return nil }); !domain.IsCode(nestedErr, domain.ErrCodeValidation) {
+				t.Fatalf("nested System inside System err = %v, want ErrCodeValidation", nestedErr)
+			}
+			_, err := sys.Tenants.UpsertTenant(ctx, domain.Tenant{ID: tid, Slug: string(tid), Name: "SQLite Nested"})
+			return err
+		}); err != nil {
+			t.Fatalf("seed tenant: %v", err)
+		}
+		if st.activeTxCount.Load() != 0 {
+			t.Fatalf("activeTxCount after System = %d, want 0", st.activeTxCount.Load())
+		}
+
+		if err := st.WithTx(ctx, tid, func(tenant.Repos) error {
+			if st.activeTxCount.Load() != 1 || !st.isSameGoroutineActiveTx() {
+				t.Fatalf("expected activeTxCount=1 and same-goroutine guard active inside SQLite WithTx")
+			}
+			if nestedErr := st.WithTx(ctx, tid, func(tenant.Repos) error { return nil }); !domain.IsCode(nestedErr, domain.ErrCodeValidation) {
+				t.Fatalf("nested WithTx err = %v, want ErrCodeValidation", nestedErr)
+			}
+			if nestedErr := st.Read(ctx, tid, func(tenant.Repos) error { return nil }); !domain.IsCode(nestedErr, domain.ErrCodeValidation) {
+				t.Fatalf("nested Read inside WithTx err = %v, want ErrCodeValidation", nestedErr)
+			}
+			if nestedErr := st.System(ctx, func(system.Repos) error { return nil }); !domain.IsCode(nestedErr, domain.ErrCodeValidation) {
+				t.Fatalf("nested System inside WithTx err = %v, want ErrCodeValidation", nestedErr)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("WithTx: %v", err)
+		}
+		if st.activeTxCount.Load() != 0 {
+			t.Fatalf("activeTxCount after WithTx = %d, want 0", st.activeTxCount.Load())
+		}
+	})
+
+	t.Run("postgres_dialect_guard_is_noop", func(t *testing.T) {
+		pgStub := &Store{dialect: DialectPostgres}
+		release := pgStub.acquireActiveTxOwner()
+		if pgStub.activeTxCount.Load() != 0 {
+			t.Fatalf("postgres activeTxCount = %d, want 0 (zero runtime.Stack tracking)", pgStub.activeTxCount.Load())
+		}
+		if pgStub.isSameGoroutineActiveTx() {
+			t.Fatal("postgres isSameGoroutineActiveTx() = true, want false")
+		}
+		release()
+		if pgStub.activeTxCount.Load() != 0 {
+			t.Fatalf("postgres activeTxCount after release = %d, want 0", pgStub.activeTxCount.Load())
+		}
+	})
+
+	pgURL := strings.TrimSpace(os.Getenv("AO_TEST_POSTGRES_URL"))
+	if pgURL == "" && os.Getenv("AO_REQUIRE_POSTGRES_TESTS") == "1" {
+		t.Fatal("AO_REQUIRE_POSTGRES_TESTS=1 is set but AO_TEST_POSTGRES_URL is empty")
+	}
+	if pgURL != "" {
+		t.Run("postgres_live_tx_zero_tracking", func(t *testing.T) {
+			st, err := Open(ctx, Config{DatabaseURL: pgURL})
+			if err != nil {
+				t.Fatalf("Open postgres store: %v", err)
+			}
+			defer func() { _ = st.Close() }()
+
+			tid := domain.TenantID(fmt.Sprintf("pg-tx-clean-%x", time.Now().UnixNano()))
+			if err := st.System(ctx, func(sys system.Repos) error {
+				if st.activeTxCount.Load() != 0 || st.isSameGoroutineActiveTx() {
+					t.Fatalf("expected zero activeTx tracking on Postgres System tx")
+				}
+				_, err := sys.Tenants.UpsertTenant(ctx, domain.Tenant{ID: tid, Slug: string(tid), Name: "PG Clean"})
+				return err
+			}); err != nil {
+				t.Fatalf("postgres System: %v", err)
+			}
+			if err := st.WithTx(ctx, tid, func(repos tenant.Repos) error {
+				if st.activeTxCount.Load() != 0 || st.isSameGoroutineActiveTx() {
+					t.Fatalf("expected zero activeTx tracking on Postgres WithTx")
+				}
+				_, err := repos.Work.CreateStory(ctx, domain.Story{ID: "pg-clean-s1", Title: "Clean PG Tx"})
+				return err
+			}); err != nil {
+				t.Fatalf("postgres WithTx: %v", err)
+			}
+			if err := st.Read(ctx, tid, func(repos tenant.Repos) error {
+				if st.activeTxCount.Load() != 0 || st.isSameGoroutineActiveTx() {
+					t.Fatalf("expected zero activeTx tracking on Postgres Read")
+				}
+				got, err := repos.Work.GetStory(ctx, "pg-clean-s1")
+				if err != nil || got.Title != "Clean PG Tx" {
+					t.Fatalf("GetStory = (%+v, %v)", got, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("postgres Read: %v", err)
+			}
+		})
 	}
 }

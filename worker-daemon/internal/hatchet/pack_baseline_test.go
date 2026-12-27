@@ -12,7 +12,6 @@ import (
 	"testing"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	dispatcher "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/dispatcher/contracts"
 	v1 "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/v1"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
@@ -456,11 +455,11 @@ func TestWorkerRefusesMissingPackAndBaselineWithoutRunningStep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.step(assignedStep(Action(EngKind, deliverable.StepPrepareWorkspace), missingPackPayload))
+	e.step(assignedStep(Action(EngKind, testStepPrepareWorkspace), missingPackPayload))
 	waitFor(t, "pack refusal event", func() bool {
 		return len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_FAILED)) == 1
 	})
-	if runs[deliverable.StepPrepareWorkspace] != 0 {
+	if runs[testStepPrepareWorkspace] != 0 {
 		t.Fatal("step missing required pack must never execute on worker")
 	}
 	ev1 := e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_FAILED)[0]
@@ -478,11 +477,11 @@ func TestWorkerRefusesMissingPackAndBaselineWithoutRunningStep(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.step(assignedStep(Action(EngKind, deliverable.StepPrepareWorkspace), missingBaselinePayload))
+	e.step(assignedStep(Action(EngKind, testStepPrepareWorkspace), missingBaselinePayload))
 	waitFor(t, "baseline refusal event", func() bool {
 		return len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_FAILED)) == 2
 	})
-	if runs[deliverable.StepPrepareWorkspace] != 0 {
+	if runs[testStepPrepareWorkspace] != 0 {
 		t.Fatal("step missing required warm baseline must never execute on worker")
 	}
 	ev2 := e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_FAILED)[1]
@@ -599,12 +598,12 @@ func TestWorkerHeartbeatRefreshesPacksAndBaselinesWithoutRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	e.step(assignedStep(Action(EngKind, deliverable.StepPrepareWorkspace), matchPayload))
+	e.step(assignedStep(Action(EngKind, testStepPrepareWorkspace), matchPayload))
 	waitFor(t, "matching step completion", func() bool {
 		return len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 1
 	})
-	if runs[deliverable.StepPrepareWorkspace] != 1 {
-		t.Fatalf("matching step runs = %d, want 1", runs[deliverable.StepPrepareWorkspace])
+	if runs[testStepPrepareWorkspace] != 1 {
+		t.Fatalf("matching step runs = %d, want 1", runs[testStepPrepareWorkspace])
 	}
 
 	// Refresh baseline hash on disk -> heartbeat upserts new compat hash without restart.

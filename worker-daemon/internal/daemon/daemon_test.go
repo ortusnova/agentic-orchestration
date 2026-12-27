@@ -130,7 +130,7 @@ func TestOneJobEndToEnd(t *testing.T) {
 		t.Fatalf("result = %+v, %v; want a multipart result", res, ok)
 	}
 	if string(res.PR) != testPR {
-		t.Errorf("pr part = %q, want the agent's .sortie/pr.json", res.PR)
+		t.Errorf("pr part = %q, want the agent's .ao/pr.json", res.PR)
 	}
 	var sawModel bool
 	for _, e := range ev {
@@ -156,20 +156,20 @@ func TestOneJobEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("list-heads: %v: %s", err, heads)
 	}
-	if lines := strings.Split(strings.TrimSpace(string(heads)), "\n"); len(lines) != 1 || !strings.HasSuffix(lines[0], " refs/heads/sortie/ONS-7") {
-		t.Errorf("bundle heads = %q, want only refs/heads/sortie/ONS-7", heads)
+	if lines := strings.Split(strings.TrimSpace(string(heads)), "\n"); len(lines) != 1 || !strings.HasSuffix(lines[0], " refs/heads/ao/ONS-7") {
+		t.Errorf("bundle heads = %q, want only refs/heads/ao/ONS-7", heads)
 	}
 	if prereqs := bundlePrerequisites(res.Bundle); len(prereqs) == 0 {
 		t.Error("the bundle carries the seed's commits; want them left out")
 	}
 	ws := h.machine("ONS-7", 1).HostPath("/workspace")
-	log, err := exec.Command("git", "-C", ws, "log", "--format=%s", "sortie/ONS-7").Output()
+	log, err := exec.Command("git", "-C", ws, "log", "--format=%s", "ao/ONS-7").Output()
 	if err != nil || string(log) != "agent work\nseed\n" {
 		t.Errorf("workspace log = %q, %v; want the agent's commit on the seed", log, err)
 	}
-	files, err := exec.Command("git", "-C", ws, "show", "--name-only", "--format=", "sortie/ONS-7").Output()
-	if err != nil || !strings.Contains(string(files), "work.txt") || strings.Contains(string(files), ".sortie") {
-		t.Errorf("the agent's commit holds %q, %v; want work.txt, never .sortie", files, err)
+	files, err := exec.Command("git", "-C", ws, "show", "--name-only", "--format=", "ao/ONS-7").Output()
+	if err != nil || !strings.Contains(string(files), "work.txt") || strings.Contains(string(files), ".ao") {
+		t.Errorf("the agent's commit holds %q, %v; want work.txt, never .ao", files, err)
 	}
 	if !h.machine("ONS-7", 1).Deleted() {
 		t.Error("the machine was not deleted after the report")
@@ -224,12 +224,12 @@ func TestResultWithoutNewCommits(t *testing.T) {
 	h.offer("ONS-7", 1, map[string]string{"AGENT_GIT": "none"})
 	res := resultOf(t, h)
 	ws := h.machine("ONS-7", 1).HostPath("/workspace")
-	tip, err := exec.Command("git", "-C", ws, "rev-parse", "sortie/ONS-7").Output()
+	tip, err := exec.Command("git", "-C", ws, "rev-parse", "ao/ONS-7").Output()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if heads := bundleHeads(t, res.Bundle); heads != strings.TrimSpace(string(tip))+" refs/heads/sortie/ONS-7" {
-		t.Errorf("bundle heads = %q, want the seed's tip of refs/heads/sortie/ONS-7", heads)
+	if heads := bundleHeads(t, res.Bundle); heads != strings.TrimSpace(string(tip))+" refs/heads/ao/ONS-7" {
+		t.Errorf("bundle heads = %q, want the seed's tip of refs/heads/ao/ONS-7", heads)
 	}
 	if string(res.PR) != testPR {
 		t.Errorf("pr part = %q", res.PR)
@@ -254,9 +254,9 @@ func TestResultWithoutIssueBranch(t *testing.T) {
 	}
 }
 
-// The agent's .sortie/status and a review's .sortie/criteria.json are
+// The agent's .ao/status and a review's .ao/criteria.json are
 // returned beside pr, so a review that stops blocked or finds a
-// criterion not met in the machine reaches Sortie; a run that wrote
+// criterion not met in the machine reaches the control plane; a run that wrote
 // neither leaves both parts out.
 func TestResultCarriesTheStatusAndCriteria(t *testing.T) {
 	t.Parallel()
@@ -276,11 +276,11 @@ func TestResultCarriesTheStatusAndCriteria(t *testing.T) {
 	}
 }
 
-// Between turns Sortie asks for the agent's .sortie files with an S
+// Between turns the control plane asks for the agent's .ao files with an S
 // frame, and the worker answers at once with an F frame holding each file
-// the agent has written, while the agent still runs, so Sortie ends the
-// run after the turn that recorded a status or a criteria verdict.
-func TestSortieFilesBetweenTurns(t *testing.T) {
+// the agent has written, while the agent still runs, so the control plane ends
+// the run after the turn that recorded a status or a criteria verdict.
+func TestControlFilesBetweenTurns(t *testing.T) {
 	t.Parallel()
 	const verdict = `{"criteria": [{"criterion": "the chain ends DONE", "verdict": "met", "evidence": "steps.tsv ends DONE"}]}`
 	h := newHarness(t, defaults())
@@ -288,7 +288,7 @@ func TestSortieFilesBetweenTurns(t *testing.T) {
 		j.KeepInputOpen, j.AskFilesAfter = true, "waiting for input"
 	})
 	res := resultOf(t, h)
-	files, ok := h.fake.SortieFiles("ONS-7", 1)
+	files, ok := h.fake.ControlFiles("ONS-7", 1)
 	if !ok {
 		t.Fatalf("no files answer: %s", h.describe())
 	}
@@ -325,7 +325,7 @@ func TestInputClosedEndsTheInput(t *testing.T) {
 		ID: "ONS-7", Attempt: 1,
 		Requires: protocol.Requires{CPU: protocol.Min(1), MemGiB: protocol.Min(1), DiskGiB: protocol.Min(1)},
 		Run:      protocol.Run{Backend: "smolvm", Image: testImage, Command: self, Args: []string{"fake-echo"}, Env: map[string]string{"GIT_CONFIG_GLOBAL": "/dev/null"}},
-		Seed:     seedBundle(t, "sortie/ONS-7"), StdioInput: []string{"one\n", "two\n", strings.Repeat("x", 3<<20) + "\n"},
+		Seed:     seedBundle(t, "ao/ONS-7"), StdioInput: []string{"one\n", "two\n", strings.Repeat("x", 3<<20) + "\n"},
 	})
 	h.waitFor("the report", 20*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
 	want := "one\ntwo\n" + strings.Repeat("x", 3<<20) + "\n"
@@ -473,7 +473,7 @@ func TestTheGuestSeesNoJobToken(t *testing.T) {
 	spec := m.Spec()
 	specJSON, _ := json.Marshal(spec)
 	guestFiles := readTree(t, m.Root())
-	if !strings.Contains(guestFiles, "SORTIE_ISSUE_IDENTIFIER=ONS-7") {
+	if !strings.Contains(guestFiles, "AO_ISSUE_IDENTIFIER=ONS-7") {
 		t.Fatal("the agent's own environment was not captured")
 	}
 	for flow, tok := range tokens {
@@ -496,13 +496,11 @@ func readTree(t *testing.T, dir string) string {
 	t.Helper()
 	var b strings.Builder
 	_ = filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || !d.Type().IsRegular() {
-			return nil
-		}
-		data, err := os.ReadFile(p)
-		if err == nil {
-			b.WriteString(p + "\n")
-			b.Write(data)
+		if err == nil && d.Type().IsRegular() {
+			if data, readErr := os.ReadFile(p); readErr == nil {
+				b.WriteString(p + "\n")
+				b.Write(data)
+			}
 		}
 		return nil
 	})
@@ -631,7 +629,7 @@ func TestUsageNoModelRequests(t *testing.T) {
 		ID: "ONS-7", Attempt: 1,
 		Requires: protocol.Requires{CPU: protocol.Min(1), MemGiB: protocol.Min(1), DiskGiB: protocol.Min(1)},
 		Run:      protocol.Run{Backend: "smolvm", Image: testImage, Command: self, Args: []string{"fake-echo"}, Env: map[string]string{"GIT_CONFIG_GLOBAL": "/dev/null"}},
-		Seed:     seedBundle(t, "sortie/ONS-7"), StdioInput: []string{"hi\n"},
+		Seed:     seedBundle(t, "ao/ONS-7"), StdioInput: []string{"hi\n"},
 	})
 	if u := usageOf(t, h); !u.Measured || u.InputTokens != 0 || u.OutputTokens != 0 {
 		t.Errorf("usage = %+v, want zero, measured", u)

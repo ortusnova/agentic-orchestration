@@ -23,6 +23,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
@@ -80,8 +83,8 @@ type gatewaySigV4FileEntry struct {
 // AWSCredentials holds temporary STS or IAM credentials in memory inside cp-egress.
 type AWSCredentials struct {
 	AccessKeyID     string
-	SecretAccessKey string
-	SessionToken    string
+	SecretAccessKey secret.Secret
+	SessionToken    secret.Secret
 	Expiration      time.Time
 }
 
@@ -95,7 +98,7 @@ func signAWSV4(req *http.Request, body []byte, creds AWSCredentials, region, ser
 	if req == nil || req.URL == nil {
 		return errors.New("sigv4: request and URL are required")
 	}
-	if strings.TrimSpace(creds.AccessKeyID) == "" || strings.TrimSpace(creds.SecretAccessKey) == "" {
+	if strings.TrimSpace(creds.AccessKeyID) == "" || strings.TrimSpace(creds.SecretAccessKey.Expose()) == "" {
 		return errors.New("sigv4: access key id and secret access key are required")
 	}
 	if strings.TrimSpace(region) == "" {
@@ -115,8 +118,8 @@ func signAWSV4(req *http.Request, body []byte, creds AWSCredentials, region, ser
 	if setContentSHA256 {
 		req.Header.Set("X-Amz-Content-Sha256", payloadHash)
 	}
-	if creds.SessionToken != "" {
-		req.Header.Set("X-Amz-Security-Token", creds.SessionToken)
+	if !creds.SessionToken.IsEmpty() {
+		req.Header.Set("X-Amz-Security-Token", creds.SessionToken.Expose())
 	} else {
 		req.Header.Del("X-Amz-Security-Token")
 	}
@@ -142,7 +145,7 @@ func signAWSV4(req *http.Request, body []byte, creds AWSCredentials, region, ser
 		sha256Hex([]byte(canonicalRequest)),
 	}, "\n")
 
-	signingKey := sigV4SigningKey(creds.SecretAccessKey, dateStamp, region, service)
+	signingKey := sigV4SigningKey(creds.SecretAccessKey.Expose(), dateStamp, region, service)
 	signature := hex.EncodeToString(hmacSHA256(signingKey, stringToSign))
 
 	authHeader := fmt.Sprintf("AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
@@ -411,19 +414,20 @@ func (m *sigv4Manager) close() {
 	}
 }
 
-func (m *sigv4Manager) entryFor(backend string) *sigv4CacheEntry {
+func (m *sigv4Manager) entryFor(tenantID, backend string) *sigv4CacheEntry {
+	key := gatewayBreakerKey(tenantID, backend)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	e, ok := m.entries[backend]
+	e, ok := m.entries[key]
 	if !ok {
 		e = &sigv4CacheEntry{}
-		m.entries[backend] = e
+		m.entries[key] = e
 	}
 	return e
 }
 
-func (m *sigv4Manager) httpClientFor(caFile string) (*http.Client, error) {
-	key := strings.TrimSpace(caFile)
+func (m *sigv4Manager) httpClientFor(caFile string, allowPrivate, allowLoopback bool) (*http.Client, error) {
+	key := fmt.Sprintf("%s|%t|%t", strings.TrimSpace(caFile), allowPrivate, allowLoopback)
 	m.mu.Lock()
 	if c, ok := m.clients[key]; ok {
 		m.mu.Unlock()
@@ -431,19 +435,19 @@ func (m *sigv4Manager) httpClientFor(caFile string) (*http.Client, error) {
 	}
 	m.mu.Unlock()
 
-	pool, err := buildCertPool(m.rootCAs, key)
+	pool, err := buildCertPool(m.rootCAs, strings.TrimSpace(caFile))
 	if err != nil {
 		return nil, err
 	}
-	c := &http.Client{
-		Timeout: 15 * time.Second,
-		Transport: &http.Transport{
-			Proxy:               nil,
-			TLSHandshakeTimeout: 10 * time.Second,
-			IdleConnTimeout:     60 * time.Second,
-			TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool},
-		},
-	}
+	c := httpx.NewOutboundClient(httpx.OutboundPolicy{
+		Timeout:              15 * time.Second,
+		AllowPrivateNetworks: allowPrivate,
+		AllowLoopback:        allowLoopback,
+		RedirectMode:         httpx.RedirectReject,
+		TLSHandshakeTimeout:  10 * time.Second,
+		IdleConnTimeout:      60 * time.Second,
+		TLSConfig:            &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool},
+	})
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if existing, ok := m.clients[key]; ok {
@@ -464,7 +468,7 @@ func (m *sigv4Manager) credentials(ctx context.Context, be GatewayBackend) (AWSC
 		leeway = DefaultCredentialRefreshLeeway
 	}
 
-	entry := m.entryFor(be.Name)
+	entry := m.entryFor(gatewayTenantIDFromContext(ctx), be.Name)
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 
@@ -498,7 +502,7 @@ func (m *sigv4Manager) credentials(ctx context.Context, be GatewayBackend) (AWSC
 	if err != nil {
 		return AWSCredentials{}, &AuthConfigError{Backend: be.Name, Detail: err.Error()}
 	}
-	if creds.AccessKeyID == "" || creds.SecretAccessKey == "" {
+	if creds.AccessKeyID == "" || creds.SecretAccessKey.IsEmpty() {
 		return AWSCredentials{}, &AuthConfigError{Backend: be.Name, Detail: "loaded AWS credentials are incomplete"}
 	}
 	if !creds.Expiration.IsZero() && !now.Before(creds.Expiration) {
@@ -511,7 +515,7 @@ func (m *sigv4Manager) credentials(ctx context.Context, be GatewayBackend) (AWSC
 }
 
 func credsNeedRefresh(creds AWSCredentials, now time.Time, leeway time.Duration) bool {
-	if creds.AccessKeyID == "" || creds.SecretAccessKey == "" {
+	if creds.AccessKeyID == "" || creds.SecretAccessKey.IsEmpty() {
 		return true
 	}
 	if creds.Expiration.IsZero() {
@@ -544,8 +548,8 @@ func loadAWSCredentialsFile(file string) (AWSCredentials, time.Time, error) {
 	}
 	creds := AWSCredentials{
 		AccessKeyID:     firstNonEmpty(raw.AccessKeyID, raw.AWSAccessKeyID),
-		SecretAccessKey: firstNonEmpty(raw.SecretAccessKey, raw.AWSSecretKey),
-		SessionToken:    firstNonEmpty(raw.SessionToken, raw.AWSSessionToken),
+		SecretAccessKey: secret.New(firstNonEmpty(raw.SecretAccessKey, raw.AWSSecretKey)),
+		SessionToken:    secret.New(firstNonEmpty(raw.SessionToken, raw.AWSSessionToken)),
 	}
 	if expStr := firstNonEmpty(raw.Expiration, raw.AWSExpirationTime); expStr != "" {
 		t, err := time.Parse(time.RFC3339, expStr)
@@ -564,7 +568,7 @@ func loadAWSCredentialsEnv() (AWSCredentials, error) {
 	if ak == "" || sk == "" {
 		return AWSCredentials{}, errors.New("AWS_ACCESS_KEY_ID or AWS_SECRET_ACCESS_KEY is unset")
 	}
-	return AWSCredentials{AccessKeyID: ak, SecretAccessKey: sk, SessionToken: st}, nil
+	return AWSCredentials{AccessKeyID: ak, SecretAccessKey: secret.New(sk), SessionToken: secret.New(st)}, nil
 }
 
 func (m *sigv4Manager) fetchOpenBaoAWSCredentials(ctx context.Context, backend string, cfg *GatewaySigV4Config) (AWSCredentials, error) {
@@ -572,7 +576,7 @@ func (m *sigv4Manager) fetchOpenBaoAWSCredentials(ctx context.Context, backend s
 	if err != nil {
 		return AWSCredentials{}, fmt.Errorf("openbao token file: %w", err)
 	}
-	client, err := m.httpClientFor(cfg.OpenBaoCAFile)
+	client, err := m.httpClientFor(cfg.OpenBaoCAFile, true, cfg.AllowHTTPOpenBao)
 	if err != nil {
 		return AWSCredentials{}, fmt.Errorf("openbao tls config: %w", err)
 	}
@@ -611,8 +615,8 @@ func (m *sigv4Manager) fetchOpenBaoAWSCredentials(ctx context.Context, backend s
 	}
 	creds := AWSCredentials{
 		AccessKeyID:     firstNonEmpty(strField(fields, "access_key"), strField(fields, "access_key_id"), strField(fields, "AccessKeyId")),
-		SecretAccessKey: firstNonEmpty(strField(fields, "secret_key"), strField(fields, "secret_access_key"), strField(fields, "SecretAccessKey")),
-		SessionToken:    firstNonEmpty(strField(fields, "security_token"), strField(fields, "session_token"), strField(fields, "SessionToken")),
+		SecretAccessKey: secret.New(firstNonEmpty(strField(fields, "secret_key"), strField(fields, "secret_access_key"), strField(fields, "SecretAccessKey"))),
+		SessionToken:    secret.New(firstNonEmpty(strField(fields, "security_token"), strField(fields, "session_token"), strField(fields, "SessionToken"))),
 	}
 	if expStr := firstNonEmpty(strField(fields, "expiration"), strField(fields, "Expiration")); expStr != "" {
 		if t, err := time.Parse(time.RFC3339, expStr); err == nil {
@@ -623,7 +627,7 @@ func (m *sigv4Manager) fetchOpenBaoAWSCredentials(ctx context.Context, backend s
 	}
 	m.log.Info("sigv4 credentials refreshed from openbao",
 		slog.String("backend", backend),
-		slog.Bool("has_session_token", creds.SessionToken != ""))
+		slog.Bool("has_session_token", !creds.SessionToken.IsEmpty()))
 	return creds, nil
 }
 
@@ -643,7 +647,7 @@ func (m *sigv4Manager) assumeRoleWithWebIdentity(ctx context.Context, backend st
 	if err != nil {
 		return AWSCredentials{}, fmt.Errorf("web identity token file: %w", err)
 	}
-	client, err := m.httpClientFor("")
+	client, err := m.httpClientFor("", cfg.AllowHTTPSTS, cfg.AllowHTTPSTS)
 	if err != nil {
 		return AWSCredentials{}, fmt.Errorf("sts tls config: %w", err)
 	}
@@ -689,8 +693,8 @@ func (m *sigv4Manager) assumeRoleWithWebIdentity(ctx context.Context, backend st
 	c := parsed.Result.Credentials
 	creds := AWSCredentials{
 		AccessKeyID:     strings.TrimSpace(c.AccessKeyID),
-		SecretAccessKey: strings.TrimSpace(c.SecretAccessKey),
-		SessionToken:    strings.TrimSpace(c.SessionToken),
+		SecretAccessKey: secret.New(strings.TrimSpace(c.SecretAccessKey)),
+		SessionToken:    secret.New(strings.TrimSpace(c.SessionToken)),
 	}
 	if exp := strings.TrimSpace(c.Expiration); exp != "" {
 		t, err := time.Parse(time.RFC3339, exp)
@@ -731,8 +735,10 @@ func (awsSigV4Transport) RoundTrip(ctx context.Context, g *Gate, be GatewayBacke
 	if err := SignAWSV4(out, bodyBytes, creds, be.SigV4.Region, service, g.sigv4.nowFn()); err != nil {
 		return nil, &AuthConfigError{Backend: be.Name, Detail: err.Error()}
 	}
-	return g.directTransport().RoundTrip(out)
+	return g.directTransportFor(be).RoundTrip(out)
 }
+
+const maxSigV4BodyBytes int64 = 16 << 20
 
 func cloneRequestBodyBytes(req *http.Request) ([]byte, error) {
 	if req.Body == nil || req.Body == http.NoBody {
@@ -741,17 +747,23 @@ func cloneRequestBodyBytes(req *http.Request) ([]byte, error) {
 	if req.GetBody != nil {
 		rc, err := req.GetBody()
 		if err == nil {
-			b, rerr := io.ReadAll(rc)
+			b, rerr := io.ReadAll(io.LimitReader(rc, maxSigV4BodyBytes+1))
 			_ = rc.Close()
 			if rerr == nil {
+				if int64(len(b)) > maxSigV4BodyBytes {
+					return nil, fmt.Errorf("request body exceeds sigv4 signing limit (%d bytes)", maxSigV4BodyBytes)
+				}
 				return b, nil
 			}
 		}
 	}
-	b, err := io.ReadAll(req.Body)
+	b, err := io.ReadAll(io.LimitReader(req.Body, maxSigV4BodyBytes+1))
 	_ = req.Body.Close()
 	if err != nil {
 		return nil, err
+	}
+	if int64(len(b)) > maxSigV4BodyBytes {
+		return nil, fmt.Errorf("request body exceeds sigv4 signing limit (%d bytes)", maxSigV4BodyBytes)
 	}
 	req.Body = io.NopCloser(bytes.NewReader(b))
 	req.GetBody = func() (io.ReadCloser, error) {

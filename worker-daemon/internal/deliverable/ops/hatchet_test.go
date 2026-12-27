@@ -7,68 +7,56 @@ import (
 	"slices"
 	"testing"
 
-	"google.golang.org/grpc"
-
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/engineering"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
-	v1 "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/v1"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet/hatchettest"
 )
 
-type mockAdminService struct {
-	v1.AdminServiceClient
-	workflows []*v1.CreateWorkflowVersionRequest
-}
-
-func (m *mockAdminService) PutWorkflow(_ context.Context, in *v1.CreateWorkflowVersionRequest, _ ...grpc.CallOption) (*v1.CreateWorkflowVersionResponse, error) {
-	m.workflows = append(m.workflows, in)
-	return &v1.CreateWorkflowVersionResponse{Id: "wf-" + in.GetName()}, nil
-}
-
 func TestHatchetWorkflowDefinitionsAndRegistration(t *testing.T) {
-	admin := &mockAdminService{}
+	admin := &hatchettest.FakeRegistrar{}
 	if err := RegisterWorkflows(context.Background(), admin); err != nil {
 		t.Fatalf("RegisterWorkflows failed: %v", err)
 	}
-	if len(admin.workflows) != 2 {
-		t.Fatalf("registered workflows = %d, want 2", len(admin.workflows))
+	if len(admin.Workflows) != 2 {
+		t.Fatalf("registered workflows = %d, want 2", len(admin.Workflows))
 	}
 
-	triage := admin.workflows[0]
-	if triage.GetName() != WorkflowTriage {
-		t.Fatalf("first workflow = %q, want %q", triage.GetName(), WorkflowTriage)
+	triage := admin.Workflows[0]
+	if triage.Name != WorkflowTriage {
+		t.Fatalf("first workflow = %q, want %q", triage.Name, WorkflowTriage)
 	}
-	if !slices.Equal(triage.GetEventTriggers(), []string{EventAlertFired, EventCIFailed}) {
-		t.Fatalf("ops-triage triggers = %v, want [%s %s]", triage.GetEventTriggers(), EventAlertFired, EventCIFailed)
+	if !slices.Equal(triage.EventTriggers, []string{EventAlertFired, EventCIFailed}) {
+		t.Fatalf("ops-triage triggers = %v, want [%s %s]", triage.EventTriggers, EventAlertFired, EventCIFailed)
 	}
-	if len(triage.GetConcurrencyArr()) != 1 || triage.GetConcurrencyArr()[0].GetExpression() != "input.incident_fingerprint" {
-		t.Fatalf("ops-triage must deduplicate concurrency by incident_fingerprint: %+v", triage.GetConcurrencyArr())
+	if len(triage.Concurrency) != 1 || triage.Concurrency[0].Expression != "input.incident_fingerprint" {
+		t.Fatalf("ops-triage must deduplicate concurrency by incident_fingerprint: %+v", triage.Concurrency)
 	}
-	if len(triage.GetTasks()) != 4 || !triage.GetTasks()[2].GetIsDurable() {
-		t.Fatalf("ops-triage must have 4 lifecycle tasks with durable verify_gate: %+v", triage.GetTasks())
+	if len(triage.Tasks) != 4 || !triage.Tasks[2].IsDurable {
+		t.Fatalf("ops-triage must have 4 lifecycle tasks with durable verify_gate: %+v", triage.Tasks)
 	}
-	if !slices.Equal(triage.GetTasks()[2].GetParents(), []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession}) {
-		t.Fatalf("ops-triage verify_gate parents = %v, want [prepare_workspace execute_session]", triage.GetTasks()[2].GetParents())
+	if !slices.Equal(triage.Tasks[2].Parents, []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession}) {
+		t.Fatalf("ops-triage verify_gate parents = %v, want [prepare_workspace execute_session]", triage.Tasks[2].Parents)
 	}
-	if !slices.Equal(triage.GetTasks()[3].GetParents(), []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession, deliverable.StepVerifyGate}) {
-		t.Fatalf("ops-triage ship_deliverable parents = %v, want [prepare_workspace execute_session verify_gate]", triage.GetTasks()[3].GetParents())
+	if !slices.Equal(triage.Tasks[3].Parents, []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession, deliverable.StepVerifyGate}) {
+		t.Fatalf("ops-triage ship_deliverable parents = %v, want [prepare_workspace execute_session verify_gate]", triage.Tasks[3].Parents)
 	}
 
-	repair := admin.workflows[1]
-	if repair.GetName() != WorkflowRepair {
-		t.Fatalf("second workflow = %q, want %q", repair.GetName(), WorkflowRepair)
+	repair := admin.Workflows[1]
+	if repair.Name != WorkflowRepair {
+		t.Fatalf("second workflow = %q, want %q", repair.Name, WorkflowRepair)
 	}
-	if !slices.Equal(repair.GetEventTriggers(), []string{EventRepairRequested}) {
-		t.Fatalf("ops-repair triggers = %v, want [%s]", repair.GetEventTriggers(), EventRepairRequested)
+	if !slices.Equal(repair.EventTriggers, []string{EventRepairRequested}) {
+		t.Fatalf("ops-repair triggers = %v, want [%s]", repair.EventTriggers, EventRepairRequested)
 	}
-	if len(repair.GetTasks()) != 4 || !repair.GetTasks()[2].GetIsDurable() {
-		t.Fatalf("ops-repair must have 4 lifecycle tasks with durable verify_gate: %+v", repair.GetTasks())
+	if len(repair.Tasks) != 4 || !repair.Tasks[2].IsDurable {
+		t.Fatalf("ops-repair must have 4 lifecycle tasks with durable verify_gate: %+v", repair.Tasks)
 	}
-	if !slices.Equal(repair.GetTasks()[2].GetParents(), []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession}) {
-		t.Fatalf("ops-repair verify_gate parents = %v, want [prepare_workspace execute_session]", repair.GetTasks()[2].GetParents())
+	if !slices.Equal(repair.Tasks[2].Parents, []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession}) {
+		t.Fatalf("ops-repair verify_gate parents = %v, want [prepare_workspace execute_session]", repair.Tasks[2].Parents)
 	}
-	if !slices.Equal(repair.GetTasks()[3].GetParents(), []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession, deliverable.StepVerifyGate}) {
-		t.Fatalf("ops-repair ship_deliverable parents = %v, want [prepare_workspace execute_session verify_gate]", repair.GetTasks()[3].GetParents())
+	if !slices.Equal(repair.Tasks[3].Parents, []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession, deliverable.StepVerifyGate}) {
+		t.Fatalf("ops-repair ship_deliverable parents = %v, want [prepare_workspace execute_session verify_gate]", repair.Tasks[3].Parents)
 	}
 }
 
@@ -186,7 +174,7 @@ func TestHatchetStepsExecuteTriageAndRepairAlongsideEngineering(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	engSteps, err := hatchet.EngineerSteps(deliverables)
+	engSteps, err := engineering.Steps(deliverables)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -345,4 +333,25 @@ func toGenericMap(t *testing.T, v any) map[string]any {
 		t.Fatal(err)
 	}
 	return m
+}
+
+func TestOpsWorkflowDefinitionsRequireOpenPressureGateAndPrepareRetries(t *testing.T) {
+	t.Parallel()
+	for _, def := range []struct {
+		name string
+		spec hatchet.WorkflowSpec
+	}{
+		{WorkflowTriage, TriageWorkflowDefinition()},
+		{WorkflowRepair, RepairWorkflowDefinition()},
+	} {
+		for _, task := range def.spec.Tasks {
+			lbl, ok := task.WorkerLabels["pressure_gate_open"]
+			if !ok || lbl.StringVal() != "true" || !lbl.Required {
+				t.Fatalf("%s/%s must require pressure_gate_open=true, got %+v", def.name, task.ReadableID, lbl)
+			}
+			if task.ReadableID == deliverable.StepPrepareWorkspace && task.Retries < 2 {
+				t.Fatalf("%s/%s retries = %d, want >= 2", def.name, task.ReadableID, task.Retries)
+			}
+		}
+	}
 }

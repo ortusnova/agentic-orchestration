@@ -12,6 +12,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
@@ -87,7 +88,6 @@ func TestWorkstream_MultiTenantFailClosedAndApprovalPropagation(t *testing.T) {
 	}
 
 	auth := &IntrospectAuthenticator{
-		MultiTenant: true,
 		Introspect: func(_ context.Context, token string) (*TokenGrant, error) {
 			g, ok := grants[token]
 			if !ok {
@@ -99,7 +99,6 @@ func TestWorkstream_MultiTenantFailClosedAndApprovalPropagation(t *testing.T) {
 	}
 
 	srv, err := NewMCPServer(MCPConfig{
-		MultiTenant:   true,
 		Authenticator: auth,
 		SpawnerConfig: SpawnerConfig{
 			Policy:    mustLoadPresets(t),
@@ -215,31 +214,29 @@ func TestWorkstream_MultiTenantFailClosedAndApprovalPropagation(t *testing.T) {
 	}
 }
 
-func TestWorkstream_SingleTenantDefaultsToDefaultTenant(t *testing.T) {
+func TestWorkstream_MissingTenantFailsClosedAlways(t *testing.T) {
 	grants := map[string]TokenGrant{
-		"tok-legacy": {
+		"tok-no-tenant": {
 			Job:          "ONS-800",
 			Attempt:      1,
 			Flow:         "mcp",
-			WorkstreamID: "ws-legacy",
+			WorkstreamID: "ws-no-tenant",
 			WorkClass:    workclass.PresetPlannerSteward,
 		},
 	}
 	srv, sub, _, _, _ := newTestMCPServer(t, grants, SpawnerConfig{})
-	rec, resp := callSpawnMCP(t, srv, "w1", "tok-legacy", map[string]any{
+	rec, resp := callSpawnMCP(t, srv, "w1", "tok-no-tenant", map[string]any{
 		"workclass": workclass.PresetAutonomousFeature,
-		"title":     "Single-tenant default",
+		"title":     "Missing tenant must fail closed",
 	})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("single-tenant spawn status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("missing tenant spawn status = %d, want 403; body=%s", rec.Code, rec.Body.String())
 	}
-	out := decodeSpawnResult(t, resp)
-	if out.TenantID != DefaultTenantID || out.Metadata["tenant_id"] != DefaultTenantID {
-		t.Fatalf("single-tenant spawn tenant = %q meta=%+v, want %q", out.TenantID, out.Metadata, DefaultTenantID)
+	if te := decodeTypedError(t, resp); te.Code != ErrCodeUnauthorizedCaller {
+		t.Fatalf("missing tenant error code = %q, want %q", te.Code, ErrCodeUnauthorizedCaller)
 	}
-	subs := sub.list()
-	if len(subs) != 1 || subs[0].TenantID != DefaultTenantID {
-		t.Fatalf("single-tenant submission tenant = %+v, want %q", subs, DefaultTenantID)
+	if len(sub.list()) != 0 {
+		t.Fatalf("expected 0 submissions when tenant is missing, got %d", len(sub.list()))
 	}
 }
 
@@ -248,8 +245,7 @@ func TestIntakeHandler_MultiTenantFailClosedAndTenantScopedDedupe(t *testing.T) 
 	var onEventTenants []string
 
 	h, err := NewIntakeHandler(IntakeConfig{
-		Token:       "static-intake-secret",
-		MultiTenant: true,
+		Token: secret.New("static-intake-secret"),
 		Introspect: func(_ context.Context, tok string) (*TokenGrant, error) {
 			switch tok {
 			case "tok-tenant-a":
@@ -329,33 +325,33 @@ func TestIntakeHandler_MultiTenantFailClosedAndTenantScopedDedupe(t *testing.T) 
 		t.Errorf("onEvent tenants = %v, want [tenant-a:tenant-a tenant-b:tenant-b]", onEventTenants)
 	}
 
-	// 5. Single-tenant mode defaults static token to DefaultTenantID ("default").
+	// 5. Static token WITH verified tenant context succeeds and stamps that tenant.
 	stEmitter := &tenantCaptureEmitter{}
 	stHandler, err := NewIntakeHandler(IntakeConfig{
-		Token:   "static-intake-secret",
+		Token:   secret.New("static-intake-secret"),
 		Emitter: stEmitter,
 	})
 	if err != nil {
-		t.Fatalf("single-tenant NewIntakeHandler: %v", err)
+		t.Fatalf("NewIntakeHandler: %v", err)
 	}
 	req = httptest.NewRequest(http.MethodPost, EventIntakePath, strings.NewReader(payload))
+	req = req.WithContext(ContextWithTenantID(req.Context(), "tenant-ctx"))
 	req.Header.Set("Authorization", "Bearer static-intake-secret")
 	rec = httptest.NewRecorder()
 	stHandler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusAccepted {
-		t.Fatalf("single-tenant intake status = %d, want 202; body=%s", rec.Code, rec.Body.String())
+		t.Fatalf("tenant-ctx intake status = %d, want 202; body=%s", rec.Code, rec.Body.String())
 	}
 	stEvents := stEmitter.list()
-	if len(stEvents) != 1 || stEvents[0].TenantID != DefaultTenantID || stEmitter.seenCtxTenants[0] != DefaultTenantID {
-		t.Fatalf("single-tenant intake tenant mismatch: events=%+v ctx=%v", stEvents, stEmitter.seenCtxTenants)
+	if len(stEvents) != 1 || stEvents[0].TenantID != "tenant-ctx" || stEmitter.seenCtxTenants[0] != "tenant-ctx" {
+		t.Fatalf("tenant-ctx intake tenant mismatch: events=%+v ctx=%v", stEvents, stEmitter.seenCtxTenants)
 	}
 }
 
 func TestIntakeHandler_MTLSClientCertTenantExtraction(t *testing.T) {
 	emitter := &tenantCaptureEmitter{}
 	h, err := NewIntakeHandler(IntakeConfig{
-		MultiTenant: true,
-		AllowMTLS:   true,
+		AllowMTLS: true,
 		MTLSTenantMap: map[string]string{
 			"webhook.mapped.internal": "tenant-mapped",
 		},
@@ -467,7 +463,6 @@ func TestWorkstream_InMemoryRuntimeStateAndSpawnerTenantIsolation(t *testing.T) 
 		Policy:       workclass.NewPolicyEvaluator(tightCat),
 		RuntimeState: state,
 		Submitter:    sub,
-		MultiTenant:  true,
 		WorkClassResolver: func(_ context.Context, tenantID string) (*workclass.Catalog, error) {
 			if tenantID == "tenant-restricted" {
 				return restrictedCat, nil

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
@@ -148,6 +149,7 @@ func (e *RemoteTaskError) AsMap(redactor *SecretRedactor) map[string]any {
 // RemoteTaskConfig configures RemoteTaskService.
 type RemoteTaskConfig struct {
 	Store                  RemoteTaskStore
+	TaskService            *service.RemoteTaskService
 	Evaluator              *workclass.PolicyEvaluator
 	Catalog                *workclass.Catalog
 	WorkClassResolver      func(ctx context.Context, tenantID domain.TenantID) (*workclass.Catalog, error)
@@ -160,8 +162,6 @@ type RemoteTaskConfig struct {
 	Redactor               *SecretRedactor
 	DeployEnv              string
 	DefaultBrokerURL       string
-	MultiTenant            bool
-	DefaultTenantID        domain.TenantID
 	SSEHeartbeat           time.Duration
 	Clock                  func() time.Time
 	Logger                 *slog.Logger
@@ -186,7 +186,7 @@ type tenantTaskKey struct {
 // capability routing, durable CNPG/SQLite task persistence, and live SSE event
 // streaming shared by `/api/v1/remote-tasks*`, `/mcp/remote`, and `/mcp/workstream`.
 type RemoteTaskService struct {
-	store             RemoteTaskStore
+	taskSvc           *service.RemoteTaskService
 	evaluator         *workclass.PolicyEvaluator
 	workClassResolver func(ctx context.Context, tenantID domain.TenantID) (*workclass.Catalog, error)
 	catalogErr        string
@@ -198,7 +198,6 @@ type RemoteTaskService struct {
 	redactor          *SecretRedactor
 	deployEnv         string
 	defaultBrokerURL  string
-	defaultTenantID   domain.TenantID
 	sseHeartbeat      time.Duration
 	now               func() time.Time
 	log               *slog.Logger
@@ -234,14 +233,12 @@ func NewRemoteTaskService(cfg RemoteTaskConfig) *RemoteTaskService {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	defTenant := cfg.DefaultTenantID.Normalized()
-	if cfg.MultiTenant {
-		defTenant = ""
-	} else if defTenant.IsEmpty() {
-		defTenant = domain.DefaultTenantID
+	taskSvc := cfg.TaskService
+	if taskSvc == nil && cfg.Store != nil {
+		taskSvc = service.NewRemoteTaskService(cfg.Store)
 	}
 	return &RemoteTaskService{
-		store:             cfg.Store,
+		taskSvc:           taskSvc,
 		evaluator:         eval,
 		workClassResolver: cfg.WorkClassResolver,
 		catalogErr:        strings.TrimSpace(cfg.CatalogError),
@@ -253,7 +250,6 @@ func NewRemoteTaskService(cfg RemoteTaskConfig) *RemoteTaskService {
 		redactor:          redactor,
 		deployEnv:         deployEnv,
 		defaultBrokerURL:  strings.TrimRight(strings.TrimSpace(cfg.DefaultBrokerURL), "/"),
-		defaultTenantID:   defTenant,
 		sseHeartbeat:      hb,
 		now:               clock,
 		log:               log,
@@ -270,17 +266,7 @@ func (s *RemoteTaskService) Redactor() *SecretRedactor {
 }
 
 func (s *RemoteTaskService) tenantIDFromCtx(ctx context.Context) (domain.TenantID, error) {
-	return tenantIDFromContext(ctx, s.defaultTenantID)
-}
-
-// PublishEvent fans out a redacted event to active SSE subscribers of taskID
-// in the service's default tenant. Multi-tenant callers should prefer
-// PublishEventForTenant.
-func (s *RemoteTaskService) PublishEvent(taskID string, ev TaskEvent) {
-	if s == nil {
-		return
-	}
-	s.PublishEventForTenant(s.defaultTenantID, taskID, ev)
+	return tenantIDFromContext(ctx)
 }
 
 // PublishEventForTenant fans out a redacted event strictly to active SSE
@@ -338,10 +324,10 @@ func (s *RemoteTaskService) DispatchTask(
 	trace TraceContext,
 ) (map[string]any, error) {
 	start := s.now()
-	if s.store == nil {
+	if s.taskSvc == nil {
 		return nil, &RemoteTaskError{Status: http.StatusServiceUnavailable, Code: "store_unavailable", Message: "execution store is not configured"}
 	}
-	tenantID, err := tenantIDFromPrincipal(caller, s.defaultTenantID)
+	tenantID, err := tenantIDFromPrincipal(caller)
 	if err != nil {
 		return nil, err
 	}
@@ -540,10 +526,11 @@ func (s *RemoteTaskService) DispatchTask(
 		if rte, ok := errors.AsType[*RemoteTaskError](err); ok {
 			return nil, rte
 		}
+		slog.Error("remote task dispatch failed", slog.String("error", s.redactor.Scrub(err.Error())))
 		return nil, &RemoteTaskError{
 			Status:  http.StatusBadGateway,
 			Code:    "dispatch_failed",
-			Message: s.redactor.Scrub(err.Error()),
+			Message: "upstream dispatch service unavailable",
 		}
 	}
 
@@ -631,55 +618,46 @@ func (s *RemoteTaskService) DispatchTask(
 	goalID := stringArg(args, "goal_id")
 	storyID := stringArg(args, "story_id")
 
-	var ws domain.Workstream
-	err = s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-		var txErr error
-		ws, txErr = repos.Execution.UpsertWorkstream(ctx, domain.Workstream{
-			ID:                 workstreamID,
-			Project:            project,
-			PlanKey:            planKey,
-			Kind:               string(wc.DeliverableAdapter),
-			Status:             normStatus,
-			Repository:         repo,
-			Branch:             branch,
-			WorkerHost:         receipt.WorkerHost,
-			SessionID:          receipt.SessionID,
-			FlowID:             flowID,
-			ParentWorkstreamID: parentWSID,
-			CurrentStage:       currentStage,
-			GoalID:             goalID,
-			StoryID:            storyID,
-			Metadata:           metaDoc,
-		})
-		if txErr != nil {
-			return txErr
-		}
-		attemptStatus := domain.ExecutionAttemptQueued
-		if normStatus == domain.WorkstreamStatusRunning {
-			attemptStatus = domain.ExecutionAttemptRunning
-		}
-		_, txErr = repos.Execution.CreateExecutionAttempt(ctx, domain.ExecutionAttempt{
-			WorkstreamID:   workstreamID,
-			StoryID:        storyID,
-			SessionID:      receipt.SessionID,
-			AttemptNumber:  1,
-			Status:         attemptStatus,
-			WorkflowRunID:  receipt.WorkflowRunID,
-			WorkerID:       receipt.WorkerHost,
-			SandboxRuntime: effectiveBackend,
-			WorkClass:      wc.ID,
-			StartedAt:      now,
-			Metadata: map[string]any{
-				"workclass_id":  wc.ID,
-				"backend":       effectiveBackend,
-				"current_stage": currentStage,
-				"provider":      resolvedProvider,
-				"model":         resolvedModel,
-				"acp_policy":    acpPolicy,
-				"delegated_by":  delegatedBy,
-			},
-		})
-		return txErr
+	attemptStatus := domain.ExecutionAttemptQueued
+	if normStatus == domain.WorkstreamStatusRunning {
+		attemptStatus = domain.ExecutionAttemptRunning
+	}
+	ws, err := s.taskSvc.RecordDispatchedTask(ctx, tenantID, domain.Workstream{
+		ID:                 domain.WorkstreamID(workstreamID),
+		Project:            project,
+		PlanKey:            planKey,
+		Kind:               string(wc.DeliverableAdapter),
+		Status:             normStatus,
+		Repository:         repo,
+		Branch:             branch,
+		WorkerHost:         receipt.WorkerHost,
+		SessionID:          domain.SessionID(receipt.SessionID),
+		FlowID:             domain.FlowID(flowID),
+		ParentWorkstreamID: domain.WorkstreamID(parentWSID),
+		CurrentStage:       currentStage,
+		GoalID:             goalID,
+		StoryID:            domain.StoryID(storyID),
+		Metadata:           metaDoc,
+	}, domain.ExecutionAttempt{
+		WorkstreamID:   domain.WorkstreamID(workstreamID),
+		StoryID:        domain.StoryID(storyID),
+		SessionID:      domain.SessionID(receipt.SessionID),
+		AttemptNumber:  1,
+		Status:         attemptStatus,
+		WorkflowRunID:  receipt.WorkflowRunID,
+		WorkerID:       receipt.WorkerHost,
+		SandboxRuntime: effectiveBackend,
+		WorkClass:      wc.ID,
+		StartedAt:      now,
+		Metadata: map[string]any{
+			"workclass_id":  wc.ID,
+			"backend":       effectiveBackend,
+			"current_stage": currentStage,
+			"provider":      resolvedProvider,
+			"model":         resolvedModel,
+			"acp_policy":    acpPolicy,
+			"delegated_by":  delegatedBy,
+		},
 	})
 	if err != nil {
 		return nil, err
@@ -725,7 +703,7 @@ func (s *RemoteTaskService) TaskStatus(
 	refresh bool,
 	trace TraceContext,
 ) (map[string]any, error) {
-	tenantID, err := tenantIDFromContext(ctx, s.defaultTenantID)
+	tenantID, err := tenantIDFromContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -740,7 +718,7 @@ func (s *RemoteTaskService) TaskStatus(
 	syncErr := ""
 
 	if refresh && s.dispatcher != nil && runID != "" && !domain.IsTerminalWorkstreamStatus(ws.Status) {
-		live, err := s.dispatcher.GetTaskStatus(ctx, ws.ID, runID, trace)
+		live, err := s.dispatcher.GetTaskStatus(ctx, ws.ID.String(), runID, trace)
 		if err != nil {
 			syncErr = s.redactor.Scrub(err.Error())
 		} else {
@@ -769,25 +747,20 @@ func (s *RemoteTaskService) TaskStatus(
 				})
 				statusEv = &ev
 			}
-			var updated domain.Workstream
-			upErr := s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-				var txErr error
-				updated, txErr = repos.Execution.UpsertWorkstream(ctx, domain.Workstream{
-					ID:         ws.ID,
-					Kind:       ws.Kind,
-					Status:     nextStatus,
-					Branch:     live.Branch,
-					PRRef:      live.PRRef,
-					WorkerHost: live.WorkerHost,
-					SessionID:  live.SessionID,
-					Metadata:   meta,
-				})
-				return txErr
+			updated, upErr := s.taskSvc.UpdateTaskWorkstream(ctx, tenantID, domain.Workstream{
+				ID:         ws.ID,
+				Kind:       ws.Kind,
+				Status:     nextStatus,
+				Branch:     live.Branch,
+				PRRef:      live.PRRef,
+				WorkerHost: live.WorkerHost,
+				SessionID:  domain.SessionID(live.SessionID),
+				Metadata:   meta,
 			})
 			if upErr == nil {
 				ws = updated
 				if statusEv != nil {
-					s.PublishEventForTenant(tenantID, ws.ID, *statusEv)
+					s.PublishEventForTenant(tenantID, ws.ID.String(), *statusEv)
 				}
 			}
 		}
@@ -824,7 +797,7 @@ func (s *RemoteTaskService) TaskEvents(
 	hasMore := false
 
 	if s.events != nil && brokerURL != "" {
-		if provSrc, provEvents, provMore, provErr := s.events.FetchEvents(ctx, ws.ID, ws.SessionID, brokerURL, sinceSeq, limit, trace); provErr == nil {
+		if provSrc, provEvents, provMore, provErr := s.events.FetchEvents(ctx, ws.ID.String(), ws.SessionID.String(), brokerURL, sinceSeq, limit, trace); provErr == nil {
 			source = provSrc
 			events = make([]TaskEvent, len(provEvents))
 			for i, ev := range provEvents {
@@ -860,8 +833,8 @@ func (s *RemoteTaskService) TaskEvents(
 	}
 
 	return map[string]any{
-		"task_id":        ws.ID,
-		"workstream_id":  ws.ID,
+		"task_id":        ws.ID.String(),
+		"workstream_id":  ws.ID.String(),
 		"source":         source,
 		"events":         eventDocs,
 		"next_cursor":    nextCursor,
@@ -881,7 +854,7 @@ func (s *RemoteTaskService) CancelTask(
 	trace TraceContext,
 ) (map[string]any, error) {
 	start := s.now()
-	tenantID, err := tenantIDFromPrincipal(caller, s.defaultTenantID)
+	tenantID, err := tenantIDFromPrincipal(caller)
 	if err != nil {
 		return nil, err
 	}
@@ -914,14 +887,15 @@ func (s *RemoteTaskService) CancelTask(
 	runID := strings.TrimSpace(stringMeta(meta, "workflow_run_id"))
 	hatchetCancelled := false
 	if s.dispatcher != nil && runID != "" {
-		if err := s.dispatcher.CancelTask(ctx, ws.ID, runID, cleanReason, trace); err != nil {
+		if err := s.dispatcher.CancelTask(ctx, ws.ID.String(), runID, cleanReason, trace); err != nil {
 			if rte, ok := errors.AsType[*RemoteTaskError](err); ok {
 				return nil, rte
 			}
+			slog.Error("remote task cancel failed", slog.String("workstream_id", ws.ID.String()), slog.String("error", s.redactor.Scrub(err.Error())))
 			return nil, &RemoteTaskError{
 				Status:  http.StatusBadGateway,
 				Code:    "cancel_failed",
-				Message: s.redactor.Scrub(err.Error()),
+				Message: "upstream cancellation service unavailable",
 			}
 		}
 		hatchetCancelled = true
@@ -937,30 +911,25 @@ func (s *RemoteTaskService) CancelTask(
 		"reason":       s.redactor.Scrub(cleanReason),
 	})
 
-	var updated domain.Workstream
-	err = s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-		var txErr error
-		updated, txErr = repos.Execution.UpsertWorkstream(ctx, domain.Workstream{
-			ID:       ws.ID,
-			Kind:     ws.Kind,
-			Status:   domain.WorkstreamStatusCancelled,
-			Metadata: meta,
-		})
-		return txErr
+	updated, err := s.taskSvc.UpdateTaskWorkstream(ctx, tenantID, domain.Workstream{
+		ID:       ws.ID,
+		Kind:     ws.Kind,
+		Status:   domain.WorkstreamStatusCancelled,
+		Metadata: meta,
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	s.PublishEventForTenant(tenantID, ws.ID, cancelEv)
+	s.PublishEventForTenant(tenantID, ws.ID.String(), cancelEv)
 	s.emitSpan(ctx, "remote_mcp.cancel_task", trace, start, map[string]any{
-		"workstream.id":           ws.ID,
+		"workstream.id":           ws.ID.String(),
 		"hatchet.workflow_run_id": runID,
 		"cancel.reason":           cleanReason,
 	}, true, "")
 
 	s.log.Info("remote task cancelled",
-		slog.String("task_id", ws.ID),
+		slog.String("task_id", ws.ID.String()),
 		slog.String("actor", caller.Key()),
 		slog.String("correlation_id", trace.CorrelationID))
 
@@ -973,7 +942,7 @@ func (s *RemoteTaskService) CancelTask(
 // ListTasks returns durable remote tasks filtered by status, workclass, repo,
 // project, and nested flags.
 func (s *RemoteTaskService) ListTasks(ctx context.Context, filter ListTasksFilter) (map[string]any, error) {
-	if s.store == nil {
+	if s.taskSvc == nil {
 		return nil, &RemoteTaskError{Status: http.StatusServiceUnavailable, Code: "store_unavailable", Message: "execution store is not configured"}
 	}
 	limit := filter.Limit
@@ -992,18 +961,13 @@ func (s *RemoteTaskService) ListTasks(ctx context.Context, filter ListTasksFilte
 		}
 	}
 
-	tenantID, err := tenantIDFromContext(ctx, s.defaultTenantID)
+	tenantID, err := tenantIDFromContext(ctx)
 	if err != nil {
 		return nil, err
 	}
-	var rows []domain.Workstream
-	err = s.store.Read(ctx, tenantID, func(repos store.Repos) error {
-		var listErr error
-		rows, listErr = repos.Execution.ListWorkstreams(ctx, store.WorkstreamFilter{
-			Project: strings.TrimSpace(filter.Project),
-			Status:  statusFilter,
-		})
-		return listErr
+	rows, err := s.taskSvc.ListTaskWorkstreams(ctx, tenantID, store.WorkstreamFilter{
+		Project: strings.TrimSpace(filter.Project),
+		Status:  statusFilter,
 	})
 	if err != nil {
 		return nil, err
@@ -1046,19 +1010,14 @@ func (s *RemoteTaskService) loadRemoteWorkstream(ctx context.Context, taskID str
 	if cleanID == "" {
 		return domain.Workstream{}, &RemoteTaskError{Status: http.StatusBadRequest, Code: "invalid_request", Message: "task_id is required"}
 	}
-	if s.store == nil {
+	if s.taskSvc == nil {
 		return domain.Workstream{}, &RemoteTaskError{Status: http.StatusServiceUnavailable, Code: "store_unavailable", Message: "execution store is not configured"}
 	}
-	tenantID, err := tenantIDFromContext(ctx, s.defaultTenantID)
+	tenantID, err := tenantIDFromContext(ctx)
 	if err != nil {
 		return domain.Workstream{}, err
 	}
-	var ws domain.Workstream
-	err = s.store.Read(ctx, tenantID, func(repos store.Repos) error {
-		var getErr error
-		ws, getErr = repos.Execution.GetWorkstream(ctx, cleanID)
-		return getErr
-	})
+	ws, err := s.taskSvc.GetTaskWorkstream(ctx, tenantID, cleanID)
 	if err != nil {
 		if domain.IsCode(err, domain.ErrCodeNotFound) {
 			return domain.Workstream{}, &RemoteTaskError{Status: http.StatusNotFound, Code: "task_not_found", Message: fmt.Sprintf("remote task %q was not found", cleanID)}
@@ -1086,8 +1045,8 @@ func (s *RemoteTaskService) formatTask(ws domain.Workstream) map[string]any {
 		targetPathsVal = []string{}
 	}
 	doc := map[string]any{
-		"task_id":          ws.ID,
-		"workstream_id":    ws.ID,
+		"task_id":          ws.ID.String(),
+		"workstream_id":    ws.ID.String(),
 		"status":           string(ws.Status),
 		"workclass_id":     stringMeta(meta, "workclass_id"),
 		"workflow_name":    firstNonEmpty(stringMeta(meta, "workflow_name"), ws.Kind),
@@ -1101,7 +1060,7 @@ func (s *RemoteTaskService) formatTask(ws domain.Workstream) map[string]any {
 		"project":          ws.Project,
 		"plan_key":         ws.PlanKey,
 		"worker_host":      ws.WorkerHost,
-		"session_id":       ws.SessionID,
+		"session_id":       ws.SessionID.String(),
 		"deploy_env":       stringMeta(meta, "deploy_env"),
 		"nested":           boolMeta(meta, "nested"),
 		"requires_kvm":     boolMeta(meta, "requires_kvm"),

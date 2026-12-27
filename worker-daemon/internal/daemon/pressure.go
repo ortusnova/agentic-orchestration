@@ -2,7 +2,6 @@ package daemon
 
 import (
 	"context"
-	"errors"
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
@@ -22,10 +21,6 @@ const (
 	PressureHigh     = hostinfo.PressureHigh
 	PressureCritical = hostinfo.PressureCritical
 )
-
-// errYield is the context cancellation cause when a running job is gracefully
-// yielded under sustained host PSI pressure.
-var errYield = errors.New("yielded under sustained host pressure")
 
 // YieldRequest carries the context of a running job selected for graceful
 // checkpoint and yield under sustained host PSI pressure.
@@ -92,22 +87,4 @@ func (g *PressureGate) HostinfoGate() *hostinfo.PressureGate {
 		return nil
 	}
 	return g.inner
-}
-
-// lowerPriorityCandidate reports whether a should be yielded before b:
-// nil priority first, then largest numeric priority, breaking ties by newest start.
-func lowerPriorityCandidate(a, b *job) bool {
-	pa, pb := a.offer.Job.Priority, b.offer.Job.Priority
-	switch {
-	case pa == nil && pb != nil:
-		return true
-	case pa != nil && pb == nil:
-		return false
-	case pa != nil && pb != nil && *pa != *pb:
-		return *pa > *pb
-	}
-	if !a.startedAt.Equal(b.startedAt) {
-		return a.startedAt.After(b.startedAt)
-	}
-	return a.key > b.key
 }

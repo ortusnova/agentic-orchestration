@@ -15,8 +15,8 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/broker"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/resume"
-	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/secrets"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/transcript"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
@@ -476,9 +476,19 @@ func TestJournal_MasksRegisteredSecretsInEventsAndHandoffs(t *testing.T) {
 	t.Parallel()
 
 	const secretVal = "journalMaskSecret-88f9e0a1"
-	secrets.Add("test-journal-secret", secretVal)
+	redactor := secret.NewRedactor(secretVal)
 
-	journal, store := testJournal(t)
+	store, err := transcript.NewFileStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	journal, err := broker.NewJournal(t.Context(), broker.JournalConfig{
+		Transcripts: store, WorkstreamID: testWorkstream, SessionID: testSession,
+		WorkerID: testWorker, Locator: t.TempDir(), Redactor: redactor,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	t.Cleanup(func() { journal.Close(context.Background(), false) })
 	s := startBroker(t, broker.Config{Journal: journal})
 	initialize(t, s, false)
@@ -511,7 +521,7 @@ func TestJournal_MasksRegisteredSecretsInEventsAndHandoffs(t *testing.T) {
 	if strings.Contains(string(raw), secretVal) {
 		t.Fatalf("transcript leaked secret: %s", raw)
 	}
-	if !strings.Contains(string(raw), secrets.Marker) {
+	if !strings.Contains(string(raw), secret.Redacted) {
 		t.Fatalf("transcript did not contain redaction marker: %s", raw)
 	}
 	handoff := transcript.RenderHandoffPrompt(got, "")

@@ -124,7 +124,7 @@ func NewGitHubAppClient(cfg GitHubAppConfig) (*GitHubAppClient, error) {
 	}
 	key, err := parseRSAPrivateKeyPEM([]byte(pemRaw))
 	if err != nil {
-		return nil, fmt.Errorf("%w: github private key: %v", ErrInvalidConfig, err)
+		return nil, fmt.Errorf("%w: github private key: %w", ErrInvalidConfig, err)
 	}
 
 	rawBase := strings.TrimSpace(cfg.BaseURL)

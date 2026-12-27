@@ -21,6 +21,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpclient"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/billing"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func isZombiePID(pid int) bool {
@@ -106,9 +107,8 @@ func TestOpenBaoMultiTenantPathIsolationAndFailClosed(t *testing.T) {
 	bao := newMockTenantOpenBaoServer(t)
 	store, err := NewOpenBaoCredentialStore(OpenBaoConfig{
 		Addr:             bao.srv.URL,
-		Token:            "bao-tok",
+		Token:            secret.New("bao-tok"),
 		AllowHTTP:        true,
-		MultiTenant:      true,
 		HydrationBaseDir: filepath.Join(t.TempDir(), "hydrated"),
 	}, nil)
 	if err != nil {
@@ -119,7 +119,7 @@ func TestOpenBaoMultiTenantPathIsolationAndFailClosed(t *testing.T) {
 
 	// Empty tenant MUST fail closed in MultiTenant mode on every operation.
 	if _, err := store.StoreProviderCredential(ctx, ProviderCredentialRecord{
-		UID: "alice", Provider: "claude-sub", Credential: "secret-a",
+		UID: "alice", Provider: "claude-sub", Credential: secret.New("secret-a"),
 	}); !errors.Is(err, ErrMissingTenantID) {
 		t.Fatalf("StoreProviderCredential without tenant = %v, want ErrMissingTenantID", err)
 	}
@@ -250,17 +250,16 @@ func TestACPSubPoolAndScopedBreakerAndSandboxKeyTenantIsolation(t *testing.T) {
 	bao := newMockTenantOpenBaoServer(t)
 	store, err := NewOpenBaoCredentialStore(OpenBaoConfig{
 		Addr:             bao.srv.URL,
-		Token:            "bao-tok",
+		Token:            secret.New("bao-tok"),
 		AllowHTTP:        true,
-		MultiTenant:      true,
 		HydrationBaseDir: filepath.Join(t.TempDir(), "pool-creds"),
 	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	_, _ = store.StoreProviderCredential(ctx, ProviderCredentialRecord{TenantID: "tenant-a", UID: "alice", Provider: "claude-sub", Credential: "a-tok"})
-	_, _ = store.StoreProviderCredential(ctx, ProviderCredentialRecord{TenantID: "tenant-b", UID: "alice", Provider: "claude-sub", Credential: "b-tok"})
+	_, _ = store.StoreProviderCredential(ctx, ProviderCredentialRecord{TenantID: "tenant-a", UID: "alice", Provider: "claude-sub", Credential: secret.New("a-tok")})
+	_, _ = store.StoreProviderCredential(ctx, ProviderCredentialRecord{TenantID: "tenant-b", UID: "alice", Provider: "claude-sub", Credential: secret.New("b-tok")})
 
 	pool := NewACPSubPool(ctx, t.TempDir(), func() *OpenBaoCredentialStore { return store }, nil, nil)
 	defer pool.Close()
@@ -356,9 +355,8 @@ func TestGatewayStatusFailClosedByDefaultAndTenantUsageIsolation(t *testing.T) {
 	gw, err := New(Config{
 		PolicyStore:            NewPolicyStore(pol, DefaultDrivers()),
 		ControlPlaneURL:        introspect.URL,
-		ControlToken:           "ctrl-secret",
+		ControlToken:           secret.New("ctrl-secret"),
 		ControlPlaneHTTPClient: introspect.Client(),
-		MultiTenant:            true,
 	}, nil)
 	if err != nil {
 		t.Fatalf("New gateway: %v", err)
@@ -582,9 +580,8 @@ func TestMultiTenantSandboxTunnelCloseCleansRegistryAndToken(t *testing.T) {
 		},
 	}
 	gw, err := New(Config{
-		ControlToken:    "ctrl-secret",
+		ControlToken:    secret.New("ctrl-secret"),
 		PolicyStore:     NewPolicyStore(pol, DefaultDrivers()),
-		MultiTenant:     true,
 		ControlPlaneURL: "http://127.0.0.1:1",
 		IdentityHeader:  "X-Pomerium-Claim-Email",
 	}, nil)
@@ -698,9 +695,8 @@ func TestMultiTenantSandboxDeleteFailClosedAndHeaderConsistency(t *testing.T) {
 		},
 	}
 	gw, err := New(Config{
-		ControlToken:    "ctrl-secret",
+		ControlToken:    secret.New("ctrl-secret"),
 		PolicyStore:     NewPolicyStore(pol, DefaultDrivers()),
-		MultiTenant:     true,
 		ControlPlaneURL: "http://127.0.0.1:1",
 	}, nil)
 	if err != nil {
@@ -775,15 +771,13 @@ func TestAuthorizeSessionAccessMapsMissingTenantIDTo403(t *testing.T) {
 		},
 	}
 	gw, err := New(Config{
-		ControlToken:    "ctrl-secret",
+		ControlToken:    secret.New("ctrl-secret"),
 		PolicyStore:     NewPolicyStore(pol, DefaultDrivers()),
-		MultiTenant:     true,
 		ControlPlaneURL: "http://127.0.0.1:1",
 		OpenBao: OpenBaoConfig{
-			Addr:        mockBao.srv.URL,
-			Token:       "bao-tok",
-			MultiTenant: true,
-			AllowHTTP:   true,
+			Addr:      mockBao.srv.URL,
+			Token:     secret.New("bao-tok"),
+			AllowHTTP: true,
 		},
 	}, nil)
 	if err != nil {

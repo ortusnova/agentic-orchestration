@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestMCPStdioBridgeRoundTripJSONSSEAndRedaction(t *testing.T) {
@@ -76,7 +78,7 @@ func TestMCPStdioBridgeRoundTripJSONSSEAndRedaction(t *testing.T) {
 	var stdout bytes.Buffer
 	err := RunMCPStdioBridge(context.Background(), MCPBridgeOptions{
 		URL:        srv.URL,
-		Token:      secretTok,
+		Token:      secret.New(secretTok),
 		HTTPClient: srv.Client(),
 		Stdin:      strings.NewReader(input),
 		Stdout:     &stdout,

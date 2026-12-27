@@ -3,7 +3,9 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -12,19 +14,12 @@ import (
 	"testing"
 	"time"
 
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/metadata"
-	"google.golang.org/grpc/peer"
-	"google.golang.org/grpc/status"
-
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/cirehearsal"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/engineering"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/fabric"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/fakecp"
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
-	dispatcher "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/dispatcher/contracts"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/interactive"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine/fakemachine"
@@ -32,67 +27,6 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/releasesteward"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/steward"
 )
-
-func (e *hatchetEngine) Register(ctx context.Context, req *dispatcher.WorkerRegisterRequest) (*dispatcher.WorkerRegisterResponse, error) {
-	if err := e.auth(ctx); err != nil {
-		return nil, err
-	}
-	e.mu.Lock()
-	e.registers++
-	e.mu.Unlock()
-	return &dispatcher.WorkerRegisterResponse{TenantId: "tenant-prod", WorkerId: "w-" + req.GetWorkerName()}, nil
-}
-
-func (e *hatchetEngine) ListenV2(req *dispatcher.WorkerListenRequest, stream dispatcher.Dispatcher_ListenV2Server) error {
-	if err := e.auth(stream.Context()); err != nil {
-		return err
-	}
-	if req.GetWorkerId() == "" {
-		return status.Error(codes.InvalidArgument, "invalid worker ID format: empty")
-	}
-	<-stream.Context().Done()
-	return nil
-}
-
-func (e *hatchetEngine) Heartbeat(ctx context.Context, _ *dispatcher.HeartbeatRequest) (*dispatcher.HeartbeatResponse, error) {
-	if err := e.auth(ctx); err != nil {
-		return nil, err
-	}
-	e.mu.Lock()
-	e.beats++
-	e.mu.Unlock()
-	return &dispatcher.HeartbeatResponse{}, nil
-}
-
-func (e *hatchetEngine) Unsubscribe(context.Context, *dispatcher.WorkerUnsubscribeRequest) (*dispatcher.WorkerUnsubscribeResponse, error) {
-	return &dispatcher.WorkerUnsubscribeResponse{}, nil
-}
-
-// auth requires the Pomerium client certificate and the tenant's token.
-func (e *hatchetEngine) auth(ctx context.Context) error {
-	p, ok := peer.FromContext(ctx)
-	if !ok {
-		return status.Error(codes.Unauthenticated, "no peer")
-	}
-	info, ok := p.AuthInfo.(credentials.TLSInfo)
-	if !ok || len(info.State.VerifiedChains) == 0 {
-		return status.Error(codes.Unauthenticated, "a client certificate is required")
-	}
-	md, _ := metadata.FromIncomingContext(ctx)
-	if got := md.Get("authorization"); len(got) != 1 || got[0] != "Bearer "+e.token {
-		return status.Error(codes.Unauthenticated, "the token is required")
-	}
-	e.mu.Lock()
-	e.sans = append(e.sans, info.State.PeerCertificates[0].Subject.CommonName)
-	e.mu.Unlock()
-	return nil
-}
-
-func (e *hatchetEngine) counts() (int, int) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.registers, e.beats
-}
 
 // parseConfig parses a test's configuration document.
 func parseConfig(t *testing.T, doc map[string]any) config.Config {
@@ -141,7 +75,7 @@ func (scmStub) MergePullRequest(context.Context, engineering.StorySpec, engineer
 
 // TestDaemonRunsHatchetWorkerWhenConfigured starts the daemon with a Hatchet
 // block: it registers over Pomerium mTLS with the bearer token, heartbeats,
-// and wires the four engineering steps onto the worker beside Sortie
+// and wires the four engineering steps onto the worker.
 // polling.
 func TestDaemonRunsHatchetWorkerWhenConfigured(t *testing.T) {
 	t.Parallel()
@@ -200,10 +134,8 @@ func TestDaemonRunsHatchetWorkerWhenConfigured(t *testing.T) {
 	if r.Worker.WorkerID() != "w-worker-gpu-1" {
 		t.Fatalf("the worker is registered: %q", r.Worker.WorkerID())
 	}
-	engine.mu.Lock()
-	defer engine.mu.Unlock()
-	if len(engine.sans) == 0 || engine.sans[0] != "worker-gpu-1" {
-		t.Fatalf("every RPC carries the client certificate: %v", engine.sans)
+	if sans := engine.peerCommonNames(); len(sans) == 0 || sans[0] != "worker-gpu-1" {
+		t.Fatalf("every RPC carries the client certificate: %v", sans)
 	}
 }
 
@@ -236,70 +168,17 @@ func hatchetConfig(e *hatchetEngine, dir string) map[string]any {
 	}
 }
 
-// TestDaemonLeavesSortiePollingAloneWhenHatchetIsUnset starts a daemon whose
-// configuration names no Hatchet and explicitly enables legacy Sortie polling:
-// it builds no Hatchet runtime, and its Sortie check-in runs as opted in.
-func TestDaemonLeavesSortiePollingAloneWhenHatchetIsUnset(t *testing.T) {
-	t.Parallel()
-	fake := fakecp.New()
-	t.Cleanup(fake.Close)
-	cfg := parseConfig(t, map[string]any{
-		"worker_id":             "worker-legacy",
-		"control_plane":         map[string]any{"url": fake.URL()},
-		"run_slots":             1,
-		"reserve":               map[string]any{"mem_gib": 16},
-		"floor":                 map[string]any{"disk_gib": 10},
-		"state_dir":             t.TempDir(),
-		"deploy_env":            "dev",
-		"smolvm":                map[string]any{"packs": map[string]string{"ghcr.io/example/agent:1": "/packs/agent.smolmachine"}},
-		"enable_sortie_polling": true,
-	})
-	var built int
-	d, err := New(Options{
-		Config:  cfg,
-		Probe:   &fakeProbe{s: hostinfo.Snapshot{OS: "linux", Arch: "amd64", CPUs: 8, MemAvailableGiB: 40, DiskAvailableGiB: 200}},
-		Backend: &fakemachine.Backend{Dir: t.TempDir()},
-		Log:     quietLog(),
-		HatchetRuntimeFactory: func(config.Config) (*HatchetRuntime, error) {
-			built++
-			return nil, nil
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- d.Run(ctx) }()
-	defer func() {
-		cancel()
-		if err := <-done; err != nil {
-			t.Errorf("Run: %v", err)
-		}
-	}()
-	waitFor(t, "the Sortie check-in", func() bool { return fake.Count("checkin", "", 0) > 0 })
-	if built != 0 {
-		t.Fatal("a daemon without Hatchet builds no Hatchet runtime")
-	}
-	if d.HatchetRuntime() != nil {
-		t.Fatal("a daemon without Hatchet has no Hatchet worker")
-	}
-	if err := ctx.Err(); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// TestDaemonDisablesSortiePollingByDefaultWithHatchet proves that default
+// TestDaemonRunsHatchetOnlyWithZeroControlPlanePolling proves that default
 // worker-daemon mode runs Hatchet as the single orchestrator and issues zero
-// legacy Sortie /api/v1/workers/checkin or /api/v1/workers/poll calls.
-func TestDaemonDisablesSortiePollingByDefaultWithHatchet(t *testing.T) {
+// legacy /api/v1/workers/checkin or /api/v1/workers/poll calls.
+func TestDaemonDisablesControlPlanePollingByDefaultWithHatchet(t *testing.T) {
 	t.Parallel()
 	fake := fakecp.New()
 	t.Cleanup(fake.Close)
 	engine := newHatchetEngine(t)
 	dir := t.TempDir()
 
-	// Point control_plane.url at fakecp (recording any legacy Sortie check-in or
+	// Point control_plane.url at fakecp (recording any legacy check-in or
 	// poll requests) while hatchet.url points at the in-process Hatchet engine.
 	doc := map[string]any{
 		"worker_id": "worker-hatchet",
@@ -316,9 +195,6 @@ func TestDaemonDisablesSortiePollingByDefaultWithHatchet(t *testing.T) {
 		"hatchet":    map[string]any{"url": "https://" + engine.addr, "token_file": engine.tokenFile, "tenant_id": "tenant-prod", "sticky": true},
 	}
 	cfg := parseConfig(t, doc)
-	if cfg.EnableSortiePolling {
-		t.Fatal("default config unexpectedly enabled legacy Sortie polling")
-	}
 	mtlsCfg, err := New(Options{
 		Config:  parseConfig(t, hatchetConfig(engine, t.TempDir())),
 		Probe:   &fakeProbe{s: hostinfo.Snapshot{OS: "linux", Arch: "amd64", CPUs: 8, MemAvailableGiB: 40, DiskAvailableGiB: 200}},
@@ -369,17 +245,17 @@ func TestDaemonDisablesSortiePollingByDefaultWithHatchet(t *testing.T) {
 		return beats > 0
 	})
 	if got := fake.Count("checkin", "", 0); got != 0 {
-		t.Fatalf("default mode issued %d legacy Sortie check-in(s), want 0", got)
+		t.Fatalf("default mode issued %d legacy control-plane check-in(s), want 0", got)
 	}
 	if got := fake.Count("poll", "", 0); got != 0 {
-		t.Fatalf("default mode issued %d legacy Sortie poll(s), want 0", got)
+		t.Fatalf("default mode issued %d legacy control-plane poll(s), want 0", got)
 	}
 }
 
-// TestDaemonDisablesSortiePollingByDefaultWithoutHatchet verifies that even
-// when Hatchet is omitted, default mode does not poll Sortie unless
-// enable_sortie_polling is explicitly enabled.
-func TestDaemonDisablesSortiePollingByDefaultWithoutHatchet(t *testing.T) {
+// TestDaemonDisablesControlPlanePollingByDefaultWithoutHatchet verifies that
+// even when Hatchet is omitted, default mode issues zero control-plane check-in
+// or poll requests.
+func TestDaemonDisablesControlPlanePollingByDefaultWithoutHatchet(t *testing.T) {
 	t.Parallel()
 	fake := fakecp.New()
 	t.Cleanup(fake.Close)
@@ -411,10 +287,10 @@ func TestDaemonDisablesSortiePollingByDefaultWithoutHatchet(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 	if got := fake.Count("checkin", "", 0); got != 0 {
-		t.Fatalf("default mode without Hatchet issued %d Sortie check-in(s), want 0", got)
+		t.Fatalf("default mode without Hatchet issued %d control-plane check-in(s), want 0", got)
 	}
 	if got := fake.Count("poll", "", 0); got != 0 {
-		t.Fatalf("default mode without Hatchet issued %d Sortie poll(s), want 0", got)
+		t.Fatalf("default mode without Hatchet issued %d control-plane poll(s), want 0", got)
 	}
 }
 
@@ -649,8 +525,8 @@ func TestNewDefaultHatchetRuntimeRegistersCIRehearsalSteps(t *testing.T) {
 	go func() { done <- r.Run(ctx) }()
 
 	wantWorkflows := []string{
-		hatchet.EngineeringWorkflowName,
-		hatchet.ResearchWorkflowName,
+		engineering.WorkflowName,
+		engineering.ResearchWorkflowName,
 		interactive.WorkflowNamespace,
 		cirehearsal.WorkflowName,
 	}
@@ -681,13 +557,11 @@ func TestNewDefaultHatchetRuntimeRegistersCIRehearsalSteps(t *testing.T) {
 	// Contract: every action advertised by the worker MUST belong to a workflow
 	// published via PutWorkflow during startup.
 	registeredActions := map[string]bool{}
-	engine.mu.Lock()
-	for _, wf := range engine.putWorkflow {
-		for _, task := range wf.GetTasks() {
-			registeredActions[task.GetAction()] = true
+	for _, wf := range engine.srv.RegisteredWorkflows() {
+		for _, task := range wf.Tasks {
+			registeredActions[task.Action] = true
 		}
 	}
-	engine.mu.Unlock()
 	for _, act := range r.Worker.Actions() {
 		if !registeredActions[act] {
 			t.Fatalf("worker advertised action %q, but HatchetRuntime.Run never published a workflow containing it (published=%v)", act, registeredActions)
@@ -784,5 +658,68 @@ func TestBuildHatchetSCMDefaultEgressVsDirectForge(t *testing.T) {
 	rawTokCfg.Hatchet = &hRaw
 	if _, err := buildHatchetSCM(rawTokCfg, nil, &http.Client{}, baseCfg.StateDir, ctrlTok); err == nil {
 		t.Fatal("expected buildHatchetSCM to reject raw hatchet.forge_token_file fail-closed")
+	}
+}
+
+func TestHatchetRuntimeTransientRunErrorKeepsFabricJobsLiveUntilShutdown(t *testing.T) {
+	t.Parallel()
+
+	engine := newHatchetEngine(t)
+	cfg := parseConfig(t, hatchetConfig(engine, t.TempDir()))
+	// Point the worker at an immediately closed local port so Worker.Run fails
+	// quickly with a transient transport error while ctx is still live.
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen temp port: %v", err)
+	}
+	closedAddr := ln.Addr().String()
+	_ = ln.Close()
+	cfg.Hatchet.URL = "https://" + closedAddr
+
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	defer cancelRun()
+
+	r, err := NewHatchetRuntimeWith(cfg, EngineeringOptions{
+		WorkspaceRoot: filepath.Join(cfg.StateDir, "workspaces"),
+		Gates:         gateStub{},
+		SCM:           scmStub{},
+	}, HatchetWorkerOptions{
+		Backend:     &fakemachine.Backend{Dir: t.TempDir()},
+		Log:         quietLog(),
+		BaseContext: runCtx,
+	})
+	if err != nil {
+		t.Fatalf("NewHatchetRuntimeWith: %v", err)
+	}
+	if r.FabricJobs == nil {
+		t.Fatal("expected FabricJobs to be wired")
+	}
+
+	// First Run fails transiently while runCtx is NOT canceled; FabricJobs MUST stay live.
+	if err := r.Run(runCtx); err == nil {
+		t.Fatal("expected transient Run error against closed port")
+	}
+	rec, err := r.FabricJobs.SubmitJob(context.Background(), fabric.ComputeJobSpec{
+		WorkstreamID: "ws-after-transient",
+		PackOrImage:  "go-1.27",
+		Command:      []string{"true"},
+	})
+	if err != nil {
+		t.Fatalf("FabricJobs.SubmitJob after transient Run error failed: %v", err)
+	}
+	final := waitForTerminalStatus(t, r.FabricJobs, rec.JobID)
+	if !final.State.IsTerminal() {
+		t.Fatalf("expected terminal status after transient retry, got %+v", final)
+	}
+
+	// Canceling runCtx and exiting Run MUST drain and close FabricJobs fail-closed.
+	cancelRun()
+	_ = r.Run(runCtx)
+	if _, err := r.FabricJobs.SubmitJob(context.Background(), fabric.ComputeJobSpec{
+		WorkstreamID: "ws-after-shutdown",
+		PackOrImage:  "go-1.27",
+		Command:      []string{"true"},
+	}); !errors.Is(err, ErrInProcessClientClosed) {
+		t.Fatalf("FabricJobs.SubmitJob after canceled Run err = %v, want ErrInProcessClientClosed", err)
 	}
 }

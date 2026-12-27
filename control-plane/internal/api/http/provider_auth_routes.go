@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/filespolicy"
 )
@@ -178,7 +179,8 @@ func (c *HTTPACPGatewayClient) ListProviders(ctx context.Context, req GatewayPro
 
 	resp, err := c.client.Do(httpReq) // #nosec G704 -- operator-configured acp-gateway base URL
 	if err != nil {
-		return GatewayCatalogResponse{}, newSessionError(http.StatusBadGateway, "acp_gateway_unreachable", scrubSecretValues(fmt.Sprintf("cannot reach acp-gateway: %v", err), c.token))
+		slog.Error("acp-gateway catalog request failed", slog.String("error", scrubSecretValues(err.Error(), c.token)))
+		return GatewayCatalogResponse{}, newSessionError(http.StatusBadGateway, "acp_gateway_unreachable", "acp-gateway unreachable")
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -258,7 +260,8 @@ func (c *HTTPACPGatewayClient) postAuthJSON(ctx context.Context, endpoint, princ
 
 	resp, err := c.client.Do(httpReq) // #nosec G704 -- operator-configured acp-gateway URL with validated provider slug
 	if err != nil {
-		return nil, newSessionError(http.StatusBadGateway, "acp_gateway_unreachable", scrubSecretValues(fmt.Sprintf("cannot reach acp-gateway: %v", err), secrets...))
+		slog.Error("acp-gateway auth request failed", slog.String("error", scrubSecretValues(err.Error(), secrets...)))
+		return nil, newSessionError(http.StatusBadGateway, "acp_gateway_unreachable", "acp-gateway unreachable")
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -303,7 +306,11 @@ func gatewayHTTPError(status int, raw []byte, secrets ...string) error {
 	}
 	mappedStatus := status
 	if mappedStatus >= 500 || mappedStatus == http.StatusUnauthorized {
-		mappedStatus = http.StatusBadGateway
+		slog.Error("acp-gateway upstream error",
+			slog.Int("status", status),
+			slog.String("error", msg),
+		)
+		return newSessionError(http.StatusBadGateway, "acp_gateway_error", "acp-gateway upstream error")
 	}
 	return newSessionError(mappedStatus, "acp_gateway_error", msg)
 }
@@ -369,24 +376,22 @@ type AuthRevokeRequest struct {
 
 // ProviderAuthRouteDeps configures RegisterProviderAuthRoutes.
 type ProviderAuthRouteDeps struct {
-	Store           ProviderConnectionStore
-	ACPGateway      ACPGatewayClient
-	FilesPolicy     *filespolicy.Engine
-	DefaultModel    string
-	MultiTenant     bool
-	DefaultTenantID domain.TenantID
-	Logger          *slog.Logger
+	Store               ProviderConnectionStore
+	ProviderAuthService *service.ProviderAuthService
+	ACPGateway          ACPGatewayClient
+	FilesPolicy         *filespolicy.Engine
+	DefaultModel        string
+	Logger              *slog.Logger
 }
 
 // ProviderAuthRouter serves GET /api/v1/models and /api/v1/auth/{providers,connect,revoke}.
 type ProviderAuthRouter struct {
-	auth            *Authenticator
-	store           ProviderConnectionStore
-	gateway         ACPGatewayClient
-	filesPolicy     *filespolicy.Engine
-	defaultModel    string
-	defaultTenantID domain.TenantID
-	log             *slog.Logger
+	auth         *Authenticator
+	svc          *service.ProviderAuthService
+	gateway      ACPGatewayClient
+	filesPolicy  *filespolicy.Engine
+	defaultModel string
+	log          *slog.Logger
 }
 
 // RegisterProviderAuthRoutes mounts GET /api/v1/models and
@@ -403,52 +408,28 @@ func NewProviderAuthRouter(auth *Authenticator, deps ProviderAuthRouteDeps) *Pro
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	defModel := strings.TrimSpace(deps.DefaultModel)
-	multiTenant := deps.MultiTenant || (auth != nil && auth.MultiTenant())
-	defTenant := deps.DefaultTenantID.Normalized()
-	if multiTenant {
-		defTenant = ""
-	} else if defTenant.IsEmpty() {
-		if auth != nil {
-			defTenant = auth.DefaultTenantID()
-		} else {
-			defTenant = domain.DefaultTenantID
-		}
+	svc := deps.ProviderAuthService
+	if svc == nil && deps.Store != nil {
+		svc = service.NewProviderAuthService(deps.Store)
 	}
+	defModel := strings.TrimSpace(deps.DefaultModel)
 	return &ProviderAuthRouter{
-		auth:            auth,
-		store:           deps.Store,
-		gateway:         deps.ACPGateway,
-		filesPolicy:     deps.FilesPolicy,
-		defaultModel:    defModel,
-		defaultTenantID: defTenant,
-		log:             log,
+		auth:         auth,
+		svc:          svc,
+		gateway:      deps.ACPGateway,
+		filesPolicy:  deps.FilesPolicy,
+		defaultModel: defModel,
+		log:          log,
 	}
 }
 
 // RegisterRoutes mounts the model catalog and provider custody endpoints onto mux.
 func (rt *ProviderAuthRouter) RegisterRoutes(mux *http.ServeMux) {
-	requireRead := func(h http.HandlerFunc) http.Handler {
-		if rt.auth == nil {
-			return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				writeError(w, http.StatusUnauthorized, "unauthorized", "authenticator is not configured")
-			})
-		}
-		return rt.auth.RequireOperator(h)
-	}
-	requireMutation := func(h http.HandlerFunc) http.Handler {
-		if rt.auth == nil {
-			return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				writeError(w, http.StatusUnauthorized, "unauthorized", "authenticator is not configured")
-			})
-		}
-		return rt.auth.RequireOrigin(rt.auth.RequireOperator(h))
-	}
-
-	mux.Handle("GET /api/v1/models", requireRead(rt.handleListModels))
-	mux.Handle("GET /api/v1/auth/providers", requireRead(rt.handleListProviders))
-	mux.Handle("POST /api/v1/auth/connect", requireMutation(rt.handleConnectProvider))
-	mux.Handle("POST /api/v1/auth/revoke", requireMutation(rt.handleRevokeProvider))
+	tr := NewTypedRouter(mux, rt.auth)
+	tr.HandleTenantFunc("GET /api/v1/models", RouteSecurity{Role: domain.RoleOperator, AuditAction: "provider.model.list"}, rt.handleListModels)
+	tr.HandleTenantFunc("GET /api/v1/auth/providers", RouteSecurity{Role: domain.RoleOperator, AuditAction: "provider.connection.list"}, rt.handleListProviders)
+	tr.HandleTenantFunc("POST /api/v1/auth/connect", RouteSecurity{Role: domain.RoleOperator, AuditAction: "provider.connection.connect"}, rt.handleConnectProvider)
+	tr.HandleTenantFunc("POST /api/v1/auth/revoke", RouteSecurity{Role: domain.RoleOperator, AuditAction: "provider.connection.revoke"}, rt.handleRevokeProvider)
 }
 
 // ListModels aggregates entitled models from acp-gateway and connected provider
@@ -474,17 +455,12 @@ func (rt *ProviderAuthRouter) ListModels(ctx context.Context, p domain.Principal
 
 	var connectedDTOs []ProviderConnectionDTO
 	connectedSet := make(map[string]struct{})
-	if rt.store != nil {
-		tenantID, err := tenantIDFromPrincipal(p, rt.defaultTenantID)
+	if rt.svc != nil {
+		tenantID, err := tenantIDFromPrincipal(p)
 		if err != nil {
 			return ModelsResponse{}, mapPolicyOrStoreErr(err)
 		}
-		var conns []domain.UserProviderConnection
-		err = rt.store.Read(ctx, tenantID, func(repos store.Repos) error {
-			var listErr error
-			conns, listErr = repos.Connections.ListProviderConnections(ctx, p.CanonicalID(), false)
-			return listErr
-		})
+		conns, err := rt.svc.ListConnections(ctx, tenantID, p.CanonicalID(), false)
 		if err != nil {
 			return ModelsResponse{}, mapPolicyOrStoreErr(err)
 		}
@@ -503,7 +479,7 @@ func (rt *ProviderAuthRouter) ListModels(ctx context.Context, p domain.Principal
 	var entries []GatewayProviderEntry
 
 	if rt.gateway != nil {
-		resolvedTid, _ := tenantIDFromPrincipal(p, rt.defaultTenantID)
+		resolvedTid, _ := tenantIDFromPrincipal(p)
 		cat, err := rt.gateway.ListProviders(ctx, GatewayProvidersRequest{
 			TenantID:    string(resolvedTid),
 			Principal:   p.CanonicalID(),
@@ -621,7 +597,7 @@ func (rt *ProviderAuthRouter) handleListProviders(w http.ResponseWriter, r *http
 	if !ok {
 		return
 	}
-	if rt.store == nil {
+	if rt.svc == nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"principal": p.CanonicalID(),
 			"providers": []ProviderConnectionDTO{},
@@ -630,12 +606,7 @@ func (rt *ProviderAuthRouter) handleListProviders(w http.ResponseWriter, r *http
 		return
 	}
 	includeRevoked := parseBoolParam(r.URL.Query().Get("include_revoked"))
-	var conns []domain.UserProviderConnection
-	err := rt.store.Read(r.Context(), tenantID, func(repos store.Repos) error {
-		var listErr error
-		conns, listErr = repos.Connections.ListProviderConnections(r.Context(), p.CanonicalID(), includeRevoked)
-		return listErr
-	})
+	conns, err := rt.svc.ListConnections(r.Context(), tenantID, p.CanonicalID(), includeRevoked)
 	if err != nil {
 		writeSessionErr(w, err)
 		return
@@ -688,22 +659,14 @@ func (rt *ProviderAuthRouter) handleConnectProvider(w http.ResponseWriter, r *ht
 	// Never persist raw credentials, files, or env secrets in Postgres; record metadata only.
 	account := firstNonEmpty(strings.TrimSpace(body.Account), asString(gwMeta["account"]), p.Username, p.Subject)
 	var connDTO any
-	if rt.store != nil {
-		var rec domain.UserProviderConnection
-		err := rt.store.WithTx(r.Context(), tenantID, func(repos store.Repos) error {
-			var txErr error
-			rec, txErr = repos.Connections.UpsertProviderConnection(r.Context(), domain.UserProviderConnection{
-				Principal:       p.CanonicalID(),
-				Provider:        prov,
-				Account:         account,
-				Status:          domain.ProviderConnectionConnected,
-				OptInAutonomous: body.OptInAutonomous,
-				Scopes:          slices.Clone(body.Scopes),
-				Metadata: map[string]any{
-					"gateway_synced": rt.gateway != nil,
-				},
-			})
-			return txErr
+	if rt.svc != nil {
+		rec, err := rt.svc.RecordConnection(r.Context(), tenantID, service.RecordProviderConnectionInput{
+			Principal:       p.CanonicalID(),
+			Provider:        prov,
+			Account:         account,
+			OptInAutonomous: body.OptInAutonomous,
+			Scopes:          body.Scopes,
+			GatewaySynced:   rt.gateway != nil,
 		})
 		if err != nil {
 			writeSessionErr(w, err)
@@ -755,19 +718,13 @@ func (rt *ProviderAuthRouter) handleRevokeProvider(w http.ResponseWriter, r *htt
 	}
 
 	var connDTO any
-	if rt.store != nil {
-		var rec domain.UserProviderConnection
-		err := rt.store.WithTx(r.Context(), tenantID, func(repos store.Repos) error {
-			var txErr error
-			rec, txErr = repos.Connections.RevokeProviderConnection(r.Context(), p.CanonicalID(), prov)
-			return txErr
-		})
+	if rt.svc != nil {
+		rec, found, err := rt.svc.RevokeConnection(r.Context(), tenantID, p.CanonicalID(), prov)
 		if err != nil {
-			if !domain.IsCode(err, domain.ErrCodeNotFound) {
-				writeSessionErr(w, err)
-				return
-			}
-		} else {
+			writeSessionErr(w, err)
+			return
+		}
+		if found {
 			connDTO = providerConnectionToDTO(rec)
 		}
 	}
@@ -786,11 +743,11 @@ func (rt *ProviderAuthRouter) handleRevokeProvider(w http.ResponseWriter, r *htt
 }
 
 func isValidProviderSlug(prov string) bool {
-	return prov != "" && !strings.Contains(prov, "..") && providerSlugRe.MatchString(prov)
+	return service.IsValidProviderSlug(prov)
 }
 
 func contextTenantString(ctx context.Context) string {
-	if tid, err := tenantIDFromContext(ctx, ""); err == nil && !tid.IsEmpty() {
+	if tid, err := tenantIDFromContext(ctx); err == nil && !tid.IsEmpty() {
 		return string(tid)
 	}
 	return ""

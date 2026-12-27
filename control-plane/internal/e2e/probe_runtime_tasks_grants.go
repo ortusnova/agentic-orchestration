@@ -127,9 +127,7 @@ func probeRuntimeRemoteTaskCancelAndSessionGrant(ctx context.Context, r *Runner,
 	if sessionID == "" {
 		return ProbeResult{}, errors.New("failed to obtain interactive session_id")
 	}
-	defer func() {
-		_, _, _, _ = r.doJSON(context.Background(), http.MethodDelete, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID), operator, nil, nil)
-	}()
+	defer r.cleanupJSON(ctx, http.MethodDelete, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID), operator, nil)
 
 	// Verify operator cannot grant external scopes (403 approver_required) when distinct from approver, then approver succeeds.
 	distinctActors := HasDistinctActors(operator, approver)

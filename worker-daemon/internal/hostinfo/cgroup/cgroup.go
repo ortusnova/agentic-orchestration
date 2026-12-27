@@ -28,9 +28,8 @@ func V2At(path string) bool {
 	if err := syscall.Statfs(path, &st); err != nil {
 		return false
 	}
-	// st.Type is int32 on some platforms and int64 on others; compare
-	// the low 32 bits, which is where the magic number lives.
-	return uint32(st.Type)&0xffffffff == cgroup2fs //nolint:gosec,unconvert // the magic number is a 32-bit field
+	// cgroup2fs (0x63677270) fits in signed int32, int64, and uint32 across platforms.
+	return st.Type == cgroup2fs
 }
 
 // Settings are the knobs a sandbox slice is given, so that the host's

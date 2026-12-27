@@ -464,7 +464,7 @@ func TestMultiTenantWorkerTokenMintedFlowsEndToEnd(t *testing.T) {
 		if merr != nil {
 			return nil, nil, merr
 		}
-		return m, func() { _ = m.Delete(context.Background()) }, nil
+		return m, func() { _ = m.Delete(context.WithoutCancel(mctx)) }, nil
 	}
 	acpExec.Fallback = fakeFallbackSession{}
 	_, err = acpExec.RunSession(ctx, deliverable.WorkstreamContext{
@@ -495,7 +495,7 @@ func TestMultiTenantWorkerTokenMintedFlowsEndToEnd(t *testing.T) {
 			if merr != nil {
 				return nil, nil, merr
 			}
-			return m, func() { _ = m.Delete(context.Background()) }, nil
+			return m, func() { _ = m.Delete(context.WithoutCancel(mctx)) }, nil
 		},
 	}
 	_, _ = tunnelExec.RunSession(ctx, deliverable.WorkstreamContext{

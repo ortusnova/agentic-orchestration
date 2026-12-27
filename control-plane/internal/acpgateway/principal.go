@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // ProviderScope declares whether a provider uses org-shared credentials
@@ -57,7 +59,7 @@ type PrincipalContext struct {
 	Groups         []string
 	SessionMode    string
 	RequestedOwner string
-	SessionToken   string
+	SessionToken   secret.Secret
 }
 
 // ParseUserPrincipal extracts the safe UID from a canonical "user:<uid>"
@@ -348,6 +350,6 @@ func parsePrincipalContextFromRequest(r *http.Request) PrincipalContext {
 		Groups:         groups,
 		SessionMode:    mode,
 		RequestedOwner: owner,
-		SessionToken:   sessTok,
+		SessionToken:   secret.New(sessTok),
 	}
 }

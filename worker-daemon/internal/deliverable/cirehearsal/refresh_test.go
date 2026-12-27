@@ -11,7 +11,6 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
-	v1 "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/v1"
 )
 
 func TestRefreshWorkflowDefinitionConcurrencyAndLabels(t *testing.T) {
@@ -22,11 +21,11 @@ func TestRefreshWorkflowDefinitionConcurrencyAndLabels(t *testing.T) {
 	if def.Name != RefreshWorkflowName {
 		t.Fatalf("Name = %q, want %q", def.Name, RefreshWorkflowName)
 	}
-	if len(def.ConcurrencyArr) != 1 {
-		t.Fatalf("ConcurrencyArr len = %d, want 1", len(def.ConcurrencyArr))
+	if len(def.Concurrency) != 1 {
+		t.Fatalf("Concurrency len = %d, want 1", len(def.Concurrency))
 	}
-	conc := def.ConcurrencyArr[0]
-	if conc.GetMaxRuns() != 1 || conc.GetLimitStrategy() != v1.ConcurrencyLimitStrategy_CANCEL_NEWEST {
+	conc := def.Concurrency[0]
+	if conc.MaxRuns != 1 || conc.LimitStrategy != hatchet.ConcurrencyCancelNewest {
 		t.Fatalf("unexpected concurrency settings: %+v", conc)
 	}
 	wantExpr := "'prod:' + input.worker_id + ':' + input.target_os_layer_hash"
@@ -40,8 +39,8 @@ func TestRefreshWorkflowDefinitionConcurrencyAndLabels(t *testing.T) {
 	if task.Action != RefreshActionName(StepRefreshBaseline) {
 		t.Fatalf("Action = %q", task.Action)
 	}
-	if task.GetScheduleTimeout() != "30m" {
-		t.Fatalf("ScheduleTimeout = %q, want 30m", task.GetScheduleTimeout())
+	if task.ScheduleTimeout != "30m" {
+		t.Fatalf("ScheduleTimeout = %q, want 30m", task.ScheduleTimeout)
 	}
 	for k, want := range map[string]string{
 		"deploy_env":         "prod",
@@ -49,8 +48,8 @@ func TestRefreshWorkflowDefinitionConcurrencyAndLabels(t *testing.T) {
 		"backend":            hatchet.BackendSmolvm,
 		"pressure_gate_open": "true",
 	} {
-		got := task.WorkerLabels[k]
-		if got == nil || !got.GetRequired() || got.GetStrValue() != want {
+		got, ok := task.WorkerLabels[k]
+		if !ok || !got.Required || got.StringVal() != want {
 			t.Fatalf("WorkerLabels[%q] = %+v, want required=%q", k, got, want)
 		}
 	}

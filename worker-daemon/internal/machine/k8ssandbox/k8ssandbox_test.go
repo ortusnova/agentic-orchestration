@@ -32,6 +32,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
 )
 
@@ -99,7 +100,7 @@ func (f *fakeK8sServer) clientConfig(ns string) ClientConfig {
 	return ClientConfig{
 		APIServer:   f.srv.URL,
 		CAData:      f.caPEM,
-		BearerToken: f.expectedToken,
+		BearerToken: secret.New(f.expectedToken),
 		Namespace:   ns,
 	}
 }
@@ -525,7 +526,7 @@ func (f *fakeK8sServer) handleExec(w http.ResponseWriter, r *http.Request) {
 		return sendFrame(wsOpBinary, msg)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 
 	var stdinR io.Reader
@@ -831,7 +832,7 @@ func TestInClusterAndKubeconfigTLSAuth(t *testing.T) {
 	}
 
 	// 2. Untrusted TLS CA fails closed (strict TLS verification).
-	badClient, err := NewClient(ClientConfig{APIServer: fake.srv.URL, BearerToken: "incluster-jwt-token"})
+	badClient, err := NewClient(ClientConfig{APIServer: fake.srv.URL, BearerToken: secret.New("incluster-jwt-token")})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1814,4 +1815,18 @@ func TestRuntimeClassConfigurableWithFailClosedGVisorDefault(t *testing.T) {
 		t.Fatalf("direct sandbox runtimeClassName = %v, want nil", created)
 	}
 	_ = dm.Delete(context.Background())
+}
+
+func TestParseExecStatus_KubernetesReasonJSON(t *testing.T) {
+	t.Parallel()
+	// Exact metav1.Status JSON emitted by kubelet on WebSocket channel 3 for a
+	// non-zero exit code (StatusCause.Type uses JSON tag "reason").
+	raw := []byte(`{"metadata":{},"status":"Failure","message":"command terminated with non-zero exit code: command terminated with exit code 3","reason":"NonZeroExitCode","details":{"causes":[{"reason":"ExitCode","message":"3"}]}}`)
+	code, err := parseExecStatus(raw)
+	if err != nil {
+		t.Fatalf("parseExecStatus() unexpected error: %v", err)
+	}
+	if code != 3 {
+		t.Fatalf("parseExecStatus() code = %d, want 3", code)
+	}
 }

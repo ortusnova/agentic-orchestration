@@ -1,16 +1,16 @@
-package hatchet
+package hatchet_test
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"strings"
 	"sync"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/engineering"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 )
 
 // engineeringSpec and engineeringPullRequest alias the engineering adapter's
@@ -76,15 +76,6 @@ func (a *engineeringAdapterForTest) done(i int) bool {
 	return len(a.order) > i
 }
 
-func (a *engineeringAdapterForTest) output(i int) string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if i >= len(a.outputs) {
-		return ""
-	}
-	return a.outputs[i]
-}
-
 // spec reads the step input a test sent.
 func specOf(ws deliverable.WorkstreamContext) engineering.StorySpec {
 	var spec engineering.StorySpec
@@ -131,16 +122,16 @@ func (a *engineeringAdapterForTest) VerifyGate(_ context.Context, _ deliverable.
 	return out, nil
 }
 
-func (a *engineeringAdapterForTest) ShipDeliverable(_ context.Context, ws deliverable.WorkstreamContext, _ deliverable.Workspace, session deliverable.SessionResult, gate deliverable.GateResult) (deliverable.ShipResult, error) {
+func (a *engineeringAdapterForTest) ShipDeliverable(ctx context.Context, ws deliverable.WorkstreamContext, _ deliverable.Workspace, session deliverable.SessionResult, gate deliverable.GateResult) (deliverable.ShipResult, error) {
 	if !gate.Passed {
 		return deliverable.ShipResult{}, fmt.Errorf("%w: %s", deliverable.ErrGateFailed, gate.GateName)
 	}
 	spec := specOf(ws)
-	pr, err := a.scm.EnsurePullRequest(context.Background(), spec, session.Metadata["head_sha"], "summary")
+	pr, err := a.scm.EnsurePullRequest(ctx, spec, session.Metadata["head_sha"], "summary")
 	if err != nil {
 		return deliverable.ShipResult{}, err
 	}
-	merged, err := a.scm.MergePullRequest(context.Background(), spec, pr, "squash")
+	merged, err := a.scm.MergePullRequest(ctx, spec, pr, "squash")
 	if err != nil {
 		return deliverable.ShipResult{}, err
 	}
@@ -160,7 +151,7 @@ type testT interface {
 
 func envelopeF(t testT, input string) string {
 	t.Helper()
-	s, err := EncodeEnvelope(StepEnvelope{
+	s, err := hatchet.EncodeEnvelope(hatchet.StepEnvelope{
 		WorkstreamID: "ws-eng-99",
 		DeployEnv:    "prod",
 		Input:        json.RawMessage(input),
@@ -192,8 +183,4 @@ func withKey(input, key string, value any) string {
 	return string(b)
 }
 
-func deliverableSteps() []string { return StepActions }
-
-func discardLogger() *slog.Logger {
-	return slog.New(slog.DiscardHandler)
-}
+func deliverableSteps() []string { return deliverable.StepActions }

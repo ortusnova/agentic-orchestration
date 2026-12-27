@@ -21,7 +21,7 @@ data:
       "backend": "k8s-sandbox",
       "control_plane": {
         "url": "http://ao-control.ao-dev.svc.cluster.local:8793",
-        "identity_header": "X-Sortie-Worker-Identity"
+        "identity_header": "X-AO-Worker-Identity"
       },
       "hatchet": {
         "url": "http://hatchet-engine.ao-dev.svc.cluster.local:7070",

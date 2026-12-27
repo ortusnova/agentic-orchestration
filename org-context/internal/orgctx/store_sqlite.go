@@ -25,7 +25,7 @@ type SQLiteContextStore struct {
 }
 
 // NewSQLiteStore opens a pure-Go SQLite database at path (or ":memory:").
-func NewSQLiteStore(path string, embeddingDim int) (*SQLiteContextStore, error) {
+func NewSQLiteStore(ctx context.Context, path string, embeddingDim int) (*SQLiteContextStore, error) {
 	if embeddingDim <= 0 {
 		embeddingDim = DefaultEmbeddingDimension
 	}
@@ -35,7 +35,7 @@ func NewSQLiteStore(path string, embeddingDim int) (*SQLiteContextStore, error) 
 	}
 	// Single connection keeps :memory: databases consistent across concurrent goroutines.
 	db.SetMaxOpenConns(1)
-	if _, err := db.ExecContext(context.Background(), `PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;`); err != nil {
+	if _, err := db.ExecContext(ctx, `PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;`); err != nil {
 		_ = db.Close()
 		return nil, &StoreError{Message: "configure sqlite pragmas", Err: err}
 	}
@@ -188,7 +188,9 @@ func (s *SQLiteContextStore) rebuildLegacyTablesForMultiTenant(ctx context.Conte
 		return &StoreError{Message: "disable sqlite foreign_keys for legacy upgrade", Err: err}
 	}
 	defer func() {
-		_, _ = s.db.ExecContext(context.Background(), `PRAGMA foreign_keys = ON`)
+		fkCtx, fkCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer fkCancel()
+		_, _ = s.db.ExecContext(fkCtx, `PRAGMA foreign_keys = ON`)
 	}()
 
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -284,7 +286,7 @@ func (s *SQLiteContextStore) Migrate(ctx context.Context) ([]string, error) {
 
 	// Safely rebuild any pre-003 SQLite tables lacking composite (tenant_id, id)
 	// primary/foreign/unique keys inside a single transaction while preserving
-	// all existing rows under DefaultTenantID.
+	// all existing rows under the legacy 'default' tenant backfill.
 	srcHasTenant, srcCompositePK, err := s.tableInfoColumns(ctx, "context_sources")
 	if err != nil {
 		return nil, &StoreError{Message: "inspect sqlite table context_sources", Err: err}

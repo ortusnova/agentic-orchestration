@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/transcript"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // snapshotAPI is the shared object store the HTTPSnapshotStore talks to in
@@ -118,7 +119,7 @@ func (a *snapshotAPI) saw(methodAndPath string) bool {
 func TestHTTPSnapshotStore_RoundTripsBundleDiffAndMetadata(t *testing.T) {
 	const token = "shared-store-token"
 	_, srv := newSnapshotAPI(t, token)
-	store := &HTTPSnapshotStore{BaseURL: srv.URL, Token: token, Client: srv.Client()}
+	store := &HTTPSnapshotStore{BaseURL: srv.URL, Token: secret.New(token), Client: srv.Client()}
 	ctx := context.Background()
 
 	snap := Snapshot{
@@ -163,7 +164,7 @@ func TestHTTPSnapshotStore_RoundTripsBundleDiffAndMetadata(t *testing.T) {
 
 func TestHTTPSnapshotStore_RejectsRefsThatCouldEscapeTheNamespace(t *testing.T) {
 	_, srv := newSnapshotAPI(t, "tok")
-	store := &HTTPSnapshotStore{BaseURL: srv.URL, Token: "tok", Client: srv.Client()}
+	store := &HTTPSnapshotStore{BaseURL: srv.URL, Token: secret.New("tok"), Client: srv.Client()}
 	for _, ref := range []string{
 		"",
 		"ws",
@@ -187,7 +188,7 @@ func TestHTTPSnapshotStore_RejectsRefsThatCouldEscapeTheNamespace(t *testing.T) 
 
 func TestHTTPSnapshotStore_RequiresTheBearerToken(t *testing.T) {
 	api, srv := newSnapshotAPI(t, "right-token")
-	wrong := &HTTPSnapshotStore{BaseURL: srv.URL, Token: "wrong-token", Client: srv.Client()}
+	wrong := &HTTPSnapshotStore{BaseURL: srv.URL, Token: secret.New("wrong-token"), Client: srv.Client()}
 	_, err := wrong.Put(context.Background(), Snapshot{WorkstreamID: "ws", SessionID: "sess"}, []byte("b"), nil)
 	var status *ErrStatus
 	if !errors.As(err, &status) || status.StatusCode != http.StatusUnauthorized {
@@ -286,7 +287,7 @@ func TestHTTPSnapshotStore_CustomClientPresentsMTLS(t *testing.T) {
 	client := srv.Client()
 	client.Transport.(*http.Transport).TLSClientConfig.RootCAs = roots
 	client.Transport.(*http.Transport).TLSClientConfig.Certificates = []tls.Certificate{clientCert}
-	store := &HTTPSnapshotStore{BaseURL: srv.URL, Token: token, Client: client}
+	store := &HTTPSnapshotStore{BaseURL: srv.URL, Token: secret.New(token), Client: client}
 
 	ref, err := store.Put(context.Background(), Snapshot{WorkstreamID: "ws", SessionID: "sess"}, []byte("bundle"), nil)
 	if err != nil {
@@ -311,7 +312,7 @@ func TestHTTPSnapshotStore_CustomClientPresentsMTLS(t *testing.T) {
 		_, _ = io.WriteString(w, `{"ref":"ws/sess/snap-1"}`)
 	}))
 	t.Cleanup(plain.Close)
-	noCert := &HTTPSnapshotStore{BaseURL: plain.URL, Token: token, Client: &http.Client{Transport: &http.Transport{
+	noCert := &HTTPSnapshotStore{BaseURL: plain.URL, Token: secret.New(token), Client: &http.Client{Transport: &http.Transport{
 		Proxy: http.ProxyURL(mustURL(t, challenge.URL)),
 	}}}
 	if _, err := noCert.Put(context.Background(), Snapshot{WorkstreamID: "ws", SessionID: "sess"}, []byte("b"), nil); err == nil {
@@ -344,7 +345,7 @@ func TestHTTPSnapshotStore_DoesNotSendTheTokenAcrossARedirect(t *testing.T) {
 	}))
 	t.Cleanup(redirector.Close)
 
-	store := &HTTPSnapshotStore{BaseURL: redirector.URL, Token: token, Client: redirector.Client()}
+	store := &HTTPSnapshotStore{BaseURL: redirector.URL, Token: secret.New(token), Client: redirector.Client()}
 	if _, _, _, err := store.Get(context.Background(), "ws/sess/snap-1"); err == nil {
 		t.Fatal("Get followed a redirect to another host")
 	}
@@ -367,7 +368,7 @@ func TestHTTPSnapshotStore_RefusesSchemeDowngradeRedirect(t *testing.T) {
 
 	client := srv.Client()
 	client.Transport.(*http.Transport).TLSClientConfig.RootCAs = roots
-	store := &HTTPSnapshotStore{BaseURL: srv.URL, Token: "downgrade-token", Client: client}
+	store := &HTTPSnapshotStore{BaseURL: srv.URL, Token: secret.New("downgrade-token"), Client: client}
 	_, _, _, err := store.Get(context.Background(), "ws/sess/snap-1")
 	if err == nil || !strings.Contains(err.Error(), "refusing to follow a redirect") {
 		t.Fatalf("Get across scheme downgrade = %v, want redirect refusal", err)
@@ -498,10 +499,10 @@ func TestTwoWorkerCrossHostThroughHTTPStore(t *testing.T) {
 			ctx := context.Background()
 			const token = "central-token"
 			trAPI, srv := startCentralStore(t, token)
-			transcripts := &transcript.HTTPStore{BaseURL: srv.URL, Token: token, Client: srv.Client()}
-			snapshots := &HTTPSnapshotStore{BaseURL: srv.URL, Token: token, Client: srv.Client()}
+			transcripts := &transcript.HTTPStore{BaseURL: srv.URL, Token: secret.New(token), Client: srv.Client()}
+			snapshots := &HTTPSnapshotStore{BaseURL: srv.URL, Token: secret.New(token), Client: srv.Client()}
 
-			workerADir := initTestRepo(t)
+			workerADir := initTestRepo(ctx, t)
 			if err := transcripts.SaveMetadata(ctx, transcript.Metadata{
 				WorkstreamID: "ws-http-move", SessionID: "sess-h1", Harness: "fake",
 				SupportsSessionLoad: tc.supportsLoad, LastWorkerID: "worker-a",

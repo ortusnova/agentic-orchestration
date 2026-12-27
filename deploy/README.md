@@ -21,7 +21,7 @@ definitions, and the disposable `dev` environment template
 | `envfile/` | Go schema validator (`go run . check ../environments`) checking every `environments/<env>.yml` against `environment.schema.json` and enforcing non-overlapping ports and local names. |
 | `workflow/` | Go tests validating `control-plane/nono/egress-profile.json` and egress allowlist invariants. |
 | `nono-version.sh` & `test-egress-live.sh` | Pinned `nono` `v0.84.0` SHA-256 checksums + OCI digest and live credential-proxy proof harness against real `nono` + `ao-control --role=egress`. |
-| `pack/` | Multi-arch (`amd64` + `arm64`, SHA-256 verified) standard agent `smolvm` pack (`smol-builder.toml`, `agent.Dockerfile`, `agent-acp`, `agent-usage`, `opencode.json`, `claude-settings.json`, `git-credential-sortie-github`, `check-tools.sh`). |
+| `pack/` | Multi-arch (`amd64` + `arm64`, SHA-256 verified) standard agent `smolvm` pack (`smol-builder.toml`, `agent.Dockerfile`, `agent-acp`, `agent-usage`, `opencode.json`, `claude-settings.json`, `git-credential-ao-github`, `check-tools.sh`). |
 | `homelab-pack/` | Nested-VM CI `smolvm` pack template (`smol-builder.toml`, `Dockerfile`). |
 | `live-proof-pack/` & `live-proof-pack.sh` | Multi-arch (`amd64` + `arm64`) live-proof nested-VM pack definition and verification script. |
 | `ci/warm-vm-rehearsal.sh` | Strictly `ENV=vm` PR rehearsal wrapper invoking an operator-provided rehearsal helper via `--infra-dir` / `--helper`, `--estate-dir`, and `--app` (refuses non-`vm` environments and production SOPS keys). |
@@ -64,7 +64,6 @@ smol-builder build --repo deploy/pack --output out/agent.smolmachine
 ```
 
 The agent pack ships no credentials: `gitconfig-github` and
-`git-credential-sortie-github` (legacy helper name preserved for pack
-compatibility) supply non-secret placeholders that
+`git-credential-ao-github` supply non-secret placeholders that
 `ao-control --role=egress` and unmodified upstream `nono` (`v0.84.0`) replace
 outside the sandbox with scoped per-attempt tokens.

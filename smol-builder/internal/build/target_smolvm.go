@@ -64,7 +64,7 @@ func (*SmolvmTarget) Detect(lookPath func(string) (string, error)) error {
 
 func (s *SmolvmTarget) logf(format string, args ...any) {
 	if s.Log != nil {
-		fmt.Fprintf(s.Log, "smol-builder: "+format+"\n", args...)
+		_, _ = fmt.Fprintf(s.Log, "smol-builder: "+format+"\n", args...)
 	}
 }
 

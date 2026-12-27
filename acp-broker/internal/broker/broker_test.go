@@ -78,7 +78,7 @@ func (e *endpoint) nextWhere(match func(map[string]any) bool) map[string]any {
 	}
 }
 
-func (e *endpoint) quiet(d time.Duration) { //nolint:unparam // the wait is a per-call choice
+func (e *endpoint) quiet(d time.Duration) {
 	e.t.Helper()
 	select {
 	case line := <-e.lines:

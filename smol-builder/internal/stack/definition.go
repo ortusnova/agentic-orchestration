@@ -37,7 +37,7 @@ type rawDefinition struct {
 // Load reads and validates FileName at the root of repo against lib.
 func Load(repo string, lib *Library) (*Definition, error) {
 	path := filepath.Join(repo, FileName)
-	data, err := os.ReadFile(path) //nolint:gosec // the repository is the user's input
+	data, err := os.ReadFile(path) //nolint:gosec // G304: the repository is the user's input
 	if err != nil {
 		return nil, fmt.Errorf("stack definition: %w", err)
 	}
@@ -251,7 +251,7 @@ func resolveSymlinkHops(repoRoot, startPath string) (finalPath string, isDir boo
 // ARG BASE and FROM ${BASE}, optionally naming the stage. That is what lets
 // the project layer go on top of any chain.
 func checkProjectHeader(path string) error {
-	data, err := os.ReadFile(path) //nolint:gosec // path was resolved inside the repository
+	data, err := os.ReadFile(path) //nolint:gosec // G304: path was resolved inside the repository
 	if err != nil {
 		return err
 	}

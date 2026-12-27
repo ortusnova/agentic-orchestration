@@ -1,9 +1,12 @@
 package aocli
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestCredentialsSaveLoadPermissionsAndExpiry(t *testing.T) {
@@ -82,6 +87,24 @@ func TestCredentialsSaveLoadPermissionsAndExpiry(t *testing.T) {
 	}
 	if auth, _ := summary["authenticated"].(bool); !auth {
 		t.Fatalf("expected authenticated=true in summary")
+	}
+
+	// Formatting, slogging, and direct json.Marshal of Credentials must never leak tokens.
+	loaded.RefreshToken = "ref-tok-secret"
+	var logBuf bytes.Buffer
+	slog.New(slog.NewJSONHandler(&logBuf, nil)).Info("creds", slog.Any("creds", loaded))
+	marshaled, err := json.Marshal(loaded)
+	if err != nil {
+		t.Fatalf("json.Marshal(Credentials): %v", err)
+	}
+	combined := fmt.Sprintf("%s %v %#v %s %s", loaded.String(), loaded, loaded, logBuf.String(), string(marshaled))
+	for _, secretVal := range []string{"id-tok-secret", "acc-tok-secret", "ref-tok-secret"} {
+		if strings.Contains(combined, secretVal) {
+			t.Fatalf("Credentials formatting/logging/marshal leaked %q: %s", secretVal, combined)
+		}
+	}
+	if !strings.Contains(combined, "[REDACTED]") {
+		t.Fatalf("expected [REDACTED] placeholder in Credentials summary: %s", combined)
 	}
 }
 
@@ -203,7 +226,7 @@ func TestClientAuthRedactionAndSignedHandoff(t *testing.T) {
 
 	client, err := NewControlPlaneClient(ClientConfig{
 		BaseURL: srv.URL,
-		Token:   secretTok,
+		Token:   secret.New(secretTok),
 	})
 	if err != nil {
 		t.Fatalf("NewControlPlaneClient: %v", err)

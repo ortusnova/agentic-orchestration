@@ -29,6 +29,7 @@ const (
 	ProbeWorkstreamGoalApproveEngPR           = "probe.workstream.goal_approve_engineering_pr"
 	ProbeWorkstreamResearchSpikeHydrate       = "probe.workstream.research_spike_hydration"
 	ProbeInteractiveACPSessionAndProxy        = "probe.interactive.acp_session_and_proxy"
+	ProbeInteractiveProviderFallback          = "probe.interactive.provider_fallback"
 	ProbeEgressProviderFailover429            = "probe.egress.provider_failover_429"
 	ProbeMCPStdioDispatchAndROSecurity        = "probe.mcp.stdio_dispatch_and_readonly_security"
 	ProbeHITLEscalationSSEBudget              = "probe.hitl.escalation_sse_and_budget_override"
@@ -164,6 +165,7 @@ func DefaultProbeRegistry() map[string]ProbeFunc {
 		ProbeWorkstreamGoalApproveEngPR:           probeWorkstreamGoalApproveEngineeringPR,
 		ProbeWorkstreamResearchSpikeHydrate:       probeWorkstreamResearchSpikeHydration,
 		ProbeInteractiveACPSessionAndProxy:        probeInteractiveACPSessionAndProxy,
+		ProbeInteractiveProviderFallback:          probeInteractiveProviderFallback,
 		ProbeEgressProviderFailover429:            probeEgressProviderFailover429,
 		ProbeMCPStdioDispatchAndROSecurity:        probeMCPStdioDispatchAndReadonlySecurity,
 		ProbeHITLEscalationSSEBudget:              probeHITLEscalationSSEAndBudgetOverride,
@@ -547,6 +549,21 @@ func (r *Runner) doRaw(
 	return resp.StatusCode, resp.Header.Clone(), raw, nil
 }
 
+// cleanupJSON performs a best-effort teardown HTTP request with a bounded 10s
+// timeout derived from parentCtx so defer cleanups still run when a probe's
+// context is canceled or times out.
+func (r *Runner) cleanupJSON(
+	parentCtx context.Context,
+	method string,
+	targetURL string,
+	actor *ActorAuth,
+	payload any,
+) {
+	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(parentCtx), 10*time.Second)
+	defer cancel()
+	_, _, _, _ = r.doJSON(cleanCtx, method, targetURL, actor, nil, payload)
+}
+
 func (r *Runner) doJSON(
 	ctx context.Context,
 	method string,
@@ -812,6 +829,14 @@ func truncateStr(s string, maxLen int) string {
 		return s
 	}
 	return s[:maxLen] + "..."
+}
+
+func formatProbeHTTPError(action string, status int, err error, raw []byte) error {
+	body := truncateStr(string(raw), 200)
+	if err != nil {
+		return fmt.Errorf("%s (HTTP %d): %w %s", action, status, err, body)
+	}
+	return fmt.Errorf("%s (HTTP %d): %s", action, status, body)
 }
 
 func originOfURL(raw string) string {

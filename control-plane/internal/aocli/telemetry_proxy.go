@@ -152,7 +152,7 @@ func (p *TelemetryProxy) StartWorker(ctx context.Context) <-chan struct{} {
 		for {
 			select {
 			case <-ctx.Done():
-				p.drainQueue()
+				p.drainQueue(ctx)
 				return
 			case item := <-p.queue:
 				p.forwardWithRetry(ctx, item)
@@ -195,7 +195,7 @@ func (p *TelemetryProxy) Run(ctx context.Context) error {
 		}
 	}
 
-	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(shutCtx)
 	<-workerDone
@@ -327,8 +327,8 @@ func (p *TelemetryProxy) handleSignal(w http.ResponseWriter, r *http.Request, si
 	_, _ = io.WriteString(w, `{"partialSuccess":{}}`)
 }
 
-func (p *TelemetryProxy) drainQueue() {
-	drainCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func (p *TelemetryProxy) drainQueue(ctx context.Context) {
+	drainCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	for {
 		select {

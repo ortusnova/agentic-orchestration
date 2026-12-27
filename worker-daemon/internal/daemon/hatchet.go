@@ -19,10 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
-
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
@@ -37,7 +34,6 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/interactive"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/steward"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/workspace"
 )
@@ -63,6 +59,8 @@ type HatchetRuntime struct {
 	FabricCache *fabric.TieredCache
 	// FabricJobs exposes the Track 4 in-process ComputeJob runner backed by FabricRegistry.
 	FabricJobs *InProcessJobClient
+	// FabricExecutor exposes the deliverable compute-fabric job executor backed by FabricJobs.
+	FabricExecutor *deliverable.FabricExecutor
 	// Interactive manages interactive:sandbox-lease Hatchet workflow runs.
 	Interactive *interactive.LeaseManager
 	// Checkpoints is the interactive workspace CheckpointStore (shared
@@ -126,8 +124,8 @@ type EngineeringOptions struct {
 type HatchetWorkerOptions struct {
 	// Probe reads the host; nil reads the real one.
 	Probe hostinfo.Probe
-	// DialOptions replace the worker's dial options, for an in-process test.
-	DialOptions []grpc.DialOption
+	// Transport replaces the worker's transport options, for an in-process test.
+	Transport *hatchet.DialConfig
 	// TLS is the Pomerium client TLS; nil builds it from the configuration.
 	TLS *tls.Config
 	// Log receives the runtime's diagnostics.
@@ -172,6 +170,9 @@ type HatchetWorkerOptions struct {
 	FabricCache *fabric.TieredCache
 	// FabricJobs optionally supplies a pre-built Track 4 InProcessJobClient.
 	FabricJobs *InProcessJobClient
+	// BaseContext optionally binds runtime-owned fabric jobs to a parent
+	// daemon lifecycle shutdown context.
+	BaseContext context.Context
 }
 
 // HatchetRuntimeFactory builds a daemon's Hatchet runtime from its
@@ -190,6 +191,14 @@ func NewHatchetRuntime(cfg config.Config, opt EngineeringOptions, tlsConfig *tls
 // probe, dial options and TLS. It returns nil, nil when cfg names no
 // Hatchet.
 func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt HatchetWorkerOptions) (*HatchetRuntime, error) {
+	baseCtx := wopt.BaseContext
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	return newHatchetRuntimeWithContext(baseCtx, cfg, opt, wopt)
+}
+
+func newHatchetRuntimeWithContext(baseCtx context.Context, cfg config.Config, opt EngineeringOptions, wopt HatchetWorkerOptions) (*HatchetRuntime, error) {
 	if cfg.Hatchet == nil {
 		return nil, nil
 	}
@@ -244,7 +253,7 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	if err := deliverables.Register(adapter); err != nil {
 		return nil, err
 	}
-	steps, err := hatchet.EngineerSteps(deliverables)
+	steps, err := engineering.Steps(deliverables)
 	if err != nil {
 		return nil, err
 	}
@@ -257,6 +266,20 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	if contentAdapter != nil {
 		if contentAdapter.Telemetry == nil {
 			contentAdapter.Telemetry = telemetryRecorder
+		}
+		if contentAdapter.Approvals == nil && strings.TrimSpace(cfg.ControlPlane.URL) != "" {
+			cpApprovals, aerr := content.NewControlPlaneApprovalStore(content.ControlPlaneApprovalStoreConfig{
+				BaseURL:        cfg.ControlPlane.URL,
+				TokenFile:      resolveControlTokenFile(cfg),
+				IdentityHeader: cfg.ControlPlane.IdentityHeader,
+				WorkerID:       cfg.WorkerID,
+				TenantID:       cfg.Hatchet.TenantID,
+				HTTPClient:     cpHTTP,
+			})
+			if aerr != nil {
+				return nil, fmt.Errorf("daemon: init content approval store: %w", aerr)
+			}
+			contentAdapter.Approvals = cpApprovals
 		}
 		if err := deliverables.Register(contentAdapter); err != nil {
 			return nil, err
@@ -310,7 +333,7 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	fabricCache := wopt.FabricCache
 	fabricJobs := wopt.FabricJobs
 	if fabricReg == nil || fabricCache == nil || fabricJobs == nil {
-		builtReg, builtCache, builtJobs, err := buildFabricComponents(cfg, wopt.Backend, cpHTTP, log)
+		builtReg, builtCache, builtJobs, err := buildFabricComponents(baseCtx, cfg, wopt.Backend, cpHTTP, log)
 		if err != nil {
 			return nil, err
 		}
@@ -322,6 +345,16 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 		}
 		if fabricJobs == nil {
 			fabricJobs = builtJobs
+		} else if builtJobs != nil {
+			_ = builtJobs.Close(baseCtx)
+		}
+	}
+
+	var fabricExec *deliverable.FabricExecutor
+	if fabricJobs != nil {
+		fabricExec, err = deliverable.NewFabricExecutor(fabricJobs, 0)
+		if err != nil {
+			return nil, fmt.Errorf("daemon: init fabric executor: %w", err)
 		}
 	}
 
@@ -352,7 +385,7 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 			DeployEnv: cfg.DeployEnv,
 			Labels: func() hatchet.WorkerLabels {
 				if worker != nil {
-					if fresh, rerr := worker.RefreshLabels(); rerr == nil {
+					if fresh, _, rerr := worker.RefreshLabelsWithPressure(baseCtx); rerr == nil {
 						return fresh
 					}
 					return worker.Labels()
@@ -407,7 +440,7 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 			Command:      slices.Clone(cfg.Hatchet.BaselineRefreshCommand),
 			Labels: func() hatchet.WorkerLabels {
 				if worker != nil {
-					if fresh, rerr := worker.RefreshLabels(); rerr == nil {
+					if fresh, _, rerr := worker.RefreshLabelsWithPressure(baseCtx); rerr == nil {
 						return fresh
 					}
 					return worker.Labels()
@@ -474,14 +507,13 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	if onPressureYield == nil && intMgr != nil {
 		onPressureYield = defaultPressureYieldCallback(intMgr, log)
 	}
-	worker, err = hatchet.NewWorker(hatchet.Options{
+	worker, err = hatchet.NewWorkerWithContext(baseCtx, hatchet.Options{
 		Config:          cfg,
 		Registry:        registry,
-		Deliverables:    deliverables,
 		Probe:           wopt.Probe,
 		Log:             log,
 		TLS:             tlsConfig,
-		DialOptions:     wopt.DialOptions,
+		Transport:       wopt.Transport,
 		RunningJobs:     wopt.RunningJobs,
 		PressureGate:    wopt.PressureGate,
 		OnPressureYield: onPressureYield,
@@ -492,6 +524,11 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	}
 	if wopt.Steward != nil {
 		wopt.Steward.BindWorker(worker)
+		if fabricExec != nil {
+			if berr := wopt.Steward.BindFabric(fabricExec); berr != nil {
+				return nil, fmt.Errorf("daemon: bind fabric executor to steward: %w", berr)
+			}
+		}
 	}
 	backendLabel := "smolvm"
 	if cfg.Backend == config.BackendK8sSandbox {
@@ -506,6 +543,7 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 		FabricRegistry:  fabricReg,
 		FabricCache:     fabricCache,
 		FabricJobs:      fabricJobs,
+		FabricExecutor:  fabricExec,
 		Interactive:     intMgr,
 		Checkpoints:     ckptStore,
 		MachineFactory:  opt.MachineFactory,
@@ -534,31 +572,31 @@ func (r *HatchetRuntime) Run(ctx context.Context) error {
 	}
 	if r.deployEnv != "" {
 		if r.Engineering != nil {
-			if err := r.registerCoreWorkflow(ctx, hatchet.EngineeringWorkflowName, func(svc *hatchet.Services) error {
-				_, err := hatchet.RegisterEngineeringWorkflow(ctx, svc, r.deployEnv)
+			if err := r.registerCoreWorkflow(ctx, engineering.WorkflowName, func(svc *hatchet.Services) error {
+				_, err := engineering.RegisterWorkflow(ctx, svc, r.deployEnv)
 				return err
 			}); err != nil {
 				return err
 			}
 			if r.backend != "" {
-				wfName := hatchet.EngineeringWorkflowNameForBackend(r.backend)
+				wfName := engineering.WorkflowNameForBackend(r.backend)
 				if err := r.registerCoreWorkflow(ctx, wfName, func(svc *hatchet.Services) error {
-					_, err := hatchet.RegisterEngineeringWorkflowForBackend(ctx, svc, r.deployEnv, r.backend)
+					_, err := engineering.RegisterWorkflowForBackend(ctx, svc, r.deployEnv, r.backend)
 					return err
 				}); err != nil {
 					return err
 				}
 			}
-			if err := r.registerCoreWorkflow(ctx, hatchet.ResearchWorkflowName, func(svc *hatchet.Services) error {
-				_, err := hatchet.RegisterResearchWorkflow(ctx, svc, r.deployEnv)
+			if err := r.registerCoreWorkflow(ctx, engineering.ResearchWorkflowName, func(svc *hatchet.Services) error {
+				_, err := engineering.RegisterResearchWorkflow(ctx, svc, r.deployEnv)
 				return err
 			}); err != nil {
 				return err
 			}
 			if r.backend != "" {
-				wfName := hatchet.ResearchWorkflowNameForBackend(r.backend)
+				wfName := engineering.ResearchWorkflowNameForBackend(r.backend)
 				if err := r.registerCoreWorkflow(ctx, wfName, func(svc *hatchet.Services) error {
-					_, err := hatchet.RegisterResearchWorkflowForBackend(ctx, svc, r.deployEnv, r.backend)
+					_, err := engineering.RegisterResearchWorkflowForBackend(ctx, svc, r.deployEnv, r.backend)
 					return err
 				}); err != nil {
 					return err
@@ -567,33 +605,21 @@ func (r *HatchetRuntime) Run(ctx context.Context) error {
 		}
 		if r.Content != nil {
 			if err := r.registerCoreWorkflow(ctx, content.WorkflowName, func(svc *hatchet.Services) error {
-				admin, err := svc.AdminService()
-				if err != nil {
-					return err
-				}
-				return content.RegisterWorkflow(ctx, admin)
+				return content.RegisterWorkflow(ctx, svc)
 			}); err != nil {
 				return err
 			}
 		}
 		if r.Support != nil {
 			if err := r.registerCoreWorkflow(ctx, support.WorkflowSupport, func(svc *hatchet.Services) error {
-				admin, err := svc.AdminService()
-				if err != nil {
-					return err
-				}
-				return support.RegisterWorkflows(ctx, admin)
+				return support.RegisterWorkflows(ctx, svc)
 			}); err != nil {
 				return err
 			}
 		}
 		if r.Ops != nil && r.Steward == nil {
 			if err := r.registerCoreWorkflow(ctx, ops.WorkflowTriage, func(svc *hatchet.Services) error {
-				admin, err := svc.AdminService()
-				if err != nil {
-					return err
-				}
-				return ops.RegisterWorkflows(ctx, admin)
+				return ops.RegisterWorkflows(ctx, svc)
 			}); err != nil {
 				return err
 			}
@@ -648,17 +674,37 @@ func (r *HatchetRuntime) Run(ctx context.Context) error {
 		stopGC()
 		<-gcDone
 	}
+	if ctx.Err() != nil {
+		closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+		_ = r.Close(closeCtx)
+		closeCancel()
+	}
 	return err
 }
 
+// Close shuts down runtime-owned resources (such as the in-process compute
+// fabric job client), draining active jobs until ctx expires.
+func (r *HatchetRuntime) Close(ctx context.Context) error {
+	if r == nil || r.FabricJobs == nil {
+		return nil
+	}
+	if err := r.FabricJobs.Close(ctx); err != nil {
+		if r.log != nil {
+			r.log.Warn("fabric in-process job client shutdown incomplete", slog.String("error", err.Error()))
+		}
+		return err
+	}
+	return nil
+}
+
 func (r *HatchetRuntime) registerCoreWorkflow(ctx context.Context, workflowName string, registerFn func(*hatchet.Services) error) error {
-	if r.Worker.Conn() == nil {
+	if !r.Worker.Connected() {
 		if err := r.Worker.Connect(ctx); err != nil {
 			return err
 		}
 	}
 	if err := registerFn(r.Worker.Services()); err != nil {
-		if status.Code(err) == codes.Unimplemented {
+		if hatchet.IsUnimplemented(err) {
 			if r.log != nil {
 				r.log.Warn("hatchet engine does not implement AdminService.PutWorkflow; skipping workflow registration",
 					slog.String("workflow", workflowName))
@@ -710,7 +756,7 @@ func HatchetConfigured(cfg config.Config, stat func(string) (os.FileInfo, error)
 // MachineFactory bound to the configured smolvm or k8s-sandbox backend,
 // pkg/workclass resolver, GatewayAdversarialReviewer, egress-routed GitHub SCM
 // and PRDiffInspector (zero host-local /etc/worker-daemon/github-token),
-// neutral REST CIGate (zero gh CLI shelling or sortie-* git notes), real
+// neutral REST CIGate (zero gh CLI shelling or legacy git notes), real
 // interactive SandboxLeaser/ACPBrokerStarter/ControlPlaneCallbacks, and
 // workspace.WebDAVProvider (files://). It returns nil, nil when cfg names no
 // Hatchet.
@@ -722,6 +768,10 @@ func NewDefaultHatchetRuntime(cfg config.Config, tlsConfig *tls.Config, log *slo
 // already-initialized machine.Backend when non-nil, or constructs the backend
 // configured by cfg.Backend ("smolvm" or "k8s-sandbox").
 func NewDefaultHatchetRuntimeWithBackend(cfg config.Config, backend machine.Backend, tlsConfig *tls.Config, log *slog.Logger) (*HatchetRuntime, error) {
+	return newDefaultHatchetRuntimeWithBackendAndContext(context.Background(), cfg, backend, tlsConfig, log)
+}
+
+func newDefaultHatchetRuntimeWithBackendAndContext(baseCtx context.Context, cfg config.Config, backend machine.Backend, tlsConfig *tls.Config, log *slog.Logger) (*HatchetRuntime, error) {
 	if cfg.Hatchet == nil {
 		return nil, nil
 	}
@@ -786,7 +836,7 @@ func NewDefaultHatchetRuntimeWithBackend(cfg config.Config, backend machine.Back
 			if merr != nil {
 				return "", merr
 			}
-			return resp.Token, nil
+			return resp.Token.Expose(), nil
 		}
 	}
 
@@ -806,7 +856,7 @@ func NewDefaultHatchetRuntimeWithBackend(cfg config.Config, backend machine.Back
 		ConfiguredPacks:  cfg.Smolvm.Packs,
 		DisableBaselines: cfg.Backend == config.BackendK8sSandbox,
 	}
-	fabricReg, fabricCache, fabricJobs, err := buildFabricComponents(cfg, trackedBackend, cpHTTP, log)
+	fabricReg, fabricCache, fabricJobs, err := buildFabricComponents(baseCtx, cfg, trackedBackend, cpHTTP, log)
 	if err != nil {
 		return nil, err
 	}
@@ -827,13 +877,14 @@ func NewDefaultHatchetRuntimeWithBackend(cfg config.Config, backend machine.Back
 		FabricRegistry: fabricReg,
 		FabricCache:    fabricCache,
 		FabricJobs:     fabricJobs,
+		BaseContext:    baseCtx,
 	}
-	stewardRunner, err := LoadStewardRunner(cfg, tlsConfig, log)
+	stewardRunner, err := LoadStewardRunnerWithContext(baseCtx, cfg, tlsConfig, log)
 	if err != nil {
 		return nil, err
 	}
 	wopt.Steward = stewardRunner
-	return NewHatchetRuntimeWith(cfg, EngineeringOptions{
+	return newHatchetRuntimeWithContext(baseCtx, cfg, EngineeringOptions{
 		WorkspaceRoot:  wsRoot,
 		Bundles:        bundles,
 		MachineFactory: machineFactory,
@@ -855,7 +906,7 @@ func (d *Daemon) startHatchet(ctx context.Context) error {
 	factory := d.HatchetRuntimeFactory
 	if factory == nil {
 		factory = func(cfg config.Config) (*HatchetRuntime, error) {
-			return NewDefaultHatchetRuntimeWithBackend(cfg, d.backend, d.tls, d.log)
+			return newDefaultHatchetRuntimeWithBackendAndContext(ctx, cfg, d.backend, d.tls, d.log)
 		}
 	}
 	r, err := factory(d.cfg)
@@ -867,6 +918,11 @@ func (d *Daemon) startHatchet(ctx context.Context) error {
 	}
 	d.setHatchet(r)
 	d.wg.Go(func() {
+		defer func() {
+			closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			_ = r.Close(closeCtx)
+			closeCancel()
+		}()
 		backoff := time.Second
 		for {
 			err := r.Run(ctx)
@@ -1129,7 +1185,7 @@ func (t *hatchetMachineTracker) RunningJobs(ctx context.Context) []hostinfo.Job 
 	return out
 }
 
-func buildFabricComponents(cfg config.Config, backend machine.Backend, cpHTTP *http.Client, log *slog.Logger) (*fabric.RuntimeRegistry, *fabric.TieredCache, *InProcessJobClient, error) {
+func buildFabricComponents(baseCtx context.Context, cfg config.Config, backend machine.Backend, cpHTTP *http.Client, log *slog.Logger) (*fabric.RuntimeRegistry, *fabric.TieredCache, *InProcessJobClient, error) {
 	var (
 		smolvmBackend machine.Backend
 		k8sBackend    machine.Backend
@@ -1190,9 +1246,10 @@ func buildFabricComponents(cfg config.Config, backend machine.Backend, cpHTTP *h
 
 	var jobClient *InProcessJobClient
 	if len(reg.Kinds()) > 0 {
-		jc, jcErr := NewInProcessJobClient(InProcessJobClientConfig{
-			Registry: reg,
-			WorkerID: cfg.WorkerID,
+		jc, jcErr := NewInProcessJobClientWithContext(baseCtx, InProcessJobClientConfig{
+			Registry:    reg,
+			WorkerID:    cfg.WorkerID,
+			BaseContext: baseCtx,
 		})
 		if jcErr != nil {
 			return nil, nil, nil, fmt.Errorf("daemon: init fabric InProcessJobClient: %w", jcErr)
@@ -1203,7 +1260,7 @@ func buildFabricComponents(cfg config.Config, backend machine.Backend, cpHTTP *h
 	return reg, tieredCache, jobClient, nil
 }
 
-func resolveHatchetMachineSizing(cfg config.Config, ws deliverable.WorkstreamContext, probe hostinfo.Probe, tracker *hatchetMachineTracker) (cpus, memMiB, diskGiB int) {
+func resolveHatchetMachineSizing(ctx context.Context, cfg config.Config, ws deliverable.WorkstreamContext, probe hostinfo.Probe, tracker *hatchetMachineTracker) (cpus, memMiB, diskGiB int) {
 	cpus = max(2, int(math.Ceil(cfg.SmallestJob.CPU)))
 	memMiB = max(2048, int(math.Ceil(cfg.SmallestJob.MemGiB*1024)))
 	diskGiB = max(20, int(math.Ceil(cfg.SmallestJob.DiskGiB)))
@@ -1229,7 +1286,7 @@ func resolveHatchetMachineSizing(cfg config.Config, ws deliverable.WorkstreamCon
 			}
 			var running []hostinfo.Job
 			if tracker != nil {
-				running = tracker.RunningJobs(context.Background())
+				running = tracker.RunningJobs(ctx)
 			}
 			h := snap.Headroom(res, running)
 			if availCPU := int(math.Floor(h.CPU)); availCPU > 0 && cpus > availCPU {
@@ -1279,7 +1336,7 @@ func defaultHatchetMachineFactory(cfg config.Config, backend machine.Backend, fa
 		if strings.TrimSpace(ws.TenantID) != "" {
 			labels["ao.tenant_id"] = strings.TrimSpace(ws.TenantID)
 		}
-		cpus, memMiB, diskGiB := resolveHatchetMachineSizing(cfg, ws, probe, tracker)
+		cpus, memMiB, diskGiB := resolveHatchetMachineSizing(ctx, cfg, ws, probe, tracker)
 
 		// Route live sandbox provisioning through Track 4 fabric.RuntimeRegistry
 		// when registered so all capability selection & runtime adaptation flows
@@ -1327,7 +1384,7 @@ func defaultHatchetMachineFactory(cfg config.Config, backend machine.Backend, fa
 			tracker.Track(name, m, cpus, memMiB, diskGiB)
 			cleanup := func() {
 				tracker.Untrack(name)
-				cleanCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 				defer cancel()
 				_ = handle.Stop(cleanCtx)
 				_ = handle.Destroy(cleanCtx)
@@ -1352,7 +1409,7 @@ func defaultHatchetMachineFactory(cfg config.Config, backend machine.Backend, fa
 		tracker.Track(name, m, cpus, memMiB, diskGiB)
 		cleanup := func() {
 			tracker.Untrack(name)
-			cleanCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 			defer cancel()
 			_ = m.Stop(cleanCtx)
 			_ = m.Delete(cleanCtx)
@@ -1604,7 +1661,7 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 			if merr != nil {
 				return "", merr
 			}
-			return resp.Token, nil
+			return resp.Token.Expose(), nil
 		}
 	}
 
@@ -1613,7 +1670,7 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 		workspace.NewScratchProvider(workspace.ScratchProviderConfig{Checkpoints: ckptStore}),
 	}
 	if strings.TrimSpace(webdavBase) != "" {
-		webdavTokenSource := workspace.TokenFunc(func(ctx context.Context, spec workspace.FilesSpec, mode workspace.Mode) (secret.Token, error) {
+		webdavTokenSource := workspace.TokenFunc(func(ctx context.Context, spec workspace.FilesSpec, mode workspace.Mode) (secret.Secret, error) {
 			meta := workspace.BindingMetaFromContext(ctx)
 			resp, merr := tokenMinter.Mint(ctx, cp.TokenMintRequest{
 				TenantID:    cmp.Or(cp.TenantIDFromContext(ctx), defaultTenantID),
@@ -1626,9 +1683,9 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 				TTLSeconds:  900,
 			})
 			if merr != nil {
-				return secret.Token{}, merr
+				return secret.Secret{}, merr
 			}
-			return secret.New(resp.Token), nil
+			return resp.Token, nil
 		})
 		webdavProv, err := workspace.NewWebDAVProvider(workspace.WebDAVConfig{
 			BaseURL:         webdavBase,
@@ -1689,7 +1746,7 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 				if merr != nil {
 					return "", merr
 				}
-				return resp.Token, nil
+				return resp.Token.Expose(), nil
 			},
 			Log: log,
 		})
@@ -1719,7 +1776,7 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 				if merr != nil {
 					return "", merr
 				}
-				return resp.Token, nil
+				return resp.Token.Expose(), nil
 			}
 		}
 		callbacks = interactive.NewControlPlaneCallbacks(cbCfg)
@@ -1834,6 +1891,6 @@ func newMintedTokenFunc(minter *cp.TokenMinter, defaultTenantID, workerID, flow,
 		if err != nil {
 			return "", err
 		}
-		return resp.Token, nil
+		return resp.Token.Expose(), nil
 	}
 }

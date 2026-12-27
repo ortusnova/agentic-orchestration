@@ -17,6 +17,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/flows"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
@@ -25,6 +26,7 @@ import (
 )
 
 type fakeEngGateway struct {
+	t              *testing.T
 	srv            *httptest.Server
 	token          string
 	mu             sync.Mutex
@@ -39,6 +41,7 @@ type fakeEngGateway struct {
 func startFakeEngGateway(t *testing.T, controlToken string) *fakeEngGateway {
 	t.Helper()
 	g := &fakeEngGateway{
+		t:       t,
 		token:   controlToken,
 		tunnels: map[string]*flows.TunnelMux{},
 		httpReg: map[string]struct{ url, tok string }{},
@@ -168,7 +171,7 @@ func (g *fakeEngGateway) serve(w http.ResponseWriter, r *http.Request) {
 				var updates []string
 				var fbCause string
 				if fn != nil {
-					updates, fbCause = fn(nil, client, reg.url, reg.tok)
+					updates, fbCause = fn(g.t, client, reg.url, reg.tok)
 				}
 				for _, u := range updates {
 					send(map[string]any{
@@ -271,7 +274,7 @@ func prepareStoryRepo(t *testing.T) (deliverable.WorkstreamContext, StorySpec, d
 	writeFile(t, filepath.Join(root, "README.md"), "base\n")
 	git(t, root, "add", "-A")
 	git(t, root, "commit", "--quiet", "-m", "base")
-	git(t, root, "checkout", "--quiet", "-b", "sortie/ONS-77")
+	git(t, root, "checkout", "--quiet", "-b", "ao/ONS-77")
 	git(t, root, "config", "user.name", "test")
 	git(t, root, "config", "user.email", "test@example.com")
 
@@ -279,7 +282,7 @@ func prepareStoryRepo(t *testing.T) (deliverable.WorkstreamContext, StorySpec, d
 		StoryID:    "ONS-77",
 		Repository: "ortusnova/agentic-orchestration",
 		BaseBranch: "main",
-		Branch:     "sortie/ONS-77",
+		Branch:     "ao/ONS-77",
 		Title:      "Wire Hatchet ACP gateway",
 	}
 	raw, _ := json.Marshal(spec)
@@ -309,7 +312,7 @@ func TestACPGatewayExecutorTunnelAndHTTPEndToEnd(t *testing.T) {
 				if err := callSandboxWrite(client, endpointURL, sandboxToken, "../escape.txt", "nope"); err == nil {
 					t.Error("expected workspace escape write to fail")
 				}
-				if err := callSandboxWrite(client, endpointURL, sandboxToken, ".sortie/status", "done\n"); err != nil {
+				if err := callSandboxWrite(client, endpointURL, sandboxToken, ".ao/status", "done\n"); err != nil {
 					t.Errorf("write status: %v", err)
 				}
 				return []string{"wrote feature.txt"}, ""
@@ -331,8 +334,9 @@ func TestACPGatewayExecutorTunnelAndHTTPEndToEnd(t *testing.T) {
 						return nil, nil, err
 					}
 					return m, func() {
-						_ = m.Stop(context.Background())
-						_ = m.Delete(context.Background())
+						cleanCtx := context.WithoutCancel(ctx)
+						_ = m.Stop(cleanCtx)
+						_ = m.Delete(cleanCtx)
 					}, nil
 				},
 			}
@@ -378,7 +382,7 @@ func TestACPGatewayExecutorQuotaFallbackAndCommandReplay(t *testing.T) {
 		}
 
 		// Fake fallback ACP executable reading initialize -> session/new -> session/prompt
-		// over stdin and writing completed.txt + .sortie/status in the same workspace.
+		// over stdin and writing completed.txt + .ao/status in the same workspace.
 		fbScript := filepath.Join(t.TempDir(), "fake-agent-acp")
 		writeFile(t, fbScript, `#!/bin/sh
 set -eu
@@ -388,8 +392,8 @@ while IFS= read -r line; do
     *'"session/new"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"opencode-fb-1"}}' ;;
     *'"session/prompt"'*)
       echo "continued in opencode fallback" > after-fallback.txt
-      mkdir -p .sortie
-      echo "done" > .sortie/status
+      mkdir -p .ao
+      echo "done" > .ao/status
       printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
       exit 0 ;;
   esac
@@ -402,7 +406,7 @@ done
 		fb := &fakemachine.Backend{Dir: t.TempDir()}
 		exec := &ACPGatewayExecutor{
 			GatewayURL:      gw.srv.URL,
-			ControlToken:    "ctl-fb",
+			ControlToken:    secret.New("ctl-fb"),
 			WorkerID:        "worker-1",
 			SandboxMode:     protocol.SandboxTunnelModeHTTP,
 			ListenAddr:      "127.0.0.1:0",
@@ -414,8 +418,9 @@ done
 					return nil, nil, err
 				}
 				return m, func() {
-					_ = m.Stop(context.Background())
-					_ = m.Delete(context.Background())
+					cleanCtx := context.WithoutCancel(ctx)
+					_ = m.Stop(cleanCtx)
+					_ = m.Delete(cleanCtx)
 				}, nil
 			},
 		}
@@ -443,7 +448,7 @@ done
 		fb := &fakemachine.Backend{Dir: t.TempDir()}
 		exec := &ACPGatewayExecutor{
 			GatewayURL:    gw.srv.URL,
-			ControlToken:  "ctl-503",
+			ControlToken:  secret.New("ctl-503"),
 			WorkerID:      "worker-1",
 			SandboxMode:   protocol.SandboxTunnelModeHTTP,
 			ListenAddr:    "127.0.0.1:0",
@@ -454,8 +459,9 @@ done
 					return nil, nil, err
 				}
 				return m, func() {
-					_ = m.Stop(context.Background())
-					_ = m.Delete(context.Background())
+					cleanCtx := context.WithoutCancel(ctx)
+					_ = m.Stop(cleanCtx)
+					_ = m.Delete(cleanCtx)
 				}, nil
 			},
 		}
@@ -483,8 +489,9 @@ func TestACPGatewayExecutorIsolatedSandboxHydratesAndSyncsWorkspace(t *testing.T
 				return nil, nil, err
 			}
 			return m, func() {
-				_ = m.Stop(context.Background())
-				_ = m.Delete(context.Background())
+				cleanCtx := context.WithoutCancel(ctx)
+				_ = m.Stop(cleanCtx)
+				_ = m.Delete(cleanCtx)
 			}, nil
 		}
 	}
@@ -501,8 +508,8 @@ func TestACPGatewayExecutorIsolatedSandboxHydratesAndSyncsWorkspace(t *testing.T
 			gitStatus, err := callSandboxTool(client, endpointURL, sandboxToken, "run_command", map[string]any{"command": "git status --short --branch"})
 			if err != nil {
 				t.Errorf("git status inside isolated sandbox failed: %v", err)
-			} else if !strings.Contains(gitStatus, "sortie/ONS-77") {
-				t.Errorf("git status = %q, want branch sortie/ONS-77", gitStatus)
+			} else if !strings.Contains(gitStatus, "ao/ONS-77") {
+				t.Errorf("git status = %q, want branch ao/ONS-77", gitStatus)
 			}
 			return []string{"inspected README.md"}, ""
 		}
@@ -511,7 +518,7 @@ func TestACPGatewayExecutorIsolatedSandboxHydratesAndSyncsWorkspace(t *testing.T
 		baseSHA := strings.TrimSpace(git(t, space.RootDir, "rev-parse", "HEAD"))
 		exec := &ACPGatewayExecutor{
 			GatewayURL:     gw.srv.URL,
-			ControlToken:   "ctl-iso-ro",
+			ControlToken:   secret.New("ctl-iso-ro"),
 			WorkerID:       "agent-sandbox-worker",
 			SandboxMode:    protocol.SandboxTunnelModeHTTP,
 			ListenAddr:     "127.0.0.1:0",
@@ -537,8 +544,8 @@ func TestACPGatewayExecutorIsolatedSandboxHydratesAndSyncsWorkspace(t *testing.T
 			if err := callSandboxWrite(client, endpointURL, sandboxToken, "sandbox-feature.txt", "from isolated gvisor pod\n"); err != nil {
 				t.Errorf("write_file sandbox-feature.txt: %v", err)
 			}
-			if err := callSandboxWrite(client, endpointURL, sandboxToken, ".sortie/status", "done\n"); err != nil {
-				t.Errorf("write_file .sortie/status: %v", err)
+			if err := callSandboxWrite(client, endpointURL, sandboxToken, ".ao/status", "done\n"); err != nil {
+				t.Errorf("write_file .ao/status: %v", err)
 			}
 			return []string{"wrote sandbox-feature.txt"}, ""
 		}
@@ -547,7 +554,7 @@ func TestACPGatewayExecutorIsolatedSandboxHydratesAndSyncsWorkspace(t *testing.T
 		baseSHA := strings.TrimSpace(git(t, space.RootDir, "rev-parse", "HEAD"))
 		exec := &ACPGatewayExecutor{
 			GatewayURL:     gw.srv.URL,
-			ControlToken:   "ctl-iso-rw",
+			ControlToken:   secret.New("ctl-iso-rw"),
 			WorkerID:       "agent-sandbox-worker",
 			SandboxMode:    protocol.SandboxTunnelModeHTTP,
 			ListenAddr:     "127.0.0.1:0",
@@ -565,8 +572,8 @@ func TestACPGatewayExecutorIsolatedSandboxHydratesAndSyncsWorkspace(t *testing.T
 		if err != nil || string(got) != "from isolated gvisor pod\n" {
 			t.Fatalf("synced host file = %q, err=%v", got, err)
 		}
-		if tracked := strings.TrimSpace(git(t, space.RootDir, "ls-files", ".sortie/status")); tracked != "" {
-			t.Fatalf(".sortie/status must not be tracked in git, got %q", tracked)
+		if tracked := strings.TrimSpace(git(t, space.RootDir, "ls-files", ".ao/status")); tracked != "" {
+			t.Fatalf(".ao/status must not be tracked in git, got %q", tracked)
 		}
 		diff, err := InspectLocalGitDiff(context.Background(), "", space.RootDir, baseSHA, out.HeadSHA, defaultMaxPRPatchBytes)
 		if err != nil {
@@ -639,7 +646,7 @@ func TestACPGatewayExecutorForwardsSubagentProviderModelAndDelegation(t *testing
 		t.Run(tc.name, func(t *testing.T) {
 			gw := startFakeEngGateway(t, "test-control-token")
 			gw.onPrompt = func(t *testing.T, client *http.Client, endpointURL, sandboxToken string) ([]string, string) {
-				if err := callSandboxWrite(client, endpointURL, sandboxToken, ".sortie/status", "done\n"); err != nil {
+				if err := callSandboxWrite(client, endpointURL, sandboxToken, ".ao/status", "done\n"); err != nil {
 					t.Errorf("write status: %v", err)
 				}
 				return []string{"subagent completed on " + tc.provider}, ""
@@ -657,7 +664,7 @@ func TestACPGatewayExecutorForwardsSubagentProviderModelAndDelegation(t *testing
 			fb := &fakemachine.Backend{Dir: t.TempDir()}
 			exec := &ACPGatewayExecutor{
 				GatewayURL:   gw.srv.URL,
-				ControlToken: "test-control-token",
+				ControlToken: secret.New("test-control-token"),
 				SandboxMode:  "tunnel",
 				MachineFactory: func(ctx context.Context, _ deliverable.WorkstreamContext, _ StorySpec, _ deliverable.Workspace) (machine.Machine, func(), error) {
 					m, err := fb.Create(ctx, machine.Spec{Name: "subagent-" + tc.name})
@@ -665,8 +672,9 @@ func TestACPGatewayExecutorForwardsSubagentProviderModelAndDelegation(t *testing
 						return nil, nil, err
 					}
 					return m, func() {
-						_ = m.Stop(context.Background())
-						_ = m.Delete(context.Background())
+						cleanCtx := context.WithoutCancel(ctx)
+						_ = m.Stop(cleanCtx)
+						_ = m.Delete(cleanCtx)
 					}, nil
 				},
 			}

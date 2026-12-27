@@ -338,7 +338,7 @@ func TestGatewayUsageExposureSubscriptionQuotasBillingModesAnd429FailoverCalibra
 		m.Now = nowFn
 	})
 
-	tok := env.sortie.mintWithWorkstream("JOB-FAILOVER", "ws-failover")
+	tok := env.cp.mintWithWorkstream("JOB-FAILOVER", "ws-failover")
 
 	// Calls 1 & 2 succeed on cloud-sub (50k + 50k = 100k tokens consumed in window).
 	for range 2 {
@@ -370,6 +370,7 @@ func TestGatewayUsageExposureSubscriptionQuotasBillingModesAnd429FailoverCalibra
 
 	// Inspect raw GET /v1/usage JSON.
 	req, _ := http.NewRequest(http.MethodGet, env.gate.URL+UsagePath, nil)
+	req.Header.Set("X-Tenant-ID", "tenant-test")
 	req.Header.Set("Authorization", "Bearer "+controlToken)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -481,7 +482,7 @@ func TestGatewayNonFailoverResourceExhaustedCalibratesQuota(t *testing.T) {
 	  }
 	}`)
 	env := newGatewayEnv(t, cfg, nonoHandler, nil)
-	tok := env.sortie.mintWithWorkstream("JOB-403-RE", "ws-403")
+	tok := env.cp.mintWithWorkstream("JOB-403-RE", "ws-403")
 
 	reply1 := env.post(tok, GatewayChatPath, `{"model":"work","stream":false,"messages":[{"role":"user","content":"hi"}]}`)
 	if reply1.Status != http.StatusOK {

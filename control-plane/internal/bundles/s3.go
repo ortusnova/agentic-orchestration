@@ -17,6 +17,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
@@ -36,17 +39,14 @@ type S3StoreConfig struct {
 	// Prefix optionally scopes all objects under a key prefix inside Bucket.
 	Prefix string
 	// AccessKeyID and SecretAccessKey authenticate SigV4 requests.
-	AccessKeyID     string
-	SecretAccessKey string
-	SessionToken    string
+	AccessKeyID     secret.Secret
+	SecretAccessKey secret.Secret
+	SessionToken    secret.Secret
 	// UsePathStyle defaults to true when Endpoint is custom (MinIO/SeaweedFS).
 	// Set to false only when virtual-hosted-style bucket DNS is required.
 	UsePathStyle *bool
 	// MaxBytes bounds a single uploaded object (defaults to DefaultMaxObjectBytes).
 	MaxBytes int64
-	// RequireTenant fails closed with ErrInvalidKey when ContextWithTenant is
-	// missing or empty on Store operations.
-	RequireTenant bool
 	// HTTPClient optionally overrides the HTTP client.
 	HTTPClient *http.Client
 	// Now optionally overrides the clock for deterministic SigV4 tests.
@@ -56,18 +56,17 @@ type S3StoreConfig struct {
 // S3Store stores Git seed bundles and interactive checkpoints in an
 // S3/MinIO-compatible object store with SHA-256 integrity metadata.
 type S3Store struct {
-	endpoint      *url.URL
-	bucket        string
-	region        string
-	prefix        string
-	accessKey     string
-	secretKey     string
-	sessionToken  string
-	usePathStyle  bool
-	maxBytes      int64
-	requireTenant bool
-	client        *http.Client
-	nowFn         func() time.Time
+	endpoint     *url.URL
+	bucket       string
+	region       string
+	prefix       string
+	accessKey    secret.Secret
+	secretKey    secret.Secret
+	sessionToken secret.Secret
+	usePathStyle bool
+	maxBytes     int64
+	client       *http.Client
+	nowFn        func() time.Time
 }
 
 // NewS3Store validates cfg and constructs a ready S3Store.
@@ -80,8 +79,8 @@ func NewS3Store(cfg S3StoreConfig) (*S3Store, error) {
 	if bucket == "" || strings.ContainsAny(bucket, "/\\ \t\r\n") {
 		return nil, fmt.Errorf("bundles: invalid s3 bucket %q", cfg.Bucket)
 	}
-	ak := strings.TrimSpace(cfg.AccessKeyID)
-	sk := strings.TrimSpace(cfg.SecretAccessKey)
+	ak := strings.TrimSpace(cfg.AccessKeyID.Expose())
+	sk := strings.TrimSpace(cfg.SecretAccessKey.Expose())
 	if ak == "" || sk == "" {
 		return nil, errors.New("bundles: s3 access_key_id and secret_access_key are required")
 	}
@@ -105,25 +104,35 @@ func NewS3Store(cfg S3StoreConfig) (*S3Store, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 2 * time.Minute}
+		client = httpx.NewOutboundClient(httpx.OutboundPolicy{
+			Timeout:              2 * time.Minute,
+			AllowPrivateNetworks: true,
+			AllowLoopback:        false,
+			RedirectMode:         httpx.RedirectReject,
+		})
+	} else {
+		cloned := *client
+		if cloned.CheckRedirect == nil {
+			cloned.CheckRedirect = httpx.RejectRedirect
+		}
+		client = &cloned
 	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
 	return &S3Store{
-		endpoint:      u,
-		bucket:        bucket,
-		region:        region,
-		prefix:        prefix,
-		accessKey:     ak,
-		secretKey:     sk,
-		sessionToken:  strings.TrimSpace(cfg.SessionToken),
-		usePathStyle:  usePathStyle,
-		maxBytes:      maxBytes,
-		requireTenant: cfg.RequireTenant,
-		client:        client,
-		nowFn:         nowFn,
+		endpoint:     u,
+		bucket:       bucket,
+		region:       region,
+		prefix:       prefix,
+		accessKey:    secret.New(ak),
+		secretKey:    secret.New(sk),
+		sessionToken: secret.New(strings.TrimSpace(cfg.SessionToken.Expose())),
+		usePathStyle: usePathStyle,
+		maxBytes:     maxBytes,
+		client:       client,
+		nowFn:        nowFn,
 	}, nil
 }
 
@@ -135,14 +144,12 @@ func (s *S3Store) objectURL(ctx context.Context, ns Namespace, rawKey string) (c
 	if err != nil {
 		return "", "", err
 	}
-	objPath := string(ns) + "/" + key
-	if rawTenant, hasTenant := TenantFromContext(ctx); hasTenant || s.requireTenant {
-		cleanTenant, terr := SanitizeTenantID(rawTenant)
-		if terr != nil {
-			return "", "", terr
-		}
-		objPath = "tenants/" + cleanTenant + "/" + objPath
+	rawTenant, _ := TenantFromContext(ctx)
+	cleanTenant, terr := SanitizeTenantID(rawTenant)
+	if terr != nil {
+		return "", "", terr
 	}
+	objPath := "tenants/" + cleanTenant + "/" + string(ns) + "/" + key
 	if s.prefix != "" {
 		objPath = s.prefix + "/" + objPath
 	}
@@ -342,8 +349,8 @@ func (s *S3Store) signRequest(req *http.Request, payloadHash string) {
 	req.Header.Del("Authorization")
 	req.Header.Set("X-Amz-Date", amzDate)
 	req.Header.Set("X-Amz-Content-Sha256", payloadHash)
-	if s.sessionToken != "" {
-		req.Header.Set("X-Amz-Security-Token", s.sessionToken)
+	if !s.sessionToken.IsEmpty() {
+		req.Header.Set("X-Amz-Security-Token", s.sessionToken.Expose())
 	}
 
 	canonicalURI := s3CanonicalURI(req.URL)
@@ -366,7 +373,7 @@ func (s *S3Store) signRequest(req *http.Request, payloadHash string) {
 		hex.EncodeToString(crHash[:]),
 	}, "\n")
 
-	kDate := s3HMAC([]byte("AWS4"+s.secretKey), dateStamp)
+	kDate := s3HMAC([]byte("AWS4"+s.secretKey.Expose()), dateStamp)
 	kRegion := s3HMAC(kDate, s.region)
 	kService := s3HMAC(kRegion, s3ServiceName)
 	kSigning := s3HMAC(kService, "aws4_request")
@@ -374,7 +381,7 @@ func (s *S3Store) signRequest(req *http.Request, payloadHash string) {
 
 	req.Header.Set("Authorization", fmt.Sprintf(
 		"AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
-		s.accessKey, scope, signedHeaders, sig,
+		s.accessKey.Expose(), scope, signedHeaders, sig,
 	))
 }
 

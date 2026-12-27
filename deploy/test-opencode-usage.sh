@@ -2,7 +2,7 @@
 # shellcheck disable=SC2015 # ok and fail always succeed
 # Checks the token usage of a run, which the worker daemon reads after it
 # with the pack's agent-usage (usage_commands, worker-config.sh): the
-# opencode plugin pack/sortie-usage.js against a fake plugin context, then
+# opencode plugin pack/ao-usage.js against a fake plugin context, then
 # agent-usage, and, where opencode is installed, a real agent-acp run of
 # opencode against a fake model provider, with a shell command and a
 # subagent, whose totals must be the provider's. Without the usage file
@@ -24,14 +24,14 @@ ok() { echo "ok: $1"; }
 fail() { echo "FAIL: $1"; failed=1; }
 
 # The plugin, as an ES module wherever node looks for one.
-cp "$KIT/pack/sortie-usage.js" "$tmp/sortie-usage.mjs"
-node "$KIT/usage-test/plugin-unit.mjs" "$tmp/sortie-usage.mjs" "$tmp/unit" || failed=1
+cp "$KIT/pack/ao-usage.js" "$tmp/ao-usage.mjs"
+node "$KIT/usage-test/plugin-unit.mjs" "$tmp/ao-usage.mjs" "$tmp/unit" || failed=1
 
 # agent-usage prints what the daemon reads, and fails without a file.
-mkdir -p "$tmp/bin" "$tmp/home/.local/state/sortie"
+mkdir -p "$tmp/bin" "$tmp/home/.local/state/ao"
 printf '#!/bin/sh\necho opencode\n' > "$tmp/bin/agent-acp"
 chmod +x "$tmp/bin/agent-acp"
-usage=$tmp/home/.local/state/sortie/usage.json
+usage=$tmp/home/.local/state/ao/usage.json
 au() { HOME=$tmp/home PATH=$tmp/bin:$PATH sh "$KIT/pack/agent-usage"; }
 echo '{"input_tokens":12000,"output_tokens":3000,"cache_read_tokens":400,"cache_write_tokens":50,"model":"claude-opus-5-5","sessions":2,"updated_at":"x"}' > "$usage"
 [[ $(au) == '{"input_tokens":12000,"output_tokens":3000,"cache_read_tokens":400,"cache_write_tokens":50,"model":"claude-opus-5-5"}' ]] \
@@ -74,11 +74,11 @@ cat > "$tmp/home/.config/opencode/opencode.json" << EOF
   "permissions": [{"action": "*", "resource": "*", "effect": "allow"}]
 }
 EOF
-cp "$KIT/pack/sortie-usage.js" "$tmp/home/.config/opencode/plugins/"
+cp "$KIT/pack/ao-usage.js" "$tmp/home/.config/opencode/plugins/"
 cp "$KIT/pack/agent-acp" "$KIT/pack/agent-usage" "$tmp/bin/"
 chmod +x "$tmp/bin/agent-acp" "$tmp/bin/agent-usage"
 run_env=(env -i "PATH=$tmp/bin:$PATH" "HOME=$tmp/home" "XDG_CONFIG_HOME=$tmp/home/.config"
-  "XDG_DATA_HOME=$tmp/data" "XDG_STATE_HOME=$tmp/state" "XDG_CACHE_HOME=$tmp/cache" SORTIE_RULE=build)
+  "XDG_DATA_HOME=$tmp/data" "XDG_STATE_HOME=$tmp/state" "XDG_CACHE_HOME=$tmp/cache" AO_RULE=build)
 # An earlier run's file, which agent-acp must drop.
 echo '{"input_tokens":5,"output_tokens":5,"cache_read_tokens":0,"cache_write_tokens":0}' > "$usage"
 (cd "$tmp/ws" && "${run_env[@]}" CLAUDE_CODE_OAUTH_TOKEN=placeholder-value \
@@ -87,8 +87,8 @@ echo '{"input_tokens":5,"output_tokens":5,"cache_read_tokens":0,"cache_write_tok
   && ok "agent-acp's opencode runs the prompt over ACP, its stdout only ACP" || fail "acp: $(cat "$tmp/acp.out" "$tmp/acp.err" | tail -20)"
 grep -q '^main shell$' "$FAKE_LOG" && grep -q '^main subagent$' "$FAKE_LOG" && grep -q '^child text$' "$FAKE_LOG" \
   && ok "the run ran a shell command and a subagent" || fail "served: $(cat "$FAKE_LOG")"
-[[ -f $tmp/ws/env.txt ]] && ! grep -q '^SORTIE_USAGE_FILE=' "$tmp/ws/env.txt" \
-  && ok "the agent's shell commands do not get SORTIE_USAGE_FILE" || fail "shell env: $(grep SORTIE "$tmp/ws/env.txt" 2>&1)"
+[[ -f $tmp/ws/env.txt ]] && ! grep -q '^AO_USAGE_FILE=' "$tmp/ws/env.txt" \
+  && ok "the agent's shell commands do not get AO_USAGE_FILE" || fail "shell env: $(grep AO_USAGE "$tmp/ws/env.txt" 2>&1)"
 out=$(cd "$tmp/ws" && "${run_env[@]}" agent-usage 2> "$tmp/err") || fail "agent-usage after the run: $(cat "$tmp/err")"
 served=$(wc -l < "$FAKE_LOG")
 # Each served request: 1000 prompt tokens, 200 of them cached, 70 completion.

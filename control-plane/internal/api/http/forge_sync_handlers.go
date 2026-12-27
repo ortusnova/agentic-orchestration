@@ -3,12 +3,11 @@ package apihttp
 import (
 	"errors"
 	"fmt"
-	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
-	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 )
 
 // MaxWebhookBodyBytes caps incoming GitHub/Forgejo webhook bodies at 2 MiB.
@@ -22,22 +21,26 @@ func RegisterForgeSyncRoutes(mux *http.ServeMux, auth *Authenticator, svc *Forge
 	if svc == nil {
 		return
 	}
+	tr := NewTypedRouter(mux, auth)
 	if auth != nil {
-		mux.Handle("POST /api/v1/forge/sync", auth.RequireOrigin(auth.RequireOperator(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tr.HandleTenantFunc("POST /api/v1/forge/sync", RouteSecurity{
+			Role:        domain.RoleOperator,
+			AuditAction: "forge.sync",
+		}, func(w http.ResponseWriter, r *http.Request) {
 			handleTriggerForgeSync(w, r, svc)
-		}))))
+		})
 	}
-	mux.Handle("POST /api/v1/webhooks/forge", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	tr.HandlePublicFunc("POST /api/v1/webhooks/forge", "fail-closed HMAC webhook signature verification in ForgeSyncService", func(w http.ResponseWriter, r *http.Request) {
 		handleForgeWebhook(w, r, svc, "")
-	}))
-	mux.Handle("POST /api/v1/webhooks/{forge}", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	})
+	tr.HandlePublicFunc("POST /api/v1/webhooks/{forge}", "fail-closed HMAC webhook signature verification in ForgeSyncService", func(w http.ResponseWriter, r *http.Request) {
 		forgeKind := strings.ToLower(strings.TrimSpace(r.PathValue("forge")))
 		if forgeKind != string(domain.ForgeKindGitHub) && forgeKind != string(domain.ForgeKindForgejo) {
 			writeError(w, http.StatusNotFound, "unknown_forge", fmt.Sprintf("unsupported forge %q", forgeKind))
 			return
 		}
 		handleForgeWebhook(w, r, svc, forgeKind)
-	}))
+	})
 }
 
 func handleTriggerForgeSync(w http.ResponseWriter, r *http.Request, svc *ForgeSyncService) {
@@ -48,25 +51,20 @@ func handleTriggerForgeSync(w http.ResponseWriter, r *http.Request, svc *ForgeSy
 	var body struct {
 		Repositories []string `json:"repositories"`
 	}
-	if err := decodeBoundedJSON(r.Body, maxDecisionBodyBytes, &body, true); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+	if !decodeRequestJSON(w, r, maxDecisionBodyBytes, &body, true) {
 		return
 	}
 	results, err := svc.PollAll(r.Context(), body.Repositories)
 	if err != nil {
 		if _, isForge := errors.AsType[*ForgeError](err); isForge {
-			writeError(w, http.StatusBadGateway, "forge_error", err.Error())
+			slog.Error("forge sync upstream failed", slog.String("error", defaultErrorRedactor.Scrub(err.Error())))
+			writeError(w, http.StatusBadGateway, "forge_error", "upstream forge request failed")
 			return
 		}
 		writeDomainError(w, err)
 		return
 	}
-	var states []domain.ForgeSyncState
-	err = svc.store.Read(r.Context(), tenantID, func(repos store.Repos) error {
-		var listErr error
-		states, listErr = repos.Forge.ListForgeSyncStates(r.Context(), "", "")
-		return listErr
-	})
+	states, err := svc.ListSyncStates(r.Context(), tenantID)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -82,13 +80,13 @@ func handleTriggerForgeSync(w http.ResponseWriter, r *http.Request, svc *ForgeSy
 }
 
 func handleForgeWebhook(w http.ResponseWriter, r *http.Request, svc *ForgeSyncService, forgeHint string) {
-	raw, err := io.ReadAll(io.LimitReader(r.Body, MaxWebhookBodyBytes+1))
+	raw, err := readLimitedBody(w, r, MaxWebhookBodyBytes)
 	if err != nil {
+		if errors.Is(err, errBodyTooLarge) {
+			writeError(w, http.StatusRequestEntityTooLarge, "too_large", fmt.Sprintf("webhook body exceeds %d bytes", MaxWebhookBodyBytes))
+			return
+		}
 		writeError(w, http.StatusBadRequest, "bad_request", "failed to read webhook body")
-		return
-	}
-	if len(raw) > MaxWebhookBodyBytes {
-		writeError(w, http.StatusRequestEntityTooLarge, "too_large", fmt.Sprintf("webhook body exceeds %d bytes", MaxWebhookBodyBytes))
 		return
 	}
 	res, err := svc.HandleWebhook(r.Context(), raw, r.Header, forgeHint)

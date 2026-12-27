@@ -29,8 +29,12 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpgateway"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/admin"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/tokens"
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // readyAddrs reports bound listener addresses once all role servers are ready.
@@ -66,6 +70,20 @@ func main() {
 		return
 	}
 
+	// Pre-flag fast-path 3: pre-HTTP in-process superadmin platform tenant install.
+	if len(os.Args) > 1 && os.Args[1] == "install" {
+		installCtx, cancelInstall := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer cancelInstall()
+		if err := admin.RunInstall(installCtx, os.Args[2:], os.Stdout, os.Stderr); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return
+			}
+			fmt.Fprintln(os.Stderr, "ao-control install:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
@@ -92,6 +110,10 @@ func runCredentialHelper(args []string, scope string, stdout io.Writer) error {
 }
 
 func run(ctx context.Context, args []string, stderr io.Writer, sighupCh <-chan os.Signal, onReady func(readyAddrs)) error {
+	return runWithForgeClient(ctx, args, stderr, sighupCh, onReady, nil)
+}
+
+func runWithForgeClient(ctx context.Context, args []string, stderr io.Writer, sighupCh <-chan os.Signal, onReady func(readyAddrs), forgeHTTPClient *http.Client) error {
 	if stderr == nil {
 		stderr = os.Stderr
 	}
@@ -116,9 +138,9 @@ func run(ctx context.Context, args []string, stderr io.Writer, sighupCh <-chan o
 			return fmt.Errorf("generate internal control token: %w", rErr)
 		}
 		resolvedControlToken = hex.EncodeToString(buf)
-		cfg.ControlToken = resolvedControlToken
-		cfg.Egress.ControlToken = resolvedControlToken
-		cfg.ACP.ControlToken = resolvedControlToken
+		cfg.ControlToken = secret.New(resolvedControlToken)
+		cfg.Egress.ControlToken = cfg.ControlToken
+		cfg.ACP.ControlToken = cfg.ControlToken
 	}
 
 	type listenerServer struct {
@@ -181,7 +203,7 @@ func run(ctx context.Context, args []string, stderr io.Writer, sighupCh <-chan o
 		addrs.ACP = acpLn.Addr().String()
 	}
 
-	cleanupAll := func() {
+	cleanupAll := func(closeCtx context.Context) {
 		cancel()
 		for _, ln := range []net.Listener{ctrlLn, egressLn, acpLn} {
 			if ln != nil {
@@ -196,7 +218,9 @@ func run(ctx context.Context, args []string, stderr io.Writer, sighupCh <-chan o
 			egGate.Close()
 		}
 		if acpGW != nil {
-			acpGW.Close()
+			acpCloseCtx, acpCancel := context.WithTimeout(context.WithoutCancel(closeCtx), 5*time.Second)
+			acpGW.CloseContext(acpCloseCtx)
+			acpCancel()
 		}
 		bgWG.Wait()
 	}
@@ -204,71 +228,87 @@ func run(ctx context.Context, args []string, stderr io.Writer, sighupCh <-chan o
 	switch cfg.Role {
 	case RoleEgress:
 		// Pure egress role: zero DB, Hatchet, OpenObserve-UI, or K8s wiring.
-		egGate, err = buildEgressGate(cfg, nil, log)
+		egGate, err = buildEgressGate(runCtx, cfg, nil, log)
 		if err != nil {
-			cleanupAll()
+			cleanupAll(runCtx)
 			return err
 		}
 		bgWG.Go(func() { runEgressBackground(runCtx, egGate) })
 		servers = append(servers, listenerServer{
 			name: "egress",
 			ln:   egressLn,
-			srv:  &http.Server{Handler: egGate, ReadHeaderTimeout: 10 * time.Second},
+			srv: httpx.NewServer("", egGate, httpx.ServerOptions{
+				ReadHeaderTimeout: 10 * time.Second,
+				IdleTimeout:       120 * time.Second,
+				MaxHeaderBytes:    64 << 10,
+				Streaming:         true,
+			}),
 		})
 
 	case RoleACP:
 		// Isolated ACP gateway role: zero DB, Hatchet, or K8s wiring.
-		acpGW, acpHandler, err = buildACPGateway(cfg, cfg.ControlPlaneURL, resolvedControlToken, log)
+		acpGW, acpHandler, err = buildACPGateway(runCtx, cfg, cfg.ControlPlaneURL, resolvedControlToken, log)
 		if err != nil {
-			cleanupAll()
+			cleanupAll(runCtx)
 			return err
 		}
 		startACPLoops(runCtx, &bgWG, acpGW, sighupCh)
 		servers = append(servers, listenerServer{
 			name: "acp",
 			ln:   acpLn,
-			srv:  &http.Server{Handler: acpHandler, ReadHeaderTimeout: 15 * time.Second, MaxHeaderBytes: 64 << 10},
+			srv: httpx.NewServer("", acpHandler, httpx.ServerOptions{
+				ReadHeaderTimeout: 15 * time.Second,
+				IdleTimeout:       120 * time.Second,
+				MaxHeaderBytes:    64 << 10,
+				Streaming:         true,
+			}),
 		})
 
 	case RoleControl:
-		ctrlRT, err = buildControlRuntime(runCtx, cfg, resolvedControlToken, nil, nil, log)
+		ctrlRT, err = buildControlRuntime(runCtx, cfg, resolvedControlToken, nil, nil, forgeHTTPClient, log)
 		if err != nil {
-			cleanupAll()
+			cleanupAll(runCtx)
 			return err
 		}
 		ctrlRT.startBackground(runCtx, &bgWG)
 		servers = append(servers, listenerServer{
 			name: "control",
 			ln:   ctrlLn,
-			srv:  &http.Server{Handler: ctrlRT.handler, ReadHeaderTimeout: 15 * time.Second},
+			srv: httpx.NewServer("", ctrlRT.handler, httpx.ServerOptions{
+				ReadHeaderTimeout: 15 * time.Second,
+				IdleTimeout:       120 * time.Second,
+				MaxHeaderBytes:    64 << 10,
+				Streaming:         true,
+			}),
 		})
 
 	case RoleAll:
 		// Modular monolith: wire ACP & Egress first, then compose Control with
 		// direct in-process adapters (tokens, usage, budget override, ACP status).
 		controlBaseURL := "http://" + addrs.Control
-		acpGW, acpHandler, err = buildACPGateway(cfg, controlBaseURL, resolvedControlToken, log)
+		var (
+			tokenSvcRef *tokens.Service
+			storeRef    *store.Store
+		)
+		acpCfg := cfg
+		acpCfg.ACP.ProviderRouteLookupFunc = func(iCtx context.Context, tenantID string) ([]acpgateway.TenantProviderRoute, error) {
+			if storeRef == nil {
+				return nil, nil
+			}
+			return inProcessACPProviderRouteLookup(storeRef)(iCtx, tenantID)
+		}
+		acpGW, acpHandler, err = buildACPGateway(runCtx, acpCfg, controlBaseURL, resolvedControlToken, log)
 		if err != nil {
-			cleanupAll()
+			cleanupAll(runCtx)
 			return err
 		}
-		// Build control runtime first? We want egressGate wired with in-process
-		// tokens.Service AND controlRuntime wired with in-process egressGate!
-		// Solve cleanly: construct egressGate with a deferred IntrospectFunc
-		// pointing to ctrlRT.tokenSvc once built (no requests served before
-		// servers start listening!).
-		var tokenSvcRef *tokens.Service
 		egCfg := cfg
-		egCfg.Egress.MultiTenant = cfg.MultiTenant
-		if strings.TrimSpace(egCfg.Egress.DefaultTenantID) == "" {
-			egCfg.Egress.DefaultTenantID = cfg.DefaultTenantID
-		}
 		egCfg.Egress.ControlPlane = controlBaseURL
-		egCfg.Egress.ControlToken = resolvedControlToken
-		if strings.TrimSpace(egCfg.Egress.NonoPass) == "" && strings.TrimSpace(egCfg.Egress.NonoPassFile) == "/run/secrets/nono-pass" {
+		egCfg.Egress.ControlToken = secret.New(resolvedControlToken)
+		if strings.TrimSpace(egCfg.Egress.NonoPass.Expose()) == "" && strings.TrimSpace(egCfg.Egress.NonoPassFile) == "/run/secrets/nono-pass" {
 			// In single-box --role=all, only fall back if file exists; otherwise fail closed cleanly!
 			if _, statErr := os.Stat(egCfg.Egress.NonoPassFile); statErr != nil {
-				cleanupAll()
+				cleanupAll(runCtx)
 				return fmt.Errorf("egress gate: nono credential %q unavailable (pass -nono-pass or -nono-pass-file): %w", egCfg.Egress.NonoPassFile, statErr)
 			}
 		}
@@ -284,18 +324,25 @@ func run(ctx context.Context, args []string, stderr io.Writer, sighupCh <-chan o
 			}
 			return inProcessForgeTokenFn(tokenSvcRef)(iCtx, tok)
 		}
-		egGate, err = egress.New(egCfg.Egress, log)
+		egCfg.Egress.ProviderRouteLookupFunc = func(iCtx context.Context, tenantID, alias string) ([]egress.TenantProviderRoute, error) {
+			if storeRef == nil {
+				return nil, nil
+			}
+			return inProcessEgressProviderRouteLookup(storeRef)(iCtx, tenantID, alias)
+		}
+		egGate, err = egress.NewContext(runCtx, egCfg.Egress, log)
 		if err != nil {
-			cleanupAll()
+			cleanupAll(runCtx)
 			return fmt.Errorf("egress gate: %w", err)
 		}
 
-		ctrlRT, err = buildControlRuntime(runCtx, cfg, resolvedControlToken, egGate, acpGW, log)
+		ctrlRT, err = buildControlRuntime(runCtx, cfg, resolvedControlToken, egGate, acpGW, forgeHTTPClient, log)
 		if err != nil {
-			cleanupAll()
+			cleanupAll(runCtx)
 			return err
 		}
 		tokenSvcRef = ctrlRT.tokenSvc
+		storeRef = ctrlRT.store
 
 		ctrlRT.startBackground(runCtx, &bgWG)
 		bgWG.Go(func() { runEgressBackground(runCtx, egGate) })
@@ -305,17 +352,32 @@ func run(ctx context.Context, args []string, stderr io.Writer, sighupCh <-chan o
 			listenerServer{
 				name: "control",
 				ln:   ctrlLn,
-				srv:  &http.Server{Handler: ctrlRT.handler, ReadHeaderTimeout: 15 * time.Second},
+				srv: httpx.NewServer("", ctrlRT.handler, httpx.ServerOptions{
+					ReadHeaderTimeout: 15 * time.Second,
+					IdleTimeout:       120 * time.Second,
+					MaxHeaderBytes:    64 << 10,
+					Streaming:         true,
+				}),
 			},
 			listenerServer{
 				name: "egress",
 				ln:   egressLn,
-				srv:  &http.Server{Handler: egGate, ReadHeaderTimeout: 10 * time.Second},
+				srv: httpx.NewServer("", egGate, httpx.ServerOptions{
+					ReadHeaderTimeout: 10 * time.Second,
+					IdleTimeout:       120 * time.Second,
+					MaxHeaderBytes:    64 << 10,
+					Streaming:         true,
+				}),
 			},
 			listenerServer{
 				name: "acp",
 				ln:   acpLn,
-				srv:  &http.Server{Handler: acpHandler, ReadHeaderTimeout: 15 * time.Second, MaxHeaderBytes: 64 << 10},
+				srv: httpx.NewServer("", acpHandler, httpx.ServerOptions{
+					ReadHeaderTimeout: 15 * time.Second,
+					IdleTimeout:       120 * time.Second,
+					MaxHeaderBytes:    64 << 10,
+					Streaming:         true,
+				}),
 			},
 		)
 	}
@@ -346,7 +408,7 @@ func run(ctx context.Context, args []string, stderr io.Writer, sighupCh <-chan o
 		cancel()
 	}
 
-	shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	shutCtx, shutCancel := context.WithTimeout(context.WithoutCancel(runCtx), 5*time.Second)
 	defer shutCancel()
 	for _, ls := range servers {
 		_ = ls.srv.Shutdown(shutCtx)
@@ -361,7 +423,7 @@ func run(ctx context.Context, args []string, stderr io.Writer, sighupCh <-chan o
 		egGate.Close()
 	}
 	if acpGW != nil {
-		acpGW.Close()
+		acpGW.CloseContext(shutCtx)
 	}
 	bgWG.Wait()
 

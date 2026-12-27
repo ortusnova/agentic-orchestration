@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 )
@@ -39,7 +40,7 @@ func TestOTLPTracePayloadAndHTTPExporter(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	exp := &OTLPHTTPExporter{Endpoint: srv.URL, BearerToken: "ops-otlp-tok", Client: srv.Client(), Timeout: 2 * time.Second}
+	exp := &OTLPHTTPExporter{Endpoint: srv.URL, BearerToken: secret.New("ops-otlp-tok"), Client: srv.Client(), Timeout: 2 * time.Second}
 	now := time.Date(2026, 12, 10, 12, 0, 0, 0, time.UTC)
 	exp.RecordSpan(context.Background(), OTLPSpan{
 		Name:                "ops.triage.execute_session",

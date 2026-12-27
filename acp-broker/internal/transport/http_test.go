@@ -20,6 +20,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/broker"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/transport"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const viewerToken = "viewer-token-for-tests-123"
@@ -32,8 +33,8 @@ func httpServer(t *testing.T, b *broker.Broker, cfg transport.HTTPConfig) *httpt
 // httpServerOn serves b, wrapping the listener with wrap when it is set.
 func httpServerOn(t *testing.T, b *broker.Broker, cfg transport.HTTPConfig, wrap func(net.Listener) net.Listener) *httptest.Server {
 	t.Helper()
-	if cfg.Token == "" {
-		cfg.Token = viewerToken
+	if cfg.Token.IsEmpty() {
+		cfg.Token = secret.New(viewerToken)
 	}
 	cfg.Logger = slog.New(slog.DiscardHandler)
 	h, err := transport.NewHTTP(b, cfg)
@@ -156,7 +157,7 @@ func TestNewHTTP_RefusesAListenerWithoutAToken(t *testing.T) {
 	t.Parallel()
 
 	s := runSession(t, broker.Config{}, false)
-	if _, err := transport.NewHTTP(s.b, transport.HTTPConfig{Token: "  "}); !errors.Is(err, transport.ErrNoViewerToken) {
+	if _, err := transport.NewHTTP(s.b, transport.HTTPConfig{Token: secret.New("  ")}); !errors.Is(err, transport.ErrNoViewerToken) {
 		t.Errorf("NewHTTP without a token error = %v, want ErrNoViewerToken", err)
 	}
 }

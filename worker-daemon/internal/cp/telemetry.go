@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // OTLPTracesPath is the Control Plane OTLP/HTTP JSON forwarding endpoint.
@@ -383,7 +385,7 @@ type OTLPExporter struct {
 	// TokenFile, BearerToken, or TokenFunc provides the Bearer token for
 	// Control Plane authentication.
 	TokenFile      string
-	BearerToken    string
+	BearerToken    secret.Secret
 	TokenFunc      func(ctx context.Context) (string, error)
 	IdentityHeader string
 	WorkerID       string
@@ -502,38 +504,7 @@ func (e *OTLPExporter) RecordSpan(ctx context.Context, span OTLPSpan) {
 }
 
 func scrubTelemetrySecret(msg, resolvedTok string) string {
-	if msg == "" {
-		return ""
-	}
-	out := msg
-	if t := strings.TrimSpace(resolvedTok); t != "" {
-		out = strings.ReplaceAll(out, t, "[redacted]")
-	}
-	// Redact every inline "Bearer <token>" substring in error text or logs.
-	pos := 0
-	for pos < len(out) {
-		lower := strings.ToLower(out[pos:])
-		rel := strings.Index(lower, "bearer ")
-		if rel < 0 {
-			break
-		}
-		start := pos + rel + len("bearer ")
-		end := start
-		for end < len(out) && out[end] != ' ' && out[end] != '\t' && out[end] != '\n' && out[end] != '\r' && out[end] != '"' && out[end] != '\'' && out[end] != ',' && out[end] != ';' {
-			end++
-		}
-		if end == start {
-			pos = start
-			continue
-		}
-		if out[start:end] == "[redacted]" {
-			pos = end
-			continue
-		}
-		out = out[:start] + "[redacted]" + out[end:]
-		pos = start + len("[redacted]")
-	}
-	return out
+	return secret.Scrub(msg, resolvedTok)
 }
 
 func (e *OTLPExporter) resolveToken(ctx context.Context) (string, error) {
@@ -560,7 +531,7 @@ func (e *OTLPExporter) resolveToken(ctx context.Context) (string, error) {
 		}
 		return tok, nil
 	}
-	if tok := strings.TrimSpace(e.BearerToken); tok != "" {
+	if tok := strings.TrimSpace(e.BearerToken.Expose()); tok != "" {
 		return tok, nil
 	}
 	return "", fmt.Errorf("bearer token required for Control Plane OTLP forwarding")

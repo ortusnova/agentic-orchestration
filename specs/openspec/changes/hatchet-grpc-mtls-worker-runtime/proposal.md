@@ -31,12 +31,12 @@ into a `smolvm` guest.
   `GitHubSCM` (push, PR, merge).
 - `daemon.NewHatchetRuntime` binds the engineering adapter to the four
   steps `prepare_workspace`, `execute_session`, `verify_gate` and
-  `ship_deliverable`; the daemon starts the worker beside Sortie polling
-  only when the configuration names a `hatchet` block.
+  `ship_deliverable`; the daemon starts the Hatchet worker when the
+  configuration names a `hatchet` block.
 
 ## Impact
 
 Worker configuration (`hatchet` already parses; it now starts a worker),
 worker-daemon's Go dependencies (`google.golang.org/grpc` and
 `google.golang.org/protobuf`), and the operator guide
-(`docs/hatchet.md`). Sortie polling is unchanged when Hatchet is unset.
+(`docs/hatchet.md`).

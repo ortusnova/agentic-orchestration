@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpclient"
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
 )
 
 const (
@@ -56,6 +57,9 @@ var (
 	// ErrSandboxTenantMismatch reports that a sandbox registration for the same
 	// (dispatch_id, job_id, attempt) belongs to a different tenant.
 	ErrSandboxTenantMismatch = errors.New("acp-gateway sandbox: registration belongs to a different tenant")
+	// ErrExternalMCPDisallowed reports that a caller-supplied external MCP URL
+	// failed host allowlist or SSRF validation fail-closed.
+	ErrExternalMCPDisallowed = errors.New("acp-gateway sandbox: external MCP server URL is not allowed")
 )
 
 // SandboxKey strictly keys every sandbox registration and session binding by
@@ -137,7 +141,35 @@ type SandboxRegistryConfig struct {
 	// AllowLoopbackURL permits 127.0.0.1/::1 HTTP endpoints strictly for unit
 	// and integration tests. Production must leave this false.
 	AllowLoopbackURL bool
-	Now              func() time.Time
+	// AllowedExternalMCPHosts is the explicit host allowlist for caller-supplied
+	// external HTTP MCP servers in session/new. When empty, external MCP servers
+	// are rejected fail-closed.
+	AllowedExternalMCPHosts []string
+	// AllowLoopbackExternalMCP permits loopback destinations for explicitly
+	// allowlisted external MCP servers strictly in unit/integration tests.
+	AllowLoopbackExternalMCP bool
+	Now                      func() time.Time
+}
+
+// SetExternalMCPPolicy updates the external MCP host allowlist and loopback
+// test override safely for this registry.
+func (r *SandboxRegistry) SetExternalMCPPolicy(allowedHosts []string, allowLoopback bool) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.cfg.AllowedExternalMCPHosts = slices.Clone(allowedHosts)
+	r.cfg.AllowLoopbackExternalMCP = allowLoopback
+	r.mu.Unlock()
+}
+
+func (r *SandboxRegistry) externalMCPPolicy() ([]string, bool) {
+	if r == nil {
+		return nil, false
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return slices.Clone(r.cfg.AllowedExternalMCPHosts), r.cfg.AllowLoopbackExternalMCP
 }
 
 // SandboxRegistry stores single-use in-memory sandbox registrations keyed
@@ -434,9 +466,6 @@ func (r *SandboxRegistry) Claim(key SandboxKey) (*SandboxLease, error) {
 // ClaimContext atomically claims the single-use sandbox registration for key,
 // waiting until any in-flight tunnel reservation completes Activate or Abort.
 func (r *SandboxRegistry) ClaimContext(ctx context.Context, key SandboxKey) (*SandboxLease, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	key = key.normalized("")
 	if err := key.Validate(); err != nil {
 		return nil, err
@@ -850,9 +879,22 @@ func startSandboxRelay(ctx context.Context, lease *SandboxLease, log *slog.Logge
 		return nil, fmt.Errorf("acp-gateway relay: unknown sandbox mode %q", lease.entry.mode)
 	}
 
-	extTr := &http.Transport{
-		IdleConnTimeout:       30 * time.Second,
-		ResponseHeaderTimeout: 3 * time.Minute,
+	extPolicyFn := func() httpx.OutboundPolicy {
+		extHosts, extAllowLoopback := lease.registry.externalMCPPolicy()
+		return httpx.OutboundPolicy{
+			AllowPrivateNetworks:  false,
+			AllowLoopback:         extAllowLoopback,
+			AllowedHosts:          extHosts,
+			RequireAllowedHosts:   true,
+			RedirectMode:          httpx.RedirectReject,
+			IdleConnTimeout:       30 * time.Second,
+			ResponseHeaderTimeout: 3 * time.Minute,
+			Timeout:               -1,
+		}
+	}
+	extClient := httpx.NewOutboundClient(extPolicyFn())
+	if extTr, ok := extClient.Transport.(*http.Transport); ok {
+		extTr.DialContext = httpx.SafeDialContextDynamic(extPolicyFn)
 	}
 
 	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
@@ -863,23 +905,47 @@ func startSandboxRelay(ctx context.Context, lease *SandboxLease, log *slog.Logge
 	sr := &sandboxRelay{
 		lease:      lease,
 		client:     &http.Client{Transport: tr, CheckRedirect: refuseRedirect},
-		extClient:  &http.Client{Transport: extTr, CheckRedirect: refuseRedirect},
+		extClient:  extClient,
 		baseURL:    baseURL,
 		url:        baseURL + "/mcp",
 		log:        log,
 		extTargets: make(map[string]externalMCPTarget),
 		done:       make(chan struct{}),
 	}
-	sr.srv = &http.Server{
-		Handler:           sr,
+	sr.srv = httpx.NewServer("", sr, httpx.ServerOptions{
 		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    64 << 10,
-	}
+		Streaming:         true,
+	})
 	go func() {
 		defer close(sr.done)
 		_ = sr.srv.Serve(ln)
 	}()
 	return sr, nil
+}
+
+func (sr *sandboxRelay) validateExternalMCPURL(rawURL string) error {
+	u, err := httpx.ValidateOutboundURL(rawURL, true)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrExternalMCPDisallowed, err)
+	}
+	extHosts, extAllowLoopback := sr.lease.registry.externalMCPPolicy()
+	if len(extHosts) == 0 {
+		return fmt.Errorf("%w: no allowed external MCP hosts configured", ErrExternalMCPDisallowed)
+	}
+	if !httpx.HostAllowed(u.Hostname(), httpx.EffectivePort(u), extHosts) {
+		return fmt.Errorf("%w: host %q is not in external MCP allowlist", ErrExternalMCPDisallowed, u.Host)
+	}
+	if ip, err := netip.ParseAddr(u.Hostname()); err == nil {
+		if ipErr := httpx.CheckIPAllowed(ip, httpx.OutboundPolicy{
+			AllowPrivateNetworks: false,
+			AllowLoopback:        extAllowLoopback,
+		}); ipErr != nil {
+			return fmt.Errorf("%w: %w", ErrExternalMCPDisallowed, ipErr)
+		}
+	}
+	return nil
 }
 
 func (sr *sandboxRelay) URL() string { return sr.url }
@@ -890,7 +956,10 @@ func (sr *sandboxRelay) ResetExternal() {
 	sr.extMu.Unlock()
 }
 
-func (sr *sandboxRelay) RegisterExternal(srv acpclient.MCPServer) string {
+func (sr *sandboxRelay) RegisterExternal(srv acpclient.MCPServer) (string, error) {
+	if err := sr.validateExternalMCPURL(srv.URL); err != nil {
+		return "", err
+	}
 	sr.extMu.Lock()
 	defer sr.extMu.Unlock()
 	sr.extSeq++
@@ -900,12 +969,12 @@ func (sr *sandboxRelay) RegisterExternal(srv acpclient.MCPServer) string {
 		url:     srv.URL,
 		headers: slices.Clone(srv.Headers),
 	}
-	return sr.baseURL + path
+	return sr.baseURL + path, nil
 }
 
 // RegisterSandboxForward registers a guest-loopback MCP server
 // (http://127.0.0.1:47800/mcp or :47802/mcp) so acp-gateway forwards calls
-// over the worker's authenticated sandbox transport (legacy /sortie-mcp/* path)
+// over the worker's authenticated sandbox transport (/ao-mcp/* path)
 // instead of dialing 127.0.0.1 inside the acp-gateway pod.
 func (sr *sandboxRelay) RegisterSandboxForward(srv acpclient.MCPServer, guestURL *url.URL) string {
 	targetURL := sr.buildSandboxForwardURL(guestURL)
@@ -936,7 +1005,7 @@ func (sr *sandboxRelay) buildSandboxForwardURL(guestURL *url.URL) string {
 		}
 		rawQuery = guestURL.RawQuery
 	}
-	base.Path = basePath + "/sortie-mcp" + subPath
+	base.Path = basePath + "/ao-mcp" + subPath
 	base.RawPath = ""
 	base.RawQuery = rawQuery
 	base.Fragment = ""
@@ -1012,6 +1081,10 @@ func (sr *sandboxRelay) serveSandboxProxy(w http.ResponseWriter, r *http.Request
 }
 
 func (sr *sandboxRelay) serveExternalMCP(w http.ResponseWriter, r *http.Request, target externalMCPTarget) {
+	if err := sr.validateExternalMCPURL(target.url); err != nil {
+		http.Error(w, "external mcp server forbidden", http.StatusForbidden)
+		return
+	}
 	sr.proxyMCPHTTP(w, r, sr.extClient, target.url, target.headers, true, target.name, "declared mcp server unreachable")
 }
 

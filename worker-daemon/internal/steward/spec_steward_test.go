@@ -597,13 +597,13 @@ goals:
 		FactoryState: fakeFactoryState{state: FactoryState{}},
 	}
 
-	// MergedPR omits ChangeID and carries only a sortie/<change>--<story> branch.
+	// MergedPR omits ChangeID and carries only an ao/<change>--<story> branch.
 	report, err := steward.Run(context.Background(), SpecStewardInput{
 		Trigger: TriggerPRMerged,
 		MergedPR: &MergedPR{
 			Repository: "ortusnova/agentic-orchestration",
 			Number:     310,
-			Branch:     "sortie/alpha-change--story-1",
+			Branch:     "ao/alpha-change--story-1",
 			Verified:   true,
 		},
 	})

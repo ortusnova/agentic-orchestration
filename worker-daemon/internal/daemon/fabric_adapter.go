@@ -20,11 +20,18 @@ const (
 	DefaultInProcessMaxLogBytes int64 = 64 << 10 // 64 KiB
 	// DefaultInProcessCleanupTimeout bounds sandbox Stop and Destroy calls.
 	DefaultInProcessCleanupTimeout = 15 * time.Second
+	// DefaultMaxRetainedTerminalJobs caps how many completed jobs (and their
+	// idempotency-key mappings) are retained in memory before oldest terminal
+	// entries are evicted.
+	DefaultMaxRetainedTerminalJobs = 256
 )
 
 // ErrInProcessJobNotFound is returned when GetJobStatus or CancelJob references
 // an unknown job ID.
 var ErrInProcessJobNotFound = errors.New("daemon: fabric job not found")
+
+// ErrInProcessClientClosed is returned when SubmitJob is called after Close.
+var ErrInProcessClientClosed = errors.New("daemon: fabric job client is closed")
 
 // InProcessJobClientConfig configures an InProcessJobClient backed by a local
 // fabric.RuntimeRegistry.
@@ -33,7 +40,15 @@ type InProcessJobClientConfig struct {
 	WorkerID       string
 	DefaultMaxLogs int64
 	CleanupTimeout time.Duration
-	Now            func() time.Time
+	// MaxRetainedTerminalJobs bounds how many terminal jobs remain in memory
+	// before oldest terminal jobs (and their idempotency entries) are evicted.
+	// Zero defaults to DefaultMaxRetainedTerminalJobs.
+	MaxRetainedTerminalJobs int
+	// BaseContext optionally binds all submitted jobs to a parent daemon/client
+	// lifecycle shutdown context. When nil, a cancellable background lifecycle
+	// context owned by Close is used.
+	BaseContext context.Context
+	Now         func() time.Time
 }
 
 // InProcessJobClient implements fabric.JobClient in-process by resolving a
@@ -41,36 +56,56 @@ type InProcessJobClientConfig struct {
 // executing the command with bounded stdout/stderr tail capture, and reliably
 // stopping and destroying the sandbox on every exit path.
 type InProcessJobClient struct {
-	registry       *fabric.RuntimeRegistry
-	workerID       string
-	defaultMaxLogs int64
-	cleanupTimeout time.Duration
-	now            func() time.Time
+	registry            *fabric.RuntimeRegistry
+	workerID            string
+	defaultMaxLogs      int64
+	cleanupTimeout      time.Duration
+	maxRetainedTerminal int
+	now                 func() time.Time
+
+	lifeCtx       context.Context
+	lifeCancel    context.CancelFunc
+	stopLifeWatch func() bool
+	wg            sync.WaitGroup
 
 	seq atomic.Uint64
 
-	mu   sync.Mutex
-	jobs map[string]*inProcessJob
-	idem map[string]string
+	mu            sync.Mutex
+	closed        bool
+	jobs          map[string]*inProcessJob
+	idem          map[string]string
+	terminalOrder []string
 }
 
 var _ fabric.JobClient = (*InProcessJobClient)(nil)
 
 type inProcessJob struct {
-	id           string
-	createdAt    time.Time
-	status       fabric.JobStatus
-	stdout       *boundedTailBuffer
-	stderr       *boundedTailBuffer
-	cancel       context.CancelFunc
-	canceled     bool
-	cancelReason string
-	done         chan struct{}
+	id               string
+	idemKey          string
+	createdAt        time.Time
+	status           fabric.JobStatus
+	stdout           *boundedTailBuffer
+	stderr           *boundedTailBuffer
+	cancel           context.CancelFunc
+	canceled         bool
+	cancelReason     string
+	terminalRecorded bool
+	done             chan struct{}
 }
 
 // NewInProcessJobClient validates cfg fail-closed and constructs an
 // InProcessJobClient.
 func NewInProcessJobClient(cfg InProcessJobClientConfig) (*InProcessJobClient, error) {
+	baseCtx := cfg.BaseContext
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	return NewInProcessJobClientWithContext(baseCtx, cfg)
+}
+
+// NewInProcessJobClientWithContext validates cfg fail-closed and constructs an
+// InProcessJobClient bound to baseCtx.
+func NewInProcessJobClientWithContext(baseCtx context.Context, cfg InProcessJobClientConfig) (*InProcessJobClient, error) {
 	if cfg.Registry == nil {
 		return nil, errors.New("daemon: fabric runtime registry is required")
 	}
@@ -79,6 +114,9 @@ func NewInProcessJobClient(cfg InProcessJobClientConfig) (*InProcessJobClient, e
 	}
 	if cfg.CleanupTimeout < 0 {
 		return nil, errors.New("daemon: cleanup timeout must be non-negative")
+	}
+	if cfg.MaxRetainedTerminalJobs < 0 {
+		return nil, errors.New("daemon: max retained terminal jobs must be non-negative")
 	}
 
 	maxLogs := cfg.DefaultMaxLogs
@@ -89,6 +127,10 @@ func NewInProcessJobClient(cfg InProcessJobClientConfig) (*InProcessJobClient, e
 	if cleanupTimeout == 0 {
 		cleanupTimeout = DefaultInProcessCleanupTimeout
 	}
+	maxRetained := cfg.MaxRetainedTerminalJobs
+	if maxRetained == 0 {
+		maxRetained = DefaultMaxRetainedTerminalJobs
+	}
 	nowFn := cfg.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -98,15 +140,32 @@ func NewInProcessJobClient(cfg InProcessJobClientConfig) (*InProcessJobClient, e
 		workerID = "in-process"
 	}
 
-	return &InProcessJobClient{
-		registry:       cfg.Registry,
-		workerID:       workerID,
-		defaultMaxLogs: maxLogs,
-		cleanupTimeout: cleanupTimeout,
-		now:            nowFn,
-		jobs:           make(map[string]*inProcessJob),
-		idem:           make(map[string]string),
-	}, nil
+	lifeCtx, lifeCancel := context.WithCancel(baseCtx)
+
+	client := &InProcessJobClient{
+		registry:            cfg.Registry,
+		workerID:            workerID,
+		defaultMaxLogs:      maxLogs,
+		cleanupTimeout:      cleanupTimeout,
+		maxRetainedTerminal: maxRetained,
+		now:                 nowFn,
+		lifeCtx:             lifeCtx,
+		lifeCancel:          lifeCancel,
+		jobs:                make(map[string]*inProcessJob),
+		idem:                make(map[string]string),
+	}
+	client.stopLifeWatch = context.AfterFunc(lifeCtx, client.cancelAllActive)
+	return client, nil
+}
+
+func (c *InProcessJobClient) cancelAllActive() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, job := range c.jobs {
+		if !job.status.State.IsTerminal() && job.cancel != nil {
+			job.cancel()
+		}
+	}
 }
 
 // SubmitJob validates spec fail-closed, resolves a matching SandboxRuntime from
@@ -128,8 +187,12 @@ func (c *InProcessJobClient) SubmitJob(ctx context.Context, spec fabric.ComputeJ
 	}
 
 	idemKey := strings.TrimSpace(spec.IdempotencyKey)
+	c.mu.Lock()
+	if c.closed || c.lifeCtx.Err() != nil {
+		c.mu.Unlock()
+		return fabric.JobReceipt{}, ErrInProcessClientClosed
+	}
 	if idemKey != "" {
-		c.mu.Lock()
 		if existingID, ok := c.idem[idemKey]; ok {
 			if existing, exists := c.jobs[existingID]; exists {
 				receipt := fabric.JobReceipt{
@@ -143,8 +206,8 @@ func (c *InProcessJobClient) SubmitJob(ctx context.Context, spec fabric.ComputeJ
 				return receipt, nil
 			}
 		}
-		c.mu.Unlock()
 	}
+	c.mu.Unlock()
 
 	createdAt := c.now().UTC()
 	jobID := fmt.Sprintf("job-%d-%06d", createdAt.UnixNano(), c.seq.Add(1))
@@ -154,12 +217,13 @@ func (c *InProcessJobClient) SubmitJob(ctx context.Context, spec fabric.ComputeJ
 		maxLogs = spec.Resources.MaxLogBytes
 	}
 
+	baseRunCtx := context.WithoutCancel(ctx)
 	var runCtx context.Context
 	var cancelRun context.CancelFunc
 	if spec.Resources.TimeoutSecs > 0 {
-		runCtx, cancelRun = context.WithTimeout(context.Background(), time.Duration(spec.Resources.TimeoutSecs)*time.Second)
+		runCtx, cancelRun = context.WithTimeout(baseRunCtx, time.Duration(spec.Resources.TimeoutSecs)*time.Second)
 	} else {
-		runCtx, cancelRun = context.WithCancel(context.Background())
+		runCtx, cancelRun = context.WithCancel(baseRunCtx)
 	}
 
 	// Defensively clone spec inputs before handing to the background goroutine.
@@ -171,6 +235,7 @@ func (c *InProcessJobClient) SubmitJob(ctx context.Context, spec fabric.ComputeJ
 	backendName := string(rt.Kind())
 	job := &inProcessJob{
 		id:        jobID,
+		idemKey:   idemKey,
 		createdAt: createdAt,
 		status: fabric.JobStatus{
 			JobID:    jobID,
@@ -185,6 +250,11 @@ func (c *InProcessJobClient) SubmitJob(ctx context.Context, spec fabric.ComputeJ
 	}
 
 	c.mu.Lock()
+	if c.closed || c.lifeCtx.Err() != nil {
+		c.mu.Unlock()
+		cancelRun()
+		return fabric.JobReceipt{}, ErrInProcessClientClosed
+	}
 	if idemKey != "" {
 		if existingID, ok := c.idem[idemKey]; ok {
 			if existing, exists := c.jobs[existingID]; exists {
@@ -203,6 +273,7 @@ func (c *InProcessJobClient) SubmitJob(ctx context.Context, spec fabric.ComputeJ
 		c.idem[idemKey] = jobID
 	}
 	c.jobs[jobID] = job
+	c.wg.Add(1)
 	c.mu.Unlock()
 
 	go c.runJob(job, rt, specCopy, runCtx, cancelRun)
@@ -297,7 +368,7 @@ func (c *InProcessJobClient) Close(ctx context.Context) error {
 		return nil
 	}
 	c.mu.Lock()
-	doneChans := make([]chan struct{}, 0, len(c.jobs))
+	c.closed = true
 	for _, job := range c.jobs {
 		if !job.status.State.IsTerminal() {
 			job.canceled = true
@@ -308,18 +379,39 @@ func (c *InProcessJobClient) Close(ctx context.Context) error {
 				job.cancel()
 			}
 		}
-		doneChans = append(doneChans, job.done)
 	}
+	lifeCancel := c.lifeCancel
+	stopWatch := c.stopLifeWatch
 	c.mu.Unlock()
 
-	for _, ch := range doneChans {
+	if stopWatch != nil {
+		stopWatch()
+	}
+	if lifeCancel != nil {
+		lifeCancel()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		c.wg.Wait()
+		close(done)
+	}()
+	if ctx == nil {
+		timer := time.NewTimer(c.cleanupTimeout)
+		defer timer.Stop()
 		select {
-		case <-ch:
-		case <-ctx.Done():
-			return ctx.Err()
+		case <-done:
+			return nil
+		case <-timer.C:
+			return context.DeadlineExceeded
 		}
 	}
-	return nil
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (c *InProcessJobClient) runJob(
@@ -329,8 +421,14 @@ func (c *InProcessJobClient) runJob(
 	runCtx context.Context,
 	cancelRun context.CancelFunc,
 ) {
+	defer c.wg.Done()
 	defer close(job.done)
 	defer cancelRun()
+	defer func() {
+		if r := recover(); r != nil {
+			c.finishJob(job, 1, fmt.Errorf("daemon: panic executing fabric job: %v", r), nil, runCtx, spec.Resources.TimeoutSecs)
+		}
+	}()
 
 	c.mu.Lock()
 	if job.canceled {
@@ -338,6 +436,7 @@ func (c *InProcessJobClient) runJob(
 		job.status.State = fabric.JobStateCanceled
 		job.status.FinishedAt = &finished
 		job.status.Error = cancelErrorMessage(job.cancelReason, nil)
+		c.recordTerminalLocked(job)
 		c.mu.Unlock()
 		return
 	}
@@ -368,7 +467,7 @@ func (c *InProcessJobClient) runJob(
 	cleanedUp := false
 	defer func() {
 		if !cleanedUp {
-			_ = c.cleanupSandbox(handle)
+			_ = c.cleanupSandbox(runCtx, handle)
 		}
 	}()
 
@@ -382,14 +481,14 @@ func (c *InProcessJobClient) runJob(
 
 	// Run Stop and Destroy strictly before publishing the terminal JobState so
 	// callers observing a terminal state are guaranteed cleanup has completed.
-	cleanupErr := c.cleanupSandbox(handle)
+	cleanupErr := c.cleanupSandbox(runCtx, handle)
 	cleanedUp = true
 
 	c.finishJob(job, exitCode, execErr, cleanupErr, runCtx, spec.Resources.TimeoutSecs)
 }
 
-func (c *InProcessJobClient) cleanupSandbox(handle fabric.SandboxHandle) error {
-	cleanupCtx, cancel := context.WithTimeout(context.Background(), c.cleanupTimeout)
+func (c *InProcessJobClient) cleanupSandbox(ctx context.Context, handle fabric.SandboxHandle) error {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), c.cleanupTimeout)
 	defer cancel()
 	stopErr := handle.Stop(cleanupCtx)
 	destroyErr := handle.Destroy(cleanupCtx)
@@ -438,6 +537,29 @@ func (c *InProcessJobClient) finishJob(
 		job.status.Error = fmt.Sprintf("command exited with code %d", exitCode)
 	default:
 		job.status.State = fabric.JobStateSucceeded
+	}
+	c.recordTerminalLocked(job)
+}
+
+func (c *InProcessJobClient) recordTerminalLocked(job *inProcessJob) {
+	if job == nil || job.terminalRecorded {
+		return
+	}
+	job.terminalRecorded = true
+	c.terminalOrder = append(c.terminalOrder, job.id)
+	for len(c.terminalOrder) > c.maxRetainedTerminal {
+		evictID := c.terminalOrder[0]
+		c.terminalOrder[0] = ""
+		c.terminalOrder = c.terminalOrder[1:]
+		if evicted, ok := c.jobs[evictID]; ok && evicted.status.State.IsTerminal() {
+			delete(c.jobs, evictID)
+			if evicted.idemKey != "" && c.idem[evicted.idemKey] == evictID {
+				delete(c.idem, evicted.idemKey)
+			}
+		}
+	}
+	if cap(c.terminalOrder) > 2*c.maxRetainedTerminal && len(c.terminalOrder) <= c.maxRetainedTerminal {
+		c.terminalOrder = append([]string(nil), c.terminalOrder...)
 	}
 }
 

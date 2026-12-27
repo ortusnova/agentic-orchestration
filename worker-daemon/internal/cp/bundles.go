@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // BundleNamespace isolates Git seed/snapshot bundles from interactive workspace
@@ -81,7 +83,7 @@ type BundleClient struct {
 	// TokenFile optionally names a file containing the bearer token.
 	TokenFile string
 	// BearerToken optionally supplies a static bearer token (for tests).
-	BearerToken string
+	BearerToken secret.Secret
 	// TokenFunc optionally resolves a fresh bearer token per request.
 	TokenFunc func(ctx context.Context) (string, error)
 	// IdentityHeader and WorkerID optionally attach worker identity headers.
@@ -354,7 +356,7 @@ func (c *BundleClient) token(ctx context.Context) (string, error) {
 		}
 		return tok, nil
 	}
-	if tok := strings.TrimSpace(c.BearerToken); tok != "" {
+	if tok := strings.TrimSpace(c.BearerToken.Expose()); tok != "" {
 		return tok, nil
 	}
 	return "", ErrBundleAuthRequired

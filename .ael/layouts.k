@@ -116,6 +116,50 @@ onto.Layout(ref.component("api_store_tenant")) {
     ]
 }
 
+onto.Layout(ref.component("api_service")) {
+    follows = "package_by_layer"
+    naming_policy = "ao_go_canonical_naming"
+    strict_tree = True
+    forbid_paths = ["**/utils/**", "**/helpers/**", "**/misc/**", "**/common/**"]
+    slots = [
+        onto.Slot {
+            id = "injectable_core_services"
+            archetypes = [onto.arch_ref("core_service"), onto.arch_ref("control_plane_feature")]
+            path_template = "control-plane/internal/api/service/{name:snake}.go"
+            vocabulary = "open"
+            forbid_imports = [
+                "database/sql",
+                "github.com/jackc/pgx/*",
+                "modernc.org/sqlite",
+                "net/http",
+                "github.com/ortusnova/agentic-orchestration/control-plane/internal/api/http",
+            ]
+        }
+    ]
+}
+
+onto.Layout(ref.component("ao_admin")) {
+    follows = "package_by_layer"
+    naming_policy = "ao_go_canonical_naming"
+    strict_tree = True
+    forbid_paths = ["**/utils/**", "**/helpers/**", "**/misc/**", "**/common/**"]
+    slots = [
+        onto.Slot {
+            id = "pre_http_server_admin"
+            archetypes = [onto.arch_ref("control_plane_feature")]
+            path_template = "control-plane/internal/admin/{name:snake}.go"
+            vocabulary = "open"
+            forbid_imports = [
+                "database/sql",
+                "github.com/jackc/pgx/*",
+                "modernc.org/sqlite",
+                "net/http",
+                "github.com/ortusnova/agentic-orchestration/control-plane/internal/api/http",
+            ]
+        }
+    ]
+}
+
 onto.Layout(ref.component("api_http")) {
     follows = "package_by_layer"
     naming_policy = "ao_go_canonical_naming"
@@ -303,6 +347,15 @@ onto.Realization("go_ao_tenant_mapper") {
     }
 }
 
+# NOTE (tracked for Phase 3 repo split): This realization is intentionally gated
+# on `when_traits = [append_only]`, which currently matches zero repos because
+# existing tenant repositories co-locate append-only tables (`approval_audit`,
+# `ao_gate_audit`, `forge_webhook_events`, `interactive_session_events`,
+# `usage_records`) alongside mutable tables (`hitl_approvals`, `forge_sync_state`,
+# `sessions`, `session_grants`, `quota_windows`). Until Phase 3 splits dedicated
+# append-only repositories out of mixed repos, immutability is enforced at the
+# PostgreSQL layer via BEFORE UPDATE/DELETE/TRUNCATE triggers and dynamic RLS/trigger
+# tests (`postgres_rls_all_tables_test.go`).
 onto.Realization("go_ao_append_only_mapper") {
     stack = "go"
     target_archetype = onto.arch_ref("tenant_repository_store")

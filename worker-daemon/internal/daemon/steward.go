@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"context"
 	"crypto/tls"
 	"fmt"
 	"log/slog"
@@ -16,6 +17,12 @@ import (
 // cfg.Hatchet (with SkipWorkerInit so HatchetRuntime owns the single Hatchet
 // worker connection). Returns nil, nil when no steward config is set.
 func LoadStewardRunner(cfg config.Config, tlsConfig *tls.Config, log *slog.Logger) (*steward.Runner, error) {
+	return LoadStewardRunnerWithContext(context.Background(), cfg, tlsConfig, log)
+}
+
+// LoadStewardRunnerWithContext builds the unified steward workflow runner,
+// propagating ctx to runner initialization.
+func LoadStewardRunnerWithContext(ctx context.Context, cfg config.Config, tlsConfig *tls.Config, log *slog.Logger) (*steward.Runner, error) {
 	if cfg.Hatchet == nil {
 		return nil, nil
 	}
@@ -91,7 +98,7 @@ func LoadStewardRunner(cfg config.Config, tlsConfig *tls.Config, log *slog.Logge
 			return nil, err
 		}
 	}
-	runner, err := steward.NewRunner(rcfg, steward.RunnerDependencies{
+	runner, err := steward.NewRunnerWithContext(ctx, rcfg, steward.RunnerDependencies{
 		HTTPClient:     cp.HTTPClient(stTLS),
 		TLS:            stTLS,
 		Log:            log,

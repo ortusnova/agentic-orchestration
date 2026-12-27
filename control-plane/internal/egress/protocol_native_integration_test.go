@@ -25,6 +25,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // startCATLSServer launches an HTTPS httptest server whose leaf certificate is
@@ -59,10 +61,13 @@ func startCATLSServer(t *testing.T, ca *testCA, h http.Handler) *httptest.Server
 	return srv
 }
 
-func mintGrant(sortie *fakeSortie, token string, grant Grant) string {
-	sortie.mu.Lock()
-	sortie.grants[token] = grant
-	sortie.mu.Unlock()
+func mintGrant(cp *fakeControlPlane, token string, grant Grant) string {
+	if strings.TrimSpace(grant.TenantID) == "" {
+		grant.TenantID = "tenant-test"
+	}
+	cp.mu.Lock()
+	cp.grants[token] = grant
+	cp.mu.Unlock()
 	return token
 }
 
@@ -95,7 +100,7 @@ func TestProtocolNativeMultiProviderPassthroughAndTelemetry(t *testing.T) {
 	now := time.Date(2026, 12, 12, 15, 30, 0, 0, time.UTC)
 	ca := newTestCA(t)
 	certFile, keyFile := writeTestCAPEM(t, ca)
-	sortie := newFakeSortie(t)
+	cp := newFakeControlPlane(t)
 	collectorURL, collected := newOTLPCollector(t)
 
 	// 1. Anthropic Messages upstream behind unmodified nono.
@@ -191,15 +196,15 @@ func TestProtocolNativeMultiProviderPassthroughAndTelemetry(t *testing.T) {
 	var bedrockSawSigV4OK atomic.Bool
 	bedrockCreds := AWSCredentials{
 		AccessKeyID:     awsAccessKey,
-		SecretAccessKey: awsSecretKey,
-		SessionToken:    awsSessionToken,
+		SecretAccessKey: secret.New(awsSecretKey),
+		SessionToken:    secret.New(awsSessionToken),
 		Expiration:      now.Add(time.Hour),
 	}
 	bedrockCredFile := filepath.Join(t.TempDir(), "bedrock-creds.json")
 	credJSON, _ := json.Marshal(map[string]string{
 		"access_key_id":     bedrockCreds.AccessKeyID,
-		"secret_access_key": bedrockCreds.SecretAccessKey,
-		"session_token":     bedrockCreds.SessionToken,
+		"secret_access_key": bedrockCreds.SecretAccessKey.Expose(),
+		"session_token":     bedrockCreds.SessionToken.Expose(),
 		"expiration":        bedrockCreds.Expiration.Format(time.RFC3339),
 	})
 	if err := os.WriteFile(bedrockCredFile, credJSON, 0o600); err != nil {
@@ -337,7 +342,7 @@ func TestProtocolNativeMultiProviderPassthroughAndTelemetry(t *testing.T) {
 
 	logBuf := &syncBuffer{}
 	g, err := New(Config{
-		ControlPlane:       sortie.URL,
+		ControlPlane:       cp.URL,
 		ControlTokenFile:   writeSecret(t, "control-token", controlToken),
 		Nono:               nono.addr,
 		NonoPassFile:       writeSecret(t, "nono-pass", nono.pass),
@@ -361,7 +366,7 @@ func TestProtocolNativeMultiProviderPassthroughAndTelemetry(t *testing.T) {
 
 	// Mint verified interactive session token (pi-http carries only this token,
 	// never any real provider API key, AWS key, or OAuth token).
-	sessToken := mintGrant(sortie, "sess-tok-alice-1", Grant{
+	sessToken := mintGrant(cp, "sess-tok-alice-1", Grant{
 		Flow:        SessionFlow,
 		Attempt:     1,
 		Principal:   "alice@example.com",
@@ -538,7 +543,7 @@ func TestProtocolNativeMultiProviderPassthroughAndTelemetry(t *testing.T) {
 	}
 
 	// H. Inspect GET /v1/usage filtered by principal & session_id.
-	usageReq, _ := http.NewRequest(http.MethodGet, gateSrv.URL+UsagePath+"?principal=alice@example.com&session_id=sess-interactive-1", nil)
+	usageReq, _ := http.NewRequest(http.MethodGet, gateSrv.URL+UsagePath+"?tenant_id=tenant-test&principal=alice@example.com&session_id=sess-interactive-1", nil)
 	usageReq.Header.Set("Authorization", "Bearer "+controlToken)
 	usageResp, err := http.DefaultClient.Do(usageReq)
 	if err != nil {
@@ -636,7 +641,7 @@ func TestPerPrincipalAndPerSessionBudgetsFailClosed(t *testing.T) {
 
 	ca := newTestCA(t)
 	certFile, keyFile := writeTestCAPEM(t, ca)
-	sortie := newFakeSortie(t)
+	cp := newFakeControlPlane(t)
 	collectorURL, collected := newOTLPCollector(t)
 	stateFile := filepath.Join(t.TempDir(), "quota-state.json")
 
@@ -661,7 +666,7 @@ func TestPerPrincipalAndPerSessionBudgetsFailClosed(t *testing.T) {
 	}`)
 
 	g, err := New(Config{
-		ControlPlane:       sortie.URL,
+		ControlPlane:       cp.URL,
 		ControlTokenFile:   writeSecret(t, "control-token", controlToken),
 		Nono:               "127.0.0.1:7690",
 		NonoPassFile:       writeSecret(t, "nono-pass", "pass"),
@@ -702,13 +707,13 @@ func TestPerPrincipalAndPerSessionBudgetsFailClosed(t *testing.T) {
 		return resp.StatusCode, resp.Header, string(b)
 	}
 
-	aliceSess1 := mintGrant(sortie, "tok-alice-s1", Grant{
+	aliceSess1 := mintGrant(cp, "tok-alice-s1", Grant{
 		Flow: SessionFlow, Principal: "alice@example.com", DelegatedBy: "lead", SessionID: "sess-a1", SessionMode: "interactive",
 	})
-	aliceSess2 := mintGrant(sortie, "tok-alice-s2", Grant{
+	aliceSess2 := mintGrant(cp, "tok-alice-s2", Grant{
 		Flow: SessionFlow, Principal: "alice@example.com", DelegatedBy: "lead", SessionID: "sess-a2", SessionMode: "interactive",
 	})
-	bobSess1 := mintGrant(sortie, "tok-bob-s1", Grant{
+	bobSess1 := mintGrant(cp, "tok-bob-s1", Grant{
 		Flow: SessionFlow, Principal: "bob@example.com", SessionID: "sess-b1", SessionMode: "interactive",
 	})
 
@@ -732,7 +737,7 @@ func TestPerPrincipalAndPerSessionBudgetsFailClosed(t *testing.T) {
 		t.Fatalf("alice sess-a2 call 1 = %d %s", st, body)
 	}
 	// A brand new session 3 for Alice MUST be refused fail-closed with scope="principal"!
-	aliceSess3 := mintGrant(sortie, "tok-alice-s3", Grant{
+	aliceSess3 := mintGrant(cp, "tok-alice-s3", Grant{
 		Flow: SessionFlow, Principal: "alice@example.com", SessionID: "sess-a3", SessionMode: "interactive",
 	})
 	hitsBefore = upstreamHits.Load()
@@ -747,7 +752,7 @@ func TestPerPrincipalAndPerSessionBudgetsFailClosed(t *testing.T) {
 	// 3. Bob is a separate principal and is NOT blocked by Alice's exhaustion;
 	//    verify subscription token cap enforces fail-closed on Bob's session even
 	//    when cost_usd is null!
-	bobSubSess := mintGrant(sortie, "tok-bob-sub", Grant{
+	bobSubSess := mintGrant(cp, "tok-bob-sub", Grant{
 		Flow: SessionFlow, Principal: "bob@example.com", SessionID: "sess-b-sub", SessionMode: "interactive",
 		SessionMaxTokens: 400_000, // stricter per-token grant cap than gate default
 	})
@@ -776,6 +781,7 @@ func TestPerPrincipalAndPerSessionBudgetsFailClosed(t *testing.T) {
 		Reason:    "approved interactive extension",
 	})
 	ovReq, _ := http.NewRequest(http.MethodPost, gateSrv.URL+BudgetOverridePath, bytes.NewReader(ovBody))
+	ovReq.Header.Set("X-Tenant-ID", "tenant-test")
 	ovReq.Header.Set("Authorization", "Bearer "+controlToken)
 	ovReq.Header.Set("Content-Type", "application/json")
 	ovResp, err := http.DefaultClient.Do(ovReq)
@@ -801,7 +807,7 @@ func TestPerPrincipalAndPerSessionBudgetsFailClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rsnap := reloaded.snapshotFiltered("", "", "alice@example.com", "")
+	rsnap := reloaded.snapshotForTenant("tenant-test", "", "", "alice@example.com", "")
 	if got := rsnap.Principals["alice@example.com"]; got.TotalTokens != 1_500_000 || got.OverrideUSD != 2.00 {
 		t.Fatalf("reloaded principal state = %+v, want 1500000 tokens and 2.00 override", got)
 	}
@@ -820,7 +826,7 @@ func TestSessionFlowRequiresVerifiedPrincipalAndSessionID(t *testing.T) {
 
 	ca := newTestCA(t)
 	certFile, keyFile := writeTestCAPEM(t, ca)
-	sortie := newFakeSortie(t)
+	cp := newFakeControlPlane(t)
 	gwCfg := mustParseGateway(t, `{
 	  "backends": {
 	    "local-chat": {"base_url": "`+localSrv.URL+`/v1", "protocol": "openai-chat", "transport": "direct", "allow_http": true, "billing_mode": "local"}
@@ -831,7 +837,7 @@ func TestSessionFlowRequiresVerifiedPrincipalAndSessionID(t *testing.T) {
 	}`)
 
 	g, err := New(Config{
-		ControlPlane:       sortie.URL,
+		ControlPlane:       cp.URL,
 		ControlTokenFile:   writeSecret(t, "control-token", controlToken),
 		Nono:               "127.0.0.1:7690",
 		NonoPassFile:       writeSecret(t, "nono-pass", "pass"),
@@ -849,8 +855,8 @@ func TestSessionFlowRequiresVerifiedPrincipalAndSessionID(t *testing.T) {
 	gateSrv := httptest.NewServer(g)
 	t.Cleanup(gateSrv.Close)
 
-	noPrincipal := mintGrant(sortie, "tok-sess-no-principal", Grant{Flow: SessionFlow, SessionID: "sess-1"})
-	noSessionID := mintGrant(sortie, "tok-sess-no-id", Grant{Flow: SessionFlow, Principal: "alice@example.com"})
+	noPrincipal := mintGrant(cp, "tok-sess-no-principal", Grant{Flow: SessionFlow, SessionID: "sess-1"})
+	noSessionID := mintGrant(cp, "tok-sess-no-id", Grant{Flow: SessionFlow, Principal: "alice@example.com"})
 
 	for _, tc := range []struct {
 		name          string

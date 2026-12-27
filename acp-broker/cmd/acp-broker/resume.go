@@ -18,6 +18,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/broker"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/resume"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/transcript"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // Defaults for resumption.
@@ -92,7 +93,7 @@ type resumeConfig struct {
 
 	transcripts storeSpec
 	snapshots   storeSpec
-	token       string
+	token       secret.Secret
 
 	// restoreRef is the snapshot a cross-host start restores before the
 	// broker runs.
@@ -205,7 +206,7 @@ func resumeFromFlags(f brokerFlags, workspace string) (*resumeConfig, error) {
 		}
 	}
 	for _, s := range []storeSpec{cfg.transcripts, cfg.snapshots} {
-		if s.kind == storeHTTP && cfg.token == "" {
+		if s.kind == storeHTTP && cfg.token.IsEmpty() {
 			return nil, errors.New("the central store authenticates every request: set -resume-token-file")
 		}
 	}
@@ -247,10 +248,14 @@ func validSnapshotRef(ref string) ([]string, bool) {
 
 // transcriptStore returns the central transcript store, or nil when none
 // is configured.
-func (c *resumeConfig) transcriptStore() (transcript.Store, error) {
+func (c *resumeConfig) transcriptStore(redactor *secret.Redactor) (transcript.Store, error) {
 	switch c.transcripts.kind {
 	case storeHTTP:
-		return &transcript.HTTPStore{BaseURL: c.transcripts.url, Token: c.token, Client: c.httpClient()}, nil
+		client, err := c.httpClient()
+		if err != nil {
+			return nil, err
+		}
+		return &transcript.HTTPStore{BaseURL: c.transcripts.url, Token: c.token, Client: client, Redactor: redactor}, nil
 	case storeFile:
 		return transcript.NewFileStore(c.transcripts.dir)
 	}
@@ -259,10 +264,14 @@ func (c *resumeConfig) transcriptStore() (transcript.Store, error) {
 
 // snapshotStore returns the workspace snapshot store, or nil when none is
 // configured.
-func (c *resumeConfig) snapshotStore() (resume.SnapshotStore, error) {
+func (c *resumeConfig) snapshotStore(redactor *secret.Redactor) (resume.SnapshotStore, error) {
 	switch c.snapshots.kind {
 	case storeHTTP:
-		return &resume.HTTPSnapshotStore{BaseURL: c.snapshots.url, Token: c.token, Client: c.httpClient()}, nil
+		client, err := c.httpClient()
+		if err != nil {
+			return nil, err
+		}
+		return &resume.HTTPSnapshotStore{BaseURL: c.snapshots.url, Token: c.token, Client: client, Redactor: redactor}, nil
 	case storeFile:
 		return resume.NewFileSnapshotStore(c.snapshots.dir)
 	}
@@ -271,15 +280,12 @@ func (c *resumeConfig) snapshotStore() (resume.SnapshotStore, error) {
 
 // httpClient is the client the central stores use: mTLS when a client
 // certificate is configured, and the system's roots extended by -resume-ca.
-func (c *resumeConfig) httpClient() *http.Client {
+// Fails closed if TLS/mTLS configuration cannot be loaded.
+func (c *resumeConfig) httpClient() (*http.Client, error) {
 	if c.client != nil {
-		return c.client
+		return c.client, nil
 	}
-	client, err := buildResumeHTTPClient(c.ca, c.cert, c.key)
-	if err != nil {
-		return &http.Client{Timeout: resume.DefaultSnapshotTimeout}
-	}
-	return client
+	return buildResumeHTTPClient(c.ca, c.cert, c.key)
 }
 
 func buildResumeHTTPClient(caPath, certPath, keyPath string) (*http.Client, error) {
@@ -311,7 +317,7 @@ func buildResumeHTTPClient(caPath, certPath, keyPath string) (*http.Client, erro
 
 // loadCertPool reads PEM certificates into a pool.
 func loadCertPool(path string) (*x509.CertPool, error) {
-	pemData, err := os.ReadFile(path) //nolint:gosec // the operator names the CA file
+	pemData, err := os.ReadFile(path) //nolint:gosec // G304: the operator names the CA file
 	if err != nil {
 		return nil, err
 	}
@@ -334,12 +340,12 @@ type sessionResumption struct {
 // with -resume-snapshot it first restores the workspace snapshot into the
 // agent's workspace, then opens the journal that records the session as
 // held by this worker.
-func openResumption(ctx context.Context, cfg *resumeConfig, logger *slog.Logger) (*sessionResumption, error) {
-	transcripts, err := cfg.transcriptStore()
+func openResumption(ctx context.Context, cfg *resumeConfig, redactor *secret.Redactor, logger *slog.Logger) (*sessionResumption, error) {
+	transcripts, err := cfg.transcriptStore(redactor)
 	if err != nil {
 		return nil, err
 	}
-	snapshots, err := cfg.snapshotStore()
+	snapshots, err := cfg.snapshotStore(redactor)
 	if err != nil {
 		return nil, err
 	}
@@ -369,6 +375,7 @@ func openResumption(ctx context.Context, cfg *resumeConfig, logger *slog.Logger)
 			RestoredHeadSHA:     restoredHeadSHA(open.restore),
 			Harness:             cfg.harness,
 			SupportsSessionLoad: cfg.harness == resume.ModeSessionLoad,
+			Redactor:            redactor,
 			Logger:              logger,
 		})
 		if err != nil {

@@ -13,6 +13,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
 )
 
 type testRunner struct {
@@ -82,10 +83,11 @@ func openTestRunner(t *testing.T, clock *time.Time) *testRunner {
 		}
 	}
 
-	// Seed additional test tenants alongside the default tenant seeded by 005.
+	// Provision test tenants explicitly (fresh migrations seed zero tenants).
 	for _, tc := range []struct {
 		id, slug, name string
 	}{
+		{"default", "default", "Default Test Tenant"},
 		{"tenant-a", "tenant-a", "Tenant A"},
 		{"tenant-b", "tenant-b", "Tenant B"},
 	} {
@@ -196,7 +198,7 @@ func splitTestSQL(t *testing.T, script string) []string {
 }
 
 func testApprover(tenantID domain.TenantID) domain.Principal {
-	return domain.Principal{
+	return authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
 		TenantID:   tenantID,
 		Issuer:     "proxy",
 		Subject:    "approver-uid-1",
@@ -206,11 +208,11 @@ func testApprover(tenantID domain.TenantID) domain.Principal {
 		Roles:      []domain.Role{domain.RolePlanner, domain.RoleApprover},
 		AuthMethod: domain.AuthMethodAuthentikProxy,
 		AMR:        []string{"pwd", "hwk"},
-	}
+	})
 }
 
 func testPlannerOnly(tenantID domain.TenantID) domain.Principal {
-	return domain.Principal{
+	return authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
 		TenantID:   tenantID,
 		Issuer:     "proxy",
 		Subject:    "planner-uid-2",
@@ -218,7 +220,7 @@ func testPlannerOnly(tenantID domain.TenantID) domain.Principal {
 		Name:       "Bob Planner",
 		Roles:      []domain.Role{domain.RolePlanner},
 		AuthMethod: domain.AuthMethodAuthentikProxy,
-	}
+	})
 }
 
 func TestRebindPostgresPlaceholders(t *testing.T) {
@@ -444,7 +446,7 @@ func TestWorkLedgerAndImmutableApprovalAudit(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
 	runner := openTestRunner(t, &now)
-	repos := runner.repos(domain.DefaultTenantID)
+	repos := runner.repos(domain.TenantID("tenant-a"))
 
 	ep, err := repos.Work.UpsertEpic(ctx, domain.Epic{
 		Project: "core", ChangeName: "native-work", Title: "Native Work Epic", Source: domain.StorySourceNative,
@@ -468,25 +470,25 @@ func TestWorkLedgerAndImmutableApprovalAudit(t *testing.T) {
 		t.Fatalf("CreateStory s2: %v", err)
 	}
 
-	if err := repos.Work.ReplaceStoryDependencies(ctx, s2.ID, []domain.StoryDependency{
+	if err := repos.Work.ReplaceStoryDependencies(ctx, s2.ID.String(), []domain.StoryDependency{
 		{BlockerID: s1.ID, BlockedID: s2.ID, Kind: domain.DependencyBlocks},
 	}); err != nil {
 		t.Fatalf("ReplaceStoryDependencies: %v", err)
 	}
-	deps, err := repos.Work.ListStoryDependencies(ctx, s2.ID)
+	deps, err := repos.Work.ListStoryDependencies(ctx, s2.ID.String())
 	if err != nil || len(deps) != 1 || deps[0].BlockerID != s1.ID {
 		t.Fatalf("ListStoryDependencies = %+v err=%v", deps, err)
 	}
 
 	// Fail-closed RBAC: planner-only must be refused.
-	if _, _, err := repos.Approvals.RecordApproval(ctx, testPlannerOnly(domain.DefaultTenantID), domain.DecisionRequest{
+	if _, _, err := repos.Approvals.RecordApproval(ctx, testPlannerOnly(domain.TenantID("tenant-a")), domain.DecisionRequest{
 		StoryID: s1.ID, Decision: domain.DecisionApprove,
 	}); !domain.IsCode(err, domain.ErrCodeForbidden) {
 		t.Fatalf("expected ErrCodeForbidden for planner-only, got %v", err)
 	}
 
 	// Approver succeeds and appends immutable audit row.
-	approved, rec, err := repos.Approvals.RecordApproval(ctx, testApprover(domain.DefaultTenantID), domain.DecisionRequest{
+	approved, rec, err := repos.Approvals.RecordApproval(ctx, testApprover(domain.TenantID("tenant-a")), domain.DecisionRequest{
 		StoryID: s1.ID, Decision: domain.DecisionApprove, Reason: "meets spec", RequireMFA: true,
 	})
 	if err != nil {
@@ -499,7 +501,7 @@ func TestWorkLedgerAndImmutableApprovalAudit(t *testing.T) {
 		t.Fatalf("unexpected audit record: %+v", rec)
 	}
 
-	audits, err := repos.Approvals.ListApprovalAudit(ctx, ApprovalAuditFilter{StoryID: s1.ID})
+	audits, err := repos.Approvals.ListApprovalAudit(ctx, ApprovalAuditFilter{StoryID: s1.ID.String()})
 	if err != nil || len(audits) != 1 || audits[0].Reason != "meets spec" {
 		t.Fatalf("ListApprovalAudit = %+v err=%v", audits, err)
 	}
@@ -514,11 +516,11 @@ func TestWorkLedgerAndImmutableApprovalAudit(t *testing.T) {
 
 	// Execution lifecycle transitions.
 	for _, next := range []domain.StoryStatus{domain.StoryStatusQueued, domain.StoryStatusRunning, domain.StoryStatusDelivered} {
-		if _, err := repos.Work.UpdateStoryStatus(ctx, s1.ID, next); err != nil {
+		if _, err := repos.Work.UpdateStoryStatus(ctx, s1.ID.String(), next); err != nil {
 			t.Fatalf("UpdateStoryStatus(%s): %v", next, err)
 		}
 	}
-	if _, _, err := repos.Approvals.RecordApproval(ctx, testApprover(domain.DefaultTenantID), domain.DecisionRequest{
+	if _, _, err := repos.Approvals.RecordApproval(ctx, testApprover(domain.TenantID("tenant-a")), domain.DecisionRequest{
 		StoryID: s1.ID, Decision: domain.DecisionReject,
 	}); !domain.IsCode(err, domain.ErrCodeInvalidTransition) {
 		t.Fatalf("expected ErrCodeInvalidTransition on delivered story, got %v", err)
@@ -529,7 +531,7 @@ func TestHITLApprovalsAndDualAuditResolveGate(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
 	runner := openTestRunner(t, &now)
-	repos := runner.repos(domain.DefaultTenantID)
+	repos := runner.repos(domain.TenantID("tenant-b"))
 
 	// 1. Standalone HITLApproval create + resolve + double-resolve conflict.
 	created, err := repos.Approvals.CreateHITLApproval(ctx, domain.HITLApproval{
@@ -546,14 +548,14 @@ func TestHITLApprovalsAndDualAuditResolveGate(t *testing.T) {
 	if err != nil || len(listPending) != 1 {
 		t.Fatalf("ListHITLApprovals: %+v err=%v", listPending, err)
 	}
-	if _, _, err := repos.Approvals.ResolveHITLApproval(ctx, created.ID, testPlannerOnly(domain.DefaultTenantID), domain.DecisionApprove, "no"); !domain.IsCode(err, domain.ErrCodeForbidden) {
+	if _, _, err := repos.Approvals.ResolveHITLApproval(ctx, created.ID, testPlannerOnly(domain.TenantID("tenant-b")), domain.DecisionApprove, "no"); !domain.IsCode(err, domain.ErrCodeForbidden) {
 		t.Fatalf("expected ErrCodeForbidden for planner-only, got %v", err)
 	}
-	resolved, audit, err := repos.Approvals.ResolveHITLApproval(ctx, created.ID, testApprover(domain.DefaultTenantID), domain.DecisionApprove, "reviewed")
+	resolved, audit, err := repos.Approvals.ResolveHITLApproval(ctx, created.ID, testApprover(domain.TenantID("tenant-b")), domain.DecisionApprove, "reviewed")
 	if err != nil || resolved.Status != domain.HITLApprovalApproved || resolved.ApprovalAuditID == nil || *resolved.ApprovalAuditID != audit.ID {
 		t.Fatalf("ResolveHITLApproval: %+v audit=%+v err=%v", resolved, audit, err)
 	}
-	if _, _, err := repos.Approvals.ResolveHITLApproval(ctx, created.ID, testApprover(domain.DefaultTenantID), domain.DecisionReject, "late"); !domain.IsCode(err, domain.ErrCodeConflict) {
+	if _, _, err := repos.Approvals.ResolveHITLApproval(ctx, created.ID, testApprover(domain.TenantID("tenant-b")), domain.DecisionReject, "late"); !domain.IsCode(err, domain.ErrCodeConflict) {
 		t.Fatalf("expected ErrCodeConflict on double resolve, got %v", err)
 	}
 
@@ -570,7 +572,7 @@ func TestHITLApprovalsAndDualAuditResolveGate(t *testing.T) {
 		t.Fatalf("CreateHITLApproval paired: %v", err)
 	}
 
-	gateRes, err := repos.Approvals.ResolveGate(ctx, gateID, testApprover(domain.DefaultTenantID), domain.DecisionApprove, "verified in vm", "ship it")
+	gateRes, err := repos.Approvals.ResolveGate(ctx, gateID, testApprover(domain.TenantID("tenant-b")), domain.DecisionApprove, "verified in vm", "ship it")
 	if err != nil {
 		t.Fatalf("ResolveGate: %v", err)
 	}
@@ -591,7 +593,7 @@ func TestExecutionAndForgeRepositories(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
 	runner := openTestRunner(t, &now)
-	repos := runner.repos(domain.DefaultTenantID)
+	repos := runner.repos(domain.TenantID("tenant-a"))
 
 	// Deliveries idempotency.
 	d1, created, err := repos.Execution.RecordDelivery(ctx, domain.Delivery{
@@ -700,7 +702,7 @@ func TestSessionsGrantsEventsAndConnections(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
 	runner := openTestRunner(t, &now)
-	repos := runner.repos(domain.DefaultTenantID)
+	repos := runner.repos(domain.TenantID("tenant-a"))
 
 	sess, err := repos.Sessions.CreateSession(ctx, domain.Session{
 		ID:                 "isess-1",
@@ -733,41 +735,41 @@ func TestSessionsGrantsEventsAndConnections(t *testing.T) {
 	if err != nil || !grant.IsActive(now) {
 		t.Fatalf("RecordSessionGrant: %+v err=%v", grant, err)
 	}
-	activeGrants, err := repos.Sessions.ListSessionGrants(ctx, sess.ID, true, now.Add(time.Minute))
+	activeGrants, err := repos.Sessions.ListSessionGrants(ctx, sess.ID.String(), true, now.Add(time.Minute))
 	if err != nil || len(activeGrants) != 1 {
 		t.Fatalf("expected 1 active grant, got %d", len(activeGrants))
 	}
-	expiredGrants, err := repos.Sessions.ListSessionGrants(ctx, sess.ID, true, now.Add(20*time.Minute))
+	expiredGrants, err := repos.Sessions.ListSessionGrants(ctx, sess.ID.String(), true, now.Add(20*time.Minute))
 	if err != nil || len(expiredGrants) != 0 {
 		t.Fatalf("expected 0 active grants after expiry, got %d", len(expiredGrants))
 	}
 
-	ev1, err := repos.Sessions.AppendSessionEvent(ctx, sess.ID, "started", map[string]any{"worker": "w1"})
+	ev1, err := repos.Sessions.AppendSessionEvent(ctx, sess.ID.String(), "started", map[string]any{"worker": "w1"})
 	if err != nil || ev1.Seq <= 0 {
 		t.Fatalf("AppendSessionEvent #1: %+v err=%v", ev1, err)
 	}
-	ev2, err := repos.Sessions.AppendSessionEvent(ctx, sess.ID, "checkpointed", map[string]any{"ref": "chk-1"})
+	ev2, err := repos.Sessions.AppendSessionEvent(ctx, sess.ID.String(), "checkpointed", map[string]any{"ref": "chk-1"})
 	if err != nil || ev2.Seq <= ev1.Seq {
 		t.Fatalf("AppendSessionEvent #2: %+v err=%v", ev2, err)
 	}
-	afterEv1, err := repos.Sessions.ListSessionEvents(ctx, sess.ID, ev1.Seq, 100)
+	afterEv1, err := repos.Sessions.ListSessionEvents(ctx, sess.ID.String(), ev1.Seq, 100)
 	if err != nil || len(afterEv1) != 1 || afterEv1[0].EventType != "checkpointed" {
 		t.Fatalf("ListSessionEvents: %+v err=%v", afterEv1, err)
 	}
 
 	hib := domain.SessionStatusHibernated
 	chk := "s3://checkpoints/isess-1"
-	updated, err := repos.Sessions.UpdateSession(ctx, sess.ID, InteractiveSessionUpdate{
+	updated, err := repos.Sessions.UpdateSession(ctx, sess.ID.String(), InteractiveSessionUpdate{
 		Status: &hib, CheckpointRef: &chk,
 	})
 	if err != nil || updated.Status != domain.SessionStatusHibernated || updated.HibernatedAt == nil {
 		t.Fatalf("UpdateSession hibernate: %+v err=%v", updated, err)
 	}
-	deleted, err := repos.Sessions.DeleteSession(ctx, sess.ID)
+	deleted, err := repos.Sessions.DeleteSession(ctx, sess.ID.String())
 	if err != nil || !deleted {
 		t.Fatalf("DeleteSession: deleted=%v err=%v", deleted, err)
 	}
-	if _, err := repos.Sessions.GetSession(ctx, sess.ID); !domain.IsCode(err, domain.ErrCodeNotFound) {
+	if _, err := repos.Sessions.GetSession(ctx, sess.ID.String()); !domain.IsCode(err, domain.ErrCodeNotFound) {
 		t.Fatalf("expected ErrCodeNotFound after DeleteSession, got %v", err)
 	}
 
@@ -788,5 +790,34 @@ func TestSessionsGrantsEventsAndConnections(t *testing.T) {
 	allConns, err := repos.Connections.ListProviderConnections(ctx, "user:alice", true)
 	if err != nil || len(allConns) != 1 {
 		t.Fatalf("expected 1 total provider connection, got %d", len(allConns))
+	}
+}
+
+func TestJSONHelpers_PropagateMarshalAndUnmarshalErrors(t *testing.T) {
+	if _, err := marshalJSONObj(map[string]any{"bad": make(chan int)}); !domain.IsCode(err, domain.ErrCodeValidation) {
+		t.Fatalf("marshalJSONObj(chan) err = %v, want ErrCodeValidation", err)
+	}
+	if _, err := marshalJSONSlice([]any{make(chan int)}); !domain.IsCode(err, domain.ErrCodeValidation) {
+		t.Fatalf("marshalJSONSlice(chan) err = %v, want ErrCodeValidation", err)
+	}
+	if _, err := unmarshalJSONObj("{corrupt json"); err == nil {
+		t.Fatal("unmarshalJSONObj(corrupt) = nil, want error")
+	}
+	if _, err := unmarshalJSONStringSlice("[corrupt"); err == nil {
+		t.Fatal("unmarshalJSONStringSlice(corrupt) = nil, want error")
+	}
+	if _, err := unmarshalJSONRoleSlice("[corrupt"); err == nil {
+		t.Fatal("unmarshalJSONRoleSlice(corrupt) = nil, want error")
+	}
+	if _, err := unmarshalJSONMapSlice("[corrupt"); err == nil {
+		t.Fatal("unmarshalJSONMapSlice(corrupt) = nil, want error")
+	}
+
+	// Empty / blank values still decode cleanly to initialized non-nil containers.
+	if obj, err := unmarshalJSONObj(""); err != nil || obj == nil || len(obj) != 0 {
+		t.Fatalf("unmarshalJSONObj('') = (%v, %v), want empty non-nil map", obj, err)
+	}
+	if sl, err := unmarshalJSONStringSlice(""); err != nil || sl == nil || len(sl) != 0 {
+		t.Fatalf("unmarshalJSONStringSlice('') = (%v, %v), want empty non-nil slice", sl, err)
 	}
 }

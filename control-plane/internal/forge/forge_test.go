@@ -25,12 +25,82 @@ func TestNewProviderValidation(t *testing.T) {
 	if _, err := NewProvider(domain.ForgeKindGitHub, "ftp://api.github.com", "", nil); err == nil {
 		t.Fatal("expected error for non-http(s) base URL")
 	}
+	for _, badURL := range []string{
+		"https://user:pass@api.github.com",
+		"https:///missing-host",
+		"https://api.github.com/path#frag",
+	} {
+		if _, err := NewProvider(domain.ForgeKindGitHub, badURL, "", nil); err == nil {
+			t.Fatalf("expected error for invalid base URL %q", badURL)
+		}
+	}
 	gh, err := NewProvider(domain.ForgeKindGitHub, "", "tok", nil)
 	if err != nil {
 		t.Fatalf("NewProvider(github, default URL): %v", err)
 	}
 	if gh.Kind() != domain.ForgeKindGitHub {
 		t.Fatalf("Kind() = %q, want github", gh.Kind())
+	}
+}
+
+func TestForgeSSRFAndCrossOriginRedirectBlocked(t *testing.T) {
+	var evilHits int
+	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		evilHits++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer evil.Close()
+
+	// 1. Default client (nil) rejects loopback, cloud metadata, and non-cluster private IPs fail-closed.
+	ghLoop, err := NewGitHubProvider(evil.URL, "gh-tok", nil)
+	if err != nil {
+		t.Fatalf("NewGitHubProvider loopback URL: %v", err)
+	}
+	if _, err := ghLoop.PullsSince(context.Background(), "acme/app", ""); err == nil {
+		t.Fatal("expected default GitHubProvider to block loopback SSRF unconditionally")
+	}
+	ghMeta, err := NewGitHubProvider("http://169.254.169.254", "gh-tok", nil)
+	if err != nil {
+		t.Fatalf("NewGitHubProvider metadata URL: %v", err)
+	}
+	if _, err := ghMeta.PullsSince(context.Background(), "acme/app", ""); err == nil {
+		t.Fatal("expected default GitHubProvider to block metadata SSRF")
+	}
+	ghPriv, err := NewGitHubProvider("http://10.0.0.1", "gh-tok", nil)
+	if err != nil {
+		t.Fatalf("NewGitHubProvider private IP URL: %v", err)
+	}
+	if _, err := ghPriv.PullsSince(context.Background(), "acme/app", ""); err == nil {
+		t.Fatal("expected default GitHubProvider to block RFC1918 private IP SSRF")
+	}
+
+	// 2. Non-loopback default client blocks dialing loopback IPs (DNS rebinding protection).
+	ghDefault, err := NewGitHubProvider("", "gh-tok", nil)
+	if err != nil {
+		t.Fatalf("NewGitHubProvider default: %v", err)
+	}
+	if tr, ok := ghDefault.http.client.Transport.(*http.Transport); !ok || tr.DialContext == nil {
+		t.Fatal("expected default GitHubProvider to wire httpx DialContext")
+	} else if conn, dialErr := tr.DialContext(context.Background(), "tcp", "127.0.0.1:80"); dialErr == nil {
+		_ = conn.Close()
+		t.Fatal("expected default GitHubProvider DialContext to block loopback IP")
+	}
+
+	// 3. Cross-origin redirect is blocked even when caller provides an httptest client.
+	redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, evil.URL+"/steal", http.StatusFound)
+	}))
+	defer redir.Close()
+
+	ghRedir, err := NewGitHubProvider(redir.URL, "gh-secret", redir.Client())
+	if err != nil {
+		t.Fatalf("NewGitHubProvider redirector: %v", err)
+	}
+	if _, err := ghRedir.PullsSince(context.Background(), "acme/app", ""); err == nil {
+		t.Fatal("expected cross-origin redirect to be rejected")
+	}
+	if evilHits != 0 {
+		t.Fatalf("evil redirect target received %d hits, want 0", evilHits)
 	}
 }
 
@@ -54,7 +124,7 @@ func TestGitHubProvider_PaginationCommitAndRateLimit(t *testing.T) {
 					"updated_at":       "2026-06-01T12:00:00Z",
 					"html_url":         "https://github.com/acme/app/pull/30",
 					"merge_commit_sha": "sha-30",
-					"head":             map[string]any{"ref": "sortie/c1--s3"},
+					"head":             map[string]any{"ref": "ao/c1--s3"},
 				},
 			})
 		case r.URL.Path == "/repos/acme/app/pulls" && r.URL.Query().Get("page") == "2":
@@ -322,7 +392,7 @@ func TestParsePullRequestWebhook(t *testing.T) {
 			"updated_at": "2026-06-01T15:00:01Z",
 			"html_url": "https://github.com/acme/core/pull/99",
 			"merge_commit_sha": "deadbeef",
-			"head": {"ref": "sortie/chg--st1"},
+			"head": {"ref": "ao/chg--st1"},
 			"merge_commit": {"message": "Merge #99\n\nStory: chg/st1"}
 		}
 	}`)
@@ -335,7 +405,7 @@ func TestParsePullRequestWebhook(t *testing.T) {
 	if err != nil || !matched {
 		t.Fatalf("GitHub ParsePullRequestWebhook = (%+v, %v, %v)", ev, matched, err)
 	}
-	if ev.Forge != domain.ForgeKindGitHub || ev.Repository != "acme/core" || ev.DeliveryID != "gh-99" || ev.PR.Number != 99 || ev.PR.HeadBranch != "sortie/chg--st1" {
+	if ev.Forge != domain.ForgeKindGitHub || ev.Repository != "acme/core" || ev.DeliveryID != "gh-99" || ev.PR.Number != 99 || ev.PR.HeadBranch != "ao/chg--st1" {
 		t.Fatalf("unexpected GitHub WebhookPREvent: %+v", ev)
 	}
 

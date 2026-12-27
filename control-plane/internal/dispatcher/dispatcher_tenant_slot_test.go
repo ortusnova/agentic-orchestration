@@ -22,11 +22,7 @@ type slotTestLedger struct {
 func newSlotTestLedger(records ...StoryRecord) *slotTestLedger {
 	m := make(map[tenantSlotKey]StoryRecord, len(records))
 	for _, r := range records {
-		tid := r.TenantID
-		if tid == "" {
-			tid = DefaultTenantID
-		}
-		m[tenantSlotKey{tenantID: tid, id: r.StoryID}] = r
+		m[tenantSlotKey{tenantID: r.TenantID, id: r.StoryID}] = r
 	}
 	return &slotTestLedger{stories: m}
 }
@@ -46,9 +42,6 @@ func (l *slotTestLedger) ListDispatchable(_ context.Context) ([]StoryRecord, err
 func (l *slotTestLedger) GetStoryForTenant(_ context.Context, tenantID, storyID string) (StoryRecord, bool, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if tenantID == "" {
-		tenantID = DefaultTenantID
-	}
 	r, ok := l.stories[tenantSlotKey{tenantID: tenantID, id: storyID}]
 	return r, ok, nil
 }
@@ -56,9 +49,6 @@ func (l *slotTestLedger) GetStoryForTenant(_ context.Context, tenantID, storyID 
 func (l *slotTestLedger) SetStatus(tenantID, storyID, status string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if tenantID == "" {
-		tenantID = DefaultTenantID
-	}
 	k := tenantSlotKey{tenantID: tenantID, id: storyID}
 	if r, ok := l.stories[k]; ok {
 		r.Status = status
@@ -70,9 +60,6 @@ func (l *slotTestLedger) MarkDispatched(ctx context.Context, storyID, runID stri
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	tid := TenantIDFromContext(ctx)
-	if tid == "" {
-		tid = DefaultTenantID
-	}
 	l.dispatched = append(l.dispatched, tid+":"+storyID+":"+runID)
 	k := tenantSlotKey{tenantID: tid, id: storyID}
 	if r, ok := l.stories[k]; ok {
@@ -199,12 +186,11 @@ func TestDispatcher_DeliveredStatusFreesInFlightSlot(t *testing.T) {
 	hatchet := &slotTestHatchet{}
 
 	d, err := New(Config{
-		DeployEnv:   "test",
-		Catalog:     cat,
-		Ledger:      ledger,
-		Tokens:      minter,
-		Hatchet:     hatchet,
-		MultiTenant: true,
+		DeployEnv: "test",
+		Catalog:   cat,
+		Ledger:    ledger,
+		Tokens:    minter,
+		Hatchet:   hatchet,
 	})
 	if err != nil {
 		t.Fatalf("New: %v", err)
@@ -256,7 +242,6 @@ func TestDispatcher_HAAdvisoryLockPreventsDoubleDispatch(t *testing.T) {
 		Hatchet:         hatchet,
 		Locker:          locker,
 		AdvisoryLockKey: 4242,
-		MultiTenant:     true,
 	})
 	if err != nil {
 		t.Fatalf("New d1: %v", err)
@@ -269,7 +254,6 @@ func TestDispatcher_HAAdvisoryLockPreventsDoubleDispatch(t *testing.T) {
 		Hatchet:         hatchet,
 		Locker:          locker,
 		AdvisoryLockKey: 4242,
-		MultiTenant:     true,
 	})
 	if err != nil {
 		t.Fatalf("New d2: %v", err)
@@ -325,12 +309,11 @@ func TestDispatcher_CrossTenantInFlightAndWorkClassIsolation(t *testing.T) {
 	var callbackLog []string
 
 	d, err := New(Config{
-		DeployEnv:   "test",
-		Catalog:     cat,
-		Ledger:      ledger,
-		Tokens:      minter,
-		Hatchet:     hatchet,
-		MultiTenant: true,
+		DeployEnv: "test",
+		Catalog:   cat,
+		Ledger:    ledger,
+		Tokens:    minter,
+		Hatchet:   hatchet,
 		OnAttemptDispatched: func(_ context.Context, tenantID string, story StoryRecord, out DispatchOutcome) {
 			callbackLog = append(callbackLog, tenantID+":"+story.StoryID+":"+out.WorkflowRunID)
 		},
@@ -405,12 +388,11 @@ func TestDispatcher_TenantWorkClassResolverOverridesPolicy(t *testing.T) {
 
 	ledger := newSlotTestLedger(sAllowed, sDenied, sErrTenant)
 	d, err := New(Config{
-		DeployEnv:   "test",
-		Catalog:     baseCat,
-		Ledger:      ledger,
-		Tokens:      &slotTestTokenMinter{},
-		Hatchet:     &slotTestHatchet{},
-		MultiTenant: true,
+		DeployEnv: "test",
+		Catalog:   baseCat,
+		Ledger:    ledger,
+		Tokens:    &slotTestTokenMinter{},
+		Hatchet:   &slotTestHatchet{},
 		WorkClassResolver: func(_ context.Context, tenantID string) (*workclass.Catalog, error) {
 			switch tenantID {
 			case "tenant-a":

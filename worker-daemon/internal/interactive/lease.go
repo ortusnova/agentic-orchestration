@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/workspace"
@@ -76,7 +77,7 @@ type BrokerSpec struct {
 // BrokerHandle represents a running human-first acp-broker instance.
 type BrokerHandle struct {
 	URL         string
-	ViewerToken string
+	ViewerToken secret.Secret
 	Stop        func(ctx context.Context) error
 }
 
@@ -251,8 +252,11 @@ func (m *LeaseManager) ActiveSessionIDs() []string {
 }
 
 // Touch resets the idle hibernation timer for an active interactive lease.
-func (m *LeaseManager) Touch(sessionID string) error {
-	return m.sendControl(context.Background(), sessionID, controlRequest{op: opTouch})
+func (m *LeaseManager) Touch(ctx context.Context, sessionID string) error {
+	if ctx == nil {
+		return errors.New("interactive: context is required")
+	}
+	return m.sendControl(ctx, sessionID, controlRequest{op: opTouch})
 }
 
 // Checkpoint syncs/checkpoints the workspaces of an active interactive lease,
@@ -368,7 +372,7 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 
 	materialized := make([]*workspace.MaterializedWorkspace, 0, len(bindings))
 	cleanupWorkspaces := func() {
-		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
 		for _, ws := range materialized {
 			_ = m.workspaces.Cleanup(cleanCtx, ws)
@@ -451,7 +455,7 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 			ResumedFrom:  req.ResumeCheckpointRef,
 		})
 		if err != nil {
-			relCtx, relCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 			_ = m.leaser.Release(relCtx, sb)
 			relCancel()
 			cleanupWorkspaces()
@@ -477,11 +481,11 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 	if _, exists := m.active[req.SessionID]; exists {
 		m.mu.Unlock()
 		if brokerHandle.Stop != nil {
-			stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			stopCtx, stopCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			_ = brokerHandle.Stop(stopCtx)
 			stopCancel()
 		}
-		relCtx, relCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		_ = m.leaser.Release(relCtx, sb)
 		relCancel()
 		cleanupWorkspaces()
@@ -542,7 +546,7 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 	}
 
 	teardown := func(state LeaseState, reason string, ckptRef string, syncRes []workspace.SyncResult) LeaseResult {
-		stopCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 		defer cancel()
 		if brokerHandle.Stop != nil {
 			_ = brokerHandle.Stop(stopCtx)
@@ -572,6 +576,8 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 			res.HibernatedAt = &now
 		case LeaseStateStopped:
 			res.StoppedAt = &now
+		case LeaseStateRunning, LeaseStateFailed:
+			// Running/failed states do not populate hibernated or stopped timestamps.
 		}
 		if m.callbacks != nil {
 			m.callbacks.OnLeaseEnded(stopCtx, res)
@@ -599,7 +605,7 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 	for {
 		select {
 		case <-ctx.Done():
-			cctx, ccancel := context.WithTimeout(context.Background(), 15*time.Second)
+			cctx, ccancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 			ref, syncRes, _ := checkpointAll(cctx)
 			ccancel()
 			res := teardown(LeaseStateHibernated, "context cancelled", ref, syncRes)

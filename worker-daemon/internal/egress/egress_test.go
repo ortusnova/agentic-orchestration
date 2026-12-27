@@ -26,18 +26,18 @@ const valid = `{
   "credential_hosts": ["api.anthropic.com"]
 }`
 
-// sortieOffer is run.egress as Sortie's workflow reference shows it for
-// a homelab job (agent-platform/job-egress-policy): no version, the
+// controlPlaneOffer is run.egress as the control plane workflow reference shows
+// it for a homelab job (agent-platform/job-egress-policy): no version, the
 // source's four members, every list present, and the port a string.
-const sortieOffer = `{
-  "source": {"repository": "homelab", "branch": "main", "commit": "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "file": ".sortie/egress.yaml"},
+const controlPlaneOffer = `{
+  "source": {"repository": "homelab", "branch": "main", "commit": "4b825dc642cb6eb9a060e54bf8d69288fbee4904", "file": ".ao/egress.yaml"},
   "harness": {"hosts": [{"host": "models.opencode.ai", "reason": "the agent harness reaches its models"}], "udp": [], "private": []},
   "repository": {"hosts": [{"host": "deb.debian.org", "reason": "apt installs the build's packages"}], "udp": [{"cidr": "0.0.0.0/0", "port": "123", "reason": "NTP"}], "private": []},
   "credential_hosts": ["api.anthropic.com"]
 }`
 
-func TestParseSortiesOffer(t *testing.T) {
-	e, err := Parse(json.RawMessage(sortieOffer))
+func TestParseControlPlaneOffer(t *testing.T) {
+	e, err := Parse(json.RawMessage(controlPlaneOffer))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,7 +181,7 @@ func TestPorts(t *testing.T) {
 	}
 	b, _ := json.Marshal(protocol.EgressUDP{CIDR: "0.0.0.0/0", Port: "123"})
 	if !strings.Contains(string(b), `"port":"123"`) {
-		t.Errorf("a single port marshals as %s, want a string, as Sortie sends it", b)
+		t.Errorf("a single port marshals as %s, want a string, as the control plane sends it", b)
 	}
 	if _, err := Parse(json.RawMessage(`{"harness": {"hosts": [{"host": "intranet", "reason": "a single-label name"}]}}`)); err != nil {
 		t.Errorf("a single-label name: %v", err)

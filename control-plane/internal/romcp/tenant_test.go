@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 type staticAuth struct {
@@ -41,8 +43,7 @@ func TestROMCP_MultiTenantFailClosedAndPropagation(t *testing.T) {
 
 	auth := &IntrospectAuthenticator{
 		IdentityHeader: DefaultIdentityHeader,
-		InternalTokens: []string{"static-internal-secret"},
-		MultiTenant:    true,
+		InternalTokens: []secret.Secret{secret.New("static-internal-secret")},
 		Introspect: func(_ context.Context, token string) (*TokenGrant, error) {
 			switch token {
 			case "tok-tenant-a":
@@ -67,7 +68,6 @@ func TestROMCP_MultiTenantFailClosedAndPropagation(t *testing.T) {
 
 	router, err := NewRouter(Config{
 		Authenticator: auth,
-		MultiTenant:   true,
 		FactoryState: FactoryStateConfig{
 			PlanningProvider: planning,
 			EgressUsageProvider: func(ctx context.Context, _, _ string) (any, error) {
@@ -150,7 +150,6 @@ func TestROMCP_MultiTenantFailClosedAndPropagation(t *testing.T) {
 	//    even when a custom Authenticator omits TenantID.
 	srv, err := NewFactoryStateServer(FactoryStateConfig{
 		Authenticator:    staticAuth{id: Identity{Worker: "custom", Flow: "mcp"}},
-		MultiTenant:      true,
 		PlanningProvider: planning,
 	})
 	if err != nil {
@@ -179,11 +178,10 @@ func TestROMCP_SingleTenantDefaultAndExplicitOverride(t *testing.T) {
 
 	auth := &IntrospectAuthenticator{
 		IdentityHeader: DefaultIdentityHeader,
-		InternalTokens: []string{"static-internal-secret"},
-		MultiTenant:    false,
+		InternalTokens: []secret.Secret{secret.New("static-internal-secret")},
 		Introspect: func(_ context.Context, token string) (*TokenGrant, error) {
 			switch token {
-			case "tok-legacy":
+			case "tok-no-tenant":
 				return &TokenGrant{Job: "ONS-1", Attempt: 1, Flow: "mcp"}, nil
 			case "tok-explicit":
 				return &TokenGrant{TenantID: "acme", Job: "ONS-2", Attempt: 1, Flow: "mcp"}, nil
@@ -203,72 +201,33 @@ func TestROMCP_SingleTenantDefaultAndExplicitOverride(t *testing.T) {
 		t.Fatalf("NewRouter: %v", err)
 	}
 
-	// Legacy token without tenant_id defaults to "default".
-	rec, rpc := doMCPRequest(t, router, http.MethodPost, "/mcp/ro/factory-state", "w1", "tok-legacy", map[string]any{
+	// Token without tenant_id always fails closed 403.
+	rec, _ := doMCPRequest(t, router, http.MethodPost, "/mcp/ro/factory-state", "w1", "tok-no-tenant", map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
 		"params": map[string]any{"name": "get_goals", "arguments": map[string]any{}},
 	})
-	if rec.Code != http.StatusOK || rpc.Error != nil {
-		t.Fatalf("legacy token status=%d rpcErr=%+v", rec.Code, rpc.Error)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("missing tenant token status=%d, want 403", rec.Code)
 	}
 
-	// Static internal token defaults to "default" in single-tenant mode.
-	rec, rpc = doMCPRequest(t, router, http.MethodPost, "/mcp/ro/factory-state", "", "static-internal-secret", map[string]any{
+	// Unscoped internal token without verified tenant context fails closed 403.
+	rec, _ = doMCPRequest(t, router, http.MethodPost, "/mcp/ro/factory-state", "", "static-internal-secret", map[string]any{
 		"jsonrpc": "2.0", "id": 2, "method": "tools/call",
 		"params": map[string]any{"name": "get_plan_status", "arguments": map[string]any{}},
 	})
-	if rec.Code != http.StatusOK || rpc.Error != nil {
-		t.Fatalf("internal token single-tenant status=%d rpcErr=%+v", rec.Code, rpc.Error)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("unscoped internal token status=%d, want 403", rec.Code)
 	}
 
-	// Explicit tenant_id on token grant is preserved even in single-tenant mode.
-	rec, rpc = doMCPRequest(t, router, http.MethodPost, "/mcp/ro/factory-state", "w1", "tok-explicit", map[string]any{
+	// Explicit tenant_id on token grant succeeds and propagates to provider context.
+	rec, rpc := doMCPRequest(t, router, http.MethodPost, "/mcp/ro/factory-state", "w1", "tok-explicit", map[string]any{
 		"jsonrpc": "2.0", "id": 3, "method": "tools/call",
 		"params": map[string]any{"name": "get_goals", "arguments": map[string]any{}},
 	})
 	if rec.Code != http.StatusOK || rpc.Error != nil {
 		t.Fatalf("explicit tenant token status=%d rpcErr=%+v", rec.Code, rpc.Error)
 	}
-
-	want := []string{DefaultTenantID, DefaultTenantID, "acme"}
-	if len(seenTenants) != len(want) {
-		t.Fatalf("seenTenants=%v, want %v", seenTenants, want)
-	}
-	for i := range want {
-		if seenTenants[i] != want[i] {
-			t.Errorf("seenTenants[%d] = %q, want %q", i, seenTenants[i], want[i])
-		}
-	}
-
-	// Custom DefaultTenantID in single-tenant mode is honored.
-	var customSeen string
-	customSrv, err := NewFactoryStateServer(FactoryStateConfig{
-		Authenticator: &IntrospectAuthenticator{
-			IdentityHeader:  DefaultIdentityHeader,
-			DefaultTenantID: "staging-tenant",
-			Introspect: func(_ context.Context, _ string) (*TokenGrant, error) {
-				return &TokenGrant{Job: "ONS-9", Attempt: 1, Flow: "mcp"}, nil
-			},
-		},
-		DefaultTenantID: "staging-tenant",
-		PlanningProvider: &stubPlanningProvider{
-			goalsFn: func(ctx context.Context, _ string, _ int) (any, error) {
-				customSeen = TenantIDFromContext(ctx)
-				return map[string]any{}, nil
-			},
-			planStatusFn: func(_ context.Context, _, _ string, _ int) (any, error) {
-				return map[string]any{}, nil
-			},
-		},
-	})
-	if err != nil {
-		t.Fatalf("NewFactoryStateServer custom: %v", err)
-	}
-	rec, rpc = doMCPRequest(t, customSrv, http.MethodPost, "/mcp/ro/factory-state", "w1", "any", map[string]any{
-		"jsonrpc": "2.0", "id": 4, "method": "tools/call",
-		"params": map[string]any{"name": "get_goals", "arguments": map[string]any{}},
-	})
-	if rec.Code != http.StatusOK || rpc.Error != nil || customSeen != "staging-tenant" {
-		t.Fatalf("custom default tenant status=%d rpcErr=%+v seen=%q", rec.Code, rpc.Error, customSeen)
+	if len(seenTenants) != 1 || seenTenants[0] != "acme" {
+		t.Fatalf("seenTenants=%v, want [acme]", seenTenants)
 	}
 }

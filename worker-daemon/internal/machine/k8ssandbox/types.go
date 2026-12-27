@@ -311,8 +311,10 @@ type StatusDetails struct {
 }
 
 // StatusCause is one cause entry inside StatusDetails.
+// Note: Kubernetes metav1.StatusCause marshals its Type (CauseType) field under
+// the JSON key "reason" (not "type").
 type StatusCause struct {
-	Type    string `json:"type,omitempty"`
+	Type    string `json:"reason,omitempty"`
 	Message string `json:"message,omitempty"`
 	Field   string `json:"field,omitempty"`
 }

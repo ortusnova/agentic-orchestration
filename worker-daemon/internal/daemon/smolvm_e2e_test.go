@@ -61,8 +61,8 @@ func TestSmolvmEndToEnd(t *testing.T) {
 	h.fake.Offer(fakecp.Job{
 		ID: id, Attempt: 1,
 		Requires: protocol.Requires{CPU: protocol.Min(1), MemGiB: protocol.Min(1), DiskGiB: protocol.Min(2)},
-		Run:      protocol.Run{Backend: "smolvm", Image: testImage, Command: "sh", Args: []string{"-c", e2eAgent}, Env: map[string]string{"SORTIE_ISSUE_IDENTIFIER": id}},
-		Seed:     seedBundle(t, "sortie/"+id), StdioInput: []string{"hello agent\n"},
+		Run:      protocol.Run{Backend: "smolvm", Image: testImage, Command: "sh", Args: []string{"-c", e2eAgent}, Env: map[string]string{"AO_ISSUE_IDENTIFIER": id}},
+		Seed:     seedBundle(t, "ao/"+id), StdioInput: []string{"hello agent\n"},
 	})
 	var tokens map[string]string
 	h.waitFor("the report", 5*time.Minute, func() bool {
@@ -213,11 +213,11 @@ func TestSmolvmEgressEndToEnd(t *testing.T) {
 	h.fake.Offer(fakecp.Job{
 		ID: id, Attempt: 1, Requires: requires,
 		Run: protocol.Run{Backend: "smolvm", Image: testImage, Command: "sh", Args: []string{"-c", e2eEgressCheck},
-			Env: map[string]string{"SORTIE_ISSUE_IDENTIFIER": id, "ALLOWED": allowed, "DENIED": denied, "NESTED_SCRIPT": nested,
+			Env: map[string]string{"AO_ISSUE_IDENTIFIER": id, "ALLOWED": allowed, "DENIED": denied, "NESTED_SCRIPT": nested,
 				"PRIVATE_NAME": privName, "PRIVATE_ADDR": privAddr, "PRIVATE_PORT": privPort,
 				"RANGE_ADDR": rangeAddr, "OUTSIDE_ADDR": outsideAddr}},
 		Egress: &protocol.Egress{Repository: &protocol.EgressPolicy{Hosts: hosts, Private: private}},
-		Seed:   seedBundle(t, "sortie/"+id), StdioInput: []string{"go\n"},
+		Seed:   seedBundle(t, "ao/"+id), StdioInput: []string{"go\n"},
 	})
 	h.waitFor("the report", 15*time.Minute, func() bool { return h.fake.Count("report", id, 1) > 0 })
 	out := h.fake.StdioOutput(id, 1)

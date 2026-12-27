@@ -80,7 +80,7 @@ func TestSmolvmCreateArgsRepoMountsAndTraversalRejection(t *testing.T) {
 		{GuestPath: "/workspace/../etc", RelPath: "../etc", ReadOnly: true},
 		{GuestPath: "/etc/passwd", ReadOnly: true},
 		{GuestPath: "/workspace/.git/hooks", RelPath: ".git/hooks", ReadOnly: true},
-		{GuestPath: "/workspace/.sortie/x", RelPath: ".sortie/x", ReadOnly: true},
+		{GuestPath: "/workspace/.ao/x", RelPath: ".ao/x", ReadOnly: true},
 		{GuestPath: "/workspace/.repos/a:ro", HostPath: "/tmp/a", ReadOnly: true},
 	}
 	for _, bm := range badMounts {

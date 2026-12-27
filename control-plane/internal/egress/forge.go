@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -24,6 +23,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // ForgeTokensPath is where control-plane registers an attempt's GitHub tokens:
@@ -279,8 +280,8 @@ func (g *Gate) serveForge(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "this egress gate takes no GitHub tokens", http.StatusNotFound)
 		return
 	}
-	if t := bearer(r.Header.Get("Authorization")); t == "" || subtle.ConstantTimeCompare([]byte(t), []byte(g.controlToken)) != 1 {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="sortie-control"`)
+	if t := bearer(r.Header.Get("Authorization")); t == "" || !g.controlToken.Equal(secret.New(t)) {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="ao-control"`)
 		http.Error(w, "the control token is required", http.StatusUnauthorized)
 		return
 	}
@@ -294,12 +295,9 @@ func (g *Gate) serveForge(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(reg.TenantID) == "" {
 			reg.TenantID = strings.TrimSpace(r.Header.Get("X-Tenant-ID"))
 		}
-		if g.cfg.MultiTenant && strings.TrimSpace(reg.TenantID) == "" {
-			http.Error(w, "tenant_id is required in multi-tenant mode", http.StatusBadRequest)
+		if strings.TrimSpace(reg.TenantID) == "" {
+			http.Error(w, "tenant_id is required", http.StatusBadRequest)
 			return
-		}
-		if !g.cfg.MultiTenant && strings.TrimSpace(reg.TenantID) == "" && strings.TrimSpace(g.cfg.DefaultTenantID) != "" {
-			reg.TenantID = strings.TrimSpace(g.cfg.DefaultTenantID)
 		}
 		if err := reg.validate(); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -316,12 +314,9 @@ func (g *Gate) serveForge(w http.ResponseWriter, r *http.Request) {
 		if tenantID == "" {
 			tenantID = strings.TrimSpace(r.Header.Get("X-Tenant-ID"))
 		}
-		if g.cfg.MultiTenant && tenantID == "" {
-			http.Error(w, "tenant_id is required in multi-tenant mode", http.StatusBadRequest)
+		if tenantID == "" {
+			http.Error(w, "tenant_id is required", http.StatusBadRequest)
 			return
-		}
-		if !g.cfg.MultiTenant && tenantID == "" && strings.TrimSpace(g.cfg.DefaultTenantID) != "" {
-			tenantID = strings.TrimSpace(g.cfg.DefaultTenantID)
 		}
 		job := r.URL.Query().Get("job")
 		attempt, err := strconv.ParseUint(r.URL.Query().Get("attempt"), 10, 64)
@@ -779,11 +774,11 @@ func forgeProfileScoped(up forgeUpstreams, capture []string, dir, apiRegex, gitR
 			"credentials":  []string{"github_api", "github_git"},
 			"custom_credentials": map[string]any{
 				"github_api": map[string]any{ // #nosec G101 -- nono reads the token from the capture command
-					"upstream": up.API, "credential_key": "cmd://github_api", "env_var": "SORTIE_GITHUB_API",
+					"upstream": up.API, "credential_key": "cmd://github_api", "env_var": "AO_GITHUB_API",
 					"inject_header": "Authorization", "credential_format": "Bearer {}",
 				},
 				"github_git": map[string]any{ // #nosec G101 -- nono reads the token from the capture command
-					"upstream": up.Git, "credential_key": "cmd://github_git", "env_var": "SORTIE_GITHUB_GIT",
+					"upstream": up.Git, "credential_key": "cmd://github_git", "env_var": "AO_GITHUB_GIT",
 					"inject_mode": "basic_auth",
 				},
 			},
@@ -806,7 +801,12 @@ func (f *forge) startNono(a *attemptNono, profile string) (string, func(), error
 	if err != nil {
 		return "", nil, err
 	}
-	port := l.Addr().(*net.TCPAddr).Port
+	tcpAddr, ok := l.Addr().(*net.TCPAddr)
+	if !ok {
+		_ = l.Close()
+		return "", nil, fmt.Errorf("unexpected listener address type %T", l.Addr())
+	}
+	port := tcpAddr.Port
 	_ = l.Close()
 	home := filepath.Join(a.dir, "home")
 	cmd := exec.CommandContext(ctx, f.cfg.Nono, "--silent", "proxy", "-v", "--listen", "127.0.0.1", "--port", strconv.Itoa(port), // #nosec G204 -- the configuration names nono

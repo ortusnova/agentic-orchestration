@@ -23,7 +23,7 @@ import (
 // repository policy also names.
 func scenarioEgress() *protocol.Egress {
 	return &protocol.Egress{
-		Source:  &protocol.EgressSource{Repository: "homelab", Branch: "main", Commit: "0123abc", File: ".sortie/egress.yaml"},
+		Source:  &protocol.EgressSource{Repository: "homelab", Branch: "main", Commit: "0123abc", File: ".ao/egress.yaml"},
 		Harness: &protocol.EgressPolicy{Hosts: []protocol.EgressHost{{Host: "models.opencode.ai", Reason: "the harness's models"}}},
 		Repository: &protocol.EgressPolicy{
 			Hosts: []protocol.EgressHost{
@@ -174,7 +174,7 @@ func TestAMalformedPolicyGetsNoMachine(t *testing.T) {
 	}
 }
 
-// The fake control plane serves run.egress in the form Sortie sends:
+// The fake control plane serves run.egress in the form the control plane sends:
 // its members, each policy's lists never null, and a UDP port as a
 // string.
 func TestTheFakeServesRunEgress(t *testing.T) {
@@ -375,14 +375,14 @@ func TestAPrivateEntryOfLoopbackGetsNoMachine(t *testing.T) {
 }
 
 // forge-access: The offer carries the job's GitHub access. The daemon
-// writes run.forge to the job's log, per owner, with where Sortie read
+// writes run.forge to the job's log, per owner, with where the control plane read
 // it, so the operator sees what the job may reach on GitHub.
 func TestTheJobLogNamesItsGitHubAccess(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t, defaults())
 	h.offerJob("ONS-40", 1, nil, func(j *fakecp.Job) {
 		j.Run.Forge = &protocol.Forge{
-			Source: protocol.ForgeSource{Repository: "homelab", Branch: "master", Commit: "4b825dc", File: ".sortie/forge.yaml", Declared: true},
+			Source: protocol.ForgeSource{Repository: "homelab", Branch: "master", Commit: "4b825dc", File: ".ao/forge.yaml", Declared: true},
 			Owners: []protocol.ForgeOwner{{Owner: "ortusnova", Permissions: map[string]string{"contents": "write", "pull_requests": "write"},
 				Repositories: []protocol.ForgeRepository{
 					{Repository: "ortusnova/fleet-vm", Permissions: map[string]string{"contents": "write"}},

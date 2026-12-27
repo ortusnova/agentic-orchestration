@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"os"
@@ -432,7 +433,7 @@ func (c *HTTPHatchetLeaseClient) StartLease(ctx context.Context, spec LeaseSpec)
 	}
 
 	var tenantID string
-	if tid, err := tenantIDFromContext(ctx, ""); err == nil && !tid.IsEmpty() {
+	if tid, err := tenantIDFromContext(ctx); err == nil && !tid.IsEmpty() {
 		tenantID = string(tid)
 	}
 
@@ -609,19 +610,22 @@ func mapOrchestratorErr(err error) error {
 		return newSessionError(http.StatusBadRequest, "invalid_hatchet_run_id", "invalid Hatchet workflow run ID")
 	}
 	if errors.Is(err, orchestrator.ErrUnreachable) {
-		return newSessionError(http.StatusBadGateway, "hatchet_unreachable", err.Error())
+		slog.Error("orchestrator unreachable", slog.String("error", defaultErrorRedactor.Scrub(err.Error())))
+		return newSessionError(http.StatusBadGateway, "hatchet_unreachable", "orchestrator service unavailable")
 	}
 	if errors.Is(err, orchestrator.ErrResponseRead) {
-		return newSessionError(http.StatusBadGateway, "hatchet_read_error", err.Error())
+		slog.Error("orchestrator response read failed", slog.String("error", defaultErrorRedactor.Scrub(err.Error())))
+		return newSessionError(http.StatusBadGateway, "hatchet_read_error", "failed reading orchestrator response")
 	}
 	if httpErr, ok := errors.AsType[*orchestrator.HTTPError](err); ok {
-		msg := httpErr.Message
-		if msg == "" {
-			msg = fmt.Sprintf("Hatchet returned HTTP %d", httpErr.StatusCode)
-		}
-		return newSessionError(http.StatusBadGateway, "hatchet_error", msg)
+		slog.Error("orchestrator returned HTTP error",
+			slog.Int("status", httpErr.StatusCode),
+			slog.String("error", defaultErrorRedactor.Scrub(httpErr.Message)),
+		)
+		return newSessionError(http.StatusBadGateway, "hatchet_error", "orchestrator request failed")
 	}
-	return newSessionError(http.StatusBadGateway, "hatchet_error", err.Error())
+	slog.Error("orchestrator error", slog.String("error", defaultErrorRedactor.Scrub(err.Error())))
+	return newSessionError(http.StatusBadGateway, "hatchet_error", "orchestrator request failed")
 }
 
 // LocalLeaseEvent records one operation invoked on LocalHatchetLeaseClient.

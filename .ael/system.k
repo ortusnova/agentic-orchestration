@@ -154,6 +154,8 @@ ext.Deployable("ao_control") {
         ref.interface("acp_tunnel"),
     ]
     uses = [
+        ael.Use(ref.component("pkg_httpx")) { purpose = "Enforce post-DNS SSRF IP filtering, redirect controls, TLS 1.2+, and hardened HTTP server/JSON decoding across control-plane modules." }
+        ael.Use(ref.component("pkg_secret")) { purpose = "Hold credentials in self-redacting secret.Secret values and consolidate text scrubbing onto pkg/secret.Redactor across control-plane modules." }
         ael.Use(ref.component("workclass_policy")) { purpose = "Evaluate canonical WorkClass admission, budget, and protected_paths policies fail-closed." }
         ael.Use(ref.component("openspec")) { purpose = "Validate and import optional Git-versioned OpenSpec plans, breakdowns, and story DAGs." }
         ael.Use(ref.component("idp")) { purpose = "Authenticate human principals, enforce RBAC roles (operator/planner/approver), and support optional MFA step-up." }
@@ -185,6 +187,7 @@ ext.Deployable("worker_daemon") {
     implements = [ref.interface("compute_fabric")]
     preserves = [ref.invariant("worker_capability_admission")]
     uses = [
+        ael.Use(ref.component("pkg_secret")) { purpose = "Hold credentials in self-redacting secret.Secret values and scrub diagnostics with the shared Redactor." }
         ael.Use(ref.component("workclass_policy")) { purpose = "Enforce canonical WorkClass gates, security boundaries, and protected_paths fail-closed across adapters and stewards." }
         ael.Use(ref.component("pomerium")) { purpose = "Authenticate outbound mTLS connections from remote worker hosts." }
         ael.Use(ref.component("hatchet")) { via = [ref.interface("hatchet_grpc")], purpose = "Register capabilities/packs/baselines and execute durable workflow steps." }
@@ -217,6 +220,9 @@ ext.Deployable("acp_broker") {
     placement = "in_sandbox"
     binary = "acp-broker"
     runtime = "go_static_binary"
+    uses = [
+        ael.Use(ref.component("pkg_secret")) { purpose = "Hold tokens in self-redacting secret.Secret values and scrub logs/transcripts/OTLP spans with the shared Redactor." }
+    ]
     forbids = [
         ael.Forbid(ref.component("ao_control")) { reason = "In-sandbox broker never imports control-plane packages." }
         ael.Forbid(ref.component("worker_daemon")) { reason = "In-sandbox broker never imports host worker-daemon packages." }
@@ -232,9 +238,36 @@ ext.Deployable("smol_builder") {
     binary = "smol-builder"
     runtime = "go_cli"
     implements = [ref.interface("sandbox_factory_target")]
+    uses = [
+        ael.Use(ref.component("pkg_secret")) { purpose = "Hold upstream API tokens in self-redacting secret.Secret values." }
+    ]
     forbids = [
         ael.Forbid(ref.component("ao_control")) { reason = "Build tool never imports control-plane packages." }
         ael.Forbid(ref.component("worker_daemon")) { reason = "Build tool never imports worker-daemon packages." }
+    ]
+}
+
+ext.Library("pkg_httpx") {
+    title = "Hardened HTTP Client, Server & JSON Library (Go pkg/httpx)"
+    statement = "Pure Go stdlib library enforcing post-DNS SSRF IP filtering, explicit redirect policies, TLS 1.2+ defaults, hardened http.Server constructors, and bounded JSON decoding."
+    runtime = "go_library"
+    forbids = [
+        ael.Forbid(ref.component("ao_control")) { reason = "pkg/httpx is a pure leaf library and never imports control-plane packages." }
+        ael.Forbid(ref.component("worker_daemon")) { reason = "pkg/httpx is a pure leaf library and never imports worker-daemon packages." }
+        ael.Forbid(ref.component("org_context")) { reason = "pkg/httpx has zero coupling to optional org-context." }
+        ael.Forbid(ref.component("hatchet")) { reason = "pkg/httpx is pure HTTP stdlib hardening with no orchestrator coupling." }
+    ]
+}
+
+ext.Library("pkg_secret") {
+    title = "Self-Redacting Secret & Redactor Library (Go pkg/secret)"
+    statement = "Pure Go stdlib library providing self-redacting Secret wrappers (slog.LogValuer/Stringer/Marshaler) and a thread-safe Redactor combining literal and canonical pattern scrubbing."
+    runtime = "go_library"
+    forbids = [
+        ael.Forbid(ref.component("ao_control")) { reason = "pkg/secret is a pure leaf library and never imports control-plane packages." }
+        ael.Forbid(ref.component("worker_daemon")) { reason = "pkg/secret is a pure leaf library and never imports worker-daemon packages." }
+        ael.Forbid(ref.component("org_context")) { reason = "pkg/secret has zero coupling to optional org-context." }
+        ael.Forbid(ref.component("hatchet")) { reason = "pkg/secret is pure stdlib secret handling with no orchestrator coupling." }
     ]
 }
 
@@ -274,6 +307,8 @@ ext.Deployable("org_context") {
     runtime = "go_single_binary"
     implements = [ref.interface("org_context_mcp")]
     uses = [
+        ael.Use(ref.component("pkg_httpx")) { purpose = "Enforce post-DNS SSRF IP filtering, redirect controls, TLS 1.2+, and hardened HTTP server defaults for org-context." }
+        ael.Use(ref.component("pkg_secret")) { purpose = "Hold credentials in self-redacting secret.Secret values and consolidate text scrubbing onto pkg/secret.Redactor." }
         ael.Use(ref.component("cnpg")) { purpose = "Store pgvector embeddings and FTS index." }
         ael.Use(ref.component("ao_control")) { via = [ref.interface("egress_proxy")], purpose = "Call embedding model alias through egress metering." }
     ]
@@ -300,6 +335,8 @@ ael.Constraint("deployment_agnostic_platform") {
     scope = [
         ref.component("ao_control"),
         ref.component("worker_daemon"),
+        ref.component("pkg_httpx"),
+        ref.component("pkg_secret"),
         ref.component("workclass_policy"),
         ref.component("openspec"),
         ref.component("acp_broker"),
@@ -316,6 +353,8 @@ ael.Constraint("ao_runtime_tool_agnostic") {
     scope = [
         ref.component("ao_control"),
         ref.component("worker_daemon"),
+        ref.component("pkg_httpx"),
+        ref.component("pkg_secret"),
         ref.component("workclass_policy"),
     ]
 }
@@ -394,13 +433,36 @@ ael.Invariant("tenant_scoped_provider_routing_and_credentials") {
 
 ael.Invariant("write_to_effect_control_plane_wiring") {
     title = "Write-to-Effect Control-Plane Wiring (No Dead-End Catalog/Policy Tables)"
-    statement = "Every persisted tenant catalog, routing, credential, quota, or policy record exposed via control_api must be consumed by its runtime dataplane and proven by behavioral two-tenant tests showing API mutations alter live execution (or explicitly tracked as an architecture-reviewed impl.Gap)."
+    statement = "Every persisted tenant catalog, routing, credential, quota, or policy record exposed via control_api must be consumed by its runtime dataplane and proven end-to-end by behavioral two-tenant tests showing API mutations alter live execution."
     category = "consistency"
     scope = [
         ref.component("api_http"),
         ref.component("api_store_tenant"),
         ref.component("cp_egress"),
         ref.component("acp_gateway"),
+    ]
+}
+
+ael.Invariant("injectable_core_services") {
+    title = "Injectable Core Domain Services Shared Across HTTP & Server CLI"
+    statement = "Domain business logic lives in DI-injectable, transport-agnostic core services shared by both thin api_http controllers and in-process ao_control_cli server/admin commands (zero business logic in HTTP handlers; zero HTTP calls from the server/admin CLI)."
+    category = "consistency"
+    scope = [
+        ref.component("ao_control_cli"),
+        ref.component("api_http"),
+        ref.component("api_store_system"),
+        ref.component("api_store_tenant"),
+    ]
+}
+
+ael.Invariant("always_multitenant_single_config_plane") {
+    title = "Always Multi-Tenant & Single Configuration Plane"
+    statement = "ao executes one always-multi-tenant code path with zero single-tenant mode toggle or if !MultiTenant static-flag/ConfigMap fallbacks; all tenant/domain configuration lives strictly in the database, and remote ao workstation CLIs read installation defaults from $XDG_CONFIG_HOME/ao/config.yml with zero infrastructure-repo coupling."
+    category = "consistency"
+    scope = [
+        ref.component("ao_control_cli"),
+        ref.component("api_http"),
+        ref.component("ao_cli"),
     ]
 }
 
@@ -508,7 +570,7 @@ ael.Decision("lean_modular_monolith_control_plane") {
 ael.Decision("rbac_and_postgres_approval_custody") {
     title = "Split Concerns: IdP RBAC + Postgres Approval Ledger, Git for Code/Specs/CODEOWNERS"
     statement = "User identity, RBAC roles (operator/planner/approver), work/story tracking, and auditable approvals live in ao-control backed by the IdP (OIDC/forward-auth/WebAuthn) and CNPG PostgreSQL; Git holds code, architecture (.ael/), policy (pkg/workclass), prod release pins, and optional OpenSpec design docs protected natively by forge branch rulesets and CODEOWNERS."
-    rationale = "Retires ~1,800 LOC of custom SSH-signed Git history walking (plan-decisions-in-git) and duplicate forge scraping originally built as a pre-RBAC Sortie workaround, keeps workers pure compute with zero local spec-store signature verification, and makes ao-control cleanly redistributable without keys.yaml or FIDO2 SSH ceremony."
+    rationale = "Retires ~1,800 LOC of custom SSH-signed Git history walking (plan-decisions-in-git) and duplicate forge scraping originally built as a pre-RBAC legacy orchestrator workaround, keeps workers pure compute with zero local spec-store signature verification, and makes ao-control cleanly redistributable without keys.yaml or FIDO2 SSH ceremony."
     governs = [ref.component("ao_control"), ref.component("openspec"), ref.component("worker_daemon")]
     rejected_alternatives = {
         git_ssh_walk_as_rbac = "Using SSH-signed Git commits (openspec/decisions/*.yaml, keys.yaml, PLANLIB_ROOT_KEY) as a stand-in for user RBAC duplicates IdP auth, requires custom git-log/ssh-keygen crypto in control plane and workers, and does not cover non-OpenSpec workflows (ops-repair, interactive sessions, remote MCP tasks)."
@@ -517,12 +579,12 @@ ael.Decision("rbac_and_postgres_approval_custody") {
 }
 
 ael.Decision("single_orchestrator_hatchet") {
-    title = "Hatchet as Single Durable Orchestrator (Sortie Retired)"
-    statement = "All autonomous engineering stories, stewards, interactive leases, and warm-vm CI run through Hatchet; Sortie has been retired."
-    rationale = "Running Sortie and Hatchet side-by-side splits scheduling, resource accounting, and session lifecycle across two orchestrators."
+    title = "Hatchet as Single Durable Orchestrator (Legacy Orchestrator Retired)"
+    statement = "All autonomous engineering stories, stewards, interactive leases, and warm-vm CI run through Hatchet; the legacy orchestrator has been retired."
+    rationale = "Running a legacy orchestrator and Hatchet side-by-side splits scheduling, resource accounting, and session lifecycle across two orchestrators."
     governs = [ref.component("hatchet"), ref.component("worker_daemon"), ref.component("ao_control")]
     rejected_alternatives = {
-        dual_sortie_and_hatchet = "Maintaining a frozen 470-commit SQLite Sortie fork alongside Hatchet duplicates dispatch, leasing, and retry loops."
+        dual_orchestrators = "Maintaining a frozen legacy SQLite orchestrator fork alongside Hatchet duplicates dispatch, leasing, and retry loops."
     }
 }
 
@@ -592,12 +654,32 @@ ael.Decision("multi_tenant_uow_store") {
     }
 }
 
+ael.Decision("pre_http_superadmin_tenant_install") {
+    title = "Pre-HTTP Superadmin Platform Tenant Install via Injected Core Services"
+    statement = "Onboarding the initial superadmin platform tenant uses a pre-network server command (`ao-control install`) housed in its own transport-free package (`control-plane/internal/admin`, AEL module `ao_admin`, forbidding `net/http` and `api_http`) wired directly to DI-injectable core services (`control-plane/internal/api/service`, AEL module `api_service`, forbidding `net/http` and `api_http`) to atomically create the sole immutable `is_platform_admin=true` tenant (enforced by a DB partial unique index and immutability trigger) and initial admin identity binding before HTTP is ever exposed; `ao-control` fails closed on HTTP startup if no superadmin platform tenant exists."
+    rationale = "Separating `internal/admin` and `internal/api/service` into dedicated packages lets Go's compiler, AEL `forbids`, and `depguard` mechanically guarantee zero HTTP client/transport coupling; prevents unauthenticated first-caller hijack on fresh deployments; keeps first-tenant onboarding data out of SQL migrations (while leaving migrations free for legitimate schema changes, backfills, and data manipulations); and ensures single-org self-hosted installs use the exact same always-multi-tenant model as multi-org deployments."
+    governs = [
+        ref.component("ao_control_cli"),
+        ref.component("api_http"),
+        ref.component("api_store_system"),
+        ref.component("api_store_tenant"),
+    ]
+    rejected_alternatives = {
+        business_logic_in_http_handlers = "Embedding tenant/catalog/onboarding transactions directly in net/http handlers forces admin/install CLIs to duplicate logic or make HTTP calls."
+        install_in_http_or_main_only = "Placing install logic directly inside `cmd/ao-control` alongside HTTP servers instead of a dedicated transport-free `internal/admin` package weakens package-level `net/http` isolation."
+        http_based_first_tenant_install = "Creating the first superadmin tenant over live HTTP introduces an unauthenticated first-caller hijack race before the database is initialized."
+        seed_first_tenant_in_migration = "Migrations may legitimately perform data manipulations or reference backfills, but onboarding the first tenant is installation-specific identity/config data that belongs in `ao-control install`, not in a SQL migration."
+        single_tenant_mode_flag = "Maintaining a MultiTenant bool flag breeds divergent if !MultiTenant auth and static-flag bypasses; a single-org install is simply a multi-tenant deployment with one superadmin platform tenant."
+    }
+}
+
 # ============================================================================
 # External Package Bindings (Enforce External Forbids Mechanically)
 # ============================================================================
 
 impl.Bind(ref.component("cnpg")) {
     packages = [
+        "database/sql",
         "github.com/jackc/pgx/v5",
         "modernc.org/sqlite",
     ]
@@ -629,7 +711,6 @@ impl.Bind(ref.component("acp_broker")) {
         impl.glob("acp-broker/internal/latest/*.go"),
         impl.glob("acp-broker/internal/registry/*.go"),
         impl.glob("acp-broker/internal/resume/*.go"),
-        impl.glob("acp-broker/internal/secrets/*.go"),
         impl.glob("acp-broker/internal/sessionclient/*.go"),
         impl.glob("acp-broker/internal/telemetry/*.go"),
         impl.glob("acp-broker/internal/telemetry/otlp/*.go"),
@@ -654,6 +735,20 @@ impl.Bind(ref.component("smol_builder")) {
         impl.glob("smol-builder/layers/node/Dockerfile"),
         impl.glob("smol-builder/layers/python/Dockerfile"),
         impl.glob("smol-builder/layers/rust/Dockerfile"),
+    ]
+}
+
+impl.Bind(ref.component("pkg_httpx")) {
+    owns = [
+        impl.glob("pkg/httpx/Makefile"),
+        impl.glob("pkg/httpx/*.go"),
+    ]
+}
+
+impl.Bind(ref.component("pkg_secret")) {
+    owns = [
+        impl.glob("pkg/secret/Makefile"),
+        impl.glob("pkg/secret/*.go"),
     ]
 }
 
@@ -691,6 +786,9 @@ impl.Bind(ref.component("repo_tooling")) {
         impl.glob("deploy/**"),
         impl.glob("e2e/*.yaml"),
         impl.glob(".github/**"),
+        impl.glob("control-plane/internal/archtest/*.go"),
+        impl.glob("control-plane/features/*.feature"),
+        impl.glob("control-plane/features/*.go"),
     ]
 }
 
@@ -719,6 +817,7 @@ impl.Bind(ref.invariant("rbac_approvals_authoritative")) {
         impl.symbol("TestAuthentikForwardAuthAndUntrustedPeerSpoofing"),
         impl.symbol("TestStories_CRUDAndRBACApprovalAudit"),
         impl.symbol("TestAOGateDecisionRBACDualAuditAndHITLSettle"),
+        impl.symbol("TestArch_HTTPRoutesAuthCoverage", file="control-plane/internal/archtest/arch_test.go", purpose="Typed Go AST audit ensuring every HTTP route in api_http is wrapped in Authenticator middleware or explicitly allowlisted"),
     ]
 }
 
@@ -726,6 +825,7 @@ impl.Bind(ref.invariant("tenant_data_isolation")) {
     verified_by = [
         impl.symbol("TestCrossTenantIsolation"),
         impl.symbol("TestPostgresRLSAll24TenantTablesAndImmutability"),
+        impl.symbol("TestArch_PersistenceAndTransportBoundaries", file="control-plane/internal/archtest/arch_test.go", purpose="Typed Go AST audit enforcing narrow DBTX, zero repo tx lifecycle, and SQL pool opening strictly inside internal/api/store"),
     ]
 }
 
@@ -733,22 +833,37 @@ impl.Bind(ref.invariant("tenant_scoped_provider_routing_and_credentials")) {
     verified_by = [
         impl.symbol("TestOpenBaoMultiTenantPathIsolationAndFailClosed"),
         impl.symbol("TestACPSubPoolAndScopedBreakerAndSandboxKeyTenantIsolation"),
-    ]
-    unverified = [
-        impl.Gap {
-            reason = "cp_egress still resolves routes from global static LLMGatewayConfig, static oauth_refresh/sigv4/nono credential bindings, and global gatewayBreakers; Part 2 wires tenant-scoped provider_routes and per-tenant/per-user credential & breaker isolation into cp_egress with two-tenant behavioral tests."
-        }
+        impl.symbol("TestEgressTenantScopedProviderRoutesAndBreakerIsolation", file="control-plane/internal/egress/security_multitenant_test.go", purpose="Verifies tenant-scoped provider_routes routing and per-tenant circuit breaker isolation in cp_egress"),
     ]
 }
 
 impl.Bind(ref.invariant("write_to_effect_control_plane_wiring")) {
     verified_by = [
         impl.symbol("TestWorkClassConfigFlagInvalidOverlayFailsClosed"),
+        impl.symbol("TestArch_WriteToEffectNoDeadEndCatalogResources", file="control-plane/internal/archtest/arch_test.go", purpose="Typed Go AST audit verifying every Control API catalog/metering/flow resource has a live non-CRUD runtime consumer"),
+        impl.file("control-plane/features/write_to_effect_catalog.feature", purpose="Executable two-tenant Gherkin acceptance scenarios proving Control API catalog/workclass/quota/provider_routes writes alter live runtime behavior"),
+        impl.file("control-plane/features/write_to_effect_dataplane_and_governance.feature", purpose="Executable two-tenant Gherkin acceptance scenarios proving flows, provider connections, usage records, ACP gateway breakers, RBAC/MFA approvals, sessions, and webhooks drive live runtime behavior under PostgreSQL FORCE RLS"),
+        impl.file("control-plane/features/steps_harness_test.go", purpose="Real-store, real-HTTP, real-ForgeSync, real-WorkClassEvaluator, real-Spawner, and real-EgressGate Godog step harness"),
+        impl.symbol("TestControlPlaneBehavioralFeatures", file="control-plane/features/godog_test.go", purpose="Strict Godog behavioral test runner (Strict: true)"),
     ]
-    unverified = [
-        impl.Gap {
-            reason = "provider_routes: table and /api/v1/catalog/provider-routes CRUD exist in api_store_tenant/api_http, but neither cp_egress nor acp_gateway consumes provider_routes at runtime yet (tracked for Part 2 via an explicit ports contract respecting Invariant 11)."
-        }
+}
+
+impl.Bind(ref.invariant("injectable_core_services")) {
+    verified_by = [
+        impl.symbol("TestArch_PersistenceAndTransportBoundaries", file="control-plane/internal/archtest/arch_test.go", purpose="Typed Go AST audit forbidding net/http and api/http imports or references in internal/api/service and internal/admin"),
+        impl.symbol("TestRunInstall_PreHTTPPlatformAdminAndFailClosedVerify", file="control-plane/internal/admin/install_test.go", purpose="In-process pre-HTTP ao-control install and bootstrap verification test"),
+        impl.symbol("TestControlRoleStartupFailsClosedWhenUnbootstrapped", file="control-plane/cmd/ao-control/main_test.go", purpose="Fail-closed HTTP startup test when no superadmin platform tenant is installed"),
+        impl.file("control-plane/features/install_and_admin.feature", purpose="Executable Godog feature proving unbootstrapped fail-closed startup and in-process ao-control install"),
+    ]
+}
+
+impl.Bind(ref.invariant("always_multitenant_single_config_plane")) {
+    verified_by = [
+        impl.symbol("TestArch_PersistenceAndTransportBoundaries", file="control-plane/internal/archtest/arch_test.go", purpose="Typed Go AST audit enforcing single-configuration-plane ForgeSync wiring and always-multi-tenant cmd/ao-control composition (zero MultiTenant/ForgeRepos fields or toggles)"),
+        impl.symbol("TestMultiTenantCLIFlagsAndValidation", file="control-plane/cmd/ao-control/multi_tenant_test.go", purpose="Verifies ao-control is always multi-tenant and rejects removed -multi-tenant and -forge-repos flags fail-closed"),
+        impl.file("control-plane/features/ao_config.feature", purpose="Executable Gherkin scenarios for declarative $XDG_CONFIG_HOME/ao/config.yml defaults and override precedence"),
+        impl.symbol("TestControlPlaneBehavioralFeatures", file="control-plane/features/godog_test.go", purpose="Strict Godog behavioral test runner"),
+        impl.symbol("TestLoadClientConfig_XDGAndPrecedence"),
     ]
 }
 

@@ -22,6 +22,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // Source identifies acp-broker as the origin of runtime attention_items escalations.
@@ -48,7 +50,7 @@ type Config struct {
 	WorkstreamID string
 
 	// Token is the session's scoped bearer token.
-	Token string
+	Token secret.Secret
 
 	HTTP           *http.Client
 	Logger         *slog.Logger
@@ -75,10 +77,10 @@ type Escalation struct {
 // BrokerRegistration is the live viewer metadata payload posted to
 // POST /api/v1/sessions/{id}/broker.
 type BrokerRegistration struct {
-	SessionID    string `json:"session_id,omitempty"`
-	WorkstreamID string `json:"workstream_id,omitempty"`
-	HTTPURL      string `json:"http_url"`
-	ViewerToken  string `json:"viewer_token,omitempty"`
+	SessionID    string        `json:"session_id,omitempty"`
+	WorkstreamID string        `json:"workstream_id,omitempty"`
+	HTTPURL      string        `json:"http_url"`
+	ViewerToken  secret.Secret `json:"-"`
 }
 
 // Client delivers escalations and live viewer registrations to ao-control.
@@ -287,7 +289,7 @@ func (c *Client) post(ctx context.Context, action string, body any) error {
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.cfg.Token)
+	req.Header.Set("Authorization", "Bearer "+c.cfg.Token.Expose())
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := c.cfg.HTTP.Do(req)
 	if err != nil {
@@ -310,16 +312,21 @@ const (
 // ReportBroker registers the broker's live HTTP viewer address and token with
 // ao-control at POST /api/v1/sessions/{id}/broker. It retries transport or 5xx
 // errors with capped backoff until it succeeds, a 4xx ends retries, or ctx ends.
-func (c *Client) ReportBroker(ctx context.Context, httpURL, viewerToken string) {
+func (c *Client) ReportBroker(ctx context.Context, httpURL string, viewerToken secret.Secret) {
 	delay := cmp.Or(c.cfg.MinBackoff, brokerReportFirstDelay)
-	reg := BrokerRegistration{
+	wirePayload := struct {
+		SessionID    string `json:"session_id,omitempty"`
+		WorkstreamID string `json:"workstream_id,omitempty"`
+		HTTPURL      string `json:"http_url"`
+		ViewerToken  string `json:"viewer_token,omitempty"`
+	}{
 		SessionID:    c.cfg.SessionID,
 		WorkstreamID: c.cfg.WorkstreamID,
 		HTTPURL:      httpURL,
-		ViewerToken:  viewerToken,
+		ViewerToken:  viewerToken.Expose(),
 	}
 	for {
-		err := c.post(ctx, "broker", reg)
+		err := c.post(ctx, "broker", wirePayload)
 		switch {
 		case err == nil:
 			c.log.Info("broker address reported to control plane", slog.String("http_url", httpURL))

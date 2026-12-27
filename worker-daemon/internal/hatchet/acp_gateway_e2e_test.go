@@ -1,4 +1,4 @@
-package hatchet
+package hatchet_test
 
 import (
 	"bufio"
@@ -22,6 +22,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/engineering"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 	dispatcher "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/dispatcher/contracts"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine/fakemachine"
@@ -212,7 +213,7 @@ func runHatchetFakeAgy() int {
 						continue
 					}
 					if err := callSandbox("run_command", map[string]any{
-						"command": `mkdir -p .sortie && printf 'done\n' > .sortie/status && git add hatchet-feature.txt && git -c user.name=agent -c user.email=agent@example.invalid commit -q -m "hatchet acp-gateway work"`,
+						"command": `mkdir -p .ao && printf 'done\n' > .ao/status && git add hatchet-feature.txt && git -c user.name=agent -c user.email=agent@example.invalid commit -q -m "hatchet acp-gateway work"`,
 					}); err != nil {
 						send(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "error": map[string]any{"code": -32603, "message": err.Error()}})
 						continue
@@ -262,8 +263,8 @@ func runHatchetFakeFallback() int {
 				_ = out.Encode(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "error": map[string]any{"code": -32603, "message": err.Error()}})
 				continue
 			}
-			_ = os.MkdirAll(".sortie", 0o700)
-			_ = os.WriteFile(".sortie/status", []byte("done\n"), 0o600)
+			_ = os.MkdirAll(".ao", 0o700)
+			_ = os.WriteFile(".ao/status", []byte("done\n"), 0o600)
 			for _, args := range [][]string{
 				{"add", "-A"},
 				{"-c", "user.name=agent", "-c", "user.email=agent@example.invalid", "commit", "-q", "-m", "hatchet fallback work"},
@@ -376,7 +377,7 @@ func TestHatchetACPGatewayDeliverableE2E(t *testing.T) {
 			t.Logf("acp-gateway output:\n%s", gwOut.String())
 		}
 	})
-	waitFor(t, "hatchet acp-gateway healthz", func() bool {
+	hatchet.ExportWaitFor(t, "hatchet acp-gateway healthz", func() bool {
 		resp, err := http.Get(gwURL + "/healthz")
 		if err != nil {
 			return false
@@ -385,9 +386,9 @@ func TestHatchetACPGatewayDeliverableE2E(t *testing.T) {
 		return resp.StatusCode == http.StatusOK
 	})
 
-	f, e := newFixtures(t, "worker-gpu-1-hatchet")
-	e.deployEn = "prod"
-	cfg := f.config(e)
+	f, e := hatchet.ExportNewFixtures(t, "worker-gpu-1-hatchet")
+	e.SetDeployEnv("prod")
+	cfg := f.Config(e)
 
 	fb := &fakemachine.Backend{Dir: t.TempDir()}
 	var mseq int
@@ -397,6 +398,7 @@ func TestHatchetACPGatewayDeliverableE2E(t *testing.T) {
 		Sessions: &engineering.ACPGatewayExecutor{
 			GatewayURL:      gwURL,
 			TokenFile:       tokFile,
+			TenantID:        "tenant-a",
 			WorkerID:        "worker-gpu-1-hatchet",
 			Policy:          "build",
 			SandboxMode:     "tunnel",
@@ -408,8 +410,9 @@ func TestHatchetACPGatewayDeliverableE2E(t *testing.T) {
 					return nil, nil, merr
 				}
 				return m, func() {
-					_ = m.Stop(context.Background())
-					_ = m.Delete(context.Background())
+					cleanCtx := context.WithoutCancel(ctx)
+					_ = m.Stop(cleanCtx)
+					_ = m.Delete(cleanCtx)
 				}, nil
 			},
 		},
@@ -420,25 +423,24 @@ func TestHatchetACPGatewayDeliverableE2E(t *testing.T) {
 	if err := deliverables.Register(adapter); err != nil {
 		t.Fatal(err)
 	}
-	steps, err := EngineerSteps(deliverables)
+	steps, err := engineering.Steps(deliverables)
 	if err != nil {
 		t.Fatal(err)
 	}
-	w, err := NewWorker(Options{
-		Config:       cfg,
-		Registry:     mustRegistry(t, steps...),
-		Deliverables: deliverables,
-		Probe:        staticProbe{snap},
-		Log:          discardLogger(),
-		TLS:          f.tlsConfig(t),
-		DialOptions:  dialFor(t, f),
+	w, err := hatchet.NewWorker(hatchet.Options{
+		Config:      cfg,
+		Registry:    hatchet.ExportMustRegistry(t, steps...),
+		Probe:       hatchet.ExportStaticProbe(hatchet.ExportDefaultSnap()),
+		Log:         hatchet.ExportDiscardLogger(),
+		TLS:         f.TLSConfig(t),
+		DialOptions: f.DialFor(t),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	backoffShort(t)
-	stop := runWorker(t, w)
-	waitFor(t, "hatchet worker registration", func() bool { return w.WorkerID() != "" })
+	hatchet.ExportBackoffShort(t)
+	stop := hatchet.ExportRunWorker(t, w)
+	hatchet.ExportWaitFor(t, "hatchet worker registration", func() bool { return w.WorkerID() != "" })
 
 	readTraces := func() []hatchetFakeAgyTrace {
 		b, rerr := os.ReadFile(traceFile)
@@ -468,6 +470,7 @@ func TestHatchetACPGatewayDeliverableE2E(t *testing.T) {
 			t.Fatal(rerr)
 		}
 		req.Header.Set("Authorization", "Bearer hatchet-gw-secret")
+		req.Header.Set("X-Ortus-Tenant-ID", "tenant-a")
 		resp, gerr := http.DefaultClient.Do(req)
 		if gerr != nil {
 			t.Fatal(gerr)
@@ -486,47 +489,57 @@ func TestHatchetACPGatewayDeliverableE2E(t *testing.T) {
 			Breaker struct {
 				State string `json:"state"`
 			} `json:"breaker"`
+			ScopedBreakers map[string]struct {
+				State string `json:"state"`
+			} `json:"scoped_breakers"`
 		}
 		if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 			t.Fatal(err)
 		}
-		return payload.Policy.Version, payload.Policy.Policies["build"].Model, payload.Breaker.State
+		state := payload.Breaker.State
+		for _, sb := range payload.ScopedBreakers {
+			if sb.State == "open" {
+				state = sb.State
+				break
+			}
+		}
+		return payload.Policy.Version, payload.Policy.Policies["build"].Model, state
 	}
 
 	waitStep := func(idx int, label string, wantCompleted int) {
 		t.Helper()
-		waitFor(t, fmt.Sprintf("%s#%d", label, idx), func() bool {
-			if failed := e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_FAILED); len(failed) != 0 {
+		hatchet.ExportWaitFor(t, fmt.Sprintf("%s#%d", label, idx), func() bool {
+			if failed := e.EventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_FAILED); len(failed) != 0 {
 				t.Fatalf("%s#%d failed: %s", label, idx, failed[0].GetEventPayload())
 			}
-			return len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) >= wantCompleted
+			return len(e.EventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) >= wantCompleted
 		})
 	}
 
 	runFourSteps := func(idx int, workstreamID, title string) (spaceRoot string) {
 		t.Helper()
-		baseCompleted := len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED))
-		baseInput := fmt.Sprintf(`{"deploy_env":"prod","workstream_id":%q,"story_id":"ONS-501","repository":"ortusnova/agentic-orchestration","base_branch":"main","branch":"sortie/ONS-501","title":%q,"require_ci":true,"auto_merge":true,"approval":{"approved_by":"reviewer@example.com","roles":["approver"],"auth_method":"oidc","audit_id":"audit-501","status":"approved"}}`, workstreamID, title)
+		baseCompleted := len(e.EventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED))
+		baseInput := fmt.Sprintf(`{"deploy_env":"prod","tenant_id":"tenant-a","workstream_id":%q,"story_id":"ONS-501","repository":"ortusnova/agentic-orchestration","base_branch":"main","branch":"ao/ONS-501","title":%q,"require_ci":true,"auto_merge":true,"approval":{"approved_by":"reviewer@example.com","roles":["approver"],"auth_method":"oidc","audit_id":"audit-501","status":"approved"}}`, workstreamID, title)
 
 		p1 := `{"input":` + baseInput + `,"parents":{}}`
-		e.step(assignedStep(Action(EngKind, deliverable.StepPrepareWorkspace), p1))
+		e.Step(hatchet.ExportAssignedStep(hatchet.Action(engineering.Kind, deliverable.StepPrepareWorkspace), p1))
 		waitStep(idx, "prepare_workspace", baseCompleted+1)
-		space := e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)[baseCompleted].GetEventPayload()
+		space := e.EventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)[baseCompleted].GetEventPayload()
 		var wsOut deliverable.Workspace
 		_ = json.Unmarshal([]byte(space), &wsOut)
 
 		p2 := `{"input":` + baseInput + `,"parents":{"prepare_workspace":` + space + `}}`
-		e.step(assignedStep(Action(EngKind, deliverable.StepExecuteSession), p2))
+		e.Step(hatchet.ExportAssignedStep(hatchet.Action(engineering.Kind, deliverable.StepExecuteSession), p2))
 		waitStep(idx, "execute_session", baseCompleted+2)
-		session := e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)[baseCompleted+1].GetEventPayload()
+		session := e.EventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)[baseCompleted+1].GetEventPayload()
 
 		p3 := `{"input":` + baseInput + `,"parents":{"prepare_workspace":` + space + `,"execute_session":` + session + `}}`
-		e.step(assignedStep(Action(EngKind, deliverable.StepVerifyGate), p3))
+		e.Step(hatchet.ExportAssignedStep(hatchet.Action(engineering.Kind, deliverable.StepVerifyGate), p3))
 		waitStep(idx, "verify_gate", baseCompleted+3)
-		gate := e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)[baseCompleted+2].GetEventPayload()
+		gate := e.EventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)[baseCompleted+2].GetEventPayload()
 
 		p4 := `{"input":` + baseInput + `,"parents":{"prepare_workspace":` + space + `,"execute_session":` + session + `,"verify_gate":` + gate + `}}`
-		e.step(assignedStep(Action(EngKind, deliverable.StepShipDeliverable), p4))
+		e.Step(hatchet.ExportAssignedStep(hatchet.Action(engineering.Kind, deliverable.StepShipDeliverable), p4))
 		waitStep(idx, "ship_deliverable", baseCompleted+4)
 		return wsOut.RootDir
 	}
@@ -546,7 +559,7 @@ func TestHatchetACPGatewayDeliverableE2E(t *testing.T) {
 	if err := gwCmd.Process.Signal(syscall.SIGHUP); err != nil {
 		t.Fatalf("SIGHUP acp-gateway: %v", err)
 	}
-	waitFor(t, "hatchet acp-gateway model swap", func() bool {
+	hatchet.ExportWaitFor(t, "hatchet acp-gateway model swap", func() bool {
 		ver, m, _ := readGWStatus()
 		return ver >= 2 && m == "gemini-hatchet-v2"
 	})
@@ -563,7 +576,7 @@ func TestHatchetACPGatewayDeliverableE2E(t *testing.T) {
 		t.Fatalf("SIGHUP acp-gateway: %v", err)
 	}
 	root3 := ""
-	waitFor(t, "hatchet acp-gateway ready before quota test", func() bool {
+	hatchet.ExportWaitFor(t, "hatchet acp-gateway ready before quota test", func() bool {
 		ver, m, _ := readGWStatus()
 		return ver >= 3 && m == "gemini-hatchet-v2"
 	})

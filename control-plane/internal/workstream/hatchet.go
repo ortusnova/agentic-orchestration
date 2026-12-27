@@ -16,6 +16,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/orchestrator"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/ports"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
@@ -175,7 +176,7 @@ type HTTPHatchetConfig struct {
 	BaseURL    string
 	GRPCURL    string
 	Tenant     string
-	Token      string
+	Token      secret.Secret
 	TokenFile  string
 	HTTPClient *http.Client
 	Timeout    time.Duration
@@ -187,7 +188,7 @@ type HTTPHatchetConfig struct {
 type HTTPHatchetClient struct {
 	orch       *orchestrator.HatchetClient
 	grpcURL    *url.URL
-	token      string
+	token      secret.Secret
 	grpcClient *http.Client
 	redactor   *secretRedactor
 }
@@ -197,7 +198,7 @@ func NewHTTPHatchetClient(cfg HTTPHatchetConfig) (*HTTPHatchetClient, error) {
 	orch, err := orchestrator.NewHatchetClient(orchestrator.HatchetConfig{
 		BaseURL:    cfg.BaseURL,
 		Tenant:     cfg.Tenant,
-		Token:      cfg.Token,
+		Token:      cfg.Token.Expose(),
 		TokenFile:  cfg.TokenFile,
 		HTTPClient: cfg.HTTPClient,
 		Timeout:    cfg.Timeout,
@@ -240,7 +241,7 @@ func NewHTTPHatchetClient(cfg HTTPHatchetConfig) (*HTTPHatchetClient, error) {
 	return &HTTPHatchetClient{
 		orch:       orch,
 		grpcURL:    grpcU,
-		token:      tok,
+		token:      secret.New(tok),
 		grpcClient: grpcClient,
 		redactor:   newSecretRedactor(tok),
 	}, nil
@@ -339,7 +340,7 @@ func (c *HTTPHatchetClient) emitEventGRPC(
 	}
 	req.Header.Set("Content-Type", "application/grpc")
 	req.Header.Set("TE", "trailers")
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Authorization", "Bearer "+c.token.Expose())
 
 	resp, err := c.grpcClient.Do(req)
 	if err != nil {
@@ -518,8 +519,8 @@ func (c *HTTPHatchetClient) SubmitWorkstream(ctx context.Context, sub ChildWorks
 	}, nil
 }
 
-func resolveSecret(inline, file string) (string, error) {
-	if s := strings.TrimSpace(inline); s != "" {
+func resolveSecret(inline secret.Secret, file string) (string, error) {
+	if s := strings.TrimSpace(inline.Expose()); s != "" {
 		return s, nil
 	}
 	file = strings.TrimSpace(file)

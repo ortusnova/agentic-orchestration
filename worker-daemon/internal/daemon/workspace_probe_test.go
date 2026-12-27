@@ -32,18 +32,18 @@ func offerShellJob(t *testing.T, h *harness, id string, script string, mutate fu
 			Command: "sh",
 			Args:    []string{"-c", script},
 			Env: map[string]string{
-				"SORTIE_ISSUE_IDENTIFIER": id,
-				"SORTIE_ISSUE_BRANCH":     "sortie/" + id,
-				"GIT_CONFIG_GLOBAL":       "/dev/null",
-				"GIT_CONFIG_NOSYSTEM":     "1",
-				"GIT_CONFIG_COUNT":        "2",
-				"GIT_CONFIG_KEY_0":        "maintenance.auto",
-				"GIT_CONFIG_VALUE_0":      "0",
-				"GIT_CONFIG_KEY_1":        "gc.auto",
-				"GIT_CONFIG_VALUE_1":      "0",
+				"AO_ISSUE_IDENTIFIER": id,
+				"AO_ISSUE_BRANCH":     "ao/" + id,
+				"GIT_CONFIG_GLOBAL":   "/dev/null",
+				"GIT_CONFIG_NOSYSTEM": "1",
+				"GIT_CONFIG_COUNT":    "2",
+				"GIT_CONFIG_KEY_0":    "maintenance.auto",
+				"GIT_CONFIG_VALUE_0":  "0",
+				"GIT_CONFIG_KEY_1":    "gc.auto",
+				"GIT_CONFIG_VALUE_1":  "0",
 			},
 		},
-		Seed:       seedBundle(t, "sortie/"+id),
+		Seed:       seedBundle(t, "ao/"+id),
 		StdioInput: []string{"turn-1\n"},
 	}
 	if mutate != nil {
@@ -109,7 +109,7 @@ func fileSHA256(t *testing.T, p string) string {
 
 func TestStdio3NegotiationAndFallbackInDaemon(t *testing.T) {
 	t.Parallel()
-	t.Run("negotiates sortie-stdio/3 by default", func(t *testing.T) {
+	t.Run("negotiates ao-stdio/3 by default", func(t *testing.T) {
 		h := newHarness(t, defaults())
 		offerShellJob(t, h, "ONS-S3", `read line; echo "ok:$line"`, nil)
 		h.waitFor("report", 20*time.Second, func() bool { return h.fake.Count("report", "ONS-S3", 1) > 0 })
@@ -118,13 +118,13 @@ func TestStdio3NegotiationAndFallbackInDaemon(t *testing.T) {
 		}
 	})
 
-	t.Run("falls back on HTTP 426 to sortie-stdio/2 and serves S/F", func(t *testing.T) {
+	t.Run("falls back on HTTP 426 to ao-stdio/2 and serves S/F", func(t *testing.T) {
 		h := newHarness(t, defaults())
 		h.fake.StdioMaxProtocol = stdio.ProtocolFiles
 		script := `
 read line
-mkdir -p .sortie
-printf '{"title":"s2","body":"ok"}' > .sortie/pr.json
+mkdir -p .ao
+printf '{"title":"s2","body":"ok"}' > .ao/pr.json
 echo "ready-for-s"
 cat >/dev/null
 `
@@ -136,13 +136,13 @@ cat >/dev/null
 		if got := h.fake.StdioProtocol("ONS-S2", 1); got != stdio.ProtocolFiles {
 			t.Errorf("negotiated protocol = %q, want %q", got, stdio.ProtocolFiles)
 		}
-		files, ok := h.fake.SortieFiles("ONS-S2", 1)
+		files, ok := h.fake.ControlFiles("ONS-S2", 1)
 		if !ok || string(files["pr.json"]) != `{"title":"s2","body":"ok"}` {
-			t.Errorf("sortie files = %q (%v), want pr.json over sortie-stdio/2", files, ok)
+			t.Errorf("control files = %q (%v), want pr.json over ao-stdio/2", files, ok)
 		}
 	})
 
-	t.Run("falls back on HTTP 426 to sortie-stdio/1", func(t *testing.T) {
+	t.Run("falls back on HTTP 426 to ao-stdio/1", func(t *testing.T) {
 		h := newHarness(t, defaults())
 		h.fake.StdioMaxProtocol = stdio.Protocol
 		offerShellJob(t, h, "ONS-S1", `read line; echo "ok:$line"`, nil)
@@ -160,7 +160,7 @@ func TestBetweenTurnWorkspaceProbeOverStdio3(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t, defaults())
 	// Create > MaxWorkspaceProbeCommits commits, > MaxWorkspaceProbeFiles
-	// untracked files, a dirty tracked file, and .sortie/{pr.json,criteria.json}
+	// untracked files, a dirty tracked file, and .ao/{pr.json,criteria.json}
 	// (no status), then wait for a second stdin turn to prove W/P does not
 	// block agent stdin.
 	script := `
@@ -172,12 +172,12 @@ for i in $(seq 1 18); do
 	git -c user.name=agent -c user.email=agent@example.invalid commit -q -m "feat: commit number ${i}"
 done
 echo "dirty edit" >> README.md
-mkdir -p untracked_many .sortie
+mkdir -p untracked_many .ao
 for i in $(seq 1 70); do
 	printf "u %d\n" "$i" > "untracked_many/u_$(printf '%03d' "$i").txt"
 done
-printf '{"title":"probe","body":"ok"}' > .sortie/pr.json
-printf '{"criteria":[]}' > .sortie/criteria.json
+printf '{"title":"probe","body":"ok"}' > .ao/pr.json
+printf '{"criteria":[]}' > .ao/criteria.json
 echo "turn-1-done"
 read second_turn
 echo "got-second:$second_turn"
@@ -203,8 +203,8 @@ echo "got-second:$second_turn"
 	if ws.ProbeError != "" {
 		t.Fatalf("unexpected ProbeError: %q", ws.ProbeError)
 	}
-	if ws.Branch != "sortie/ONS-PROBE" {
-		t.Errorf("Branch = %q, want sortie/ONS-PROBE", ws.Branch)
+	if ws.Branch != "ao/ONS-PROBE" {
+		t.Errorf("Branch = %q, want ao/ONS-PROBE", ws.Branch)
 	}
 	if ws.CommitsAhead != 18 {
 		t.Errorf("CommitsAhead = %d, want 18", ws.CommitsAhead)
@@ -224,12 +224,12 @@ echo "got-second:$second_turn"
 		t.Errorf("len(UntrackedFiles) = %d, want bounded %d", len(ws.UntrackedFiles), protocol.MaxWorkspaceProbeFiles)
 	}
 	for _, p := range append(slices.Clone(ws.DirtyFiles), ws.UntrackedFiles...) {
-		if strings.HasPrefix(p, ".git") || strings.HasPrefix(p, ".sortie") {
+		if strings.HasPrefix(p, ".git") || strings.HasPrefix(p, ".ao") {
 			t.Errorf("control path %q leaked into workspace probe file list", p)
 		}
 	}
 	if !ws.HasPR || !ws.HasCriteria || ws.HasStatus {
-		t.Errorf("sortie presence = (pr=%v, criteria=%v, status=%v), want (true, true, false)", ws.HasPR, ws.HasCriteria, ws.HasStatus)
+		t.Errorf("control-file presence = (pr=%v, criteria=%v, status=%v), want (true, true, false)", ws.HasPR, ws.HasCriteria, ws.HasStatus)
 	}
 
 	// Prove stdin remained unblocked during/after W/P by sending a second turn.
@@ -250,17 +250,17 @@ echo "got-second:$second_turn"
 func TestWIPPreservationOnTimeoutExclusionsIndexSafetyAndGitApply(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t, defaults())
-	seed := seedBundle(t, "sortie/ONS-TIMEOUT")
+	seed := seedBundle(t, "ao/ONS-TIMEOUT")
 	// Agent modifies README.md, creates untracked files (including nested dir
 	// with spaces), stages one file (so we prove .git/index is NOT mutated),
 	// writes binaries + standard build artifacts + configured WIPExclude file +
-	// .sortie files, prints the .git/index SHA-256, and sleeps past
+	// .ao files, prints the .git/index SHA-256, and sleeps past
 	// StallTimeoutMS.
 	script := `
 set -eu
 read line
 echo "wip change to readme" >> README.md
-mkdir -p "pkg/sub dir" node_modules/leftpad dist build generated .sortie
+mkdir -p "pkg/sub dir" node_modules/leftpad dist build generated .ao
 printf "package sub\n\nconst Answer = 42\n" > "pkg/sub dir/answer.go"
 printf "staged content\n" > staged.txt
 git add staged.txt
@@ -270,7 +270,7 @@ printf "console.log('dist');\n" > dist/bundle.js
 printf "build output\n" > build/artifact.txt
 printf "object bytes\n" > main.o
 printf "// Code generated.\npackage gen\n" > generated/schema.gen.go
-printf "should never enter patch\n" > .sortie/notes.txt
+printf "should never enter patch\n" > .ao/notes.txt
 sha256sum .git/index | awk '{print "INDEX_SHA=" $1}'
 sleep 60
 `
@@ -331,9 +331,9 @@ sleep 60
 	}
 
 	// Prove the captured WIP patch applies cleanly onto a fresh checkout and
-	// excludes .git/, .sortie/, binaries, standard build artifacts, and
+	// excludes .git/, .ao/, binaries, standard build artifacts, and
 	// configured WIPExclude artifacts.
-	appliedDir := applyWIPPatchToBundle(t, seed, res.Bundle, res.WIPPatch, "sortie/ONS-TIMEOUT")
+	appliedDir := applyWIPPatchToBundle(t, seed, res.Bundle, res.WIPPatch, "ao/ONS-TIMEOUT")
 	readme, err := os.ReadFile(filepath.Join(appliedDir, "README.md"))
 	if err != nil || !strings.Contains(string(readme), "wip change to readme") {
 		t.Errorf("applied README.md = %q (%v), want wip change", readme, err)
@@ -353,7 +353,7 @@ sleep 60
 		"build/artifact.txt",
 		"main.o",
 		"generated/schema.gen.go",
-		".sortie/notes.txt",
+		".ao/notes.txt",
 	} {
 		if _, err := os.Stat(filepath.Join(appliedDir, excluded)); !os.IsNotExist(err) {
 			t.Errorf("excluded path %q appeared in applied WIP tree", excluded)
@@ -368,7 +368,7 @@ func TestWIPPreservationOnMaxTurnsAndNonZeroExit(t *testing.T) {
 	t.Parallel()
 	t.Run("max_turns status=0 with 0 new commits and dirty edits", func(t *testing.T) {
 		h := newHarness(t, defaults())
-		seed := seedBundle(t, "sortie/ONS-MT0")
+		seed := seedBundle(t, "ao/ONS-MT0")
 		script := `
 set -eu
 read line
@@ -382,7 +382,7 @@ printf "in-progress work\n" > draft.go
 		if !ok || len(res.WIPPatch) == 0 {
 			t.Fatalf("want non-empty wip_patch, got %+v (%v)", res, ok)
 		}
-		appliedDir := applyWIPPatchToBundle(t, seed, res.Bundle, res.WIPPatch, "sortie/ONS-MT0")
+		appliedDir := applyWIPPatchToBundle(t, seed, res.Bundle, res.WIPPatch, "ao/ONS-MT0")
 		if _, err := os.Stat(filepath.Join(appliedDir, "README.md")); !os.IsNotExist(err) {
 			t.Errorf("README.md should be deleted by applied patch")
 		}
@@ -398,7 +398,7 @@ printf "in-progress work\n" > draft.go
 
 	t.Run("max_turns status=0 with 1 commit and no pr.json plus uncommitted edits", func(t *testing.T) {
 		h := newHarness(t, defaults())
-		seed := seedBundle(t, "sortie/ONS-MT1")
+		seed := seedBundle(t, "ao/ONS-MT1")
 		script := `
 set -eu
 read line
@@ -415,7 +415,7 @@ printf "uncommitted step 2\n" > step2.go
 			t.Fatalf("want non-empty wip_patch on commit + no pr.json + dirty edits")
 		}
 		// Apply WIP patch on top of the exported bundle (which contains step1.go!).
-		appliedDir := applyWIPPatchToBundle(t, seed, res.Bundle, res.WIPPatch, "sortie/ONS-MT1")
+		appliedDir := applyWIPPatchToBundle(t, seed, res.Bundle, res.WIPPatch, "ao/ONS-MT1")
 		if _, err := os.Stat(filepath.Join(appliedDir, "step1.go")); err != nil {
 			t.Errorf("step1.go missing after bundle fetch: %v", err)
 		}
@@ -427,7 +427,7 @@ printf "uncommitted step 2\n" > step2.go
 
 	t.Run("non-zero exit with uncommitted edits", func(t *testing.T) {
 		h := newHarness(t, defaults())
-		seed := seedBundle(t, "sortie/ONS-NZ")
+		seed := seedBundle(t, "ao/ONS-NZ")
 		script := `
 read line
 printf "before crash\n" > crash_wip.txt
@@ -440,7 +440,7 @@ exit 2
 		if !ok || len(res.WIPPatch) == 0 {
 			t.Fatalf("want non-empty wip_patch on non-zero exit")
 		}
-		appliedDir := applyWIPPatchToBundle(t, seed, res.Bundle, res.WIPPatch, "sortie/ONS-NZ")
+		appliedDir := applyWIPPatchToBundle(t, seed, res.Bundle, res.WIPPatch, "ao/ONS-NZ")
 		got, err := os.ReadFile(filepath.Join(appliedDir, "crash_wip.txt"))
 		if err != nil || string(got) != "before crash\n" {
 			t.Errorf("crash_wip.txt = %q (%v)", got, err)
@@ -451,10 +451,10 @@ exit 2
 		}
 	})
 
-	// Prove SORTIE_WIP_EXCLUDE env var and tracked binary changes are also excluded cleanly.
-	t.Run("SORTIE_WIP_EXCLUDE env and tracked binary modification excluded", func(t *testing.T) {
+	// Prove AO_WIP_EXCLUDE env var and tracked binary changes are also excluded cleanly.
+	t.Run("AO_WIP_EXCLUDE env and tracked binary modification excluded", func(t *testing.T) {
 		h := newHarness(t, defaults())
-		seed := seedBundle(t, "sortie/ONS-BIN")
+		seed := seedBundle(t, "ao/ONS-BIN")
 		script := `
 set -eu
 read line
@@ -468,7 +468,7 @@ printf "keep me\n" > real_work.go
 `
 		offerShellJob(t, h, "ONS-BIN", script, func(j *fakecp.Job) {
 			j.Seed = seed
-			j.Run.Env["SORTIE_WIP_EXCLUDE"] = "**/*.gen.go"
+			j.Run.Env["AO_WIP_EXCLUDE"] = "**/*.gen.go"
 		})
 		h.waitFor("report", 20*time.Second, func() bool { return h.fake.Count("report", "ONS-BIN", 1) > 0 })
 
@@ -481,7 +481,7 @@ printf "keep me\n" > real_work.go
 			strings.Contains(string(res.WIPPatch), "foo.gen.go") {
 			t.Errorf("excluded binary/pattern leaked into patch:\n%s", res.WIPPatch)
 		}
-		appliedDir := applyWIPPatchToBundle(t, seed, res.Bundle, res.WIPPatch, "sortie/ONS-BIN")
+		appliedDir := applyWIPPatchToBundle(t, seed, res.Bundle, res.WIPPatch, "ao/ONS-BIN")
 		got, err := os.ReadFile(filepath.Join(appliedDir, "real_work.go"))
 		if err != nil || string(got) != "keep me\n" {
 			t.Errorf("real_work.go = %q (%v)", got, err)
@@ -492,7 +492,7 @@ printf "keep me\n" > real_work.go
 func TestWIPPatchSizeCapAndCleanTruncation(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t, defaults())
-	seed := seedBundle(t, "sortie/ONS-BIG")
+	seed := seedBundle(t, "ao/ONS-BIG")
 	// Create three ~900 KiB text files (~2.7 MiB total, exceeding MaxWIPPatchFile
 	// = 2 MiB) plus a small text file. The first two ~900 KiB files + small file
 	// fit under 2 MiB; the third ~900 KiB file must be cleanly omitted at a file
@@ -534,7 +534,7 @@ printf "small surviving edit\n" > small_z.txt
 	}
 
 	// Prove the truncated patch STILL applies cleanly with `git apply`.
-	appliedDir := applyWIPPatchToBundle(t, seed, res.Bundle, res.WIPPatch, "sortie/ONS-BIG")
+	appliedDir := applyWIPPatchToBundle(t, seed, res.Bundle, res.WIPPatch, "ao/ONS-BIG")
 	if _, err := os.Stat(filepath.Join(appliedDir, "big_a.txt")); err != nil {
 		t.Errorf("big_a.txt missing after applying truncated patch: %v", err)
 	}
@@ -557,8 +557,8 @@ func TestWIPCleanTreeNoOpAndNormalCommitSuccessUnchanged(t *testing.T) {
 		script := `
 set -eu
 read line
-mkdir -p .sortie
-printf "no-change-needed\nalready satisfied\n" > .sortie/status
+mkdir -p .ao
+printf "no-change-needed\nalready satisfied\n" > .ao/status
 `
 		offerShellJob(t, h, "ONS-CLEAN0", script, nil)
 		h.waitFor("report", 20*time.Second, func() bool { return h.fake.Count("report", "ONS-CLEAN0", 1) > 0 })
@@ -607,8 +607,8 @@ read line
 printf "done\n" > feature.go
 git add feature.go
 git -c user.name=agent -c user.email=agent@example.invalid commit -q -m "feat: implement feature"
-mkdir -p .sortie
-printf '{"title":"feat","body":"done"}' > .sortie/pr.json
+mkdir -p .ao
+printf '{"title":"feat","body":"done"}' > .ao/pr.json
 `
 		offerShellJob(t, h, "ONS-OK", script, nil)
 		h.waitFor("report", 20*time.Second, func() bool { return h.fake.Count("report", "ONS-OK", 1) > 0 })
@@ -638,8 +638,8 @@ func TestWIPPatchHTTP400FallbackForOlderControlPlane(t *testing.T) {
 set -eu
 read line
 printf "uncommitted edits\n" > wip.go
-mkdir -p .sortie
-printf '{"title":"wip","body":"not committed"}' > .sortie/pr.json
+mkdir -p .ao
+printf '{"title":"wip","body":"not committed"}' > .ao/pr.json
 `
 	offerShellJob(t, h, "ONS-OLDCP", script, nil)
 	h.waitFor("report", 20*time.Second, func() bool { return h.fake.Count("report", "ONS-OLDCP", 1) > 0 })
@@ -751,7 +751,7 @@ cat >/dev/null
 
 	t.Run("small edit to large tracked file is captured while oversized untracked file is truncated", func(t *testing.T) {
 		h := newHarness(t, defaults())
-		seed := seedBundle(t, "sortie/ONS-LARGETRACKED")
+		seed := seedBundle(t, "ao/ONS-LARGETRACKED")
 		// Create and commit a >2 MiB tracked file, then append one line to it
 		// (tiny unified diff), plus create a >2 MiB untracked file (must be
 		// truncated) and a middle-glob excluded path.
@@ -790,7 +790,7 @@ printf "skip me\n" > pkg/a/b/ignored.txt
 		if wip.ExcludedCount < 1 || strings.Contains(string(res.WIPPatch), "ignored.txt") {
 			t.Errorf("expected pkg/a/b/ignored.txt excluded; wip=%+v", wip)
 		}
-		appliedDir := applyWIPPatchToBundle(t, seed, res.Bundle, res.WIPPatch, "sortie/ONS-LARGETRACKED")
+		appliedDir := applyWIPPatchToBundle(t, seed, res.Bundle, res.WIPPatch, "ao/ONS-LARGETRACKED")
 		got, err := os.ReadFile(filepath.Join(appliedDir, "large_tracked.txt"))
 		if err != nil || !strings.HasSuffix(string(got), "one small appended line\n") {
 			t.Errorf("large_tracked.txt did not preserve appended edit (err=%v, len=%d)", err, len(got))

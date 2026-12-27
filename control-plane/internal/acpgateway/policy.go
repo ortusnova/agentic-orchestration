@@ -1242,19 +1242,18 @@ func parseOptionalBillingMode(field, raw string, fallback BillingMode) (BillingM
 
 func rejectDuplicatePolicyKeys(raw []byte) error {
 	var top map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &top); err != nil {
-		return nil
-	}
-	if err := checkDupObjectKeys(raw, "config"); err != nil {
-		return err
-	}
-	for _, section := range []string{"agents", "policies"} {
-		body, ok := top[section]
-		if !ok || bytes.Equal(bytes.TrimSpace(body), []byte("null")) {
-			continue
-		}
-		if err := checkDupObjectKeys(body, section); err != nil {
+	if json.Unmarshal(raw, &top) == nil {
+		if err := checkDupObjectKeys(raw, "config"); err != nil {
 			return err
+		}
+		for _, section := range []string{"agents", "policies"} {
+			body, ok := top[section]
+			if !ok || bytes.Equal(bytes.TrimSpace(body), []byte("null")) {
+				continue
+			}
+			if err := checkDupObjectKeys(body, section); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -1262,25 +1261,25 @@ func rejectDuplicatePolicyKeys(raw []byte) error {
 
 func checkDupObjectKeys(body []byte, section string) error {
 	dec := json.NewDecoder(bytes.NewReader(body))
-	tok, err := dec.Token()
-	if err != nil || tok != json.Delim('{') {
-		return nil
+	var dupErr error
+	if tok, err := dec.Token(); err == nil && tok == json.Delim('{') {
+		seen := make(map[string]bool)
+		for dec.More() {
+			keyTok, keyErr := dec.Token()
+			if keyErr != nil {
+				break
+			}
+			key, _ := keyTok.(string)
+			if seen[key] {
+				dupErr = fmt.Errorf("acp-gateway config: duplicate key %q in %s", key, section)
+				break
+			}
+			seen[key] = true
+			var skip json.RawMessage
+			if dec.Decode(&skip) != nil {
+				break
+			}
+		}
 	}
-	seen := make(map[string]bool)
-	for dec.More() {
-		keyTok, err := dec.Token()
-		if err != nil {
-			return nil
-		}
-		key, _ := keyTok.(string)
-		if seen[key] {
-			return fmt.Errorf("acp-gateway config: duplicate key %q in %s", key, section)
-		}
-		seen[key] = true
-		var skip json.RawMessage
-		if err := dec.Decode(&skip); err != nil {
-			return nil
-		}
-	}
-	return nil
+	return dupErr
 }

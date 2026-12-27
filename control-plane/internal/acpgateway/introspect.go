@@ -14,14 +14,13 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
 	// DefaultIdentityHeader is Pomerium's worker identity header.
-	DefaultIdentityHeader = "X-Sortie-Worker-Identity"
-	// DefaultTenantID is the fallback tenant identifier used in single-tenant
-	// compatibility mode (MultiTenant == false).
-	DefaultTenantID = "default"
+	DefaultIdentityHeader = "X-AO-Worker-Identity"
 
 	tokenIntrospectPath = "/api/v1/tokens/introspect" // #nosec G101 -- HTTP route path, not a credential
 )
@@ -51,21 +50,11 @@ func TenantIDFromContext(ctx context.Context) string {
 	return ""
 }
 
-func effectiveDefaultTenantID(defaultTenantID string) string {
-	if clean := strings.TrimSpace(defaultTenantID); clean != "" {
-		return clean
-	}
-	return DefaultTenantID
-}
-
-func resolveTenantID(candidate string, multiTenant bool, defaultTenantID string) (string, bool) {
+func resolveTenantID(candidate string) (string, bool) {
 	if clean := strings.TrimSpace(candidate); clean != "" {
 		return clean, true
 	}
-	if multiTenant {
-		return "", false
-	}
-	return effectiveDefaultTenantID(defaultTenantID), true
+	return "", false
 }
 
 // DefaultTunnelFlows lists the attempt-token flows admitted for outbound
@@ -108,31 +97,20 @@ func (g TokenGrant) Workstream() string {
 // TokenIntrospector validates worker attempt tokens against control-plane's
 // /api/v1/tokens/introspect endpoint using the control token.
 type TokenIntrospector struct {
-	baseURL         *url.URL
-	controlToken    string
-	client          *http.Client
-	allowedFlows    []string
-	multiTenant     bool
-	defaultTenantID string
-}
-
-// SetTenantConfig configures multi-tenant fail-closed enforcement and the
-// single-tenant fallback default on s.
-func (s *TokenIntrospector) SetTenantConfig(multiTenant bool, defaultTenantID string) {
-	if s == nil {
-		return
-	}
-	s.multiTenant = multiTenant
-	s.defaultTenantID = strings.TrimSpace(defaultTenantID)
+	baseURL      *url.URL
+	controlToken secret.Secret
+	client       *http.Client
+	allowedFlows []string
 }
 
 // NewTokenIntrospector builds a control-plane token introspection client.
-func NewTokenIntrospector(controlPlaneURL, controlToken string, allowedFlows []string, client *http.Client) (*TokenIntrospector, error) {
+func NewTokenIntrospector(controlPlaneURL string, controlToken secret.Secret, allowedFlows []string, client *http.Client) (*TokenIntrospector, error) {
 	u, err := url.Parse(strings.TrimSpace(controlPlaneURL))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
 		return nil, fmt.Errorf("acp-gateway: invalid control-plane URL %q", controlPlaneURL)
 	}
-	if strings.TrimSpace(controlToken) == "" {
+	trimmedToken := strings.TrimSpace(controlToken.Expose())
+	if trimmedToken == "" {
 		return nil, errors.New("acp-gateway: control token is required")
 	}
 	if len(allowedFlows) == 0 {
@@ -143,7 +121,7 @@ func NewTokenIntrospector(controlPlaneURL, controlToken string, allowedFlows []s
 	}
 	return &TokenIntrospector{
 		baseURL:      u,
-		controlToken: controlToken,
+		controlToken: secret.New(trimmedToken),
 		client:       client,
 		allowedFlows: slices.Clone(allowedFlows),
 	}, nil
@@ -164,7 +142,7 @@ func (s *TokenIntrospector) Introspect(ctx context.Context, token string) (*Toke
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+s.controlToken)
+	req.Header.Set("Authorization", "Bearer "+s.controlToken.Expose())
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := s.client.Do(req) // #nosec G704 -- operator-configured control-plane URL
@@ -179,7 +157,7 @@ func (s *TokenIntrospector) Introspect(ctx context.Context, token string) (*Toke
 		if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&grant); err != nil {
 			return nil, fmt.Errorf("decode introspect response: %w", err)
 		}
-		tenantID, ok := resolveTenantID(grant.TenantID, s.multiTenant, s.defaultTenantID)
+		tenantID, ok := resolveTenantID(grant.TenantID)
 		if !ok {
 			return nil, ErrMissingTenantID
 		}

@@ -1,8 +1,8 @@
 #!/bin/sh
 # The one ACP agent command of the worker pack. The worker runtime sets
-# SORTIE_RULE (legacy env var name) to the dispatch rule a run was dispatched
-# under: a rule whose name starts with "claude" runs Claude Code
-# (claude-agent-acp), anything else opencode.
+# AO_RULE to the dispatch rule a run was dispatched under: a rule whose name
+# starts with "claude" runs Claude Code (claude-agent-acp), anything else
+# opencode.
 #
 # The pack's opencode.json carries NO hardcoded model provider, model ID, or
 # plugin. When WORKER_LLM_URL is set (provider-blind gateway mode) or an
@@ -15,7 +15,7 @@
 # zero provider credentials or provider env vars are needed in the guest: the
 # host-side worker-daemon llm forwarder strips any dummy bearer token and injects
 # the job's scoped flow token over Pomerium downstream_mtls.
-case "${SORTIE_RULE:-}" in
+case "${AO_RULE:-}" in
   claude*) agent=claude ;;
   *) agent=opencode ;;
 esac
@@ -67,10 +67,10 @@ check_json_safe() {
 }
 
 # The run's token usage, which agent-usage prints for the worker daemon:
-# opencode's sortie-usage plugin writes it. A file an earlier run in this
+# opencode's ao-usage plugin writes it. A file an earlier run in this
 # machine left goes first, so a run that records none is never reported
 # with another run's numbers.
-usage=${SORTIE_USAGE_FILE:-$HOME/.local/state/sortie/usage.json}
+usage=${AO_USAGE_FILE:-$HOME/.local/state/ao/usage.json}
 rm -f "$usage" "$usage.log"
 case "$agent" in
   claude) exec claude-agent-acp "$@" ;;
@@ -198,6 +198,6 @@ case "$agent" in
       echo "agent-acp: no model provider configured (pass --base-url and --model with an API key env var, set WORKER_LLM_URL, or set CLAUDE_CODE_OAUTH_TOKEN)" >&2
       exit 1
     fi
-    export SORTIE_USAGE_FILE="$usage"
+    export AO_USAGE_FILE="$usage"
     exec opencode acp "$@" ;;
 esac

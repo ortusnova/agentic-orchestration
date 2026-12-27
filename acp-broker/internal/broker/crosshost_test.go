@@ -17,6 +17,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/broker"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/resume"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/transcript"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // crossHostWorkstream and crossHostSession key the transcripts and
@@ -410,8 +411,8 @@ func TestBroker_TwoWorkersHandOffThroughTheHTTPStore(t *testing.T) {
 	central := &centralStoreAPI{token: token, transcripts: backendTranscripts, snapshots: backendSnapshots}
 	srv := httptest.NewServer(http.HandlerFunc(central.serveHTTP))
 	t.Cleanup(srv.Close)
-	transcripts := &transcript.HTTPStore{BaseURL: srv.URL, Token: token, Client: srv.Client()}
-	snapshots := &resume.HTTPSnapshotStore{BaseURL: srv.URL, Token: token, Client: srv.Client()}
+	transcripts := &transcript.HTTPStore{BaseURL: srv.URL, Token: secret.New(token), Client: srv.Client()}
+	snapshots := &resume.HTTPSnapshotStore{BaseURL: srv.URL, Token: secret.New(token), Client: srv.Client()}
 
 	// Worker A checkpoints its workspace into the shared store.
 	workA := initGitRepo(t)

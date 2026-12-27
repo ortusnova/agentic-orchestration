@@ -42,7 +42,7 @@ func runTenantCmd(ctx context.Context, args []string, g *globalFlags, opts Optio
 			}
 			return ExitUsage
 		}
-		client, _, rc := newClientFromFlags(g, opts)
+		client, _, rc := newClientFromFlags(ctx, g, opts)
 		if rc != ExitOK {
 			return rc
 		}
@@ -105,7 +105,7 @@ func runTenantCmd(ctx context.Context, args []string, g *globalFlags, opts Optio
 			_, _ = fmt.Fprintln(opts.Stderr, "ao: tenant create requires --id <tenant-id>")
 			return ExitUsage
 		}
-		client, _, rc := newClientFromFlags(g, opts)
+		client, _, rc := newClientFromFlags(ctx, g, opts)
 		if rc != ExitOK {
 			return rc
 		}
@@ -164,7 +164,7 @@ func runTenantMembersCmd(ctx context.Context, args []string, g *globalFlags, opt
 			_, _ = fmt.Fprintln(opts.Stderr, "ao: tenant members list requires <tenant-id>")
 			return ExitUsage
 		}
-		client, _, rc := newClientFromFlags(g, opts)
+		client, _, rc := newClientFromFlags(ctx, g, opts)
 		if rc != ExitOK {
 			return rc
 		}
@@ -226,7 +226,7 @@ func runTenantMembersCmd(ctx context.Context, args []string, g *globalFlags, opt
 				roles = append(roles, r)
 			}
 		}
-		client, _, rc := newClientFromFlags(g, opts)
+		client, _, rc := newClientFromFlags(ctx, g, opts)
 		if rc != ExitOK {
 			return rc
 		}
@@ -266,7 +266,7 @@ func runTenantMembersCmd(ctx context.Context, args []string, g *globalFlags, opt
 			_, _ = fmt.Fprintln(opts.Stderr, "ao: tenant members remove requires --issuer and --subject")
 			return ExitUsage
 		}
-		client, _, rc := newClientFromFlags(g, opts)
+		client, _, rc := newClientFromFlags(ctx, g, opts)
 		if rc != ExitOK {
 			return rc
 		}
@@ -314,7 +314,7 @@ func runOnboardCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 			}
 			return ExitUsage
 		}
-		client, _, rc := newClientFromFlags(g, opts)
+		client, _, rc := newClientFromFlags(ctx, g, opts)
 		if rc != ExitOK {
 			return rc
 		}
@@ -361,7 +361,7 @@ func runOnboardCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 		if rc != ExitOK {
 			return rc
 		}
-		client, _, rc := newClientFromFlags(g, opts)
+		client, _, rc := newClientFromFlags(ctx, g, opts)
 		if rc != ExitOK {
 			return rc
 		}

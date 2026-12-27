@@ -7,7 +7,6 @@ import (
 	"fmt"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
-	v1 "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/v1"
 )
 
 // StepActions lists the four Hatchet actions of the release-steward workflow in
@@ -81,15 +80,15 @@ func Steps(wf *Workflow) ([]hatchet.Step, error) {
 	}, nil
 }
 
-// WorkflowDefinition builds the Hatchet v1 workflow declaration for
+// WorkflowDefinition builds the Hatchet workflow declaration for
 // release-steward: triggered by pr.merged events (plus optional cron sweeps),
 // serialized per deploy_env + target_environment via concurrency control, and
 // wired as the four-step DAG:
 // collect_and_verify -> stage_promotion -> human_approval_gate -> soak_watch.
-func WorkflowDefinition(cfg Config) (*v1.CreateWorkflowVersionRequest, error) {
+func WorkflowDefinition(cfg Config) (hatchet.WorkflowSpec, error) {
 	norm, err := cfg.Normalize()
 	if err != nil {
-		return nil, err
+		return hatchet.WorkflowSpec{}, err
 	}
 	var crons []string
 	var cronInput *string
@@ -99,68 +98,67 @@ func WorkflowDefinition(cfg Config) (*v1.CreateWorkflowVersionRequest, error) {
 			"target_environment": norm.TargetEnvironment,
 		})
 	}
-	maxRuns := int32(1)
-	strategy := v1.ConcurrencyLimitStrategy_GROUP_ROUND_ROBIN
 	concKey := fmt.Sprintf("'%s:%s'", norm.DeployEnv, norm.TargetEnvironment)
+	workerLabels := hatchet.StewardWorkerLabels(norm.DeployEnv)
 
-	return &v1.CreateWorkflowVersionRequest{
+	return hatchet.WorkflowSpec{
 		Name:          norm.WorkflowName,
 		Description:   "Generic release-steward workflow: batches verified signed zot image digests into fleet promotion PRs, pauses on human Flux approval, and runs OpenObserve soak watch with automated rollback PRs.",
 		EventTriggers: []string{norm.EventTrigger},
 		CronTriggers:  crons,
 		CronInput:     cronInput,
-		ConcurrencyArr: []*v1.Concurrency{
+		Concurrency: []hatchet.ConcurrencySpec{
 			{
 				Expression:    concKey,
-				MaxRuns:       &maxRuns,
-				LimitStrategy: &strategy,
+				MaxRuns:       1,
+				LimitStrategy: hatchet.ConcurrencyGroupRoundRobin,
 			},
 		},
-		Tasks: []*v1.CreateTaskOpts{
+		Tasks: []hatchet.TaskSpec{
 			{
-				ReadableId: StepCollectAndVerify,
-				Action:     ActionName(StepCollectAndVerify),
-				Retries:    2,
+				ReadableID:   StepCollectAndVerify,
+				Action:       ActionName(StepCollectAndVerify),
+				Retries:      2,
+				WorkerLabels: workerLabels,
 			},
 			{
-				ReadableId: StepStagePromotion,
-				Action:     ActionName(StepStagePromotion),
-				Parents:    []string{StepCollectAndVerify},
-				Retries:    2,
+				ReadableID:   StepStagePromotion,
+				Action:       ActionName(StepStagePromotion),
+				Parents:      []string{StepCollectAndVerify},
+				Retries:      2,
+				WorkerLabels: workerLabels,
 			},
 			{
-				ReadableId: StepHumanApprovalGate,
-				Action:     ActionName(StepHumanApprovalGate),
-				Parents:    []string{StepStagePromotion},
-				IsDurable:  true,
-				Retries:    0,
+				ReadableID:   StepHumanApprovalGate,
+				Action:       ActionName(StepHumanApprovalGate),
+				Parents:      []string{StepStagePromotion},
+				IsDurable:    true,
+				Retries:      0,
+				WorkerLabels: workerLabels,
 			},
 			{
-				ReadableId: StepSoakWatch,
-				Action:     ActionName(StepSoakWatch),
-				Parents:    []string{StepHumanApprovalGate},
-				IsDurable:  true,
-				Retries:    1,
+				ReadableID:   StepSoakWatch,
+				Action:       ActionName(StepSoakWatch),
+				Parents:      []string{StepHumanApprovalGate},
+				IsDurable:    true,
+				Retries:      1,
+				WorkerLabels: workerLabels,
 			},
 		},
 	}, nil
 }
 
 // RegisterWorkflow publishes the release-steward workflow definition to Hatchet
-// via v1.AdminService.PutWorkflow.
-func RegisterWorkflow(ctx context.Context, svc *hatchet.Services, cfg Config) (*v1.CreateWorkflowVersionResponse, error) {
-	if svc == nil {
-		return nil, errors.New("release-steward: hatchet services is required")
+// via reg.PutWorkflow.
+func RegisterWorkflow(ctx context.Context, reg hatchet.WorkflowRegistrar, cfg Config) (hatchet.WorkflowVersion, error) {
+	if reg == nil {
+		return hatchet.WorkflowVersion{}, errors.New("release-steward: hatchet workflow registrar is required")
 	}
-	req, err := WorkflowDefinition(cfg)
+	spec, err := WorkflowDefinition(cfg)
 	if err != nil {
-		return nil, err
+		return hatchet.WorkflowVersion{}, err
 	}
-	admin, err := svc.AdminService()
-	if err != nil {
-		return nil, err
-	}
-	return admin.PutWorkflow(ctx, req)
+	return reg.PutWorkflow(ctx, spec)
 }
 
 func decodeCollectInput(in hatchet.StepInput, cfg Config) (CollectAndVerifyInput, error) {

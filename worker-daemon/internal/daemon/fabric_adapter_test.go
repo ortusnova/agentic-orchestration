@@ -3,6 +3,7 @@ package daemon
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"sync"
@@ -408,4 +409,165 @@ func TestInProcessJobClientTimeoutEnforcementAndCleanup(t *testing.T) {
 		t.Fatalf("expected Stop=1 Destroy=1 on timeout, got Stop=%d Destroy=%d",
 			handle.stopCalls.Load(), handle.destroyCnt.Load())
 	}
+}
+
+func TestInProcessJobClientLifecycleContextAndPostCloseFailClosed(t *testing.T) {
+	t.Parallel()
+
+	started := make(chan struct{})
+	handle := &fakeSandboxHandle{
+		id: "sb-lifecycle",
+		execFn: func(ctx context.Context, _ fabric.SandboxExecSpec) (int, error) {
+			close(started)
+			<-ctx.Done()
+			return 143, ctx.Err()
+		},
+	}
+
+	reg := fabric.NewRuntimeRegistry()
+	if err := reg.Register(&fakeSandboxRuntime{
+		kind: fabric.BackendSmolVM,
+		caps: fabric.RuntimeCapabilities{Kind: fabric.BackendSmolVM},
+		provisionFn: func(context.Context, fabric.SandboxCreateSpec) (fabric.SandboxHandle, error) {
+			return handle, nil
+		},
+	}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	baseCtx, cancelBase := context.WithCancel(context.Background())
+	client, err := NewInProcessJobClient(InProcessJobClientConfig{
+		Registry:    reg,
+		BaseContext: baseCtx,
+	})
+	if err != nil {
+		t.Fatalf("NewInProcessJobClient: %v", err)
+	}
+
+	receipt, err := client.SubmitJob(context.Background(), fabric.ComputeJobSpec{
+		IdempotencyKey: "idem-lifecycle-1",
+		WorkstreamID:   "ws-life",
+		PackOrImage:    "go-1.27",
+		Command:        []string{"sleep", "60"},
+	})
+	if err != nil {
+		t.Fatalf("SubmitJob: %v", err)
+	}
+	<-started
+
+	// Canceling the parent daemon BaseContext must cancel the running job and clean up its sandbox.
+	cancelBase()
+	final := waitForTerminalStatus(t, client, receipt.JobID)
+	if !final.State.IsTerminal() {
+		t.Fatalf("expected terminal state after BaseContext cancel, got %+v", final)
+	}
+	if handle.stopCalls.Load() != 1 || handle.destroyCnt.Load() != 1 {
+		t.Fatalf("expected Stop=1 Destroy=1 after BaseContext cancel, got Stop=%d Destroy=%d",
+			handle.stopCalls.Load(), handle.destroyCnt.Load())
+	}
+
+	// Close(nil) must not panic and must close cleanly.
+	var nilCtx context.Context
+	if err := client.Close(nilCtx); err != nil {
+		t.Fatalf("Close(nil): %v", err)
+	}
+	if _, err := client.SubmitJob(context.Background(), fabric.ComputeJobSpec{
+		WorkstreamID: "ws-after-close",
+		PackOrImage:  "go-1.27",
+		Command:      []string{"true"},
+	}); !errors.Is(err, ErrInProcessClientClosed) {
+		t.Fatalf("SubmitJob after Close err = %v, want ErrInProcessClientClosed", err)
+	}
+	// Post-Close submission reusing a previously seen IdempotencyKey MUST also fail closed.
+	if _, err := client.SubmitJob(context.Background(), fabric.ComputeJobSpec{
+		IdempotencyKey: "idem-lifecycle-1",
+		WorkstreamID:   "ws-life",
+		PackOrImage:    "go-1.27",
+		Command:        []string{"sleep", "60"},
+	}); !errors.Is(err, ErrInProcessClientClosed) {
+		t.Fatalf("SubmitJob(seen idemKey) after Close err = %v, want ErrInProcessClientClosed", err)
+	}
+}
+
+func TestInProcessJobClientEvictsOldestTerminalJobsAndIdempotencyKeys(t *testing.T) {
+	t.Parallel()
+
+	reg := fabric.NewRuntimeRegistry()
+	if err := reg.Register(&fakeSandboxRuntime{
+		kind: fabric.BackendSmolVM,
+		caps: fabric.RuntimeCapabilities{Kind: fabric.BackendSmolVM},
+		provisionFn: func(_ context.Context, spec fabric.SandboxCreateSpec) (fabric.SandboxHandle, error) {
+			return &fakeSandboxHandle{
+				id:      spec.Name,
+				backend: fabric.BackendSmolVM,
+				execFn: func(context.Context, fabric.SandboxExecSpec) (int, error) {
+					return 0, nil
+				},
+			}, nil
+		},
+	}); err != nil {
+		t.Fatalf("register: %v", err)
+	}
+
+	client, err := NewInProcessJobClient(InProcessJobClientConfig{
+		Registry:                reg,
+		MaxRetainedTerminalJobs: 3,
+	})
+	if err != nil {
+		t.Fatalf("NewInProcessJobClient: %v", err)
+	}
+	defer func() { _ = client.Close(context.Background()) }()
+
+	ids := make([]string, 0, 6)
+	for i := range 6 {
+		rec, err := client.SubmitJob(context.Background(), fabric.ComputeJobSpec{
+			IdempotencyKey: fmt.Sprintf("idem-%d", i),
+			WorkstreamID:   fmt.Sprintf("ws-%d", i),
+			PackOrImage:    "go-1.27",
+			Command:        []string{"true"},
+		})
+		if err != nil {
+			t.Fatalf("SubmitJob %d: %v", i, err)
+		}
+		ids = append(ids, rec.JobID)
+		final := waitForTerminalStatus(t, client, rec.JobID)
+		if final.State != fabric.JobStateSucceeded {
+			t.Fatalf("job %d state = %s, want succeeded", i, final.State)
+		}
+	}
+
+	client.mu.Lock()
+	jobCount := len(client.jobs)
+	idemCount := len(client.idem)
+	client.mu.Unlock()
+	if jobCount != 3 || idemCount != 3 {
+		t.Fatalf("retained counts = (jobs=%d, idem=%d), want (3, 3)", jobCount, idemCount)
+	}
+
+	// Oldest 3 jobs must have been evicted.
+	for _, oldID := range ids[:3] {
+		if _, err := client.GetJobStatus(context.Background(), oldID); !errors.Is(err, ErrInProcessJobNotFound) {
+			t.Fatalf("GetJobStatus(%s) err = %v, want ErrInProcessJobNotFound", oldID, err)
+		}
+	}
+	// Newest 3 jobs must still be queryable.
+	for _, keptID := range ids[3:] {
+		if st, err := client.GetJobStatus(context.Background(), keptID); err != nil || st.State != fabric.JobStateSucceeded {
+			t.Fatalf("GetJobStatus(%s) = (%+v, %v), want succeeded", keptID, st, err)
+		}
+	}
+	// Re-submitting an evicted idempotency key creates a fresh job ID.
+	reused, err := client.SubmitJob(context.Background(), fabric.ComputeJobSpec{
+		IdempotencyKey: "idem-0",
+		WorkstreamID:   "ws-0",
+		PackOrImage:    "go-1.27",
+		Command:        []string{"true"},
+	})
+	if err != nil {
+		t.Fatalf("re-submit evicted idem-0: %v", err)
+	}
+	if reused.JobID == ids[0] {
+		t.Fatalf("expected fresh job ID for evicted idempotency key, got old %s", reused.JobID)
+	}
+	_ = waitForTerminalStatus(t, client, reused.JobID)
 }

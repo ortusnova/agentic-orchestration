@@ -56,7 +56,7 @@ func TestSessionFromEnv_NeutralAndLegacyFallbacks(t *testing.T) {
 			}
 			if tt.wantSupervised {
 				cfg := s.Config()
-				if cfg.SessionID != "sess-42" || cfg.WorkstreamID != "ws-42" || cfg.BaseURL != "https://control.example" || cfg.Token != "tok-neutral-secret" {
+				if cfg.SessionID != "sess-42" || cfg.WorkstreamID != "ws-42" || cfg.BaseURL != "https://control.example" || cfg.Token.Expose() != "tok-neutral-secret" {
 					t.Errorf("unexpected Config: %+v", cfg)
 				}
 				if s.Identifier != "sess-42" || s.Rule != "implement" || s.ChainID != "chain-1" || s.Attempt != "2" || s.DispatchID != "disp-1" {
@@ -66,8 +66,7 @@ func TestSessionFromEnv_NeutralAndLegacyFallbacks(t *testing.T) {
 		})
 	}
 
-	// Neutral AO_* variables take precedence over SESSION_* aliases and remaining
-	// cross-component legacy fallbacks.
+	// Neutral AO_* variables take precedence over SESSION_* aliases.
 	precedence := SessionFromEnv(envOf(map[string]string{
 		EnvControlURL:          "https://ao-control.example",
 		EnvSessionAPIURLAlias:  "http://alias.example",
@@ -78,31 +77,30 @@ func TestSessionFromEnv_NeutralAndLegacyFallbacks(t *testing.T) {
 		EnvSessionToken:        "ao-token-1234",
 		EnvSessionTokenAlias:   "alias-token-1234",
 		EnvRule:                "review",
-		EnvLegacyRule:          "legacy-rule",
+		EnvRuleAlias:           "alias-rule",
 		EnvDispatchID:          "disp-ao",
-		EnvLegacyDispatchID:    "disp-legacy",
+		EnvDispatchIDAlias:     "disp-alias",
 	}))
 	if precedence.APIURL != "https://ao-control.example" || precedence.SessionID != "ao-sess-1" ||
-		precedence.Purpose != PurposeInteractive || precedence.Token != "ao-token-1234" ||
+		precedence.Purpose != PurposeInteractive || precedence.Token.Expose() != "ao-token-1234" ||
 		precedence.Rule != "review" || precedence.DispatchID != "disp-ao" {
-		t.Errorf("neutral AO_* vars should win over aliases and fallbacks: %+v", precedence)
+		t.Errorf("neutral AO_* vars should win over aliases: %+v", precedence)
 	}
 
-	// SESSION_* aliases and remaining cross-component legacy fallbacks
-	// (SORTIE_RULE, SORTIE_DISPATCH_ID) continue working until retired.
+	// SESSION_* aliases work as secondary fallbacks.
 	fallback := SessionFromEnv(envOf(map[string]string{
 		EnvSessionAPIURLAlias:  "http://127.0.0.1:7678",
 		EnvSessionIDAlias:      "LIVE-1",
 		EnvSessionPurposeAlias: PurposeWork,
 		EnvSessionTokenAlias:   "_tok-alias-1234",
-		EnvLegacyRule:          "implement",
+		EnvRuleAlias:           "implement",
 		EnvChainIDAlias:        "c-42",
-		EnvLegacyDispatchID:    "D1",
+		EnvDispatchIDAlias:     "D1",
 		EnvAttemptAlias:        "3",
 	}))
 	if !fallback.Supervised() || fallback.SessionID != "LIVE-1" || fallback.Identifier != "LIVE-1" ||
 		fallback.Rule != "implement" || fallback.ChainID != "c-42" || fallback.DispatchID != "D1" || fallback.Attempt != "3" {
-		t.Errorf("alias/legacy fallback failed: %+v", fallback)
+		t.Errorf("alias fallback failed: %+v", fallback)
 	}
 }
 

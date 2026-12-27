@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/secret"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // Mode controls whether a materialized workspace is read-only or read-write.
@@ -63,8 +63,8 @@ type Binding struct {
 	// MaxWorkspaceMB bounds the total materialized/synced byte size fail-closed.
 	MaxWorkspaceMB int64 `json:"max_workspace_mb,omitempty"`
 	// Token is an optional worker-held short-lived WebDAV token for this binding.
-	// secret.Token masks itself in logs, fmt output, and text marshaling.
-	Token secret.Token `json:"-"`
+	// secret.Secret masks itself in logs, fmt output, and text marshaling.
+	Token secret.Secret `json:"-"`
 	// SessionID identifies the owning interactive session (used in conflict copy names).
 	SessionID string `json:"session_id,omitempty"`
 	// TenantID identifies the owning tenant for multi-tenant isolation.
@@ -102,8 +102,8 @@ type MaterializedWorkspace struct {
 	ProviderMeta  map[string]string
 
 	// token holds the worker-side short-lived WebDAV/Git token for checkpoint sync-back.
-	// It is unexported and wrapped in secret.Token so it never leaks to sandboxes or logs.
-	token secret.Token
+	// It is unexported and wrapped in secret.Secret so it never leaks to sandboxes or logs.
+	token secret.Secret
 }
 
 // CloneSandboxEnv returns a defensive copy of the sandbox environment map.

@@ -53,7 +53,7 @@ func runDoctorCmd(ctx context.Context, args []string, g *globalFlags, opts Optio
 	}
 	proxyURL = firstNonEmpty(proxyURL, opts.Env("AO_TELEMETRY_PROXY_URL"), cfg.EffectiveTelemetryProxyURL())
 
-	client, _, rc := newClientFromFlags(g, opts)
+	client, _, rc := newClientFromFlags(ctx, g, opts)
 	if rc != ExitOK {
 		return rc
 	}
@@ -88,7 +88,7 @@ func runDoctorCmd(ctx context.Context, args []string, g *globalFlags, opts Optio
 		})
 	} else {
 		who := firstNonEmpty(stringField(meDoc, "username", ""), stringField(meDoc, "email", ""), stringField(meDoc, "id", "operator"))
-		tid := stringField(meDoc, "tenant_id", "default")
+		tid := stringField(meDoc, "tenant_id", "unknown")
 		roles := extractAnyStringSlice(meDoc["roles"])
 		checks = append(checks, doctorCheckResult{
 			Name:   "identity",

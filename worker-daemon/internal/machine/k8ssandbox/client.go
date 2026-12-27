@@ -18,6 +18,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // Default in-cluster Kubernetes service account file paths.
@@ -53,7 +55,7 @@ type ClientConfig struct {
 	KeyData  []byte
 	// BearerToken or BearerTokenFile supplies optional bearer token authentication.
 	// BearerTokenFile is re-read on each request to pick up projected token rotations.
-	BearerToken     string
+	BearerToken     secret.Secret
 	BearerTokenFile string
 	// ServerName optionally overrides the TLS SNI / verification server name.
 	ServerName string
@@ -160,12 +162,12 @@ type kubeconfigContext struct {
 type kubeconfigAuthInfo struct {
 	Name string `json:"name"`
 	User struct {
-		Token                 string `json:"token"`
-		TokenFile             string `json:"tokenFile"`
-		ClientCertificate     string `json:"client-certificate"`
-		ClientCertificateData string `json:"client-certificate-data"`
-		ClientKey             string `json:"client-key"`
-		ClientKeyData         string `json:"client-key-data"`
+		Token                 secret.Secret `json:"token"`
+		TokenFile             string        `json:"tokenFile"`
+		ClientCertificate     string        `json:"client-certificate"`
+		ClientCertificateData string        `json:"client-certificate-data"`
+		ClientKey             string        `json:"client-key"`
+		ClientKeyData         string        `json:"client-key-data"`
 	} `json:"user"`
 }
 
@@ -387,7 +389,7 @@ func parseKubeconfigYAML(text string) kubeconfigDoc {
 			} else if subSection == "user" {
 				switch k {
 				case "token":
-					cur.User.Token = val
+					cur.User.Token = secret.New(val)
 				case "tokenFile":
 					cur.User.TokenFile = val
 				case "client-certificate":
@@ -475,7 +477,7 @@ type Client struct {
 	baseURL         *url.URL
 	tlsConfig       *tls.Config
 	httpClient      *http.Client
-	bearerToken     string
+	bearerToken     secret.Secret
 	bearerTokenFile string
 	timeout         time.Duration
 }
@@ -507,7 +509,7 @@ func NewClient(cfg ClientConfig) (*Client, error) {
 		baseURL:         u,
 		tlsConfig:       tlsCfg,
 		httpClient:      &http.Client{Transport: tr},
-		bearerToken:     strings.TrimSpace(cfg.BearerToken),
+		bearerToken:     secret.New(strings.TrimSpace(cfg.BearerToken.Expose())),
 		bearerTokenFile: cfg.BearerTokenFile,
 		timeout:         timeout,
 	}, nil
@@ -576,7 +578,7 @@ func (c *Client) authToken() (string, error) {
 		}
 		return tok, nil
 	}
-	return c.bearerToken, nil
+	return c.bearerToken.Expose(), nil
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path, contentType string, reqBody, respOut any) error {

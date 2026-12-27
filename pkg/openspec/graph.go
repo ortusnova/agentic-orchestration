@@ -7,8 +7,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
-	"os"
-	"path/filepath"
 	"regexp"
 	"slices"
 	"sort"
@@ -326,8 +324,10 @@ func dagDepths(nodes []string, preds map[string][]string) (map[string]int, []str
 
 func epicBody(storeRoot, change string) string {
 	body := fmt.Sprintf("OpenSpec change `%s`.", change)
-	proposalPath := filepath.Join(storeRoot, filepath.FromSlash(ChangesDir), change, "proposal.md")
-	raw, err := os.ReadFile(proposalPath) // #nosec G304 -- change proposal path under store root
+	if err := validateChangeSegment(change); err != nil {
+		return body
+	}
+	raw, err := readStoreFileBounded(storeRoot, ChangesDir+"/"+change+"/proposal.md", maxStoreFileBytes)
 	if err != nil {
 		return body
 	}

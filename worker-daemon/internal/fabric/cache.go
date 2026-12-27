@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"strings"
 )
@@ -78,8 +79,16 @@ type CacheStore interface {
 // S3/HTTP CAS) lookups with mandatory SHA-256 verification and automatic L1
 // promotion on L2 hits.
 type TieredCache struct {
-	L1 CacheStore
-	L2 CacheStore
+	L1     CacheStore
+	L2     CacheStore
+	Logger *slog.Logger
+}
+
+func (t *TieredCache) logger() *slog.Logger {
+	if t != nil && t.Logger != nil {
+		return t.Logger
+	}
+	return slog.Default()
 }
 
 // Resolve attempts L1, then L2 (promoting verified L2 hits into L1), and
@@ -106,24 +115,42 @@ func (t *TieredCache) Resolve(ctx context.Context, key CacheKey, dst io.Writer) 
 
 	if t.L2 != nil {
 		if t.L1 != nil {
-			// Stream from L2 -> verify SHA-256 -> promote to L1 and write to dst.
-			pr, pw := io.Pipe()
-			var promoteErr error
-			done := make(chan struct{})
-			go func() {
-				defer close(done)
-				_, promoteErr = t.L1.Put(ctx, key, pr)
-				_, _ = io.Copy(io.Discard, pr)
+			// Buffer L2 into a temporary file and verify its SHA-256 digest
+			// completely BEFORE promoting into L1 or writing to dst so
+			// corrupted L2 bytes can never poison L1.
+			tmp, err := os.CreateTemp("", "fabric-l2-verify-*")
+			if err != nil {
+				return CacheEntry{}, fmt.Errorf("fabric: create staging file for L2 verification: %w", err)
+			}
+			tmpPath := tmp.Name()
+			defer func() {
+				_ = tmp.Close()
+				_ = os.Remove(tmpPath)
 			}()
-			mw := io.MultiWriter(dst, pw)
-			entry, err := verifiedGet(ctx, t.L2, key, mw)
-			_ = pw.CloseWithError(err)
-			<-done
+
+			entry, err := verifiedGet(ctx, t.L2, key, tmp)
 			if err != nil {
 				return CacheEntry{}, err
 			}
-			// Best-effort L1 promotion does not fail a verified L2 hit unless caller needs strictness.
-			_ = promoteErr
+
+			if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+				return CacheEntry{}, fmt.Errorf("fabric: rewind verified L2 artifact: %w", err)
+			}
+			if _, promoteErr := t.L1.Put(ctx, key, tmp); promoteErr != nil {
+				t.logger().Warn("fabric: L1 promotion failed after verified L2 hit",
+					slog.String("key", key.String()),
+					slog.String("l1", t.L1.Name()),
+					slog.String("error", promoteErr.Error()),
+				)
+			}
+
+			if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+				return CacheEntry{}, fmt.Errorf("fabric: rewind verified L2 artifact for destination: %w", err)
+			}
+			if _, err := io.Copy(dst, tmp); err != nil {
+				return CacheEntry{}, fmt.Errorf("fabric: copy verified L2 artifact to destination: %w", err)
+			}
+
 			entry.Tier = "L2:" + t.L2.Name()
 			return entry, nil
 		}

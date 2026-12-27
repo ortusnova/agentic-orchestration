@@ -15,8 +15,20 @@ CREATE TABLE IF NOT EXISTS tenants (
   created_at DOUBLE PRECISION NOT NULL
 );
 
+-- Backfill a legacy 'default' tenant ONLY when upgrading a pre-005 database
+-- that already contains rows; fresh installations start with zero tenants and
+-- provision the immutable platform admin tenant pre-HTTP via `ao-control install`.
 INSERT INTO tenants (id, slug, name, status, created_at)
-VALUES ('default', 'default', 'Default Tenant', 'active', EXTRACT(EPOCH FROM NOW()))
+SELECT 'default', 'default', 'Default Tenant', 'active', EXTRACT(EPOCH FROM NOW())
+WHERE EXISTS (
+  SELECT 1 FROM control_tokens
+  UNION ALL SELECT 1 FROM deliveries
+  UNION ALL SELECT 1 FROM attention_items
+  UNION ALL SELECT 1 FROM epics
+  UNION ALL SELECT 1 FROM stories
+  UNION ALL SELECT 1 FROM interactive_sessions
+  UNION ALL SELECT 1 FROM workstreams
+)
 ON CONFLICT (id) DO NOTHING;
 
 CREATE TABLE IF NOT EXISTS tenant_memberships (

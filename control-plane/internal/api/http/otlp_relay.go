@@ -52,8 +52,6 @@ type OTLPRelayConfig struct {
 	ControlTokens    []string
 	IntrospectGrant  func(ctx context.Context, token string) (*OTLPRelayGrant, error)
 	Authenticator    *Authenticator
-	MultiTenant      bool
-	DefaultTenantID  domain.TenantID
 	Redactor         *SecretRedactor
 	HTTPClient       *http.Client
 	MaxBodyBytes     int64
@@ -67,8 +65,6 @@ type otlpRelayHandler struct {
 	controlDigests  [][sha256.Size]byte
 	introspect      func(ctx context.Context, token string) (*OTLPRelayGrant, error)
 	auth            *Authenticator
-	multiTenant     bool
-	defaultTenantID domain.TenantID
 	redactor        *SecretRedactor
 	client          *http.Client
 	maxBodyBytes    int64
@@ -106,11 +102,6 @@ func RegisterOTLPRelayRoutes(mux *http.ServeMux, cfg OTLPRelayConfig) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	defTenant := cfg.DefaultTenantID.Normalized()
-	if !cfg.MultiTenant && defTenant.IsEmpty() {
-		defTenant = domain.DefaultTenantID
-	}
-
 	upstreamBase := normalizeOTLPBaseEndpoint(cfg.UpstreamEndpoint)
 	hdrs := make(map[string]string, len(cfg.UpstreamHeaders))
 	maps.Copy(hdrs, cfg.UpstreamHeaders)
@@ -122,23 +113,22 @@ func RegisterOTLPRelayRoutes(mux *http.ServeMux, cfg OTLPRelayConfig) {
 		controlDigests:  digests,
 		introspect:      cfg.IntrospectGrant,
 		auth:            cfg.Authenticator,
-		multiTenant:     cfg.MultiTenant,
-		defaultTenantID: defTenant,
 		redactor:        redactor,
 		client:          hc,
 		maxBodyBytes:    maxBytes,
 		log:             log,
 	}
 
-	mux.Handle("POST "+OTLPRelayTracesPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	tr := NewTypedRouter(mux, cfg.Authenticator)
+	tr.HandlePublicFunc("POST "+OTLPRelayTracesPath, "control-token, attempt-grant, or Authenticator+CSRF verification in OTLP relay", func(w http.ResponseWriter, r *http.Request) {
 		h.serveSignal(w, r, "traces", "resourceSpans", "/v1/traces")
-	}))
-	mux.Handle("POST "+OTLPRelayMetricsPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	})
+	tr.HandlePublicFunc("POST "+OTLPRelayMetricsPath, "control-token, attempt-grant, or Authenticator+CSRF verification in OTLP relay", func(w http.ResponseWriter, r *http.Request) {
 		h.serveSignal(w, r, "metrics", "resourceMetrics", "/v1/metrics")
-	}))
-	mux.Handle("POST "+OTLPRelayLogsPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	})
+	tr.HandlePublicFunc("POST "+OTLPRelayLogsPath, "control-token, attempt-grant, or Authenticator+CSRF verification in OTLP relay", func(w http.ResponseWriter, r *http.Request) {
 		h.serveSignal(w, r, "logs", "resourceLogs", "/v1/logs")
-	}))
+	})
 }
 
 func normalizeOTLPBaseEndpoint(raw string) string {
@@ -182,10 +172,7 @@ func (h *otlpRelayHandler) authenticate(r *http.Request) (OTLPRelayGrant, int, s
 		if grant != nil {
 			tid := domain.TenantID(grant.TenantID).Normalized()
 			if tid.IsEmpty() {
-				if h.multiTenant {
-					return OTLPRelayGrant{}, http.StatusForbidden, "tenant_required", "token grant lacks verified tenant_id"
-				}
-				tid = h.defaultTenantID
+				return OTLPRelayGrant{}, http.StatusForbidden, "tenant_required", "token grant lacks verified tenant_id"
 			}
 			if err := tid.Validate(); err != nil {
 				return OTLPRelayGrant{}, http.StatusForbidden, "invalid_tenant", "token grant carries invalid tenant_id"
@@ -200,10 +187,7 @@ func (h *otlpRelayHandler) authenticate(r *http.Request) (OTLPRelayGrant, int, s
 		rawTid := strings.TrimSpace(firstNonEmpty(r.Header.Get("X-Tenant-ID"), r.Header.Get("X-Ortus-Tenant-ID")))
 		tid := domain.TenantID(rawTid).Normalized()
 		if tid.IsEmpty() {
-			if h.multiTenant {
-				return OTLPRelayGrant{}, http.StatusForbidden, "tenant_required", "control token telemetry relay requires X-Tenant-ID in multi-tenant mode"
-			}
-			tid = h.defaultTenantID
+			return OTLPRelayGrant{}, http.StatusForbidden, "tenant_required", "control token telemetry relay requires X-Tenant-ID"
 		}
 		if err := tid.Validate(); err != nil {
 			return OTLPRelayGrant{}, http.StatusBadRequest, "invalid_tenant", "invalid tenant identifier"
@@ -227,8 +211,10 @@ func (h *otlpRelayHandler) authenticate(r *http.Request) (OTLPRelayGrant, int, s
 }
 
 func (h *otlpRelayHandler) authenticateViaPrincipal(r *http.Request) (OTLPRelayGrant, int, string, string) {
-	authedReq := h.auth.ensureAuthenticated(r)
-	res, _ := authResultFromContext(authedReq.Context())
+	authedReq, res := h.auth.ensureAuthenticatedResult(r)
+	if csrfMsg := h.auth.checkOrigin(authedReq); csrfMsg != "" {
+		return OTLPRelayGrant{}, http.StatusForbidden, "csrf_forbidden", csrfMsg
+	}
 	if !res.principal.IsAuthenticated() {
 		status := res.errStatus
 		if status == 0 {
@@ -249,10 +235,7 @@ func (h *otlpRelayHandler) authenticateViaPrincipal(r *http.Request) (OTLPRelayG
 	}
 	tid := res.principal.TenantID.Normalized()
 	if tid.IsEmpty() {
-		if h.multiTenant {
-			return OTLPRelayGrant{}, http.StatusForbidden, "tenant_required", "principal lacks verified tenant_id"
-		}
-		tid = h.defaultTenantID
+		return OTLPRelayGrant{}, http.StatusForbidden, "tenant_required", "principal lacks verified tenant_id"
 	}
 	if err := tid.Validate(); err != nil {
 		return OTLPRelayGrant{}, http.StatusForbidden, "invalid_tenant", "principal carries invalid tenant_id"
@@ -396,13 +379,19 @@ func (h *otlpRelayHandler) serveSignal(w http.ResponseWriter, r *http.Request, s
 			slog.String("tenant_id", grant.TenantID),
 			slog.String("error", h.redactor.Scrub(err.Error())),
 		)
-		writeError(w, http.StatusBadGateway, "relay_unreachable", h.redactor.Scrub("failed to forward telemetry upstream: "+err.Error()))
+		writeError(w, http.StatusBadGateway, "relay_unreachable", "failed to forward telemetry upstream")
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		writeError(w, http.StatusBadGateway, "relay_upstream_error", fmt.Sprintf("upstream OTLP collector returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(h.redactor.Scrub(string(respBody)))))
+		h.log.Warn("otlp relay upstream returned non-2xx",
+			slog.String("signal", signal),
+			slog.String("tenant_id", grant.TenantID),
+			slog.Int("upstream_status", resp.StatusCode),
+			slog.String("response_body", strings.TrimSpace(h.redactor.Scrub(string(respBody)))),
+		)
+		writeError(w, http.StatusBadGateway, "relay_upstream_error", fmt.Sprintf("upstream OTLP collector returned HTTP %d", resp.StatusCode))
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{

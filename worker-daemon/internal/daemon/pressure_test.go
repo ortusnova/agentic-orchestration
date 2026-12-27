@@ -291,7 +291,7 @@ func TestDaemonRefusalEmitsTypedDeferralReasons(t *testing.T) {
 		OS: "linux", Arch: "amd64", CPUs: 8, MemAvailableGiB: 40, DiskAvailableGiB: 100,
 		PSIAvailable: true, Memory: hostinfo.Pressure{Some10: 30},
 	}
-	if _, reason := d.refusal(offer); !strings.Contains(reason, DeferralPSIMem) {
+	if _, reason := d.refusal(context.Background(), offer); !strings.Contains(reason, DeferralPSIMem) {
 		t.Fatalf("refusal under PSI mem spike = %q, want %s", reason, DeferralPSIMem)
 	}
 
@@ -300,7 +300,7 @@ func TestDaemonRefusalEmitsTypedDeferralReasons(t *testing.T) {
 		OS: "linux", Arch: "amd64", CPUs: 8, MemAvailableGiB: 40, DiskAvailableGiB: 100,
 		PSIAvailable: true, NonSandboxCPU: 5,
 	}
-	if _, reason := d.refusal(offer); !strings.Contains(reason, protocol.ReasonNonSandboxCPU) {
+	if _, reason := d.refusal(context.Background(), offer); !strings.Contains(reason, protocol.ReasonNonSandboxCPU) {
 		t.Fatalf("refusal under non-sandbox CPU load = %q, want %s", reason, protocol.ReasonNonSandboxCPU)
 	}
 
@@ -309,7 +309,7 @@ func TestDaemonRefusalEmitsTypedDeferralReasons(t *testing.T) {
 		OS: "linux", Arch: "amd64", CPUs: 8, MemAvailableGiB: 20, DiskAvailableGiB: 100,
 		PSIAvailable: true,
 	}
-	if _, reason := d.refusal(offer); !strings.Contains(reason, protocol.ReasonReserveMem) {
+	if _, reason := d.refusal(context.Background(), offer); !strings.Contains(reason, protocol.ReasonReserveMem) {
 		t.Fatalf("refusal under tight memory = %q, want %s", reason, protocol.ReasonReserveMem)
 	}
 

@@ -21,11 +21,11 @@ import (
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/broker"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/registry"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/resume"
-	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/secrets"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/sessionclient"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/telemetry"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/telemetry/otlp"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/transport"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // agentStopGrace bounds how long the agent may take to exit after the
@@ -132,7 +132,7 @@ func runBroker(args []string) int {
 		telCfg.sessionMode = sessionMode
 	}
 
-	var viewerToken string
+	var viewerToken secret.Secret
 	if f.httpAddr != "" && !passThrough {
 		token, err := readToken(f.tokenFile)
 		if err != nil {
@@ -141,6 +141,7 @@ func runBroker(args []string) int {
 		}
 		viewerToken = token
 	}
+	redactor := secret.NewRedactor()
 	if f.key == "" {
 		cwd, _ := os.Getwd()
 		f.key = registry.KeyFor(session.Identifier, cwd)
@@ -164,7 +165,7 @@ func runBroker(args []string) int {
 		return 1
 	}
 	defer logFile.Close() //nolint:errcheck // the log is append-only; a close error has no reader
-	logger := slog.New(slog.NewTextHandler(logFile, &slog.HandlerOptions{Level: slog.LevelDebug, ReplaceAttr: secrets.ReplaceAttr}))
+	logger := slog.New(slog.NewTextHandler(logFile, &slog.HandlerOptions{Level: slog.LevelDebug, ReplaceAttr: redactor.ReplaceAttr}))
 	slog.SetDefault(logger)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
@@ -195,18 +196,18 @@ func runBroker(args []string) int {
 	// broker relays exactly as it always has.
 	resumeCfg, err := resumeFromFlags(f, workspaceDir())
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "acp-broker:", secrets.Mask(err.Error()))
+		fmt.Fprintln(os.Stderr, "acp-broker:", redactor.Scrub(err.Error()))
 		return 2
 	}
 	if !passThrough {
-		registerBrokerSecrets(session, viewerToken, resumeCfg, telCfg)
+		registerBrokerSecrets(redactor, session, viewerToken, resumeCfg, telCfg)
 	}
 	if resumeCfg != nil && !passThrough {
 		openCtx, cancelOpen := context.WithTimeout(context.Background(), resumeBound)
-		resumption, err = openResumption(openCtx, resumeCfg, logger)
+		resumption, err = openResumption(openCtx, resumeCfg, redactor, logger)
 		cancelOpen()
 		if err != nil {
-			fmt.Fprintln(os.Stderr, "acp-broker:", secrets.Mask(err.Error()))
+			fmt.Fprintln(os.Stderr, "acp-broker:", redactor.Scrub(err.Error()))
 			return 1
 		}
 	}
@@ -230,7 +231,7 @@ func runBroker(args []string) int {
 	// works in.
 	var recorder *telemetry.Recorder
 	if telCfg != nil && !passThrough {
-		tel := startTelemetry(telCfg, session, logger)
+		tel := startTelemetry(telCfg, session, redactor, logger)
 		defer tel.finish()
 		recorder = tel.recorder
 	}
@@ -435,32 +436,32 @@ func (s sessionSupervisor) Escalate(kind, message, url string) {
 }
 
 // readToken reads a viewer token from path, ignoring surrounding space.
-func readToken(path string) (string, error) {
+func readToken(path string) (secret.Secret, error) {
 	if path == "" {
-		return "", errors.New("no token file given")
+		return secret.Secret{}, errors.New("no token file given")
 	}
-	data, err := os.ReadFile(path) //nolint:gosec // the operator names the token file
+	data, err := os.ReadFile(path) //nolint:gosec // G304: the operator names the token file
 	if err != nil {
-		return "", err
+		return secret.Secret{}, err
 	}
 	token := strings.TrimSpace(string(data))
 	if token == "" {
-		return "", fmt.Errorf("%s is empty", path)
+		return secret.Secret{}, fmt.Errorf("%s is empty", path)
 	}
-	return token, nil
+	return secret.New(token), nil
 }
 
-func registerBrokerSecrets(session sessionclient.Session, viewerToken string, resumeCfg *resumeConfig, telCfg *telemetryConfig) {
+func registerBrokerSecrets(redactor *secret.Redactor, session sessionclient.Session, viewerToken secret.Secret, resumeCfg *resumeConfig, telCfg *telemetryConfig) {
 	var headers http.Header
 	if telCfg != nil {
 		headers = telCfg.headers
 	}
-	otlp.RegisterSecrets(session.Token, os.Environ(), headers)
-	if viewerToken != "" {
-		secrets.Add("viewer token", viewerToken)
+	otlp.RegisterSecrets(redactor, session.Token, os.Environ(), headers)
+	if !viewerToken.IsEmpty() {
+		redactor.AddSource("viewer token", viewerToken.Expose())
 	}
-	if resumeCfg != nil && resumeCfg.token != "" {
-		secrets.Add("resume token", resumeCfg.token)
+	if resumeCfg != nil && !resumeCfg.token.IsEmpty() {
+		redactor.AddSource("resume token", resumeCfg.token.Expose())
 	}
 }
 

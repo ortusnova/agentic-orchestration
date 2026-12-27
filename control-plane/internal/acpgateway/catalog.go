@@ -8,6 +8,19 @@ import (
 	"strings"
 )
 
+// TenantProviderRoute is a transport-level projection of a tenant-scoped
+// `provider_routes` catalog entry surfaced in BuildCatalog without coupling
+// acp_gateway to SQL persistence (PRODUCT.md Invariant 11).
+type TenantProviderRoute struct {
+	Alias         string `json:"alias"`
+	Provider      string `json:"provider"`
+	Model         string `json:"model"`
+	BillingMode   string `json:"billing_mode,omitempty"`
+	Priority      int    `json:"priority"`
+	Enabled       bool   `json:"enabled"`
+	FallbackAlias string `json:"fallback_alias,omitempty"`
+}
+
 // CatalogProvider describes one provider entry in the unified provider router
 // catalog (spanning acp-sub CLI subscriptions and multiplexed pi-http HTTP
 // providers).
@@ -127,6 +140,54 @@ func (g *Gateway) BuildCatalog(ctx context.Context, pc PrincipalContext) (Catalo
 		}
 		resp.Providers[provName] = models
 		resp.Entries = append(resp.Entries, entry)
+	}
+
+	// Overlay tenant-scoped DB provider_routes strictly for pc.TenantID.
+	if g.providerRouteLookup != nil && strings.TrimSpace(pc.TenantID) != "" {
+		if routes, err := g.providerRouteLookup(ctx, strings.TrimSpace(pc.TenantID)); err == nil {
+			byProv := make(map[string][]string)
+			metaByProv := make(map[string]TenantProviderRoute)
+			for _, rt := range routes {
+				if !rt.Enabled {
+					continue
+				}
+				prov := strings.TrimSpace(rt.Provider)
+				mdl := strings.TrimSpace(rt.Model)
+				if prov == "" || mdl == "" {
+					continue
+				}
+				if !slices.Contains(byProv[prov], mdl) {
+					byProv[prov] = append(byProv[prov], mdl)
+				}
+				if _, exists := metaByProv[prov]; !exists {
+					metaByProv[prov] = rt
+				}
+			}
+			for prov, models := range byProv {
+				slices.Sort(models)
+				if existing, ok := resp.Providers[prov]; ok {
+					for _, m := range models {
+						if !slices.Contains(existing, m) {
+							existing = append(existing, m)
+						}
+					}
+					slices.Sort(existing)
+					resp.Providers[prov] = existing
+					continue
+				}
+				rt := metaByProv[prov]
+				resp.Providers[prov] = models
+				resp.Entries = append(resp.Entries, CatalogProvider{
+					ID:             prov,
+					Adapter:        "pi-http",
+					Scope:          ScopeOrg,
+					BillingMode:    BillingMode(strings.TrimSpace(rt.BillingMode)),
+					Models:         models,
+					FallbackTarget: rt.FallbackAlias,
+					Available:      true,
+				})
+			}
+		}
 	}
 
 	return resp, nil

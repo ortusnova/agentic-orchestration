@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 )
@@ -444,7 +445,7 @@ func TestWorkClassBlockingAdversarialReviewPreventsMerge(t *testing.T) {
 			http.Error(w, "denied for secret-review-token-xyz", http.StatusUnauthorized)
 		}))
 		defer errSrv.Close()
-		rev := &GatewayAdversarialReviewer{BaseURL: errSrv.URL, BearerToken: "secret-review-token-xyz", HTTP: errSrv.Client()}
+		rev := &GatewayAdversarialReviewer{BaseURL: errSrv.URL, BearerToken: secret.New("secret-review-token-xyz"), HTTP: errSrv.Client()}
 		_, err := rev.Review(context.Background(), AdversarialReviewRequest{StoryID: "ONS-911", ModelAlias: "review"})
 		if err == nil {
 			t.Fatal("expected error on HTTP 401")
@@ -1199,7 +1200,7 @@ func TestWorkClassHardeningEdgeCases(t *testing.T) {
 
 		// Advance main with an unrelated protected-path commit.
 		git(t, repoDir, "checkout", "--quiet", "main")
-		writeFile(t, filepath.Join(repoDir, ".sortie", "egress.yaml"), "version: 1\n")
+		writeFile(t, filepath.Join(repoDir, ".ao", "egress.yaml"), "version: 1\n")
 		git(t, repoDir, "add", "-A")
 		git(t, repoDir, "commit", "--quiet", "-m", "main egress update")
 		git(t, repoDir, "checkout", "--quiet", "feat/clean")

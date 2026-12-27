@@ -258,9 +258,10 @@ func TestACPWebSocketFullTurnStreamingResumeCancelAndIsolation(t *testing.T) {
 	defer srv.Close()
 
 	aliceHeaders := http.Header{
-		"X-authentik-username": {"alice"},
-		"X-authentik-groups":   {"eng"},
-		"Origin":               {srv.URL},
+		"X-authentik-username":     {"alice"},
+		"X-authentik-groups":       {"eng"},
+		DefaultProxyTenantIDHeader: {string(testTenantID)},
+		"Origin":                   {srv.URL},
 	}
 	wsAlice, _, err := dialTestACPWS(t, srv.URL, aliceHeaders)
 	if err != nil {
@@ -350,9 +351,10 @@ func TestACPWebSocketFullTurnStreamingResumeCancelAndIsolation(t *testing.T) {
 
 	// Cross-user isolation: Bob cannot load Alice's session over WS.
 	wsBob, _, err := dialTestACPWS(t, srv.URL, http.Header{
-		"X-authentik-username": {"bob"},
-		"X-authentik-groups":   {"eng"},
-		"Origin":               {srv.URL},
+		"X-authentik-username":     {"bob"},
+		"X-authentik-groups":       {"eng"},
+		DefaultProxyTenantIDHeader: {string(testTenantID)},
+		"Origin":                   {srv.URL},
 	})
 	if err != nil {
 		t.Fatalf("dial bob WS: %v", err)

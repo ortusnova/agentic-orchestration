@@ -444,8 +444,8 @@ func (h *Handler) handleGetSnapshot(w http.ResponseWriter, r *http.Request) {
 	}
 
 	baseKey := ws + "/" + sess + "/" + snap
-	readObj := func(sub string, limit int64) ([]byte, bool, error) {
-		rc, _, gerr := h.store.Get(r.Context(), NamespaceSnapshots, baseKey+"/"+sub)
+	readObj := func(ctx context.Context, sub string, limit int64) ([]byte, bool, error) {
+		rc, _, gerr := h.store.Get(ctx, NamespaceSnapshots, baseKey+"/"+sub)
 		if errors.Is(gerr, ErrNotFound) {
 			return nil, false, nil
 		}
@@ -463,12 +463,12 @@ func (h *Handler) handleGetSnapshot(w http.ResponseWriter, r *http.Request) {
 		return b, true, nil
 	}
 
-	metaBytes, metaOK, err := readObj("metadata.json", maxSnapshotMetaBytes)
+	metaBytes, metaOK, err := readObj(r.Context(), "metadata.json", maxSnapshotMetaBytes)
 	if err != nil {
 		h.writeStoreError(w, err)
 		return
 	}
-	bundleBytes, bundleOK, err := readObj("bundle.bin", h.maxUploadBytes)
+	bundleBytes, bundleOK, err := readObj(r.Context(), "bundle.bin", h.maxUploadBytes)
 	if err != nil {
 		h.writeStoreError(w, err)
 		return
@@ -477,7 +477,7 @@ func (h *Handler) handleGetSnapshot(w http.ResponseWriter, r *http.Request) {
 		writeHandlerError(w, http.StatusNotFound, "not_found", "snapshot not found")
 		return
 	}
-	dirtyBytes, dirtyOK, err := readObj("dirty.patch", h.maxUploadBytes)
+	dirtyBytes, dirtyOK, err := readObj(r.Context(), "dirty.patch", h.maxUploadBytes)
 	if err != nil {
 		h.writeStoreError(w, err)
 		return

@@ -65,11 +65,11 @@ The worker's connection also serves `WorkflowService`, `EventsService`,
   snapshot), checks out the story's branch, and exports the branch's
   bundle for delivery.
 - `SandboxExecutor` commits the agent's sandboxed turn and reads
-  `.sortie/status`; a quota or runaway stop becomes `quota_exceeded` or
+  `.ao/status`; a quota or runaway stop becomes `quota_exceeded` or
   `runaway_loop`. It runs no command of its own, so the Hatchet token and
   every provider credential stay outside the machine.
 - `CIGate` runs `gh pr checks`, `gh pr view` and reads the reviewers'
-  `sortie-criteria` and `sortie-click-proofs` notes on the story, on the
+  `ao-criteria` and `ao-click-proofs` notes on the story, on the
   host, with the host's credential.
 - `GitHubSCM` pushes the branch and opens or merges the pull request over
   the GitHub REST API with the host's token, read from a file at each call.
@@ -77,9 +77,9 @@ The worker's connection also serves `WorkflowService`, `EventsService`,
 `daemon.NewHatchetRuntime` registers the adapter and binds its four steps
 to `engineering:prepare_workspace`, `engineering:execute_session`,
 `engineering:verify_gate` and `engineering:ship_deliverable`. The daemon
-starts the worker beside Sortie polling only when `config.Hatchet` is set;
+starts the Hatchet worker when `config.Hatchet` is set;
 `HatchetConfigured` enables it from `/run/worker/hatchet-token` when a host
-prepared one, so Sortie polling is untouched otherwise.
+prepared one.
 
 ## Risks
 

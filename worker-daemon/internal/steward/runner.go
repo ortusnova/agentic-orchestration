@@ -16,17 +16,14 @@ import (
 	"sync"
 	"time"
 
-	"google.golang.org/grpc"
-
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/ops"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
-	events "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/events/contracts"
-	v1 "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/v1"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/releasesteward"
 )
 
@@ -244,21 +241,6 @@ func ParseWorkflowsYAML(raw []byte) (WorkflowsFileConfig, error) {
 				return WorkflowsFileConfig{}, err
 			}
 			cfg.ControlPlane = ep
-		case "sortie":
-			// Deprecated alias for control_plane preserved while deploy manifests migrate.
-			ep, err := decodeEndpointYAML(node, "sortie")
-			if err != nil {
-				return WorkflowsFileConfig{}, err
-			}
-			if cfg.ControlPlane.URL == "" {
-				cfg.ControlPlane.URL = ep.URL
-			}
-			if cfg.ControlPlane.TokenFile == "" {
-				cfg.ControlPlane.TokenFile = ep.TokenFile
-			}
-			if cfg.ControlPlane.Timeout == 0 {
-				cfg.ControlPlane.Timeout = ep.Timeout
-			}
 		case "inbox":
 			ep, err := decodeEndpointYAML(node, "inbox")
 			if err != nil {
@@ -388,7 +370,8 @@ func LoadRunnerConfigFiles(workflowsPath, releaseStewardPath, workClassesPath st
 type RunnerDependencies struct {
 	HTTPClient     *http.Client
 	TLS            *tls.Config
-	DialOptions    []grpc.DialOption
+	Transport      *hatchet.DialConfig
+	FabricExecutor *deliverable.FabricExecutor
 	Probe          hostinfo.Probe
 	Log            *slog.Logger
 	Clock          func() time.Time
@@ -436,6 +419,8 @@ type Runner struct {
 	plannerSteward       *PlannerSteward
 	plannerSpawnerCustom bool
 	plannerInboxCustom   bool
+	opsVerifierCustom    bool
+	fabricBridge         *FabricBridge
 	hatchetSvc           *workerHatchetServices
 	registry             *hatchet.Registry
 	worker               *hatchet.Worker
@@ -448,6 +433,12 @@ type Runner struct {
 // NewRunner wires all enabled steward workflows, step handlers, protected_paths
 // policy rails, bounded remediation guardrails, and the Hatchet worker.
 func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
+	return NewRunnerWithContext(context.Background(), cfg, deps)
+}
+
+// NewRunnerWithContext builds a steward Runner, propagating ctx to any
+// underlying Hatchet worker initialization.
+func NewRunnerWithContext(ctx context.Context, cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 	wfCfg := cfg.Workflows
 	if strings.TrimSpace(wfCfg.DeployEnv) == "" {
 		return nil, errors.New("steward: deploy_env is required in steward-workflows.yaml")
@@ -574,7 +565,7 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 			Now:         deps.Clock,
 		}
 
-		idHdr := firstNonEmptyStr(wfCfg.ControlPlaneIdentity, defaultWorkerIdentityHeader)
+		idHdr := firstNonEmptyStr(wfCfg.ControlPlaneIdentity, protocol.DefaultIdentityHeader)
 		ooClient := deps.OpsOpenObserve
 		if ooClient == nil && wfCfg.OpenObserve.URL != "" {
 			ep := wfCfg.OpenObserve
@@ -682,7 +673,7 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 			rsCfg.CanaryAutoPromote.ProtectedPaths = append(slices.Clone(rsCfg.CanaryAutoPromote.ProtectedPaths), protectedPaths...)
 			slices.Sort(rsCfg.CanaryAutoPromote.ProtectedPaths)
 			rsCfg.CanaryAutoPromote.ProtectedPaths = slices.Compact(rsCfg.CanaryAutoPromote.ProtectedPaths)
-			rsIdentityHdr := firstNonEmptyStr(wfCfg.ControlPlaneIdentity, defaultWorkerIdentityHeader)
+			rsIdentityHdr := firstNonEmptyStr(wfCfg.ControlPlaneIdentity, protocol.DefaultIdentityHeader)
 			if rsCfg.FactoryState.URL != "" {
 				if rsCfg.FactoryState.TokenFile == "" {
 					rsCfg.FactoryState.TokenFile = firstNonEmptyStr(wfCfg.FactoryState.TokenFile, wfCfg.ControlPlane.TokenFile)
@@ -717,7 +708,14 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 					rdeps.FleetSCM = &dryRunFleetSCM{inner: rdeps.FleetSCM}
 				}
 				if rdeps.CanaryPolicy == nil && rsCfg.CanaryAutoPromote.Enabled {
-					rdeps.CanaryPolicy = releasesteward.NewG4LowRiskCanaryPolicy()
+					if strings.TrimSpace(rsCfg.FactoryState.URL) == "" {
+						return nil, errors.New("steward: canary_auto_promote requires factory_state.url or an explicit CanaryPolicy")
+					}
+					pol, perr := releasesteward.NewG4LowRiskCanaryPolicyWithStore(releasesteward.NewMCPCanaryCooldownStore(rsCfg.FactoryState, httpClient))
+					if perr != nil {
+						return nil, fmt.Errorf("steward: init canary policy: %w", perr)
+					}
+					rdeps.CanaryPolicy = pol
 				}
 				rsWF, err = releasesteward.New(rsCfg, rdeps)
 			} else if rsDryRun {
@@ -778,7 +776,7 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 			}
 		}
 	}
-	roIdentityHdr := firstNonEmptyStr(wfCfg.ControlPlaneIdentity, defaultWorkerIdentityHeader)
+	roIdentityHdr := firstNonEmptyStr(wfCfg.ControlPlaneIdentity, protocol.DefaultIdentityHeader)
 	fsReader := deps.FactoryState
 	if (specEnabled || plannerEnabled) && fsReader == nil && wfCfg.FactoryState.URL != "" {
 		fsReader = &HTTPFactoryStateClient{
@@ -875,14 +873,13 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 	var worker *hatchet.Worker
 	if !deps.SkipWorkerInit && wfCfg.Hatchet.URL != "" && wfCfg.Hatchet.TokenFile != "" {
 		wCfg := buildWorkerConfig(wfCfg)
-		w, err := hatchet.NewWorker(hatchet.Options{
-			Config:       wCfg,
-			Registry:     hatchetReg,
-			Deliverables: deliverables,
-			Probe:        deps.Probe,
-			Log:          log,
-			TLS:          tlsCfg,
-			DialOptions:  deps.DialOptions,
+		w, err := hatchet.NewWorkerWithContext(ctx, hatchet.Options{
+			Config:    wCfg,
+			Registry:  hatchetReg,
+			Probe:     deps.Probe,
+			Log:       log,
+			TLS:       tlsCfg,
+			Transport: deps.Transport,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("steward: build Hatchet worker: %w", err)
@@ -902,6 +899,7 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 		plannerSteward:       plannerSt,
 		plannerSpawnerCustom: deps.PlannerSpawner != nil,
 		plannerInboxCustom:   deps.PlannerInbox != nil,
+		opsVerifierCustom:    deps.OpsVerifier != nil,
 		hatchetSvc:           hatchetSvc,
 		registry:             hatchetReg,
 		worker:               worker,
@@ -913,7 +911,42 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 	if worker != nil {
 		r.BindWorker(worker)
 	}
+	if deps.FabricExecutor != nil {
+		if err := r.BindFabric(deps.FabricExecutor); err != nil {
+			return nil, fmt.Errorf("steward: bind fabric executor: %w", err)
+		}
+	}
 	return r, nil
+}
+
+// FabricBridge returns the bound least-privilege compute-fabric bridge, if any.
+func (r *Runner) FabricBridge() *FabricBridge {
+	if r == nil {
+		return nil
+	}
+	return r.fabricBridge
+}
+
+// BindFabric attaches a live deliverable.FabricExecutor to the steward runner,
+// creating a FabricBridge and wiring it as the default dev/ENV=vm verifier for
+// ops-repair when no custom OpsVerifier was supplied.
+func (r *Runner) BindFabric(exec *deliverable.FabricExecutor) error {
+	if r == nil || exec == nil {
+		return nil
+	}
+	bridge, err := NewFabricBridge(exec)
+	if err != nil {
+		return err
+	}
+	r.fabricBridge = bridge
+	if r.opsAdapter != nil && !r.opsVerifierCustom {
+		verifier := bridge.NewOpsDevVerifier(r.cfg.Workflows.DeployEnv, r.cfg.Workflows.Hatchet.TenantID, "")
+		r.opsAdapter.Verifier = verifier
+		if r.opsAdapter.Remediation != nil {
+			r.opsAdapter.Remediation.Verifier = verifier
+		}
+	}
+	return nil
 }
 
 // BindWorker associates a Hatchet worker with the runner so planner-steward's
@@ -972,12 +1005,12 @@ func (s *workerHatchetServices) TriggerWorkflow(ctx context.Context, name string
 	return svc.TriggerWorkflow(ctx, name, input)
 }
 
-func (s *workerHatchetServices) PushEvent(ctx context.Context, key string, payload any) (*events.Event, error) {
+func (s *workerHatchetServices) EmitEvent(ctx context.Context, key string, payload any) (hatchet.EmittedEvent, error) {
 	svc, err := s.services()
 	if err != nil {
-		return nil, err
+		return hatchet.EmittedEvent{}, err
 	}
-	return svc.PushEvent(ctx, key, payload)
+	return svc.EmitEvent(ctx, key, payload)
 }
 
 // Workflows returns the ordered list of enabled steward workflow names.
@@ -1021,10 +1054,10 @@ func (r *Runner) DryRun(workflow string) bool {
 
 // RegisterWorkflows publishes all enabled steward workflow definitions
 // (ops-triage, ops-repair, release-steward, spec-steward, planner-steward) to
-// Hatchet via v1.AdminService.PutWorkflow.
-func (r *Runner) RegisterWorkflows(ctx context.Context, admin v1.AdminServiceClient) ([]string, error) {
-	if admin == nil {
-		return nil, errors.New("steward: hatchet admin client is required")
+// Hatchet via reg.PutWorkflow.
+func (r *Runner) RegisterWorkflows(ctx context.Context, reg hatchet.WorkflowRegistrar) ([]string, error) {
+	if reg == nil {
+		return nil, errors.New("steward: hatchet workflow registrar is required")
 	}
 	wfOpts := WorkflowOptions{
 		DeployEnv:   r.cfg.Workflows.DeployEnv,
@@ -1035,7 +1068,7 @@ func (r *Runner) RegisterWorkflows(ctx context.Context, admin v1.AdminServiceCli
 	var registered []string
 	for _, wfName := range r.workflows {
 		var (
-			def *v1.CreateWorkflowVersionRequest
+			def hatchet.WorkflowSpec
 			err error
 		)
 		switch wfName {
@@ -1064,7 +1097,7 @@ func (r *Runner) RegisterWorkflows(ctx context.Context, admin v1.AdminServiceCli
 		default:
 			return registered, fmt.Errorf("steward: unknown workflow %q", wfName)
 		}
-		if _, err := admin.PutWorkflow(ctx, def); err != nil {
+		if _, err := reg.PutWorkflow(ctx, def); err != nil {
 			return registered, fmt.Errorf("steward: register %s workflow: %w", wfName, err)
 		}
 		registered = append(registered, wfName)
@@ -1079,26 +1112,19 @@ func (r *Runner) RegisterOnStart() bool {
 }
 
 // RegisterWorkflowsOnWorker connects w if needed and publishes all enabled
-// steward workflow definitions via Hatchet v1.AdminService.
+// steward workflow definitions via Hatchet WorkflowRegistrar.
 func (r *Runner) RegisterWorkflowsOnWorker(ctx context.Context, w *hatchet.Worker) ([]string, error) {
 	if w == nil {
 		return nil, errors.New("steward: hatchet worker is required")
 	}
 	connectedHere := false
-	if w.Conn() == nil {
+	if !w.Connected() {
 		if err := w.Connect(ctx); err != nil {
 			return nil, err
 		}
 		connectedHere = true
 	}
-	admin, err := w.Services().AdminService()
-	if err != nil {
-		if connectedHere {
-			_ = w.CloseConn()
-		}
-		return nil, fmt.Errorf("steward: acquire hatchet admin service: %w", err)
-	}
-	regNames, err := r.RegisterWorkflows(ctx, admin)
+	regNames, err := r.RegisterWorkflows(ctx, w.Services())
 	if err != nil {
 		if connectedHere {
 			_ = w.CloseConn()
@@ -1228,8 +1254,12 @@ func buildDryRunReleaseSteward(cfg releasesteward.Config, httpClient *http.Clien
 		ooClient = releasesteward.NewMCPOpenObserveClient(cfg.OpenObserve, httpClient)
 	}
 	var canaryPolicy releasesteward.CanaryAutoPromoteEvaluator
-	if cfg.CanaryAutoPromote.Enabled {
-		canaryPolicy = releasesteward.NewG4LowRiskCanaryPolicy()
+	if cfg.CanaryAutoPromote.Enabled && strings.TrimSpace(cfg.FactoryState.URL) != "" {
+		var err error
+		canaryPolicy, err = releasesteward.NewG4LowRiskCanaryPolicyWithStore(releasesteward.NewMCPCanaryCooldownStore(cfg.FactoryState, httpClient))
+		if err != nil {
+			return nil, err
+		}
 	}
 	return releasesteward.New(cfg, releasesteward.Dependencies{
 		FactoryState: fsClient,
@@ -1380,17 +1410,24 @@ func (c *httpMCPCaller) CallTool(ctx context.Context, server, tool string, args 
 		return synthetic, nil
 	}
 
-	tok, err := resolveBearerToken("", c.endpoint.TokenFile)
-	if err != nil {
-		return nil, fmt.Errorf("steward: read %s token_file: %w", server, err)
-	}
 	hc := c.http
 	if hc == nil {
 		hc = &http.Client{Timeout: timeout}
 	}
-	res, err := callJSONRPCMCPTool(reqCtx, hc, c.endpoint.URL, tok, c.identityHeader, c.workerID, wireTool, wireArgs)
+	mc := &cp.MCPClient{
+		Endpoint:       c.endpoint.URL,
+		TokenFile:      c.endpoint.TokenFile,
+		IdentityHeader: c.identityHeader,
+		WorkerID:       c.workerID,
+		Timeout:        timeout,
+		HTTP:           hc,
+	}
+	res, err := mc.CallToolRaw(reqCtx, wireTool, wireArgs)
 	if err != nil {
 		return nil, fmt.Errorf("steward: mcp %s/%s: %w", server, wireTool, err)
+	}
+	if len(res) == 0 {
+		return json.RawMessage("{}"), nil
 	}
 	return res, nil
 }

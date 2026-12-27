@@ -23,7 +23,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/secrets"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // SchemaVersion identifies the canonical transcript wire and storage format.
@@ -404,9 +404,20 @@ func (f *FileStore) ListByWorkstream(_ context.Context, workstreamID string) ([]
 // HTTPStore persists transcripts to a central control-plane API (backed by
 // CNPG PostgreSQL / MinIO) using bearer authentication over Pomerium mTLS.
 type HTTPStore struct {
-	BaseURL string
-	Token   string
-	Client  *http.Client
+	BaseURL  string
+	Token    secret.Secret
+	Client   *http.Client
+	Redactor *secret.Redactor
+}
+
+func (h *HTTPStore) scrub(s string) string {
+	if h != nil && h.Redactor != nil {
+		return h.Redactor.Scrub(s)
+	}
+	if h != nil && !h.Token.IsEmpty() {
+		return secret.Scrub(s, h.Token.Expose())
+	}
+	return secret.Scrub(s)
 }
 
 const (
@@ -461,8 +472,8 @@ func (h *HTTPStore) do(ctx context.Context, method, endpoint string, body any, o
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if h.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+h.Token)
+	if !h.Token.IsEmpty() {
+		req.Header.Set("Authorization", "Bearer "+h.Token.Expose())
 	}
 	client := *h.httpClient()
 	if client.Timeout <= 0 {
@@ -477,7 +488,7 @@ func (h *HTTPStore) do(ctx context.Context, method, endpoint string, body any, o
 		}
 		return nil
 	}
-	resp, err := client.Do(req) //nolint:gosec // the operator names the transcript store URL
+	resp, err := client.Do(req)
 	if err != nil {
 		return err
 	}
@@ -488,7 +499,7 @@ func (h *HTTPStore) do(ctx context.Context, method, endpoint string, body any, o
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxHTTPErrorBodyBytes))
-		return fmt.Errorf("transcript: %s %s: HTTP %d: %s", method, redactEndpoint(endpoint), resp.StatusCode, secrets.Mask(strings.TrimSpace(string(raw))))
+		return fmt.Errorf("transcript: %s %s: HTTP %d: %s", method, redactEndpoint(endpoint), resp.StatusCode, h.scrub(strings.TrimSpace(string(raw))))
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxHTTPResponseBytes+1))
 	if err != nil {

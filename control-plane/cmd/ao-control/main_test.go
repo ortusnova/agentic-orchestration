@@ -21,7 +21,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/admin"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	apihttp "github.com/ortusnova/agentic-orchestration/control-plane/internal/api/http"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
@@ -86,8 +92,91 @@ func writeTempSecret(t *testing.T, dir, name, value string) string {
 	return p
 }
 
+const testPlatformTenantID = domain.TenantID("tenant-test")
+
+func ensureBootstrappedSQLiteForTest(t *testing.T, args []string) {
+	t.Helper()
+	var sqlitePath string
+	for i := range len(args) {
+		if args[i] == "-sqlite-path" || args[i] == "--sqlite-path" {
+			if i+1 < len(args) {
+				sqlitePath = args[i+1]
+			}
+		} else if after, ok := strings.CutPrefix(args[i], "-sqlite-path="); ok {
+			sqlitePath = after
+		} else if after, ok := strings.CutPrefix(args[i], "--sqlite-path="); ok {
+			sqlitePath = after
+		}
+	}
+	if sqlitePath == "" || sqlitePath == ":memory:" {
+		return
+	}
+	ctx := context.Background()
+	st, err := store.Open(ctx, store.Config{SQLitePath: sqlitePath})
+	if err != nil {
+		t.Fatalf("bootstrap check store.Open(%s): %v", sqlitePath, err)
+	}
+	_, verifyErr := admin.VerifyBootstrapped(ctx, st)
+	_ = st.Close()
+	if verifyErr == nil {
+		return
+	}
+	var out, errBuf bytes.Buffer
+	if err := admin.RunInstall(ctx, []string{
+		"-sqlite-path", sqlitePath,
+		"-tenant-id", string(testPlatformTenantID),
+	}, &out, &errBuf); err != nil && !domain.IsCode(err, domain.ErrCodeConflict) {
+		t.Fatalf("bootstrap test sqlite %s via admin.RunInstall: %v (%s)", sqlitePath, err, errBuf.String())
+	}
+}
+
+func seedProxyMembershipsForTest(t *testing.T, sqlitePath string, tenantID domain.TenantID, subjects map[string][]domain.Role) {
+	t.Helper()
+	ensureBootstrappedSQLiteForTest(t, []string{"-sqlite-path=" + sqlitePath})
+	ctx := context.Background()
+	st, err := store.Open(ctx, store.Config{SQLitePath: sqlitePath})
+	if err != nil {
+		t.Fatalf("seedProxyMembershipsForTest store.Open(%s): %v", sqlitePath, err)
+	}
+	defer func() { _ = st.Close() }()
+	if err := st.System(ctx, func(sys system.Repos) error {
+		for sub, roles := range subjects {
+			if _, err := sys.Tenants.UpsertMembership(ctx, domain.TenantMembership{
+				TenantID: tenantID,
+				Issuer:   apihttp.ProxyIssuer,
+				Subject:  sub,
+				Roles:    roles,
+			}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seedProxyMembershipsForTest: %v", err)
+	}
+}
+
+func TestControlRoleStartupFailsClosedWhenUnbootstrapped(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "unbootstrapped.db")
+	ctrlTok := writeTempSecret(t, dir, "ctrl-tok", "test-ctrl-tok")
+	sessSec := writeTempSecret(t, dir, "sess-sec", "test-sess-sec-1234567890")
+	var logBuf bytes.Buffer
+	err := run(context.Background(), []string{
+		"-role=control",
+		"-control-listen=127.0.0.1:0",
+		"-sqlite-path=" + dbPath,
+		"-control-token-file=" + ctrlTok,
+		"-session-secret-file=" + sessSec,
+	}, &logBuf, nil, nil)
+	if !domain.IsCode(err, domain.ErrCodeFailedPrecondition) {
+		t.Fatalf("unbootstrapped ao-control run err = %v, want ErrCodeFailedPrecondition", err)
+	}
+}
+
 func startRole(t *testing.T, args []string) readyAddrs {
 	t.Helper()
+	ensureBootstrappedSQLiteForTest(t, args)
 	ctx, cancel := context.WithCancel(context.Background())
 	readyCh := make(chan readyAddrs, 1)
 	errCh := make(chan error, 1)
@@ -378,7 +467,7 @@ func TestEgressRoleStartsWithZeroDBOrHatchetCredentials(t *testing.T) {
 		}
 	}
 
-	// /v1/usage requires control bearer token fail-closed.
+	// /v1/usage requires control bearer token AND tenant_id fail-closed.
 	status, _ := httpDoJSON(t, http.MethodGet, base+egress.UsagePath, nil, nil)
 	if status != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated GET /v1/usage = %d, want 401", status)
@@ -386,8 +475,14 @@ func TestEgressRoleStartsWithZeroDBOrHatchetCredentials(t *testing.T) {
 	status, _ = httpDoJSON(t, http.MethodGet, base+egress.UsagePath, map[string]string{
 		"Authorization": "Bearer egress-ctrl-secret",
 	}, nil)
+	if status != http.StatusBadRequest {
+		t.Fatalf("authenticated GET /v1/usage without tenant_id = %d, want 400", status)
+	}
+	status, _ = httpDoJSON(t, http.MethodGet, base+egress.UsagePath+"?tenant_id=default", map[string]string{
+		"Authorization": "Bearer egress-ctrl-secret",
+	}, nil)
 	if status != http.StatusOK {
-		t.Fatalf("authenticated GET /v1/usage = %d, want 200", status)
+		t.Fatalf("authenticated GET /v1/usage?tenant_id=default = %d, want 200", status)
 	}
 
 	// Control-plane / intake / MCP routes MUST NOT exist on --role=egress.
@@ -437,7 +532,7 @@ func TestACPRoleIsolatedAndProtectsStatus(t *testing.T) {
 		}
 	}
 
-	// GET /v1/acp/status MUST require control bearer token fail-closed.
+	// GET /v1/acp/status MUST require control bearer token AND tenant header fail-closed.
 	status, _ := httpDoJSON(t, http.MethodGet, base+"/v1/acp/status", nil, nil)
 	if status != http.StatusUnauthorized {
 		t.Fatalf("unauthenticated GET /v1/acp/status = %d, want 401", status)
@@ -445,8 +540,15 @@ func TestACPRoleIsolatedAndProtectsStatus(t *testing.T) {
 	status, _ = httpDoJSON(t, http.MethodGet, base+"/v1/acp/status", map[string]string{
 		"Authorization": "Bearer acp-secret",
 	}, nil)
+	if status != http.StatusBadRequest {
+		t.Fatalf("authenticated GET /v1/acp/status without tenant header = %d, want 400", status)
+	}
+	status, _ = httpDoJSON(t, http.MethodGet, base+"/v1/acp/status", map[string]string{
+		"Authorization":     "Bearer acp-secret",
+		"X-Ortus-Tenant-ID": "default",
+	}, nil)
 	if status != http.StatusOK {
-		t.Fatalf("authenticated GET /v1/acp/status = %d, want 200", status)
+		t.Fatalf("authenticated GET /v1/acp/status with tenant header = %d, want 200", status)
 	}
 }
 
@@ -484,6 +586,7 @@ func TestControlRoleSplitModeWithHTTPEgressAndACP(t *testing.T) {
 		"-sqlite-path=" + filepath.Join(dir, "control.db"),
 		"-control-token-file=" + ctrlTokFile,
 		"-operator-token=split-op-token",
+		"-operator-token-tenant=" + string(testPlatformTenantID),
 		"-egress-url=http://" + egAddrs.Egress,
 		"-acp-url=http://" + acpAddrs.ACP,
 	})
@@ -526,14 +629,21 @@ func TestAllRoleEndToEndIntegration(t *testing.T) {
 	}))
 	defer fakeHatchet.Close()
 
+	dbPath := filepath.Join(dir, "monolith.db")
+	seedProxyMembershipsForTest(t, dbPath, testPlatformTenantID, map[string][]domain.Role{
+		"alice": {domain.RoleOperator},
+		"bob":   {domain.RoleOperator, domain.RoleApprover},
+	})
+
 	addrs := startRole(t, []string{
 		"-role=all",
 		"-control-listen=127.0.0.1:0",
 		"-egress-listen=127.0.0.1:0",
 		"-acp-listen=127.0.0.1:0",
-		"-sqlite-path=" + filepath.Join(dir, "monolith.db"),
+		"-sqlite-path=" + dbPath,
 		"-control-token=all-ctrl-token",
 		"-operator-token=all-operator-token",
+		"-operator-token-tenant=" + string(testPlatformTenantID),
 		"-operator-token-roles=operator,planner,approver",
 		"-trust-proxy-headers",
 		"-trusted-proxy-cidrs=127.0.0.1/32",
@@ -651,6 +761,7 @@ func TestAllRoleEndToEndIntegration(t *testing.T) {
 
 	// 7. Attempt tokens mint -> bundles upload -> read-only MCP factory-state (in-process PlanningStateProvider!).
 	status, raw = httpDoJSON(t, http.MethodPost, ctrlBase+"/api/v1/tokens/mint", ctrlAuth, map[string]any{
+		"tenant_id":   string(testPlatformTenantID),
 		"job":         "job-e2e-1",
 		"attempt":     1,
 		"flow":        "mcp",
@@ -666,12 +777,12 @@ func TestAllRoleEndToEndIntegration(t *testing.T) {
 		t.Fatalf("decode minted token: %v body=%s", err, string(raw))
 	}
 
-	// Upload & read bundle authenticated with control token.
+	// Upload & read bundle authenticated with tenant-scoped minted token.
 	putReq, err := http.NewRequestWithContext(context.Background(), http.MethodPut, ctrlBase+"/api/v1/bundles/demo/seed.bundle", strings.NewReader("bundle-bytes"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	putReq.Header.Set("Authorization", "Bearer all-ctrl-token")
+	putReq.Header.Set("Authorization", "Bearer "+minted.Token)
 	putResp, err := (&http.Client{Timeout: 5 * time.Second}).Do(putReq)
 	if err != nil {
 		t.Fatal(err)
@@ -699,7 +810,9 @@ func TestAllRoleEndToEndIntegration(t *testing.T) {
 	}
 
 	// 8. Event intake (/v1/events/intake) on control role (never on egress!).
-	status, raw = httpDoJSON(t, http.MethodPost, ctrlBase+"/v1/events/intake", ctrlAuth, map[string]any{
+	status, raw = httpDoJSON(t, http.MethodPost, ctrlBase+"/v1/events/intake", map[string]string{
+		"Authorization": "Bearer " + minted.Token,
+	}, map[string]any{
 		"event_type":    "cron.triggered",
 		"schedule_name": "e2e-check",
 	})
@@ -735,11 +848,16 @@ func TestOperatorTokenDefaultLeastPrivilegeAndRoleValidation(t *testing.T) {
 	}
 
 	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "rbac.db")
+	seedProxyMembershipsForTest(t, dbPath, testPlatformTenantID, map[string][]domain.Role{
+		"planner-user": {domain.RolePlanner},
+	})
 	addrs := startRole(t, []string{
 		"-role=control",
 		"-control-listen=127.0.0.1:0",
-		"-sqlite-path=" + filepath.Join(dir, "rbac.db"),
+		"-sqlite-path=" + dbPath,
 		"-operator-token=default-op-token",
+		"-operator-token-tenant=" + string(testPlatformTenantID),
 		"-trust-proxy-headers",
 		"-trusted-proxy-cidrs=127.0.0.1/32",
 		"-proxy-auth-enable",
@@ -782,7 +900,7 @@ func TestSpecStoreGitTokenHostScoping(t *testing.T) {
 	ghCfg := Config{
 		ForgeKind:  "github",
 		ForgeURL:   "https://api.github.com",
-		ForgeToken: "ghp_secret_for_github",
+		ForgeToken: secret.New("ghp_secret_for_github"),
 	}
 	if got, err := specStoreGitToken(ghCfg, "https://github.com/example-org/specs.git"); err != nil || got != "ghp_secret_for_github" {
 		t.Fatalf("github spec store token = %q, %v; want ghp_secret_for_github", got, err)
@@ -796,9 +914,37 @@ func TestSpecStoreGitTokenHostScoping(t *testing.T) {
 	forgejoCfg := Config{
 		ForgeKind:  "forgejo",
 		ForgeURL:   "https://git.example.test",
-		ForgeToken: "fj_secret_for_forgejo",
+		ForgeToken: secret.New("fj_secret_for_forgejo"),
 	}
 	if got, err := specStoreGitToken(forgejoCfg, "https://git.example.test/org/specs.git"); err != nil || got != "fj_secret_for_forgejo" {
 		t.Fatalf("matching forgejo host token = %q, %v; want fj_secret_for_forgejo", got, err)
 	}
+}
+
+func TestParseFlagsRejectsRedactedPlaceholderFromEnvAndCLI(t *testing.T) {
+	t.Run("env var rejected", func(t *testing.T) {
+		t.Setenv("AO_SESSION_SECRET", secret.Redacted)
+		_, err := parseFlags(nil, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), secret.Redacted) {
+			t.Fatalf("parseFlags with AO_SESSION_SECRET=[REDACTED] = %v, want rejection error", err)
+		}
+	})
+
+	t.Run("cli flag rejected", func(t *testing.T) {
+		_, err := parseFlags([]string{"-session-secret=" + secret.Redacted}, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), secret.Redacted) {
+			t.Fatalf("parseFlags with -session-secret=[REDACTED] = %v, want rejection error", err)
+		}
+	})
+
+	t.Run("cli flag overrides redacted env var", func(t *testing.T) {
+		t.Setenv("AO_SESSION_SECRET", secret.Redacted)
+		cfg, err := parseFlags([]string{"-session-secret=real-session-secret"}, io.Discard)
+		if err != nil {
+			t.Fatalf("parseFlags override failed: %v", err)
+		}
+		if got := cfg.SessionSecret.Expose(); got != "real-session-secret" {
+			t.Fatalf("SessionSecret = %q, want real-session-secret", got)
+		}
+	})
 }

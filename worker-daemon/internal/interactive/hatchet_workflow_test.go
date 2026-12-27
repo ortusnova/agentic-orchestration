@@ -3,6 +3,7 @@ package interactive
 import (
 	"testing"
 
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/engineering"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 )
 
@@ -17,10 +18,10 @@ func TestBackendScopedWorkflowDefinitionsSetWorkerLabels(t *testing.T) {
 	if len(gv.Tasks) != 1 {
 		t.Fatalf("Tasks len = %d, want 1", len(gv.Tasks))
 	}
-	if got := gv.Tasks[0].WorkerLabels["backend"].GetStrValue(); got != hatchet.BackendK8sSandbox {
+	if got := gv.Tasks[0].WorkerLabels["backend"].StringVal(); got != hatchet.BackendK8sSandbox {
 		t.Fatalf("gvisor backend label = %q, want %s", got, hatchet.BackendK8sSandbox)
 	}
-	if got := gv.Tasks[0].WorkerLabels["deploy_env"].GetStrValue(); got != "prod" {
+	if got := gv.Tasks[0].WorkerLabels["deploy_env"].StringVal(); got != "prod" {
 		t.Fatalf("gvisor deploy_env label = %q, want prod", got)
 	}
 
@@ -31,23 +32,23 @@ func TestBackendScopedWorkflowDefinitionsSetWorkerLabels(t *testing.T) {
 	if sm.Name != "interactive-smolvm" {
 		t.Fatalf("Name = %q, want interactive-smolvm", sm.Name)
 	}
-	if got := sm.Tasks[0].WorkerLabels["backend"].GetStrValue(); got != "smolvm" {
+	if got := sm.Tasks[0].WorkerLabels["backend"].StringVal(); got != "smolvm" {
 		t.Fatalf("smolvm backend label = %q, want smolvm", got)
 	}
-	if got := sm.Tasks[0].WorkerLabels["nested"].GetStrValue(); got != "true" {
+	if got := sm.Tasks[0].WorkerLabels["nested"].StringVal(); got != "true" {
 		t.Fatalf("smolvm nested label = %q, want true", got)
 	}
 
-	engGV, err := hatchet.EngineeringWorkflowDefinitionForBackend("prod", "gvisor")
+	engGV, err := engineering.WorkflowDefinitionForBackend("prod", "gvisor")
 	if err != nil {
-		t.Fatalf("EngineeringWorkflowDefinitionForBackend(gvisor): %v", err)
+		t.Fatalf("engineering.WorkflowDefinitionForBackend(gvisor): %v", err)
 	}
 	if engGV.Name != "engineering-gvisor" {
 		t.Fatalf("engGV.Name = %q, want engineering-gvisor", engGV.Name)
 	}
 	for _, task := range engGV.Tasks {
-		if got := task.WorkerLabels["backend"].GetStrValue(); got != hatchet.BackendK8sSandbox {
-			t.Fatalf("task %s backend label = %q, want %s", task.ReadableId, got, hatchet.BackendK8sSandbox)
+		if got := task.WorkerLabels["backend"].StringVal(); got != hatchet.BackendK8sSandbox {
+			t.Fatalf("task %s backend label = %q, want %s", task.ReadableID, got, hatchet.BackendK8sSandbox)
 		}
 	}
 }

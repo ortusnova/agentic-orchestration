@@ -15,6 +15,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/filespolicy"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
@@ -41,7 +42,7 @@ func TestOTLPHTTPExporter_AppendsV1TracesAndPreservesExistingSuffix(t *testing.T
 		Redactor:  NewSecretRedactor("super-secret-tok"),
 	})
 	tc := ResolveTraceContext("", "corr-1", "req-1")
-	ctx := ContextWithTenantID(context.Background(), "tenant-a")
+	ctx := authtest.ContextWithTenantID(context.Background(), "tenant-a")
 	span := SpanRecord{
 		Name:      "test.span",
 		Trace:     tc,
@@ -80,7 +81,6 @@ func TestOTLPRelay_AuthTenantEnrichmentScrubbingAndTraceparent(t *testing.T) {
 		UpstreamEndpoint: collector.URL,
 		DeployEnv:        "prod-eu",
 		ControlTokens:    []string{"ctrl-relay-secret"},
-		MultiTenant:      true,
 		Redactor:         NewSecretRedactor("ghp_topsecretvalue123456"),
 		IntrospectGrant: func(_ context.Context, tok string) (*OTLPRelayGrant, error) {
 			switch tok {
@@ -205,7 +205,6 @@ func TestOTLPRelayScrubsNestedSpanEventScopeAndMetricDataPointTenantSpoofing(t *
 	mux := http.NewServeMux()
 	RegisterOTLPRelayRoutes(mux, OTLPRelayConfig{
 		UpstreamEndpoint: collector.URL,
-		MultiTenant:      true,
 		DeployEnv:        "prod-us",
 		IntrospectGrant: func(_ context.Context, token string) (*OTLPRelayGrant, error) {
 			if token == "worker-tok-a" {
@@ -336,17 +335,17 @@ func TestOTLPRelayScrubsNestedSpanEventScopeAndMetricDataPointTenantSpoofing(t *
 	}
 }
 
-func TestForgeSync_AOBranchPrefixAndLegacyFallback(t *testing.T) {
+func TestForgeSync_AOBranchPrefixOnly(t *testing.T) {
 	prAO := ForgePR{Number: 10, Merged: true, HeadBranch: "ao/auth-hardening--s1"}
 	attrsAO := ExtractPRStoryAttributions(prAO, "org/repo", "", nil)
 	if len(attrsAO) != 1 || attrsAO[0].PlanKey != "auth-hardening/s1" || attrsAO[0].Attribution != domain.AttributionBranch {
 		t.Fatalf("ao/ branch attribution = %+v, want auth-hardening/s1", attrsAO)
 	}
 
-	prLegacy := ForgePR{Number: 11, Merged: true, HeadBranch: "sortie/legacy-change--s2"}
-	attrsLegacy := ExtractPRStoryAttributions(prLegacy, "org/repo", "", nil)
-	if len(attrsLegacy) != 1 || attrsLegacy[0].PlanKey != "legacy-change/s2" || attrsLegacy[0].Attribution != domain.AttributionBranch {
-		t.Fatalf("legacy sortie/ branch attribution = %+v, want legacy-change/s2", attrsLegacy)
+	prOther := ForgePR{Number: 11, Merged: true, HeadBranch: "legacy/legacy-change--s2"}
+	attrsOther := ExtractPRStoryAttributions(prOther, "org/repo", "", nil)
+	if len(attrsOther) != 0 {
+		t.Fatalf("non-ao/ branch attribution = %+v, want empty", attrsOther)
 	}
 }
 
@@ -375,7 +374,6 @@ func TestEgressRoutes_ApproverMFAAndTenantForwarding(t *testing.T) {
 
 	auth, err := NewAuthenticator(AuthConfig{
 		SystemStore:       st,
-		MultiTenant:       true,
 		TrustProxyHeaders: true,
 		TrustedProxyCIDRs: []string{"192.0.2.0/24"},
 		Proxy: ProxyAuthConfig{
@@ -462,6 +460,7 @@ func TestInteractiveSession_ModeWorkstreamNoHardcodedModelNoLangfuse(t *testing.
 		t.Fatalf("store.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	seedTenants(t, st, testTenantID)
 	cat, err := workclass.LoadPresets()
 	if err != nil {
 		t.Fatalf("LoadPresets: %v", err)
@@ -487,13 +486,13 @@ func TestInteractiveSession_ModeWorkstreamNoHardcodedModelNoLangfuse(t *testing.
 	}
 	defer func() { _ = mgr.Close() }()
 
-	p := domain.Principal{
+	p := authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
 		Subject:    "dev@example.com",
 		Username:   "dev",
-		TenantID:   domain.DefaultTenantID,
+		TenantID:   testTenantID,
 		Roles:      []domain.Role{domain.RoleOperator},
 		AuthMethod: domain.AuthMethodBearerToken,
-	}
+	})
 	created, err := mgr.Create(context.Background(), p, CreateSessionRequest{
 		Mode:         domain.SessionModeHybrid,
 		WorkstreamID: "ws-hybrid-1",
@@ -540,7 +539,6 @@ func TestOTLPRelay_LogsOperatorAuthGzipAndMediaType(t *testing.T) {
 
 	auth, err := NewAuthenticator(AuthConfig{
 		SystemStore: st,
-		MultiTenant: true,
 		BearerTokens: []BearerTokenConfig{
 			{Token: "op-jwt-tok", Subject: "alice", Username: "alice", TenantID: "tenant-a", Roles: []domain.Role{domain.RoleOperator}},
 			{Token: "norole-tok", Subject: "bob", Username: "bob", TenantID: "tenant-a", Roles: []domain.Role{}},
@@ -555,7 +553,6 @@ func TestOTLPRelay_LogsOperatorAuthGzipAndMediaType(t *testing.T) {
 		UpstreamEndpoint: collector.URL,
 		DeployEnv:        "prod",
 		Authenticator:    auth,
-		MultiTenant:      true,
 		MaxBodyBytes:     4096,
 		Redactor:         NewSecretRedactor("sk-secret-api-key-999"),
 	})
@@ -661,5 +658,113 @@ func TestOTLPRelay_LogsOperatorAuthGzipAndMediaType(t *testing.T) {
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("gzip bomb status = %d, want 413; body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestOTLPRelay_CookieCSRFFailsClosedAndSameOriginOrBearerSucceeds(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	hash, err := HashScryptPassword("pw")
+	if err != nil {
+		t.Fatalf("HashScryptPassword: %v", err)
+	}
+	auth, err := NewAuthenticator(AuthConfig{
+		SessionSecret: "otlp-csrf-test-secret",
+		Local: LocalAuthConfig{
+			Enabled:      true,
+			PasswordHash: hash,
+		},
+		BearerTokens: []BearerTokenConfig{
+			{
+				Token:    "op-bearer-tok",
+				TenantID: "tenant-a",
+				Subject:  "alice",
+				Username: "alice",
+				Roles:    []domain.Role{domain.RoleOperator},
+			},
+		},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	sessToken, err := auth.signer.issueSession(authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
+		TenantID:   "tenant-a",
+		Issuer:     LocalIssuer,
+		Subject:    "alice",
+		Username:   "alice",
+		Roles:      []domain.Role{domain.RoleOperator},
+		AuthMethod: domain.AuthMethodLocalScrypt,
+	}))
+	if err != nil {
+		t.Fatalf("issueSession: %v", err)
+	}
+	sessCookie := &http.Cookie{Name: DefaultSessionCookieName, Value: sessToken}
+
+	mux := http.NewServeMux()
+	RegisterOTLPRelayRoutes(mux, OTLPRelayConfig{
+		Authenticator: auth,
+	})
+
+	endpoints := []struct {
+		path string
+		body string
+	}{
+		{OTLPRelayTracesPath, `{"resourceSpans":[]}`},
+		{OTLPRelayMetricsPath, `{"resourceMetrics":[]}`},
+		{OTLPRelayLogsPath, `{"resourceLogs":[]}`},
+	}
+
+	for _, ep := range endpoints {
+		t.Run("cross_origin_cookie_rejected_"+ep.path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "http://ao.example.com"+ep.path, strings.NewReader(ep.body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Origin", "https://evil.example.net")
+			req.AddCookie(sessCookie)
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("cross-origin cookie POST %s = %d, want 403; body=%s", ep.path, rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), "csrf_forbidden") {
+				t.Fatalf("expected csrf_forbidden error code, got body=%s", rec.Body.String())
+			}
+		})
+
+		t.Run("missing_origin_cookie_rejected_"+ep.path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "http://ao.example.com"+ep.path, strings.NewReader(ep.body))
+			req.Header.Set("Content-Type", "application/json")
+			req.AddCookie(sessCookie)
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("missing-origin cookie POST %s = %d, want 403; body=%s", ep.path, rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), "csrf_forbidden") {
+				t.Fatalf("expected csrf_forbidden error code, got body=%s", rec.Body.String())
+			}
+		})
+
+		t.Run("same_origin_cookie_allowed_"+ep.path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "http://ao.example.com"+ep.path, strings.NewReader(ep.body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Origin", "http://ao.example.com")
+			req.AddCookie(sessCookie)
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusAccepted {
+				t.Fatalf("same-origin cookie POST %s = %d, want 202; body=%s", ep.path, rec.Code, rec.Body.String())
+			}
+		})
+
+		t.Run("bearer_token_allowed_without_origin_"+ep.path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "http://ao.example.com"+ep.path, strings.NewReader(ep.body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer op-bearer-tok")
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusAccepted {
+				t.Fatalf("bearer POST %s = %d, want 202; body=%s", ep.path, rec.Code, rec.Body.String())
+			}
+		})
 	}
 }

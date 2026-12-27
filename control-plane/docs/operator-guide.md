@@ -134,7 +134,7 @@ serves a declarative LLM gateway configured by `-llm-gateway-config` (see
 | `POST /v1/budget-override` | Authenticated quota/runaway override |
 
 Requests are authenticated by worker identity header (`-identity-header`,
-default `X-Sortie-Worker-Identity`) and an attempt token introspected against
+default `X-AO-Worker-Identity`) and an attempt token introspected against
 `/api/v1/tokens/introspect` (or cluster-internal token via
 `-llm-gateway-internal-token-file`, or verified interactive session token when
 `-allow-session-tokens` / `CP_ALLOW_SESSION_TOKENS` is enabled).

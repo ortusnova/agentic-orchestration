@@ -13,8 +13,11 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
+
+const testTenantID = domain.TenantID("tenant-test")
 
 func seedTenants(t *testing.T, st *store.Store, ids ...domain.TenantID) {
 	t.Helper()
@@ -47,7 +50,6 @@ func TestMultiTenantAuth_FailsClosedOnEmptyTenantID(t *testing.T) {
 	seedTenants(t, st, "tenant-a")
 
 	auth, err := NewAuthenticator(AuthConfig{
-		MultiTenant:       true,
 		SystemStore:       st,
 		TrustProxyHeaders: true,
 		TrustedProxyCIDRs: []string{"127.0.0.1/32"},
@@ -170,7 +172,6 @@ func TestMultiTenantAuth_RevokedMembershipInvalidatesSessionCookieImmediately(t 
 	}
 
 	auth, err := NewAuthenticator(AuthConfig{
-		MultiTenant:   true,
 		SystemStore:   st,
 		SessionSecret: "multi-tenant-session-secret-0123456789",
 		OIDC: &OIDCConfig{
@@ -193,7 +194,7 @@ func TestMultiTenantAuth_RevokedMembershipInvalidatesSessionCookieImmediately(t 
 	storiesH.RegisterRoutes(mux)
 
 	// Issue a valid signed HMAC session cookie for the OIDC principal.
-	cookieVal, err := auth.signer.issueSession(domain.Principal{
+	cookieVal, err := auth.signer.issueSession(authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
 		TenantID:   "tenant-a",
 		Issuer:     issuer,
 		Subject:    subject,
@@ -201,7 +202,7 @@ func TestMultiTenantAuth_RevokedMembershipInvalidatesSessionCookieImmediately(t 
 		Name:       "Alice",
 		Roles:      []domain.Role{domain.RoleOperator, domain.RolePlanner},
 		AuthMethod: domain.AuthMethodOIDC,
-	})
+	}))
 	if err != nil {
 		t.Fatalf("issueSession: %v", err)
 	}
@@ -285,7 +286,6 @@ func TestMultiTenantAuth_UnverifiedSelectorCannotSwitchTenants(t *testing.T) {
 	}
 
 	auth, err := NewAuthenticator(AuthConfig{
-		MultiTenant:       true,
 		SystemStore:       st,
 		TrustProxyHeaders: true,
 		TrustedProxyCIDRs: []string{"127.0.0.1/32"},
@@ -401,7 +401,6 @@ func TestMultiTenantHTTP_CrossTenantIsolationStoriesSessionsGoalsAndReaper(t *te
 	seedTenants(t, st, "tenant-a", "tenant-b")
 
 	auth, err := NewAuthenticator(AuthConfig{
-		MultiTenant: true,
 		SystemStore: st,
 		BearerTokens: []BearerTokenConfig{
 			{
@@ -435,7 +434,6 @@ func TestMultiTenantHTTP_CrossTenantIsolationStoriesSessionsGoalsAndReaper(t *te
 		FilesPolicy: fpEngine,
 		Catalog:     cat,
 		Hatchet:     NewLocalHatchetLeaseClient(),
-		MultiTenant: true,
 		DeployEnv:   "dev",
 		Clock:       clk.Now,
 	})
@@ -556,15 +554,13 @@ func TestMultiTenantForgeSync_PerTenantWebhookSecretAndFailClosed(t *testing.T) 
 
 	// Multi-tenant ForgeSyncService without TenantID or TenantBindings fails closed.
 	if _, err := NewForgeSyncService(ForgeSyncConfig{
-		Store:       st,
-		MultiTenant: true,
+		Store: st,
 	}); err == nil {
 		t.Fatal("expected NewForgeSyncService to fail closed in multi-tenant mode without tenant bindings")
 	}
 
 	svc, err := NewForgeSyncService(ForgeSyncConfig{
-		Store:       st,
-		MultiTenant: true,
+		Store: st,
 		TenantBindings: []TenantForgeBinding{
 			{
 				TenantID:      "tenant-a",
@@ -596,7 +592,7 @@ func TestMultiTenantForgeSync_PerTenantWebhookSecretAndFailClosed(t *testing.T) 
 			"merged": true,
 			"merged_at": "2026-06-01T11:00:00Z",
 			"updated_at": "2026-06-01T11:00:00Z",
-			"head": {"ref": "sortie/chg-a--s1"}
+			"head": {"ref": "ao/chg-a--s1"}
 		}
 	}`)
 

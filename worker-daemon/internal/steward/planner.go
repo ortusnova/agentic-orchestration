@@ -359,6 +359,8 @@ func (p *PlannerSteward) PlanSlices(ctx context.Context, snap PlannerSnapshot) (
 			if oc.FinishedAt.After(latestReject[fp]) {
 				latestReject[fp] = oc.FinishedAt.UTC()
 			}
+		case OutcomeCancelled, OutcomeMerged, OutcomeDelivered:
+			// Non-failure terminal outcomes do not trigger failure/rejection cooldowns.
 		}
 	}
 	for _, tf := range snap.Telemetry.RecentFailures {

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"math"
 	"net/http"
@@ -13,7 +14,6 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
-	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
@@ -240,13 +240,17 @@ func (s *RemoteTaskService) evaluatePolicy(
 ) (workclass.WorkClass, []string, bool, error) {
 	eval := s.evaluator
 	if s.workClassResolver != nil {
-		if tid, err := tenantIDFromContext(ctx, s.defaultTenantID); err == nil && !tid.IsEmpty() {
+		if tid, err := tenantIDFromContext(ctx); err == nil && !tid.IsEmpty() {
 			tenantCat, rerr := s.workClassResolver(ctx, tid)
 			if rerr != nil {
+				slog.Error("remote task tenant workclass catalog resolution failed",
+					slog.String("tenant_id", string(tid)),
+					slog.String("error", s.redactor.Scrub(rerr.Error())),
+				)
 				return workclass.WorkClass{}, nil, false, &RemoteTaskError{
 					Status:  http.StatusServiceUnavailable,
 					Code:    "policy_unavailable",
-					Message: s.redactor.Scrub("failed to resolve tenant workclass catalog: " + rerr.Error()),
+					Message: "tenant workclass policy temporarily unavailable",
 				}
 			}
 			if tenantCat != nil {
@@ -457,29 +461,11 @@ func (s *RemoteTaskService) evaluatePolicy(
 }
 
 func (s *RemoteTaskService) countActiveTasksForWorkClass(ctx context.Context, wcID string) (int, error) {
-	tenantID, err := tenantIDFromContext(ctx, s.defaultTenantID)
+	tenantID, err := tenantIDFromContext(ctx)
 	if err != nil {
 		return 0, err
 	}
-	var rows []domain.Workstream
-	err = s.store.Read(ctx, tenantID, func(repos store.Repos) error {
-		var listErr error
-		rows, listErr = repos.Execution.ListWorkstreams(ctx, store.WorkstreamFilter{})
-		return listErr
-	})
-	if err != nil {
-		return 0, err
-	}
-	count := 0
-	for _, row := range rows {
-		if !isRemoteTaskMetadata(row.Metadata) {
-			continue
-		}
-		if stringMeta(row.Metadata, "workclass_id") == wcID && !domain.IsTerminalWorkstreamStatus(row.Status) {
-			count++
-		}
-	}
-	return count, nil
+	return s.taskSvc.CountActiveWorkClassTasks(ctx, tenantID, wcID)
 }
 
 // ---------------------------------------------------------------------------
@@ -671,7 +657,7 @@ func deriveSubagentDelegation(workstreamID string, caller domain.Principal) (pri
 // for delegated subagent execution for the caller's tenant and principal
 // (spanning org-entitled providers and opted-in personal subscriptions).
 func (s *RemoteTaskService) ListSubagentProviders(ctx context.Context, caller domain.Principal) (map[string]any, error) {
-	tenantID, err := tenantIDFromContext(ctx, s.defaultTenantID)
+	tenantID, err := tenantIDFromContext(ctx)
 	if err != nil {
 		return nil, err
 	}

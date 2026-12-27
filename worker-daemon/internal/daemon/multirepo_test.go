@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/daemon"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/fakecp"
@@ -120,7 +121,7 @@ printf 'fleet_check_ok:%s\n' "$val"
 `,
 		"lib/fleet-baseline/baseline.conf": "talos-v1.10-strict\n",
 	})
-	estateSeed := seedBundleWithFiles(t, "sortie/ONS-MULTI-SMOL", map[string]string{
+	estateSeed := seedBundleWithFiles(t, "ao/ONS-MULTI-SMOL", map[string]string{
 		"README.md": "# estate\n",
 		"tests/verify_against_homelab.sh": `#!/bin/sh
 set -eu
@@ -128,7 +129,7 @@ set -eu
 test -n "${HOMELAB_DIR:-}"
 test -d "$HOMELAB_DIR/lib/fleet-baseline"
 # 2. Verify no raw forge tokens were injected into the guest environment.
-if env | grep -E 'ghs_|github_pat_|SORTIE_CONTROL_TOKEN' >/dev/null 2>&1; then
+if env | grep -E 'ghs_|github_pat_|AO_CONTROL_TOKEN' >/dev/null 2>&1; then
   echo "raw forge token leaked into guest env" >&2
   exit 91
 fi
@@ -146,8 +147,8 @@ fi
 # 4. Run real homelab.fleet_check & lib/fleet-baseline validation against mounted sibling tree.
 result="$(sh "$HOMELAB_DIR/homelab/fleet_check.sh" "$HOMELAB_DIR")"
 printf '%s\n' "$result" > estate-verified.txt
-mkdir -p .sortie
-printf '{"title":"Verified estate","body":"Checked against homelab."}\n' > .sortie/pr.json
+mkdir -p .ao
+printf '{"title":"Verified estate","body":"Checked against homelab."}\n' > .ao/pr.json
 git add -A
 git -c user.name=agent -c user.email=agent@example.invalid commit -q -m "verify estate against homelab"
 printf 'verified:%s\n' "$result"
@@ -165,7 +166,7 @@ printf 'verified:%s\n' "$result"
 			Args:    []string{"tests/verify_against_homelab.sh"},
 			Env:     multiRepoTestGitEnv(),
 			Repositories: []protocol.RunRepository{
-				{Repo: "example-org/estate", Ref: "sortie/ONS-MULTI-SMOL", Access: protocol.RepoAccessWrite, Mount: "/workspace"},
+				{Repo: "example-org/estate", Ref: "ao/ONS-MULTI-SMOL", Access: protocol.RepoAccessWrite, Mount: "/workspace"},
 				{Repo: "ortusnova/homelab", Ref: "main", Access: protocol.RepoAccessRead, Mount: ".repos/homelab", Env: "HOMELAB_DIR"},
 			},
 		},
@@ -188,7 +189,7 @@ printf 'verified:%s\n' "$result"
 	if !ok || len(res.Bundle) == 0 {
 		t.Fatalf("expected non-empty result bundle, got (%+v, %v)", res, ok)
 	}
-	cloned := cloneBundleFiles(t, estateSeed, res.Bundle, "sortie/ONS-MULTI-SMOL")
+	cloned := cloneBundleFiles(t, estateSeed, res.Bundle, "ao/ONS-MULTI-SMOL")
 	got, err := os.ReadFile(filepath.Join(cloned, "estate-verified.txt"))
 	if err != nil {
 		t.Fatalf("missing estate-verified.txt in result bundle: %v", err)
@@ -317,8 +318,7 @@ func TestMultiRepoK8sSandboxEndToEndWithFakeK8sAPI(t *testing.T) {
 		"control_plane": {"url": %q},
 		"reserve": {"mem_gib": 4},
 		"floor": {"disk_gib": 10},
-		"state_dir": %q,
-		"enable_sortie_polling": true
+		"state_dir": %q
 	}`, fakeCP.URL(), state)))
 	if err != nil {
 		t.Fatal(err)
@@ -328,7 +328,7 @@ func TestMultiRepoK8sSandboxEndToEndWithFakeK8sAPI(t *testing.T) {
 		ClientConfig: k8ssandbox.ClientConfig{
 			APIServer:   k8sSrv.URL,
 			CAData:      caPEM,
-			BearerToken: "multi-k8s-token",
+			BearerToken: secret.New("multi-k8s-token"),
 			Namespace:   "sandboxes",
 		},
 		Namespace:    "sandboxes",
@@ -351,14 +351,14 @@ func TestMultiRepoK8sSandboxEndToEndWithFakeK8sAPI(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { defer close(done); _ = d.Run(ctx) }()
+	go func() { defer close(done); _ = d.RunWorkerAPIForTest(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
 
 	homelabSeed := seedBundleWithFiles(t, "main", map[string]string{
 		"homelab/fleet_check.sh":        "#!/bin/sh\nset -eu\ncat \"$1/lib/fleet-baseline/policy.txt\"\n",
 		"lib/fleet-baseline/policy.txt": "k8s-gvisor-baseline-ok\n",
 	})
-	estateSeed := seedBundleWithFiles(t, "sortie/ONS-MULTI-K8S", map[string]string{
+	estateSeed := seedBundleWithFiles(t, "ao/ONS-MULTI-K8S", map[string]string{
 		"check.sh": `#!/bin/sh
 set -eu
 test -n "${HOMELAB_DIR:-}"
@@ -372,8 +372,8 @@ if [ "$(id -u)" -ne 0 ] && (echo "x" >> "$HOMELAB_DIR/lib/fleet-baseline/policy.
 fi
 out="$(sh "$HOMELAB_DIR/homelab/fleet_check.sh" "$HOMELAB_DIR")"
 printf '%s\n' "$out" > k8s-verified.txt
-mkdir -p .sortie
-printf '{"title":"K8s multi-repo","body":"Verified."}\n' > .sortie/pr.json
+mkdir -p .ao
+printf '{"title":"K8s multi-repo","body":"Verified."}\n' > .ao/pr.json
 git add -A
 git -c user.name=agent -c user.email=agent@example.invalid commit -q -m "k8s multi-repo verification"
 `,
@@ -390,7 +390,7 @@ git -c user.name=agent -c user.email=agent@example.invalid commit -q -m "k8s mul
 			Args:    []string{"check.sh"},
 			Env:     multiRepoTestGitEnv(),
 			Repositories: []protocol.RunRepository{
-				{Repo: "example-org/estate", Ref: "sortie/ONS-MULTI-K8S", Access: protocol.RepoAccessWrite, Mount: "/workspace"},
+				{Repo: "example-org/estate", Ref: "ao/ONS-MULTI-K8S", Access: protocol.RepoAccessWrite, Mount: "/workspace"},
 				{Repo: "ortusnova/homelab", Ref: "main", Access: protocol.RepoAccessRead, Env: "HOMELAB_DIR"},
 			},
 		},
@@ -449,7 +449,7 @@ git -c user.name=agent -c user.email=agent@example.invalid commit -q -m "k8s mul
 	if !ok || len(res.Bundle) == 0 {
 		t.Fatalf("expected result bundle, got (%+v, %v)", res, ok)
 	}
-	cloned := cloneBundleFiles(t, estateSeed, res.Bundle, "sortie/ONS-MULTI-K8S")
+	cloned := cloneBundleFiles(t, estateSeed, res.Bundle, "ao/ONS-MULTI-K8S")
 	got, err := os.ReadFile(filepath.Join(cloned, "k8s-verified.txt"))
 	if err != nil || !strings.Contains(string(got), "k8s-gvisor-baseline-ok") {
 		t.Fatalf("k8s-verified.txt = (%q, %v), want k8s-gvisor-baseline-ok", string(got), err)
@@ -470,7 +470,7 @@ func TestMultiRepoExcludesReadOnlySiblingFromWIPPatchOnTimeout(t *testing.T) {
 	homelabSeed := seedBundleWithFiles(t, "main", map[string]string{
 		"lib/fleet-baseline/baseline.conf": "baseline-ro\n",
 	})
-	estateSeed := seedBundleWithFiles(t, "sortie/ONS-MULTI-WIP", map[string]string{
+	estateSeed := seedBundleWithFiles(t, "ao/ONS-MULTI-WIP", map[string]string{
 		"README.md": "# estate\n",
 	})
 
@@ -486,7 +486,7 @@ func TestMultiRepoExcludesReadOnlySiblingFromWIPPatchOnTimeout(t *testing.T) {
 			StallTimeoutMS: 400,
 			Env:            multiRepoTestGitEnv(),
 			Repositories: []protocol.RunRepository{
-				{Repo: "example-org/estate", Ref: "sortie/ONS-MULTI-WIP", Access: protocol.RepoAccessWrite, Mount: "/workspace"},
+				{Repo: "example-org/estate", Ref: "ao/ONS-MULTI-WIP", Access: protocol.RepoAccessWrite, Mount: "/workspace"},
 				{Repo: "ortusnova/homelab", Ref: "main", Access: protocol.RepoAccessRead, Mount: ".repos/homelab", Env: "HOMELAB_DIR"},
 			},
 		},
@@ -531,7 +531,7 @@ func TestMultiRepoTraversalRejectedBeforeMachineStart(t *testing.T) {
 		"/workspace/../etc",
 		"/etc/passwd",
 		".git/hooks",
-		".sortie/evil",
+		".ao/evil",
 	}
 	for i, mount := range badMounts {
 		jobID := fmt.Sprintf("ONS-TRAV-%d", i)
@@ -547,7 +547,7 @@ func TestMultiRepoTraversalRejectedBeforeMachineStart(t *testing.T) {
 					{Repo: "ortusnova/homelab", Access: protocol.RepoAccessRead, Mount: mount},
 				},
 			},
-			Seed: seedBundle(t, "sortie/"+jobID),
+			Seed: seedBundle(t, "ao/"+jobID),
 		})
 		h.waitFor("traversal refusal "+jobID, 5*time.Second, func() bool {
 			return len(h.reports(jobID, 1)) == 1
@@ -736,14 +736,13 @@ func TestMultiRepoCleanTeardownOnCancellation(t *testing.T) {
 		"control_plane": {"url": %q},
 		"reserve": {"mem_gib": 4},
 		"floor": {"disk_gib": 10},
-		"state_dir": %q,
-		"enable_sortie_polling": true
+		"state_dir": %q
 	}`, fakeCP.URL(), state)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	k8sBackend, err := k8ssandbox.New(k8ssandbox.Options{
-		ClientConfig: k8ssandbox.ClientConfig{APIServer: k8sSrv.URL, CAData: caPEM, BearerToken: "tok", Namespace: "sandboxes"},
+		ClientConfig: k8ssandbox.ClientConfig{APIServer: k8sSrv.URL, CAData: caPEM, BearerToken: secret.New("tok"), Namespace: "sandboxes"},
 		Namespace:    "sandboxes",
 		Template:     "gvisor-restricted",
 		WorkerID:     "k8s-cancel",
@@ -763,11 +762,11 @@ func TestMultiRepoCleanTeardownOnCancellation(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { defer close(done); _ = d.Run(ctx) }()
+	go func() { defer close(done); _ = d.RunWorkerAPIForTest(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
 
 	homelabSeed := seedBundleWithFiles(t, "main", map[string]string{"baseline.txt": "ok\n"})
-	estateSeed := seedBundleWithFiles(t, "sortie/ONS-CANCEL", map[string]string{"README.md": "ok\n"})
+	estateSeed := seedBundleWithFiles(t, "ao/ONS-CANCEL", map[string]string{"README.md": "ok\n"})
 
 	fakeCP.Offer(fakecp.Job{
 		ID:       "ONS-CANCEL",

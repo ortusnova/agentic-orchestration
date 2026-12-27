@@ -1,3 +1,6 @@
-# Direct Go module dependencies already shared across workspace modules that do
-# not represent an external runtime service boundary in .ael/system.k.
+# Direct Go module dependencies already shared across workspace modules or
+# test-only harnesses that do not represent an external runtime service boundary
+# in .ael/system.k.
 go.yaml.in/yaml/v4
+github.com/cucumber/godog
+golang.org/x/tools

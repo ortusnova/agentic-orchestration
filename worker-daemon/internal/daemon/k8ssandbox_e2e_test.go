@@ -22,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/daemon"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/fakecp"
@@ -603,16 +604,15 @@ func startK8sSandboxWorker(t *testing.T, cpURL string, cluster *fakeK8sCluster, 
 		ns = "sandboxes"
 	}
 	doc := map[string]any{
-		"worker_id":             opt.workerID,
-		"backend":               config.BackendK8sSandbox,
-		"control_plane":         map[string]any{"url": cpURL},
-		"run_slots":             1,
-		"reserve":               map[string]any{"mem_gib": 4},
-		"floor":                 map[string]any{"disk_gib": 10},
-		"state_dir":             state,
-		"log_level":             "debug",
-		"usage_commands":        map[string][]string{"*": {self, "fake-usage"}},
-		"enable_sortie_polling": true,
+		"worker_id":      opt.workerID,
+		"backend":        config.BackendK8sSandbox,
+		"control_plane":  map[string]any{"url": cpURL},
+		"run_slots":      1,
+		"reserve":        map[string]any{"mem_gib": 4},
+		"floor":          map[string]any{"disk_gib": 10},
+		"state_dir":      state,
+		"log_level":      "debug",
+		"usage_commands": map[string][]string{"*": {self, "fake-usage"}},
 	}
 	if opt.deployEnv != "" {
 		doc["deploy_env"] = opt.deployEnv
@@ -642,7 +642,7 @@ func startK8sSandboxWorker(t *testing.T, cpURL string, cluster *fakeK8sCluster, 
 		ClientConfig: k8ssandbox.ClientConfig{
 			APIServer:   cluster.srv.URL,
 			CAData:      cluster.caPEM,
-			BearerToken: cluster.token,
+			BearerToken: secret.New(cluster.token),
 			Namespace:   ns,
 		},
 		Namespace:      ns,
@@ -673,7 +673,7 @@ func startK8sSandboxWorker(t *testing.T, cpURL string, cluster *fakeK8sCluster, 
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if err := d.Run(ctx); err != nil {
+		if err := d.RunWorkerAPIForTest(ctx); err != nil {
 			t.Errorf("k8s worker %s Run: %v", opt.workerID, err)
 		}
 	}()
@@ -708,17 +708,16 @@ func startSmolvmWorkerOnCP(t *testing.T, cpURL, workerID, deployEnv string, host
 	}
 	nestedTrue := true
 	doc := map[string]any{
-		"worker_id":             workerID,
-		"deploy_env":            deployEnv,
-		"control_plane":         map[string]any{"url": cpURL},
-		"run_slots":             2,
-		"reserve":               map[string]any{"mem_gib": 8},
-		"floor":                 map[string]any{"disk_gib": 10},
-		"state_dir":             state,
-		"log_level":             "debug",
-		"smolvm":                map[string]any{"packs": map[string]string{testImage: "/packs/agent.smolmachine"}, "nested": nestedTrue},
-		"usage_commands":        map[string][]string{"*": {self, "fake-usage"}},
-		"enable_sortie_polling": true,
+		"worker_id":      workerID,
+		"deploy_env":     deployEnv,
+		"control_plane":  map[string]any{"url": cpURL},
+		"run_slots":      2,
+		"reserve":        map[string]any{"mem_gib": 8},
+		"floor":          map[string]any{"disk_gib": 10},
+		"state_dir":      state,
+		"log_level":      "debug",
+		"smolvm":         map[string]any{"packs": map[string]string{testImage: "/packs/agent.smolmachine"}, "nested": nestedTrue},
+		"usage_commands": map[string][]string{"*": {self, "fake-usage"}},
 	}
 	raw, _ := json.Marshal(doc)
 	cfg, err := config.Parse(raw)
@@ -740,7 +739,7 @@ func startSmolvmWorkerOnCP(t *testing.T, cpURL, workerID, deployEnv string, host
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if err := d.Run(ctx); err != nil {
+		if err := d.RunWorkerAPIForTest(ctx); err != nil {
 			t.Errorf("smolvm worker %s Run: %v", workerID, err)
 		}
 	}()
@@ -862,12 +861,12 @@ func TestConcurrentSmolvmAndK8sSandboxCapabilityRoutingE2E(t *testing.T) {
 			Command: self,
 			Args:    []string{"fake-agent"},
 			Env: map[string]string{
-				"SORTIE_ISSUE_IDENTIFIER": "ONS-NESTED-1",
-				"SORTIE_ISSUE_BRANCH":     "sortie/ONS-NESTED-1",
-				"GIT_CONFIG_GLOBAL":       "/dev/null",
+				"AO_ISSUE_IDENTIFIER": "ONS-NESTED-1",
+				"AO_ISSUE_BRANCH":     "ao/ONS-NESTED-1",
+				"GIT_CONFIG_GLOBAL":   "/dev/null",
 			},
 		},
-		Seed:       seedBundle(t, "sortie/ONS-NESTED-1"),
+		Seed:       seedBundle(t, "ao/ONS-NESTED-1"),
 		StdioInput: []string{"run nested vm job\n"},
 	})
 
@@ -885,14 +884,14 @@ func TestConcurrentSmolvmAndK8sSandboxCapabilityRoutingE2E(t *testing.T) {
 			Command: self,
 			Args:    []string{"fake-agent"},
 			Env: map[string]string{
-				"SORTIE_ISSUE_IDENTIFIER":       "ONS-CODE-1",
-				"SORTIE_ISSUE_BRANCH":           "sortie/ONS-CODE-1",
+				"AO_ISSUE_IDENTIFIER":           "ONS-CODE-1",
+				"AO_ISSUE_BRANCH":               "ao/ONS-CODE-1",
 				"GIT_CONFIG_GLOBAL":             "/dev/null",
 				"AGENT_USE_BOTH_EGRESS_AND_LLM": "1",
 			},
 		},
 		IncludeLLM: true,
-		Seed:       seedBundle(t, "sortie/ONS-CODE-1"),
+		Seed:       seedBundle(t, "ao/ONS-CODE-1"),
 		StdioInput: []string{"implement feature\n"},
 	})
 
@@ -910,13 +909,13 @@ func TestConcurrentSmolvmAndK8sSandboxCapabilityRoutingE2E(t *testing.T) {
 			Command: self,
 			Args:    []string{"fake-agent"},
 			Env: map[string]string{
-				"SORTIE_ISSUE_IDENTIFIER": "ONS-REVIEW-1",
-				"SORTIE_ISSUE_BRANCH":     "sortie/ONS-REVIEW-1",
-				"GIT_CONFIG_GLOBAL":       "/dev/null",
-				"AGENT_CRITERIA":          reviewCriteria,
+				"AO_ISSUE_IDENTIFIER": "ONS-REVIEW-1",
+				"AO_ISSUE_BRANCH":     "ao/ONS-REVIEW-1",
+				"GIT_CONFIG_GLOBAL":   "/dev/null",
+				"AGENT_CRITERIA":      reviewCriteria,
 			},
 		},
-		Seed:       seedBundle(t, "sortie/ONS-REVIEW-1"),
+		Seed:       seedBundle(t, "ao/ONS-REVIEW-1"),
 		StdioInput: []string{"review pr\n"},
 	})
 
@@ -1030,7 +1029,7 @@ func TestK8sSandboxNetworkAndCredentialIsolationE2E(t *testing.T) {
 			CPU:          protocol.Min(2), MemGiB: protocol.Min(4), DiskGiB: protocol.Min(10),
 		},
 		Egress: &protocol.Egress{
-			Source: &protocol.EgressSource{Repository: "ortusnova/agentic-orchestration", Branch: "main", Commit: "deadbeef", File: ".sortie/egress.yaml"},
+			Source: &protocol.EgressSource{Repository: "ortusnova/agentic-orchestration", Branch: "main", Commit: "deadbeef", File: ".ao/egress.yaml"},
 			Repository: &protocol.EgressPolicy{
 				Hosts: []protocol.EgressHost{
 					{Host: "registry.npmjs.org", Reason: "package downloads"},
@@ -1075,11 +1074,11 @@ func TestK8sSandboxNetworkAndCredentialIsolationE2E(t *testing.T) {
 			Command: self,
 			Args:    []string{"fake-agent"},
 			Credentials: []protocol.RunCredential{
-				{Name: "anthropic", Env: "ANTHROPIC_API_KEY", Placeholder: "sortie-credential-anthropic", Hosts: []string{"api.anthropic.com"}},
-				{Name: "github", Env: "GITHUB_TOKEN", Placeholder: "sortie-credential-github", Hosts: []string{"api.github.com"}},
+				{Name: "anthropic", Env: "ANTHROPIC_API_KEY", Placeholder: "ao-credential-anthropic", Hosts: []string{"api.anthropic.com"}},
+				{Name: "github", Env: "GITHUB_TOKEN", Placeholder: "ao-credential-github", Hosts: []string{"api.github.com"}},
 			},
 			Forge: &protocol.Forge{
-				Source: protocol.ForgeSource{Repository: "ortusnova/agentic-orchestration", Branch: "main", Commit: "deadbeef", File: ".sortie/forge.yaml", Declared: true},
+				Source: protocol.ForgeSource{Repository: "ortusnova/agentic-orchestration", Branch: "main", Commit: "deadbeef", File: ".ao/forge.yaml", Declared: true},
 				Owners: []protocol.ForgeOwner{{
 					Owner:        "ortusnova",
 					Repositories: []protocol.ForgeRepository{{Repository: "ortusnova/agentic-orchestration", Permissions: map[string]string{"contents": "write"}}},
@@ -1087,18 +1086,18 @@ func TestK8sSandboxNetworkAndCredentialIsolationE2E(t *testing.T) {
 				}},
 			},
 			Env: map[string]string{
-				"SORTIE_ISSUE_IDENTIFIER":       "ONS-ISO-1",
-				"SORTIE_ISSUE_BRANCH":           "sortie/ONS-ISO-1",
+				"AO_ISSUE_IDENTIFIER":           "ONS-ISO-1",
+				"AO_ISSUE_BRANCH":               "ao/ONS-ISO-1",
 				"GIT_CONFIG_GLOBAL":             "/dev/null",
-				"ANTHROPIC_API_KEY":             "sortie-credential-anthropic",
-				"GITHUB_TOKEN":                  "sortie-credential-github",
+				"ANTHROPIC_API_KEY":             "ao-credential-anthropic",
+				"GITHUB_TOKEN":                  "ao-credential-github",
 				"AGENT_MODEL_HOST":              "api.anthropic.com",
 				"AGENT_DIRECT_HOSTS":            "registry.npmjs.org",
 				"AGENT_PROXIED_HOSTS":           "api.anthropic.com,api.github.com,evil.example",
 				"AGENT_USE_BOTH_EGRESS_AND_LLM": "1",
 			},
 		},
-		Seed:       seedBundle(t, "sortie/ONS-ISO-1"),
+		Seed:       seedBundle(t, "ao/ONS-ISO-1"),
 		StdioInput: []string{"verify isolation\n"},
 	})
 
@@ -1283,12 +1282,12 @@ func TestK8sSandboxDeployEnvIsolationE2E(t *testing.T) {
 				Command: self,
 				Args:    []string{"fake-agent"},
 				Env: map[string]string{
-					"SORTIE_ISSUE_IDENTIFIER": id,
-					"SORTIE_ISSUE_BRANCH":     "sortie/" + id,
-					"GIT_CONFIG_GLOBAL":       "/dev/null",
+					"AO_ISSUE_IDENTIFIER": id,
+					"AO_ISSUE_BRANCH":     "ao/" + id,
+					"GIT_CONFIG_GLOBAL":   "/dev/null",
 				},
 			},
-			Seed:       seedBundle(t, "sortie/"+id),
+			Seed:       seedBundle(t, "ao/"+id),
 			StdioInput: []string{"env work\n"},
 		})
 	}
@@ -1347,7 +1346,7 @@ func TestK8sSandboxDeployEnvIsolationE2E(t *testing.T) {
 			Image:   "ghcr.io/ortusnova/agent:v1",
 			Command: "true",
 		},
-		Seed: seedBundle(t, "sortie/ONS-PROD-MISROUTED"),
+		Seed: seedBundle(t, "ao/ONS-PROD-MISROUTED"),
 	})
 	waitUntil(t, "misrouted prod job refusal on dev worker", 5*time.Second, func() bool {
 		_, ok := reportOf(misrouteCP, "ONS-PROD-MISROUTED", 1)
@@ -1407,7 +1406,7 @@ func TestK8sSandboxFailsClosedOnNonGVisorRuntimeClassAndNestedE2E(t *testing.T) 
 					Image:   "ghcr.io/ortusnova/agent:v1",
 					Command: "true",
 				},
-				Seed: seedBundle(t, "sortie/ONS-INSECURE-1"),
+				Seed: seedBundle(t, "ao/ONS-INSECURE-1"),
 			})
 
 			waitUntil(t, "fail-closed report", 10*time.Second, func() bool {
@@ -1467,7 +1466,7 @@ func TestK8sSandboxFailsClosedOnNonGVisorRuntimeClassAndNestedE2E(t *testing.T) 
 					Image:   "ghcr.io/ortusnova/agent:v1",
 					Command: "true",
 				},
-				Seed: seedBundle(t, "sortie/ONS-NESTED-REFUSED"),
+				Seed: seedBundle(t, "ao/ONS-NESTED-REFUSED"),
 			})
 			waitUntil(t, "nested refusal report", 5*time.Second, func() bool {
 				_, ok := reportOf(fakeCP, "ONS-NESTED-REFUSED", 1)
@@ -1605,13 +1604,13 @@ func TestK8sSandboxLifecycleTeardownE2E(t *testing.T) {
 					Args:           []string{"fake-agent"},
 					StallTimeoutMS: sc.stallTimeoutMS,
 					Env: map[string]string{
-						"SORTIE_ISSUE_IDENTIFIER": jobID,
-						"SORTIE_ISSUE_BRANCH":     "sortie/" + jobID,
-						"GIT_CONFIG_GLOBAL":       "/dev/null",
-						"AGENT_MODE":              "sleep",
+						"AO_ISSUE_IDENTIFIER": jobID,
+						"AO_ISSUE_BRANCH":     "ao/" + jobID,
+						"GIT_CONFIG_GLOBAL":   "/dev/null",
+						"AGENT_MODE":          "sleep",
 					},
 				},
-				Seed:       seedBundle(t, "sortie/"+jobID),
+				Seed:       seedBundle(t, "ao/"+jobID),
 				StdioInput: []string{"hang in sandbox\n"},
 			})
 

@@ -3,20 +3,23 @@ package otlp
 import (
 	"net/http"
 
-	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/secrets"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
-// RegisterSecrets tells the masking which values must never leave as
-// telemetry: the supervisor's session token, the values of secret-named
-// variables in environ, and the values of the export headers.
-func RegisterSecrets(sessionToken string, environ []string, headers http.Header) {
-	if sessionToken != "" {
-		secrets.Add("session token", sessionToken)
+// RegisterSecrets registers the session token, secret-named environment
+// variables, and export header values on redactor so they never leave as
+// telemetry.
+func RegisterSecrets(redactor *secret.Redactor, sessionToken secret.Secret, environ []string, headers http.Header) {
+	if redactor == nil {
+		return
 	}
-	secrets.AddEnviron(environ)
+	if !sessionToken.IsEmpty() {
+		redactor.AddSource("session token", sessionToken.Expose())
+	}
+	redactor.AddEnviron(environ)
 	for name, values := range headers {
 		for _, v := range values {
-			secrets.Add("telemetry header "+name, v)
+			redactor.AddSource("telemetry header "+name, v)
 		}
 	}
 }

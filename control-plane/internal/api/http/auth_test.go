@@ -2,6 +2,7 @@ package apihttp
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
 )
 
 func TestScryptPasswordHashAndPythonVectorParity(t *testing.T) {
@@ -213,6 +215,7 @@ func TestAuthentikForwardAuthAndUntrustedPeerSpoofing(t *testing.T) {
 		req.Header.Set("X-authentik-name", "Alice Example")
 		req.Header.Set("X-authentik-uid", "ak-101")
 		req.Header.Set("X-authentik-amr", "pwd,webauthn")
+		req.Header.Set(DefaultProxyTenantIDHeader, string(testTenantID))
 		rec = httptest.NewRecorder()
 		mux.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
@@ -239,6 +242,7 @@ func TestAuthentikForwardAuthAndUntrustedPeerSpoofing(t *testing.T) {
 			r.Header.Set("X-authentik-username", "alice")
 			r.Header.Set("X-authentik-groups", "approvers")
 			r.Header.Set("X-authentik-amr", "hwk")
+			r.Header.Set(DefaultProxyTenantIDHeader, string(testTenantID))
 			rr := httptest.NewRecorder()
 			mux.ServeHTTP(rr, r)
 			if rr.Code != http.StatusOK {
@@ -251,6 +255,7 @@ func TestAuthentikForwardAuthAndUntrustedPeerSpoofing(t *testing.T) {
 		rNoMFA.RemoteAddr = "10.42.1.15:39000"
 		rNoMFA.Header.Set("X-authentik-username", "alice")
 		rNoMFA.Header.Set("X-authentik-groups", "approvers")
+		rNoMFA.Header.Set(DefaultProxyTenantIDHeader, string(testTenantID))
 		rr := httptest.NewRecorder()
 		mux.ServeHTTP(rr, rNoMFA)
 		if rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), `"mfa_required"`) {
@@ -270,6 +275,7 @@ func TestAuthentikForwardAuthAndUntrustedPeerSpoofing(t *testing.T) {
 			r.RemoteAddr = "127.0.0.1:1234"
 			r.Header.Set("X-authentik-username", "bob")
 			r.Header.Set("X-authentik-groups", "operators")
+			r.Header.Set(DefaultProxyTenantIDHeader, string(testTenantID))
 			rr := httptest.NewRecorder()
 			mux.ServeHTTP(rr, r)
 			if rr.Code != tc.want {
@@ -282,6 +288,7 @@ func TestAuthentikForwardAuthAndUntrustedPeerSpoofing(t *testing.T) {
 		rGuest.RemoteAddr = "127.0.0.1:1234"
 		rGuest.Header.Set("X-authentik-username", "guest")
 		rGuest.Header.Set("X-authentik-groups", "visitors")
+		rGuest.Header.Set(DefaultProxyTenantIDHeader, string(testTenantID))
 		rr = httptest.NewRecorder()
 		mux.ServeHTTP(rr, rGuest)
 		if rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), `"role_required"`) {
@@ -290,13 +297,16 @@ func TestAuthentikForwardAuthAndUntrustedPeerSpoofing(t *testing.T) {
 
 		// Signed session cookie must NOT bypass proxy-only mode.
 		signer := newCookieSigner("some-secret", time.Hour, time.Minute, time.Now)
-		forgedCookie, _ := signer.issueSession(domain.Principal{
+		forgedCookie, err := signer.issueSession(authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
 			Issuer:     LocalIssuer,
 			Subject:    "operator",
 			Username:   "operator",
 			Roles:      []domain.Role{domain.RoleApprover},
 			AuthMethod: domain.AuthMethodLocalScrypt,
-		})
+		}))
+		if err != nil {
+			t.Fatalf("issueSession: %v", err)
+		}
 		rCookie := httptest.NewRequest(http.MethodGet, "/api/me", http.NoBody)
 		rCookie.RemoteAddr = "127.0.0.1:1234"
 		rCookie.AddCookie(&http.Cookie{Name: DefaultSessionCookieName, Value: forgedCookie})
@@ -322,6 +332,7 @@ func TestLocalScryptLoginSessionLifecycleExpiryAndTampering(t *testing.T) {
 		Local: LocalAuthConfig{
 			Enabled:      true,
 			PasswordHash: hash,
+			TenantID:     testTenantID,
 		},
 		Now: func() time.Time { return now },
 	})
@@ -381,13 +392,16 @@ func TestLocalScryptLoginSessionLifecycleExpiryAndTampering(t *testing.T) {
 
 	// Cookie signed with a different key is rejected with 401.
 	otherSigner := newCookieSigner("different-secret", time.Hour, time.Minute, func() time.Time { return now })
-	otherTok, _ := otherSigner.issueSession(domain.Principal{
+	otherTok, err := otherSigner.issueSession(authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
 		Issuer:     LocalIssuer,
 		Subject:    "operator",
 		Username:   "operator",
 		Roles:      []domain.Role{domain.RoleApprover},
 		AuthMethod: domain.AuthMethodLocalScrypt,
-	})
+	}))
+	if err != nil {
+		t.Fatalf("otherSigner.issueSession: %v", err)
+	}
 	req = httptest.NewRequest(http.MethodGet, "/api/me", http.NoBody)
 	req.AddCookie(&http.Cookie{Name: DefaultSessionCookieName, Value: otherTok})
 	rec = httptest.NewRecorder()
@@ -431,9 +445,9 @@ func TestStaticBearerTokenFailClosedRolesAndNoSecretLeaks(t *testing.T) {
 
 	auth, err := NewAuthenticator(AuthConfig{
 		BearerTokens: []BearerTokenConfig{
-			{Token: defaultRoleToken, Username: "ci-bot"},
-			{Token: explicitApprover, Username: "release-bot", Roles: []domain.Role{domain.RoleApprover}},
-			{Token: zeroRoleToken, Username: "auditor", Roles: []domain.Role{}},
+			{Token: defaultRoleToken, Username: "ci-bot", TenantID: testTenantID},
+			{Token: explicitApprover, Username: "release-bot", TenantID: testTenantID, Roles: []domain.Role{domain.RoleApprover}},
+			{Token: zeroRoleToken, Username: "auditor", TenantID: testTenantID, Roles: []domain.Role{}},
 		},
 	})
 	if err != nil {
@@ -594,9 +608,10 @@ func TestAllFourAuthModesCoexistSimultaneously(t *testing.T) {
 		Local: LocalAuthConfig{
 			Enabled:      true,
 			PasswordHash: hash,
+			TenantID:     testTenantID,
 		},
 		BearerTokens: []BearerTokenConfig{
-			{Token: "static-op-token", Username: "automation"},
+			{Token: "static-op-token", Username: "automation", TenantID: testTenantID},
 		},
 		Now: func() time.Time { return now },
 	})
@@ -610,6 +625,7 @@ func TestAllFourAuthModesCoexistSimultaneously(t *testing.T) {
 	rProxy.RemoteAddr = "10.0.0.5:1234"
 	rProxy.Header.Set("X-authentik-username", "alice")
 	rProxy.Header.Set("X-authentik-groups", "approvers")
+	rProxy.Header.Set(DefaultProxyTenantIDHeader, string(testTenantID))
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, rProxy)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"authentik_proxy"`) {
@@ -619,7 +635,7 @@ func TestAllFourAuthModesCoexistSimultaneously(t *testing.T) {
 	// Mode 2: OIDC Device Flow Bearer JWT
 	devJWT := provider.signES256(map[string]any{
 		"iss": provider.issuer(), "sub": "cli-1", "preferred_username": "cli-user",
-		"aud": "ao-cli", "groups": []string{"eng"},
+		"aud": "ao-cli", "groups": []string{"eng"}, "tenant_id": string(testTenantID),
 		"iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(),
 	})
 	rOIDC := httptest.NewRequest(http.MethodGet, "/api/me", http.NoBody)
@@ -671,17 +687,86 @@ func TestPrincipalFromContextFailClosed(t *testing.T) {
 	if _, ok := PrincipalFromContext(t.Context()); ok {
 		t.Fatalf("expected empty context to return ok=false")
 	}
-	unauthCtx := ContextWithPrincipal(t.Context(), domain.Principal{Username: "alice"}) // missing AuthMethod
+	unauthCtx := contextWithVerifiedPrincipal(t.Context(), domain.Principal{Username: "alice"}) // unsealed & missing AuthMethod
 	if _, ok := PrincipalFromContext(unauthCtx); ok {
 		t.Fatalf("expected unauthenticated principal in context to return ok=false")
 	}
-	validCtx := ContextWithPrincipal(t.Context(), domain.Principal{
+	forgedCtx := contextWithVerifiedPrincipal(t.Context(), domain.Principal{
+		TenantID:   testTenantID,
+		Username:   "admin",
+		AuthMethod: domain.AuthMethodBearerToken,
+		Roles:      []domain.Role{domain.RoleApprover},
+	})
+	if _, ok := PrincipalFromContext(forgedCtx); ok {
+		t.Fatalf("expected unsealed raw domain.Principal struct literal to fail closed")
+	}
+	validCtx := authtest.ContextWithPrincipal(t.Context(), authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
+		TenantID:   testTenantID,
 		Username:   "alice",
 		AuthMethod: domain.AuthMethodAuthentikProxy,
 		Roles:      []domain.Role{domain.RoleOperator},
-	})
+	}))
 	p, ok := PrincipalFromContext(validCtx)
-	if !ok || p.Username != "alice" || !p.CanOperate() {
-		t.Fatalf("expected valid principal from context, got %+v ok=%v", p, ok)
+	if !ok || p.Username != "alice" || !p.CanOperate() || !p.IsVerified() {
+		t.Fatalf("expected valid verified principal from context, got %+v ok=%v", p, ok)
+	}
+}
+
+func TestEnsureAuthenticatedRejectsUnsealedPrincipalLiteral(t *testing.T) {
+	auth, err := NewAuthenticator(AuthConfig{
+		BearerTokens: []BearerTokenConfig{
+			{Token: "real-tok", TenantID: testTenantID, Username: "alice", Roles: []domain.Role{domain.RoleOperator}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+
+	protected := auth.Protect(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}), RouteSecurityOptions{Role: domain.RoleApprover})
+
+	// Even if a forged raw &domain.Principal struct literal is stuffed directly
+	// into an evaluated authResult in context, ensureAuthenticated and
+	// RequireAuthenticated MUST reject it fail-closed with 401.
+	forged := &domain.Principal{
+		TenantID:   testTenantID,
+		Issuer:     TokenIssuer,
+		Subject:    "admin",
+		Username:   "admin",
+		Roles:      []domain.Role{domain.RoleOperator, domain.RolePlanner, domain.RoleApprover},
+		AuthMethod: domain.AuthMethodBearerToken,
+		AMR:        []string{"mfa", "hwk"},
+	}
+	if forged.IsVerified() || forged.IsAuthenticated() || forged.CanApprove() {
+		t.Fatalf("expected raw struct literal to be unverified/unauthenticated")
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/admin", http.NoBody)
+	req = req.WithContext(context.WithValue(req.Context(), authContextKey{}, authResult{
+		evaluated: true,
+		principal: *forged,
+	}))
+	rec := httptest.NewRecorder()
+	protected.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("forged unsealed principal status = %d, want 401; body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Direct resolveTenantContext call MUST also reject an unsealed Principal fail-closed.
+	if _, status, code, _ := auth.resolveTenantContext(t.Context(), req, *forged, false); status != http.StatusUnauthorized || code != "unauthorized" {
+		t.Fatalf("resolveTenantContext(forged) = (%d, %q), want (401, unauthorized)", status, code)
+	}
+
+	// Contrast with a properly sealed principal injected via authtest.
+	verifiedReq := httptest.NewRequest(http.MethodGet, "/api/v1/admin", http.NoBody)
+	verifiedReq = verifiedReq.WithContext(authtest.ContextWithPrincipal(
+		verifiedReq.Context(),
+		authtest.NewApproverWithMFA(testTenantID, "real-approver"),
+	))
+	rec = httptest.NewRecorder()
+	protected.ServeHTTP(rec, verifiedReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("authtest verified principal status = %d, want 200; body=%s", rec.Code, rec.Body.String())
 	}
 }

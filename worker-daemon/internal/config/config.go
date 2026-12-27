@@ -99,12 +99,6 @@ type Config struct {
 	// Hatchet optionally configures durable Hatchet v1 worker registration
 	// over Pomerium downstream_mtls (openspec hatchet-durable-deliverable-layer).
 	Hatchet *Hatchet `json:"hatchet,omitempty"`
-
-	// EnableSortiePolling opts into deprecated legacy Sortie check-in and
-	// job-claim polling. Defaults to false so production and default
-	// worker-daemon instances run Hatchet workflows as the single orchestrator
-	// with zero Sortie polling.
-	EnableSortiePolling bool `json:"enable_sortie_polling,omitempty"`
 }
 
 // Defaults of config durations and paths.
@@ -1289,16 +1283,15 @@ func (d *Duration) UnmarshalJSON(b []byte) error {
 		return nil
 	}
 	var s string
-	if err := json.Unmarshal(b, &s); err != nil {
+	if json.Unmarshal(b, &s) == nil {
+		if parsed, err := time.ParseDuration(s); err == nil {
+			d.Seconds = parsed.Seconds()
+		} else {
+			d.err = fmt.Errorf("%q is not a duration such as \"30s\"", s)
+		}
+	} else {
 		d.err = errors.New("must be seconds or a duration string such as \"30s\"")
-		return nil
 	}
-	parsed, err := time.ParseDuration(s)
-	if err != nil {
-		d.err = fmt.Errorf("%q is not a duration such as \"30s\"", s)
-		return nil
-	}
-	d.Seconds = parsed.Seconds()
 	return nil
 }
 

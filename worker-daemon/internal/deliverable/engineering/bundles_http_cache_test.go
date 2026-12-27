@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/fabric"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
@@ -68,7 +69,7 @@ func TestControlPlaneBundlesCacheTenantIsolationAndMutableDigestBusting(t *testi
 		Client: &cp.BundleClient{
 			BaseURL:     srv.URL,
 			HTTP:        srv.Client(),
-			BearerToken: "worker-tok",
+			BearerToken: secret.New("worker-tok"),
 		},
 		Cache: &fabric.TieredCache{L1: l1},
 	}
@@ -168,7 +169,7 @@ func TestControlPlaneBundlesCachePartialResolveFailureDoesNotCorruptOutput(t *te
 		Client: &cp.BundleClient{
 			BaseURL:     srv.URL,
 			HTTP:        srv.Client(),
-			BearerToken: "worker-tok",
+			BearerToken: secret.New("worker-tok"),
 			TenantID:    "tenant-clean",
 		},
 		Cache: &fabric.TieredCache{L1: partialWriteFailingCache{}},
@@ -220,7 +221,7 @@ func TestControlPlaneBundlesCacheBypassesOnHead405OrMissingDigest(t *testing.T) 
 				Client: &cp.BundleClient{
 					BaseURL:     srv.URL,
 					HTTP:        srv.Client(),
-					BearerToken: "worker-tok",
+					BearerToken: secret.New("worker-tok"),
 				},
 				Cache: &fabric.TieredCache{L1: l1},
 			}

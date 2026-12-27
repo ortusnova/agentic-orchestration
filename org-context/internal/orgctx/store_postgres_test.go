@@ -6,6 +6,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +21,27 @@ type testPGEnv struct {
 	hasVector  bool
 }
 
+var explicitOrgContextSystemTables = map[string]bool{
+	"org_context_migrations": true,
+}
+
+func requirePostgresTestsEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("AO_REQUIRE_POSTGRES_TESTS"))) {
+	case "1", "true":
+		return true
+	default:
+		return false
+	}
+}
+
+func skipOrFatalPostgresUnavailable(t *testing.T, msg string) {
+	t.Helper()
+	if requirePostgresTestsEnabled() {
+		t.Fatalf("AO_REQUIRE_POSTGRES_TESTS is enabled: %s", msg)
+	}
+	t.Skip(msg)
+}
+
 func startTestPostgres(t *testing.T) testPGEnv {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -28,11 +51,11 @@ func startTestPostgres(t *testing.T) testPGEnv {
 	if adminDSN == "" {
 		initdbPath, err := exec.LookPath("initdb")
 		if err != nil {
-			t.Skip("initdb not on PATH and ORG_CONTEXT_TEST_POSTGRES_URL unset")
+			skipOrFatalPostgresUnavailable(t, "initdb not on PATH and ORG_CONTEXT_TEST_POSTGRES_URL unset")
 		}
 		pgCtlPath, err := exec.LookPath("pg_ctl")
 		if err != nil {
-			t.Skip("pg_ctl not on PATH and ORG_CONTEXT_TEST_POSTGRES_URL unset")
+			skipOrFatalPostgresUnavailable(t, "pg_ctl not on PATH and ORG_CONTEXT_TEST_POSTGRES_URL unset")
 		}
 
 		dataDir := filepath.Join(t.TempDir(), "pgdata")
@@ -223,7 +246,9 @@ func TestPostgresForceRLSMultiTenantIsolationAndCRUD(t *testing.T) {
 	}
 	pgStore := store.(*PostgresContextStore)
 
-	// 1. Verify runtime role is NOSUPERUSER NOBYPASSRLS and FORCE RLS is active on all 3 tables.
+	// 1. Verify runtime role is NOSUPERUSER NOBYPASSRLS and dynamically audit
+	// EVERY table in schema 'public' for NOT NULL tenant_id, ENABLE/FORCE RLS,
+	// and at least one active RLS policy in pg_policies.
 	var isSuper, bypassRLS bool
 	if err := pgStore.pool.QueryRow(ctx, `SELECT rolsuper, rolbypassrls FROM pg_roles WHERE rolname = current_user`).Scan(&isSuper, &bypassRLS); err != nil {
 		t.Fatalf("inspect runtime role: %v", err)
@@ -231,14 +256,81 @@ func TestPostgresForceRLSMultiTenantIsolationAndCRUD(t *testing.T) {
 	if isSuper || bypassRLS {
 		t.Fatalf("runtime role must be NOSUPERUSER NOBYPASSRLS, got super=%v bypass=%v", isSuper, bypassRLS)
 	}
-	for _, tbl := range []string{"context_sources", "context_documents", "context_chunks"} {
-		var rls, forceRLS bool
-		if err := pgStore.pool.QueryRow(ctx, `SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = $1`, tbl).Scan(&rls, &forceRLS); err != nil {
-			t.Fatalf("inspect RLS on %s: %v", tbl, err)
+	rlsRows, err := pgStore.pool.Query(ctx, `
+		SELECT
+			t.tablename,
+			c.relrowsecurity,
+			c.relforcerowsecurity,
+			EXISTS (
+				SELECT 1
+				FROM pg_attribute a
+				WHERE a.attrelid = c.oid
+				  AND a.attname = 'tenant_id'
+				  AND a.attnum > 0
+				  AND NOT a.attisdropped
+				  AND a.attnotnull
+			) AS has_not_null_tenant_id,
+			(
+				SELECT COUNT(*)
+				FROM pg_policies p
+				WHERE p.schemaname = t.schemaname
+				  AND p.tablename = t.tablename
+			) AS policy_count
+		FROM pg_tables t
+		JOIN pg_namespace n ON n.nspname = t.schemaname
+		JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = t.tablename
+		WHERE t.schemaname = 'public'
+		ORDER BY t.tablename
+	`)
+	if err != nil {
+		t.Fatalf("query public tables for dynamic RLS audit: %v", err)
+	}
+	defer rlsRows.Close()
+
+	seenSystem := make(map[string]bool, len(explicitOrgContextSystemTables))
+	var dynamicTenantTables []string
+	var rlsViolations []string
+	for rlsRows.Next() {
+		var (
+			tbl                string
+			rls                bool
+			forceRLS           bool
+			hasNotNullTenantID bool
+			policyCount        int
+		)
+		if err := rlsRows.Scan(&tbl, &rls, &forceRLS, &hasNotNullTenantID, &policyCount); err != nil {
+			t.Fatalf("scan public table RLS metadata: %v", err)
+		}
+		if explicitOrgContextSystemTables[tbl] {
+			seenSystem[tbl] = true
+			continue
+		}
+		dynamicTenantTables = append(dynamicTenantTables, tbl)
+		if !hasNotNullTenantID {
+			rlsViolations = append(rlsViolations, fmt.Sprintf("table %s missing NOT NULL tenant_id column", tbl))
 		}
 		if !rls || !forceRLS {
-			t.Fatalf("table %s missing ENABLE/FORCE ROW LEVEL SECURITY: rls=%v force=%v", tbl, rls, forceRLS)
+			rlsViolations = append(rlsViolations, fmt.Sprintf("table %s missing ENABLE/FORCE ROW LEVEL SECURITY: rls=%v force=%v", tbl, rls, forceRLS))
 		}
+		if policyCount < 1 {
+			rlsViolations = append(rlsViolations, fmt.Sprintf("table %s has 0 active RLS policies in pg_policies", tbl))
+		}
+	}
+	if err := rlsRows.Err(); err != nil {
+		t.Fatalf("iterate public table RLS metadata: %v", err)
+	}
+	for sysTbl := range explicitOrgContextSystemTables {
+		if !seenSystem[sysTbl] {
+			rlsViolations = append(rlsViolations, fmt.Sprintf("allowlisted system table %s not found in schema public", sysTbl))
+		}
+	}
+	if len(rlsViolations) > 0 {
+		t.Fatalf("dynamic org-context PostgreSQL RLS schema audit failed:\n- %s", strings.Join(rlsViolations, "\n- "))
+	}
+	expectedOrgTables := []string{"context_chunks", "context_documents", "context_sources"}
+	sort.Strings(dynamicTenantTables)
+	if !slices.Equal(dynamicTenantTables, expectedOrgTables) {
+		t.Fatalf("org-context tenant tables drifted from dynamic public tables:\n  dynamic = %v\n  listed  = %v", dynamicTenantTables, expectedOrgTables)
 	}
 
 	// 2. Seed identical IDs across tenant-a and tenant-b (validating composite PKs + isolation).
@@ -507,7 +599,7 @@ func TestSQLiteLegacyUpgradeAndMultiTenantIsolation(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "legacy.sqlite")
 
 	// Simulate a pre-003 SQLite database without tenant_id columns.
-	st, err := NewSQLiteStore(dbPath, 3)
+	st, err := NewSQLiteStore(ctx, dbPath, 3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -533,8 +625,9 @@ func TestSQLiteLegacyUpgradeAndMultiTenantIsolation(t *testing.T) {
 	defer func() { _ = st.Close() }()
 
 	defACL, _ := CallerACLForPublic("", nil)
+	defACL, _ = defACL.WithTenant("default")
 	hitsDef, err := st.FTSSearch(ctx, "legacy deployment", defACL, nil, 5)
-	if err != nil || len(hitsDef) != 1 || hitsDef[0].Chunk.TenantID != DefaultTenantID {
+	if err != nil || len(hitsDef) != 1 || hitsDef[0].Chunk.TenantID != "default" {
 		t.Fatalf("expected legacy row under default tenant, got %+v err=%v", hitsDef, err)
 	}
 	otherACL, _ := defACL.WithTenant("tenant-other")
@@ -547,12 +640,12 @@ func TestSQLiteLegacyUpgradeAndMultiTenantIsolation(t *testing.T) {
 	// (a) updating the migrated 'default' rows via ON CONFLICT(tenant_id, id) DO UPDATE
 	// (b) inserting colliding IDs for 'tenant-b' without PK collision!
 	if err := st.UpsertSource(ctx, ContextSource{
-		TenantID: DefaultTenantID, ID: "legacy", Name: "Legacy Updated", SourceType: "git", ACLScope: ScopePublic, Namespace: "default",
+		TenantID: "default", ID: "legacy", Name: "Legacy Updated", SourceType: "git", ACLScope: ScopePublic, Namespace: "default",
 	}); err != nil {
 		t.Fatalf("UpsertSource update migrated default row failed: %v", err)
 	}
 	if err := st.UpsertDocumentWithChunks(ctx, ContextDocument{
-		TenantID: DefaultTenantID, ID: "legacy:doc.md", SourceID: "legacy", ExternalID: "doc.md", Title: "Legacy Doc Updated", ACLScope: ScopePublic, Namespace: "default",
+		TenantID: "default", ID: "legacy:doc.md", SourceID: "legacy", ExternalID: "doc.md", Title: "Legacy Doc Updated", ACLScope: ScopePublic, Namespace: "default",
 	}, []ContextChunk{{
 		ID: "legacy:doc.md::chunk-0", ChunkIndex: 0, Content: "legacy deployment guide updated default", Embedding: []float64{1, 0, 0},
 	}}); err != nil {
@@ -622,11 +715,11 @@ func TestPostgresPre003UpgradeToForceRLS(t *testing.T) {
 	if adminDSN == "" {
 		initdbPath, err := exec.LookPath("initdb")
 		if err != nil {
-			t.Skip("initdb not on PATH and ORG_CONTEXT_TEST_POSTGRES_URL unset")
+			skipOrFatalPostgresUnavailable(t, "initdb not on PATH and ORG_CONTEXT_TEST_POSTGRES_URL unset")
 		}
 		pgCtlPath, err := exec.LookPath("pg_ctl")
 		if err != nil {
-			t.Skip("pg_ctl not on PATH and ORG_CONTEXT_TEST_POSTGRES_URL unset")
+			skipOrFatalPostgresUnavailable(t, "pg_ctl not on PATH and ORG_CONTEXT_TEST_POSTGRES_URL unset")
 		}
 		dataDir := filepath.Join(t.TempDir(), "pgdata-upgrade")
 		sockDir, err := os.MkdirTemp("", "ao-pgupg-*")
@@ -751,15 +844,16 @@ func TestPostgresPre003UpgradeToForceRLS(t *testing.T) {
 	defer func() { _ = rtStore.Close() }()
 
 	defACL, _ := CallerACLForPublic("", nil)
+	defACL, _ = defACL.WithTenant("default")
 	tbACL, _ := defACL.WithTenant("tenant-b")
 
 	// Migrated pre-003 rows work under 'default' and are hidden from 'tenant-b'.
 	srcDef, err := rtStore.GetSource(ctx, "pre003", defACL)
-	if err != nil || srcDef == nil || srcDef.TenantID != DefaultTenantID || srcDef.Name != "Pre-003 Source" {
+	if err != nil || srcDef == nil || srcDef.TenantID != "default" || srcDef.Name != "Pre-003 Source" {
 		t.Fatalf("GetSource(default, pre003) = %+v, err=%v", srcDef, err)
 	}
 	hitsDef, err := rtStore.FTSSearch(ctx, "upgraded deployment runbook", defACL, nil, 10)
-	if err != nil || len(hitsDef) != 1 || hitsDef[0].Chunk.TenantID != DefaultTenantID {
+	if err != nil || len(hitsDef) != 1 || hitsDef[0].Chunk.TenantID != "default" {
 		t.Fatalf("FTSSearch(default) = %+v, err=%v", hitsDef, err)
 	}
 	hitsTBEmpty, err := rtStore.FTSSearch(ctx, "upgraded deployment runbook", tbACL, nil, 10)
@@ -787,7 +881,7 @@ func TestPostgresPre003UpgradeToForceRLS(t *testing.T) {
 	}
 	// Updating migrated 'default' row via ON CONFLICT(tenant_id, id) works cleanly too.
 	if err := rtStore.UpsertSource(ctx, ContextSource{
-		TenantID: DefaultTenantID, ID: "pre003", Name: "Pre-003 Source Updated", SourceType: "git", ACLScope: ScopePublic, Namespace: "default",
+		TenantID: "default", ID: "pre003", Name: "Pre-003 Source Updated", SourceType: "git", ACLScope: ScopePublic, Namespace: "default",
 	}); err != nil {
 		t.Fatalf("UpsertSource(default update): %v", err)
 	}

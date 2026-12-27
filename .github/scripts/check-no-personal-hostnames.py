@@ -61,11 +61,17 @@ CHECKED_SUFFIXES = (
     ".mjs",
     ".sql",
     ".md",
+    ".k",
+    ".feature",
+    ".txt",
+    ".conf",
+    ".env",
+    ".dockerfile",
 )
 
 CHECKED_NAME_PREFIXES = (
-    "Dockerfile",
-    "Makefile",
+    "dockerfile",
+    "makefile",
 )
 
 LEGACY_MAX_HITS: dict[str, int] = {}
@@ -74,8 +80,9 @@ LEGACY_MAX_HITS: dict[str, int] = {}
 def _is_checked_file(rel: str) -> bool:
     if rel in SKIP_FILES or rel.startswith(SKIP_PREFIXES):
         return False
-    name = pathlib.Path(rel).name
-    return rel.endswith(CHECKED_SUFFIXES) or name.startswith(CHECKED_NAME_PREFIXES)
+    rel_lower = rel.lower()
+    name_lower = pathlib.Path(rel).name.lower()
+    return rel_lower.endswith(CHECKED_SUFFIXES) or name_lower.startswith(CHECKED_NAME_PREFIXES)
 
 
 def main() -> int:

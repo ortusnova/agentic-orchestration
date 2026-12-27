@@ -16,6 +16,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func sha256Of(data []byte) string {
@@ -73,26 +75,27 @@ func TestLocalStorePutGetHeadDeleteAndIntegrity(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = st.Close() })
 
+	ctx := ContextWithTenant(t.Context(), "tenant-test")
 	payload := []byte("# v2 git bundle\nfake-bundle-contents")
 	digest := sha256Of(payload)
 
 	// Upload exceeding MaxBytes fails closed with ErrTooLarge and leaves no object.
-	if _, err := st.Put(t.Context(), NamespaceBundles, "ws-1/huge.bundle", bytes.NewReader(bytes.Repeat([]byte("x"), 65)), PutOptions{}); !errors.Is(err, ErrTooLarge) {
+	if _, err := st.Put(ctx, NamespaceBundles, "ws-1/huge.bundle", bytes.NewReader(bytes.Repeat([]byte("x"), 65)), PutOptions{}); !errors.Is(err, ErrTooLarge) {
 		t.Fatalf("oversized Put err = %v, want ErrTooLarge", err)
 	}
-	if _, err := st.Head(t.Context(), NamespaceBundles, "ws-1/huge.bundle"); !errors.Is(err, ErrNotFound) {
+	if _, err := st.Head(ctx, NamespaceBundles, "ws-1/huge.bundle"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("oversized blob should not exist, err = %v", err)
 	}
 
 	// Wrong ExpectedSHA256 fails closed with ErrIntegrityMismatch.
-	if _, err := st.Put(t.Context(), NamespaceBundles, "ws-1/bad.bundle", bytes.NewReader(payload), PutOptions{
+	if _, err := st.Put(ctx, NamespaceBundles, "ws-1/bad.bundle", bytes.NewReader(payload), PutOptions{
 		ExpectedSHA256: strings.Repeat("0", 64),
 	}); !errors.Is(err, ErrIntegrityMismatch) {
 		t.Fatalf("mismatched sha Put err = %v, want ErrIntegrityMismatch", err)
 	}
 
 	// Valid atomic Put + Head + Get.
-	meta, err := st.Put(t.Context(), NamespaceBundles, "ws-1/seed.bundle", bytes.NewReader(payload), PutOptions{
+	meta, err := st.Put(ctx, NamespaceBundles, "ws-1/seed.bundle", bytes.NewReader(payload), PutOptions{
 		ExpectedSHA256: digest,
 	})
 	if err != nil {
@@ -102,12 +105,12 @@ func TestLocalStorePutGetHeadDeleteAndIntegrity(t *testing.T) {
 		t.Fatalf("unexpected meta: %+v", meta)
 	}
 
-	headMeta, err := st.Head(t.Context(), NamespaceBundles, "ws-1/seed.bundle")
+	headMeta, err := st.Head(ctx, NamespaceBundles, "ws-1/seed.bundle")
 	if err != nil || headMeta.SHA256 != digest {
 		t.Fatalf("Head = (%+v, %v)", headMeta, err)
 	}
 
-	rc, getMeta, err := st.Get(t.Context(), NamespaceBundles, "ws-1/seed.bundle")
+	rc, getMeta, err := st.Get(ctx, NamespaceBundles, "ws-1/seed.bundle")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,11 +121,11 @@ func TestLocalStorePutGetHeadDeleteAndIntegrity(t *testing.T) {
 	}
 
 	// On-disk corruption is detected fail-closed on Get.
-	blobFile := filepath.Join(root, "bundles", "ws-1", "seed.bundle.blob")
+	blobFile := filepath.Join(root, "tenants", "tenant-test", "bundles", "ws-1", "seed.bundle.blob")
 	if err := os.WriteFile(blobFile, []byte("corrupted-bytes"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	corruptRC, _, err := st.Get(t.Context(), NamespaceBundles, "ws-1/seed.bundle")
+	corruptRC, _, err := st.Get(ctx, NamespaceBundles, "ws-1/seed.bundle")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,10 +136,10 @@ func TestLocalStorePutGetHeadDeleteAndIntegrity(t *testing.T) {
 	}
 
 	// Delete removes blob & metadata cleanly.
-	if err := st.Delete(t.Context(), NamespaceBundles, "ws-1/seed.bundle"); err != nil {
+	if err := st.Delete(ctx, NamespaceBundles, "ws-1/seed.bundle"); err != nil {
 		t.Fatal(err)
 	}
-	if err := st.Delete(t.Context(), NamespaceBundles, "ws-1/seed.bundle"); !errors.Is(err, ErrNotFound) {
+	if err := st.Delete(ctx, NamespaceBundles, "ws-1/seed.bundle"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("second Delete err = %v, want ErrNotFound", err)
 	}
 }
@@ -213,18 +216,46 @@ func TestS3StoreSigV4PutGetHeadDelete(t *testing.T) {
 		Endpoint:        fakeS3.URL,
 		Bucket:          "factory-artifacts",
 		Prefix:          "env-prod",
-		AccessKeyID:     "AKIAFAKE",
-		SecretAccessKey: "SECRETFAKE",
+		AccessKeyID:     secret.New("AKIAFAKE"),
+		SecretAccessKey: secret.New("SECRETFAKE"),
 		MaxBytes:        1024,
+		HTTPClient:      fakeS3.Client(),
 		Now:             func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
+	// Default S3Store (without test HTTPClient) blocks loopback and metadata SSRF targets.
+	ssrfStore, err := NewS3Store(S3StoreConfig{
+		Endpoint:        fakeS3.URL,
+		Bucket:          "factory-artifacts",
+		AccessKeyID:     secret.New("AKIAFAKE"),
+		SecretAccessKey: secret.New("SECRETFAKE"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ssrfStore.Head(t.Context(), NamespaceCheckpoints, "sess-1/ckpt-a"); err == nil {
+		t.Fatal("expected default S3Store to block loopback SSRF target")
+	}
+	metaStore, err := NewS3Store(S3StoreConfig{
+		Endpoint:        "http://169.254.169.254",
+		Bucket:          "latest",
+		AccessKeyID:     secret.New("AKIAFAKE"),
+		SecretAccessKey: secret.New("SECRETFAKE"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := ContextWithTenant(t.Context(), "tenant-test")
+	if _, err := metaStore.Head(ctx, NamespaceCheckpoints, "meta-data"); err == nil {
+		t.Fatal("expected default S3Store to block cloud metadata SSRF target")
+	}
+
 	data := []byte("checkpoint-tarball-bytes")
 	digest := sha256Of(data)
-	meta, err := store.Put(t.Context(), NamespaceCheckpoints, "sess-1/ckpt-a", bytes.NewReader(data), PutOptions{
+	meta, err := store.Put(ctx, NamespaceCheckpoints, "sess-1/ckpt-a", bytes.NewReader(data), PutOptions{
 		ExpectedSHA256: digest,
 	})
 	if err != nil {
@@ -234,12 +265,12 @@ func TestS3StoreSigV4PutGetHeadDelete(t *testing.T) {
 		t.Fatalf("S3 Put meta = %+v", meta)
 	}
 
-	headMeta, err := store.Head(t.Context(), NamespaceCheckpoints, "sess-1/ckpt-a")
+	headMeta, err := store.Head(ctx, NamespaceCheckpoints, "sess-1/ckpt-a")
 	if err != nil || headMeta.SHA256 != digest {
 		t.Fatalf("S3 Head = (%+v, %v)", headMeta, err)
 	}
 
-	rc, _, err := store.Get(t.Context(), NamespaceCheckpoints, "sess-1/ckpt-a")
+	rc, _, err := store.Get(ctx, NamespaceCheckpoints, "sess-1/ckpt-a")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,10 +280,10 @@ func TestS3StoreSigV4PutGetHeadDelete(t *testing.T) {
 		t.Fatalf("S3 Get = (%q, %v)", string(got), err)
 	}
 
-	if err := store.Delete(t.Context(), NamespaceCheckpoints, "sess-1/ckpt-a"); err != nil {
+	if err := store.Delete(ctx, NamespaceCheckpoints, "sess-1/ckpt-a"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := store.Head(t.Context(), NamespaceCheckpoints, "sess-1/ckpt-a"); !errors.Is(err, ErrNotFound) {
+	if _, err := store.Head(ctx, NamespaceCheckpoints, "sess-1/ckpt-a"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("S3 Head after Delete = %v, want ErrNotFound", err)
 	}
 }
@@ -271,11 +302,15 @@ func TestHandlerRoutesAuthLimitsAndIntegrity(t *testing.T) {
 	}
 
 	h, err := NewHandler(HandlerConfig{
-		Store:          store,
-		AuthTokens:     []string{"ctrl-tok"},
-		MaxUploadBytes: 128,
-		Introspect: func(_ context.Context, tok string) (bool, error) {
-			return tok == "worker-attempt-tok", nil
+		Store:               store,
+		AuthTokens:          []secret.Secret{secret.New("ctrl-tok")},
+		StaticTokenTenantID: "tenant-test",
+		MaxUploadBytes:      128,
+		IntrospectGrant: func(_ context.Context, tok string) (GrantInfo, error) {
+			if tok == "worker-attempt-tok" {
+				return GrantInfo{Active: true, TenantID: "tenant-test", Job: "job-1"}, nil
+			}
+			return GrantInfo{}, nil
 		},
 	})
 	if err != nil {

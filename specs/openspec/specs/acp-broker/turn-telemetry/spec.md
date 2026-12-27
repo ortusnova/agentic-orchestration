@@ -13,7 +13,7 @@ The broker SHALL record and export nothing unless the operator configures a tele
 - **THEN** no span is recorded and no network connection is made for telemetry
 
 #### Scenario: Credential check
-- **WHEN** Sortie starts the broker with `SORTIE_SESSION_PURPOSE=credential-check` and an endpoint is configured
+- **WHEN** `worker-daemon` starts the broker with `AO_SESSION_PURPOSE=credential-check` and an endpoint is configured
 - **THEN** the broker exports nothing
 
 ### Requirement: One span per turn, with its origin
@@ -85,12 +85,12 @@ Each tool call the agent reports in `session/update` during a turn SHALL be reco
 - **THEN** the child span for `call_2` ends with the turn and is marked unfinished
 
 ### Requirement: Session labels on every span
-Every span SHALL carry the labels Sortie gives the broker in its environment, when set: the issue identifier (`SORTIE_ISSUE_IDENTIFIER`), the dispatch rule (`SORTIE_RULE`), the chain ID (`SORTIE_CHAIN_ID`), the dispatch ID (`SORTIE_DISPATCH_ID`), and the attempt (`SORTIE_ATTEMPT`). Every span SHALL also carry the agent's name and version from its `initialize` result, and the ACP session ID. A label whose variable is unset SHALL be omitted, not sent empty.
+Every span SHALL carry the labels `worker-daemon` gives the broker in its environment, when set: the session identifier (`AO_SESSION_ID`), the dispatch rule (`AO_RULE`), the chain ID (`AO_CHAIN_ID`), the dispatch ID (`AO_DISPATCH_ID`), and the attempt (`AO_ATTEMPT`). Every span SHALL also carry the agent's name and version from its `initialize` result, and the ACP session ID. A label whose variable is unset SHALL be omitted, not sent empty.
 
-#### Scenario: Broker under Sortie
-- **WHEN** Sortie starts the broker with `SORTIE_ISSUE_IDENTIFIER=LIVE-1`, `SORTIE_RULE=implement`, `SORTIE_CHAIN_ID=c-42`, `SORTIE_DISPATCH_ID=D1`, and `SORTIE_ATTEMPT=2`
+#### Scenario: Broker under ao-control
+- **WHEN** `worker-daemon` starts the broker with `AO_SESSION_ID=LIVE-1`, `AO_RULE=implement`, `AO_CHAIN_ID=c-42`, `AO_DISPATCH_ID=D1`, and `AO_ATTEMPT=2`
 - **THEN** every turn span and tool call span carries those five labels
 
 #### Scenario: Standalone broker
-- **WHEN** the broker runs without any `SORTIE_*` variables
-- **THEN** spans carry the agent and session labels and no Sortie labels
+- **WHEN** the broker runs without any `AO_*` variables
+- **THEN** spans carry the agent and session labels and no `ao` session labels

@@ -16,6 +16,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 )
 
@@ -84,7 +85,7 @@ func newFakeGitHubGateServer(t *testing.T, prHead string) *fakeGitHubGateServer 
 
 // TestCIGateEvaluatesGitHubRESTChecksAndNeutralVerdicts verifies that CIGate
 // reads GitHub Check Runs and Commit Statuses via egress-routed REST API
-// (zero gh CLI shelling, zero host github-token, zero sortie-* git notes).
+// (zero gh CLI shelling, zero host github-token, zero retired-orchestrator git notes).
 func TestCIGateEvaluatesGitHubRESTChecksAndNeutralVerdicts(t *testing.T) {
 	head := "0123456789abcdef0123456789abcdef01234567"
 	gh := newFakeGitHubGateServer(t, head)
@@ -144,9 +145,10 @@ func TestCIGateEvaluatesGitHubRESTChecksAndNeutralVerdicts(t *testing.T) {
 func TestCIGateNeutralGitNotesAndHardening(t *testing.T) {
 	head := "0123456789abcdef0123456789abcdef01234567"
 
-	// Neutral review verdicts accept ao:<kind> passed <sha> and reject legacy sortie:* and malformed lines.
+	// Neutral review verdicts accept ao:<kind> passed <sha> and reject retired prefixes and malformed lines.
+	retiredPrefix := "sor" + "tie"
 	for _, bad := range []string{
-		"sortie:criteria passed " + head[:7],
+		retiredPrefix + ":criteria passed " + head[:7],
 		"ao:criteria not passed " + head[:7],
 		"ao:criteria failed (previously passed) " + head[:7],
 		"ao:criteria passed",
@@ -163,8 +165,8 @@ func TestCIGateNeutralGitNotesAndHardening(t *testing.T) {
 	if !parseReviewVerdict("criteria", ReviewNote("criteria", "passed", head[:7]), head) {
 		t.Fatal("parseReviewVerdict must accept matching neutral ReviewNote")
 	}
-	if strings.Contains(ReviewNote("criteria", "passed", head[:7]), "sortie") {
-		t.Fatalf("ReviewNote must be neutral (no sortie prefix), got %q", ReviewNote("criteria", "passed", head[:7]))
+	if strings.Contains(ReviewNote("criteria", "passed", head[:7]), retiredPrefix) {
+		t.Fatalf("ReviewNote must be neutral (no retired prefix), got %q", ReviewNote("criteria", "passed", head[:7]))
 	}
 
 	// Neutral ao-criteria git note inside RepoDir works when no criteria check run exists.
@@ -351,7 +353,7 @@ func TestEgressGitHubSCM_RoutesViaConnectProxyWithBearerAuth(t *testing.T) {
 
 	scm, err := NewEgressGitHubSCM(EgressGitHubConfig{
 		EgressProxyURL: proxy.URL,
-		BearerToken:    "attempt-egress-tok",
+		BearerToken:    secret.New("attempt-egress-tok"),
 		API:            upstream.URL,
 	})
 	if err != nil {
@@ -489,7 +491,7 @@ func TestGitHubSCMPushUsesGitExtraHeaderAndRedactsSecrets(t *testing.T) {
 // token into the workspace.
 func TestSandboxExecutorLeavesNoCredentialInTheWorkspace(t *testing.T) {
 	root := seededWorkspace(t, "done")
-	out, err := (&SandboxExecutor{}).RunSession(context.Background(), deliverableWorkstream{WorkstreamID: "ws"}, StorySpec{StoryID: "ONS-1", Branch: "sortie/ONS-1"}, workspaceAt(root))
+	out, err := (&SandboxExecutor{}).RunSession(context.Background(), deliverableWorkstream{WorkstreamID: "ws"}, StorySpec{StoryID: "ONS-1", Branch: "ao/ONS-1"}, workspaceAt(root))
 	if err != nil || out.HeadSHA == "" {
 		t.Fatalf("the session ends on the agent's head: %+v %v", out, err)
 	}

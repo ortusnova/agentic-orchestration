@@ -7,6 +7,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestRedactor_HeadersPatternsAndNestedSecrets(t *testing.T) {
@@ -37,7 +39,7 @@ func TestRedactor_HeadersPatternsAndNestedSecrets(t *testing.T) {
 
 	// 2. PEM private key, URL userinfo, GitHub PAT, AWS key, JWT, and nested k8s annotation JSON.
 	pemText := "before -----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQE...\n-----END RSA PRIVATE KEY----- after"
-	if out := r.String(pemText); strings.Contains(out, "MIIEow") || !strings.Contains(out, "[REDACTED_PRIVATE_KEY]") {
+	if out := r.String(pemText); strings.Contains(out, "MIIEow") || !strings.Contains(out, redactedValue) {
 		t.Errorf("PEM not redacted: %q", out)
 	}
 	if out := r.String("https://admin:superpass@zot.internal/v2/"); strings.Contains(out, "superpass") {
@@ -45,6 +47,24 @@ func TestRedactor_HeadersPatternsAndNestedSecrets(t *testing.T) {
 	}
 	if out := r.String("pat=github_pat_11ABCDEF1234567890"); strings.Contains(out, "11ABCDEF") {
 		t.Errorf("GitHub PAT not redacted: %q", out)
+	}
+	// Forgejo token auth scheme, GitLab/HF/Groq/Slack tokens, short JWT, and private_key/authorization/dsn KV patterns.
+	extra := "Authorization: token deadbeef12345678 glpat-abcdefghijklmnop12 hf_AbCdEfGhIjKlMnOpQr gsk_AbCdEfGhIjKlMnOpQr xoxb-12345678-abcd eyJ12345678.abcdefgh.12345678 private_key=raw-pk-val authorization=raw-auth-val dsn=custom-dsn-val"
+	extraScrubbed := r.String(extra)
+	for _, leaked := range []string{
+		"deadbeef12345678",
+		"glpat-abcdefghijklmnop12",
+		"hf_AbCdEfGhIjKlMnOpQr",
+		"gsk_AbCdEfGhIjKlMnOpQr",
+		"xoxb-12345678-abcd",
+		"eyJ12345678.abcdefgh.12345678",
+		"raw-pk-val",
+		"raw-auth-val",
+		"custom-dsn-val",
+	} {
+		if strings.Contains(extraScrubbed, leaked) {
+			t.Errorf("pattern secret %q leaked in %q", leaked, extraScrubbed)
+		}
 	}
 	// Quoted and JSON-embedded secrets in free-form log strings, plus idempotency.
 	quoted := `slog msg="db connect" password="quoted-secret-value" api_key: 'single-quoted-key' body={"client_secret":"embedded-json-secret"}`
@@ -149,9 +169,11 @@ func TestReadOnlyMCP_CrossOriginRedirectAndNotificationForbidden(t *testing.T) {
 
 	auth := newTestAuth()
 	srv, err := NewOpenObserveServer(OpenObserveConfig{
-		BaseURL:       redirector.URL,
-		Token:         "oo-redirect-secret",
-		Authenticator: auth.authenticator(),
+		BaseURL:             redirector.URL,
+		EnforceTenantFilter: true,
+		Token:               secret.New("oo-redirect-secret"),
+		Authenticator:       auth.authenticator(),
+		HTTPClient:          redirector.Client(),
 	})
 	if err != nil {
 		t.Fatalf("NewOpenObserveServer: %v", err)
@@ -169,6 +191,28 @@ func TestReadOnlyMCP_CrossOriginRedirectAndNotificationForbidden(t *testing.T) {
 	}
 	if targetHits.Load() != 0 {
 		t.Fatalf("cross-origin redirect target hit %d times, want 0", targetHits.Load())
+	}
+
+	// Default transport (no HTTPClient override) blocks loopback SSRF targets.
+	ssrfSrv, err := NewOpenObserveServer(OpenObserveConfig{
+		BaseURL:             otherHost.URL,
+		EnforceTenantFilter: true,
+		Authenticator:       auth.authenticator(),
+	})
+	if err != nil {
+		t.Fatalf("NewOpenObserveServer SSRF: %v", err)
+	}
+	_, ssrfRPC := doMCPRequest(t, ssrfSrv, http.MethodPost, "/mcp/ro/openobserve-ro", "p1", "valid-mcp-token", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "list_alerts", "arguments": map[string]any{}},
+	})
+	if _, _, isErr := decodeToolResult(t, ssrfRPC); !isErr {
+		t.Fatal("expected default OpenObserveServer transport to block loopback SSRF")
+	}
+	if targetHits.Load() != 0 {
+		t.Fatalf("SSRF loopback target hit %d times, want 0", targetHits.Load())
 	}
 
 	// Notification-style tools/call (no "id") for a forbidden action must still fail closed with 403.

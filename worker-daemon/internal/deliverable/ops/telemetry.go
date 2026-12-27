@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 )
@@ -179,7 +180,7 @@ func BuildOTLPTracePayload(span OTLPSpan) map[string]any {
 type OTLPHTTPExporter struct {
 	Endpoint       string
 	TokenFile      string
-	BearerToken    string
+	BearerToken    secret.Secret
 	TokenFunc      func(ctx context.Context) (string, error)
 	IdentityHeader string
 	WorkerID       string

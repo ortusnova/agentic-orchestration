@@ -102,7 +102,7 @@ func TestADaemonRestartKeepsTheJob(t *testing.T) {
 	}
 }
 
-// Scenario: a Sortie that cannot resume an attempt (no resume route).
+// Scenario: a control plane that cannot resume an attempt (no resume route).
 // The adopted job cannot get its tokens back: the daemon deletes the
 // machine and reports the attempt failed once.
 func TestADaemonRestartWithoutResumeReportsTheJob(t *testing.T) {
@@ -124,10 +124,10 @@ func TestADaemonRestartWithoutResumeReportsTheJob(t *testing.T) {
 	}
 }
 
-// Scenario: Sortie dropped the job while the daemon restarted. The new
+// Scenario: the control plane dropped the job while the daemon restarted. The new
 // daemon adopts it, its heartbeat answers 410, and it releases the job:
 // the machine is deleted and nothing is reported.
-func TestADaemonRestartReleasesAJobSortieDropped(t *testing.T) {
+func TestADaemonRestartReleasesAJobControlPlaneDropped(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t, restartSetup())
 	holding(t, h)

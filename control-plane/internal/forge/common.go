@@ -20,6 +20,8 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/ports"
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
@@ -235,41 +237,65 @@ func CompareRFC3339(left, right string) int {
 type httpClient struct {
 	kind    domain.ForgeKind
 	baseURL string
-	token   string
+	token   secret.Secret
 	client  *http.Client
 	nowFn   func() time.Time
 }
 
 func newHTTPClient(kind domain.ForgeKind, baseURL, token string, client *http.Client) (httpClient, error) {
-	cleanURL, err := validateBaseURL(kind, baseURL)
+	cleanURL, parsed, err := validateBaseURL(kind, baseURL)
 	if err != nil {
 		return httpClient{}, err
 	}
-	if client == nil {
-		client = &http.Client{Timeout: DefaultHTTPTimeout}
-	}
+	client = wrapForgeHTTPClient(client, parsed)
 	return httpClient{
 		kind:    kind,
 		baseURL: cleanURL,
-		token:   strings.TrimSpace(token),
+		token:   secret.New(strings.TrimSpace(token)),
 		client:  client,
 		nowFn:   time.Now,
 	}, nil
 }
 
-func validateBaseURL(kind domain.ForgeKind, baseURL string) (string, error) {
+func wrapForgeHTTPClient(client *http.Client, baseURL *url.URL) *http.Client {
+	if client == nil {
+		host := ""
+		var allowedHosts []string
+		if baseURL != nil {
+			host = baseURL.Hostname()
+			if baseURL.Host != "" {
+				allowedHosts = []string{baseURL.Host}
+			}
+		}
+		return httpx.NewOutboundClient(httpx.OutboundPolicy{
+			Timeout:              DefaultHTTPTimeout,
+			AllowPrivateNetworks: httpx.IsClusterInternalHost(host),
+			AllowLoopback:        false,
+			AllowedHosts:         allowedHosts,
+			RedirectMode:         httpx.RedirectSameOrigin,
+		})
+	}
+	cloned := *client
+	if cloned.CheckRedirect == nil {
+		cloned.CheckRedirect = httpx.SameOriginCheckRedirect(httpx.DefaultMaxRedirects)
+	}
+	return &cloned
+}
+
+func validateBaseURL(kind domain.ForgeKind, baseURL string) (string, *url.URL, error) {
 	cleanURL := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if cleanURL == "" {
 		if kind == domain.ForgeKindGitHub {
 			cleanURL = "https://api.github.com"
 		} else {
-			return "", domain.NewError(domain.ErrCodeValidation, "forgejo requires a base URL")
+			return "", nil, domain.NewError(domain.ErrCodeValidation, "forgejo requires a base URL")
 		}
 	}
-	if !strings.HasPrefix(cleanURL, "http://") && !strings.HasPrefix(cleanURL, "https://") {
-		return "", domain.NewError(domain.ErrCodeValidation, "forge base URL must start with http:// or https://")
+	parsed, err := httpx.ValidateOutboundURL(cleanURL, true)
+	if err != nil {
+		return "", nil, domain.NewError(domain.ErrCodeValidation, fmt.Sprintf("invalid forge base URL: %v", err))
 	}
-	return cleanURL, nil
+	return cleanURL, parsed, nil
 }
 
 func splitRepository(kind domain.ForgeKind, repository string) (string, string, error) {
@@ -301,7 +327,7 @@ func (c *httpClient) doGet(ctx context.Context, endpoint string, setHeaders func
 	}
 	client := c.client
 	if client == nil {
-		client = &http.Client{Timeout: DefaultHTTPTimeout}
+		client = wrapForgeHTTPClient(nil, baseParsed)
 	}
 	resp, err := client.Do(req) // #nosec G704 -- target validated same-origin with operator-configured forge baseURL
 	if err != nil {

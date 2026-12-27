@@ -21,13 +21,14 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 )
 
 // CIGate collects CI Check Runs, Commit Statuses, neutral criteria/click-proof
 // verdicts, and human-approval evidence for a pull request head over the
 // egress-routed GitHub REST API (zero host gh CLI shelling, zero host
-// github-token files, and zero legacy sortie-* git notes).
+// github-token files, and zero legacy git notes).
 type CIGate struct {
 	// SCM is the egress-routed GitHub REST client used to query PR metadata,
 	// Check Runs, and Commit Statuses.
@@ -127,7 +128,16 @@ func (g *CIGate) Evaluate(ctx context.Context, ws deliverable.WorkstreamContext,
 				ev.LiveProofPassed = true
 			}
 		case g.RequireCI || spec.RequireCI:
-			return ev, fmt.Errorf("%w: CI checks for %s: check-runs=%v; status=%v", ErrEvidenceUnavailable, checkRef, runErr, statusErr)
+			switch {
+			case runErr != nil && statusErr != nil:
+				return ev, fmt.Errorf("%w: CI checks for %s: check-runs=%w; status=%w", ErrEvidenceUnavailable, checkRef, runErr, statusErr)
+			case runErr != nil:
+				return ev, fmt.Errorf("%w: CI checks for %s: check-runs=%w", ErrEvidenceUnavailable, checkRef, runErr)
+			case statusErr != nil:
+				return ev, fmt.Errorf("%w: CI checks for %s: status=%w", ErrEvidenceUnavailable, checkRef, statusErr)
+			default:
+				return ev, fmt.Errorf("%w: CI checks for %s: unavailable", ErrEvidenceUnavailable, checkRef)
+			}
 		}
 	} else if g.RequireCI || spec.RequireCI {
 		return ev, fmt.Errorf("%w: head SHA is required to read CI checks", ErrEvidenceUnavailable)
@@ -394,7 +404,7 @@ type EgressGitHubConfig struct {
 	// Proxy-Authorization on CONNECT to cp-egress.
 	TokenFile string
 	// BearerToken optionally supplies a static proxy bearer token (for tests).
-	BearerToken string
+	BearerToken secret.Secret
 	// TokenFunc optionally resolves a dynamic proxy bearer token per CONNECT.
 	TokenFunc func(ctx context.Context) (string, error)
 	// WorkspaceRoot restricts spec.RemoteDir to directories inside the worker's
@@ -451,7 +461,7 @@ type GitHubSCM struct {
 	// EgressTokenFile / EgressBearerToken / EgressTokenFunc supply the proxy
 	// bearer token for Proxy-Authorization on CONNECT to cp-egress.
 	EgressTokenFile   string
-	EgressBearerToken string
+	EgressBearerToken secret.Secret
 	EgressTokenFunc   func(ctx context.Context) (string, error)
 
 	// TokenFile optionally holds an explicit GitHub token file (legacy/test/direct
@@ -496,7 +506,7 @@ func NewEgressGitHubSCM(cfg EgressGitHubConfig) (*GitHubSCM, error) {
 		EgressProxyURL:    strings.TrimSpace(cfg.EgressProxyURL),
 		EgressTLS:         cfg.EgressTLS,
 		EgressTokenFile:   strings.TrimSpace(cfg.TokenFile),
-		EgressBearerToken: strings.TrimSpace(cfg.BearerToken),
+		EgressBearerToken: secret.New(strings.TrimSpace(cfg.BearerToken.Expose())),
 		EgressTokenFunc:   cfg.TokenFunc,
 		WorkspaceRoot:     cfg.WorkspaceRoot,
 		API:               strings.TrimSpace(cfg.API),
@@ -575,12 +585,7 @@ func NewDirectGitHubSCM(cfg DirectGitHubConfig) (*GitHubSCM, error) {
 	}, nil
 }
 
-var (
-	repositoryPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
-	ghTokenRE         = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b`)
-	bearerRE          = regexp.MustCompile(`(?i)(bearer\s+|basic\s+)[A-Za-z0-9._+/=-]+`)
-	urlCredRE         = regexp.MustCompile(`(://)[^:@/\s]+:[^@/\s]+@`)
-)
+var repositoryPattern = regexp.MustCompile(`^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$`)
 
 func validRepository(repo string) bool {
 	if !repositoryPattern.MatchString(repo) || strings.HasPrefix(repo, "-") {
@@ -948,7 +953,7 @@ func (g *GitHubSCM) egressToken(ctx context.Context) (string, error) {
 		clear(b)
 		return tok, nil
 	}
-	return strings.TrimSpace(g.EgressBearerToken), nil
+	return strings.TrimSpace(g.EgressBearerToken.Expose()), nil
 }
 
 // dialViaEgressProxy establishes an HTTP/1.1 CONNECT tunnel through
@@ -1073,7 +1078,7 @@ func (g *GitHubSCM) startLocalEgressForwarder(ctx context.Context) (string, func
 	}
 	go func() { _ = srv.Serve(ln) }()
 	stop := func() {
-		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(shutCtx)
 	}
@@ -1081,16 +1086,9 @@ func (g *GitHubSCM) startLocalEgressForwarder(ctx context.Context) (string, func
 }
 
 // redactSecret removes explicit secrets, bearer/basic auth headers, GitHub
-// tokens, and embedded URL credentials from diagnostics.
+// tokens, API keys, and embedded URL credentials via pkg/secret.Scrub.
 func redactSecret(s string, secrets ...string) string {
-	for _, sec := range secrets {
-		if sec != "" {
-			s = strings.ReplaceAll(s, sec, "[redacted]")
-		}
-	}
-	s = ghTokenRE.ReplaceAllString(s, "[redacted]")
-	s = bearerRE.ReplaceAllString(s, "${1}[redacted]")
-	s = urlCredRE.ReplaceAllString(s, "${1}[redacted]@")
+	s = secret.Scrub(s, secrets...)
 	return strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) && r != '\n' && r != '\t' {
 			return ' '

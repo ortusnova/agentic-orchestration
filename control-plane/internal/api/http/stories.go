@@ -1,10 +1,6 @@
 package apihttp
 
 import (
-	"bytes"
-	"encoding/json"
-	"errors"
-	"io"
 	"log/slog"
 	"net/http"
 	"strconv"
@@ -12,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 )
 
@@ -31,6 +28,7 @@ type StoryLedgerStore interface {
 type StoriesConfig struct {
 	Auth                  *Authenticator
 	Store                 StoryLedgerStore
+	Service               *service.StoryService
 	RequireMFA            bool
 	RequireReasonOnReject bool
 	Logger                *slog.Logger
@@ -46,7 +44,7 @@ type StoriesConfig struct {
 //   - POST /api/v1/stories/{id}/cancel
 type StoriesHandler struct {
 	auth                  *Authenticator
-	store                 StoryLedgerStore
+	svc                   *service.StoryService
 	requireMFA            bool
 	requireReasonOnReject bool
 	log                   *slog.Logger
@@ -58,8 +56,12 @@ func NewStoriesHandler(cfg StoriesConfig) (*StoriesHandler, error) {
 	if cfg.Auth == nil {
 		return nil, domain.NewError(domain.ErrCodeValidation, "stories handler requires Authenticator")
 	}
-	if cfg.Store == nil {
-		return nil, domain.NewError(domain.ErrCodeValidation, "stories handler requires Store")
+	svc := cfg.Service
+	if svc == nil {
+		if cfg.Store == nil {
+			return nil, domain.NewError(domain.ErrCodeValidation, "stories handler requires Store")
+		}
+		svc = service.NewStoryService(cfg.Store)
 	}
 	log := cfg.Logger
 	if log == nil {
@@ -67,7 +69,7 @@ func NewStoriesHandler(cfg StoriesConfig) (*StoriesHandler, error) {
 	}
 	return &StoriesHandler{
 		auth:                  cfg.Auth,
-		store:                 cfg.Store,
+		svc:                   svc,
 		requireMFA:            cfg.RequireMFA,
 		requireReasonOnReject: cfg.RequireReasonOnReject,
 		log:                   log,
@@ -77,24 +79,31 @@ func NewStoriesHandler(cfg StoriesConfig) (*StoriesHandler, error) {
 
 // RegisterRoutes mounts the RBAC story and approval ledger routes on mux.
 func (h *StoriesHandler) RegisterRoutes(mux *http.ServeMux) {
-	mux.Handle("GET /api/v1/stories", h.auth.RequireOperator(http.HandlerFunc(h.handleListStories)))
-	mux.Handle("POST /api/v1/stories", h.auth.RequireOrigin(h.auth.RequirePlanner(http.HandlerFunc(h.handleCreateStory))))
-	mux.Handle("GET /api/v1/stories/{id}", h.auth.RequireOperator(http.HandlerFunc(h.handleGetStory)))
-	mux.Handle("POST /api/v1/stories/{id}/approve",
-		h.auth.RequireOrigin(h.auth.RequireApprover(h.requireMFA)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			h.handleStoryDecision(w, r, domain.DecisionApprove)
-		}))),
-	)
-	mux.Handle("POST /api/v1/stories/{id}/reject",
-		h.auth.RequireOrigin(h.auth.RequireApprover(h.requireMFA)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			h.handleStoryDecision(w, r, domain.DecisionReject)
-		}))),
-	)
-	mux.Handle("POST /api/v1/stories/{id}/cancel",
-		h.auth.RequireOrigin(h.auth.RequireApprover(h.requireMFA)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			h.handleStoryDecision(w, r, domain.DecisionCancel)
-		}))),
-	)
+	tr := NewTypedRouter(mux, h.auth)
+	tr.HandleTenantFunc("GET /api/v1/stories", RouteSecurity{Role: domain.RoleOperator, AuditAction: "story.list"}, h.handleListStories)
+	tr.HandleTenantFunc("POST /api/v1/stories", RouteSecurity{Role: domain.RolePlanner, AuditAction: "story.create"}, h.handleCreateStory)
+	tr.HandleTenantFunc("GET /api/v1/stories/{id}", RouteSecurity{Role: domain.RoleOperator, AuditAction: "story.get"}, h.handleGetStory)
+	tr.HandleTenantFunc("POST /api/v1/stories/{id}/approve", RouteSecurity{
+		Role:        domain.RoleApprover,
+		RequireMFA:  h.requireMFA,
+		AuditAction: "story.approve",
+	}, func(w http.ResponseWriter, r *http.Request) {
+		h.handleStoryDecision(w, r, domain.DecisionApprove)
+	})
+	tr.HandleTenantFunc("POST /api/v1/stories/{id}/reject", RouteSecurity{
+		Role:        domain.RoleApprover,
+		RequireMFA:  h.requireMFA,
+		AuditAction: "story.reject",
+	}, func(w http.ResponseWriter, r *http.Request) {
+		h.handleStoryDecision(w, r, domain.DecisionReject)
+	})
+	tr.HandleTenantFunc("POST /api/v1/stories/{id}/cancel", RouteSecurity{
+		Role:        domain.RoleApprover,
+		RequireMFA:  h.requireMFA,
+		AuditAction: "story.cancel",
+	}, func(w http.ResponseWriter, r *http.Request) {
+		h.handleStoryDecision(w, r, domain.DecisionCancel)
+	})
 }
 
 // StoryDTO is the JSON wire representation of a Story.
@@ -180,9 +189,9 @@ func toStoryDTO(st domain.Story) StoryDTO {
 		meta = map[string]any{}
 	}
 	return StoryDTO{
-		ID:                 st.ID,
+		ID:                 st.ID.String(),
 		PlanKey:            st.PlanKey,
-		EpicID:             st.EpicID,
+		EpicID:             st.EpicID.String(),
 		Project:            st.Project,
 		ChangeName:         st.ChangeName,
 		StoryKey:           st.StoryKey,
@@ -211,8 +220,8 @@ func toStoryDTO(st domain.Story) StoryDTO {
 
 func toStoryDependencyDTO(dep domain.StoryDependency) StoryDependencyDTO {
 	return StoryDependencyDTO{
-		BlockerID: dep.BlockerID,
-		BlockedID: dep.BlockedID,
+		BlockerID: dep.BlockerID.String(),
+		BlockedID: dep.BlockedID.String(),
 		Kind:      dep.Kind,
 		CreatedAt: timeToUnixFloat(dep.CreatedAt),
 	}
@@ -230,7 +239,7 @@ func toApprovalAuditDTO(rec domain.ApprovalRecord) ApprovalAuditDTO {
 	ts := timeToUnixFloat(rec.CreatedAt)
 	return ApprovalAuditDTO{
 		ID:            rec.ID,
-		StoryID:       rec.StoryID,
+		StoryID:       rec.StoryID.String(),
 		GateID:        rec.GateID,
 		Principal:     rec.Principal,
 		PrincipalKey:  rec.PrincipalKey,
@@ -293,12 +302,7 @@ func (h *StoriesHandler) handleListStories(w http.ResponseWriter, r *http.Reques
 		filter.Limit = n
 	}
 
-	var stories []domain.Story
-	err := h.store.Read(r.Context(), tenantID, func(repos store.Repos) error {
-		var listErr error
-		stories, listErr = repos.Work.ListStories(r.Context(), filter)
-		return listErr
-	})
+	stories, err := h.svc.ListStories(r.Context(), tenantID, filter)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -342,8 +346,7 @@ func (h *StoriesHandler) handleCreateStory(w http.ResponseWriter, r *http.Reques
 	}
 
 	var req createStoryRequest
-	if err := decodeBoundedJSON(r.Body, maxStoryBodyBytes, &req, false); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+	if !decodeRequestJSON(w, r, maxStoryBodyBytes, &req, false) {
 		return
 	}
 
@@ -352,61 +355,32 @@ func (h *StoriesHandler) handleCreateStory(w http.ResponseWriter, r *http.Reques
 		rawDeps = req.DependsOn
 	}
 
-	var (
-		story      domain.Story
-		storedDeps []domain.StoryDependency
-	)
-	err := h.store.WithTx(r.Context(), tenantID, func(repos store.Repos) error {
-		var txErr error
-		story, txErr = repos.Work.CreateStory(r.Context(), domain.Story{
-			ID:                 strings.TrimSpace(req.ID),
-			PlanKey:            strings.TrimSpace(req.PlanKey),
-			EpicID:             strings.TrimSpace(req.EpicID),
-			Project:            strings.TrimSpace(req.Project),
-			ChangeName:         strings.TrimSpace(req.ChangeName),
-			StoryKey:           strings.TrimSpace(req.StoryKey),
-			Title:              req.Title,
-			Body:               req.Body,
-			DeliverableKind:    strings.TrimSpace(req.DeliverableKind),
-			Source:             domain.StorySourceNative,
-			Status:             domain.StoryStatusDraft,
-			Repository:         strings.TrimSpace(req.Repository),
-			ReviewMode:         strings.TrimSpace(req.ReviewMode),
-			Depth:              req.Depth,
-			HasSpec:            req.HasSpec,
-			Covers:             req.Covers,
-			AcceptanceCriteria: req.AcceptanceCriteria,
-			Supersedes:         strings.TrimSpace(req.Supersedes),
-			Metadata:           req.Metadata,
-			CreatedBy:          principal.CanonicalID(),
-		})
-		if txErr != nil {
-			return txErr
-		}
-		deps := make([]domain.StoryDependency, 0, len(rawDeps))
-		for _, blocker := range rawDeps {
-			clean := strings.TrimSpace(blocker)
-			if clean == "" {
-				continue
-			}
-			deps = append(deps, domain.StoryDependency{
-				BlockerID: clean,
-				BlockedID: story.ID,
-				Kind:      domain.DependencyBlocks,
-			})
-		}
-		if len(deps) > 0 {
-			if txErr = repos.Work.ReplaceStoryDependencies(r.Context(), story.ID, deps); txErr != nil {
-				return txErr
-			}
-		}
-		storedDeps, txErr = repos.Work.ListStoryDependencies(r.Context(), story.ID)
-		return txErr
+	created, err := h.svc.CreateStory(r.Context(), tenantID, principal, service.CreateStoryInput{
+		ID:                 req.ID,
+		PlanKey:            req.PlanKey,
+		EpicID:             req.EpicID,
+		Project:            req.Project,
+		ChangeName:         req.ChangeName,
+		StoryKey:           req.StoryKey,
+		Title:              req.Title,
+		Body:               req.Body,
+		DeliverableKind:    req.DeliverableKind,
+		Repository:         req.Repository,
+		ReviewMode:         req.ReviewMode,
+		Depth:              req.Depth,
+		HasSpec:            req.HasSpec,
+		Covers:             req.Covers,
+		AcceptanceCriteria: req.AcceptanceCriteria,
+		Supersedes:         req.Supersedes,
+		Dependencies:       rawDeps,
+		Metadata:           req.Metadata,
 	})
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
+	story := created.Story
+	storedDeps := created.Dependencies
 
 	depDTOs := make([]StoryDependencyDTO, 0, len(storedDeps))
 	for _, d := range storedDeps {
@@ -414,7 +388,7 @@ func (h *StoriesHandler) handleCreateStory(w http.ResponseWriter, r *http.Reques
 	}
 
 	h.log.Info("story created",
-		slog.String("story_id", story.ID),
+		slog.String("story_id", story.ID.String()),
 		slog.String("project", story.Project),
 		slog.String("principal", principal.CanonicalID()),
 	)
@@ -439,28 +413,14 @@ func (h *StoriesHandler) handleGetStory(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	var (
-		story  domain.Story
-		deps   []domain.StoryDependency
-		audits []domain.ApprovalRecord
-	)
-	err := h.store.Read(r.Context(), tenantID, func(repos store.Repos) error {
-		var txErr error
-		story, txErr = repos.Work.GetStory(r.Context(), id)
-		if txErr != nil {
-			return txErr
-		}
-		deps, txErr = repos.Work.ListStoryDependencies(r.Context(), story.ID)
-		if txErr != nil {
-			return txErr
-		}
-		audits, txErr = repos.Approvals.ListApprovalAudit(r.Context(), store.ApprovalAuditFilter{StoryID: story.ID})
-		return txErr
-	})
+	detail, err := h.svc.GetStory(r.Context(), tenantID, id)
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
+	story := detail.Story
+	deps := detail.Dependencies
+	audits := detail.Audit
 
 	depDTOs := make([]StoryDependencyDTO, 0, len(deps))
 	for _, d := range deps {
@@ -496,8 +456,7 @@ func (h *StoriesHandler) handleStoryDecision(w http.ResponseWriter, r *http.Requ
 	}
 
 	var req storyDecisionRequest
-	if err := decodeBoundedJSON(r.Body, maxDecisionBodyBytes, &req, true); err != nil {
-		writeError(w, http.StatusBadRequest, "bad_request", err.Error())
+	if !decodeRequestJSON(w, r, maxDecisionBodyBytes, &req, true) {
 		return
 	}
 	reason := strings.TrimSpace(req.Reason)
@@ -505,29 +464,23 @@ func (h *StoriesHandler) handleStoryDecision(w http.ResponseWriter, r *http.Requ
 		reason = strings.TrimSpace(req.Comment)
 	}
 
-	var (
-		updated domain.Story
-		audit   domain.ApprovalRecord
-	)
-	err := h.store.WithTx(r.Context(), tenantID, func(repos store.Repos) error {
-		var txErr error
-		updated, audit, txErr = repos.Approvals.RecordApproval(r.Context(), principal, domain.DecisionRequest{
-			StoryID:               storyID,
-			Decision:              decision,
-			Reason:                reason,
-			StoryDigest:           strings.TrimSpace(req.StoryDigest),
-			RequireMFA:            h.requireMFA,
-			RequireReasonOnReject: h.requireReasonOnReject,
-		})
-		return txErr
+	res, err := h.svc.RecordStoryDecision(r.Context(), tenantID, principal, service.StoryDecisionInput{
+		StoryID:               storyID,
+		Decision:              decision,
+		Reason:                reason,
+		StoryDigest:           req.StoryDigest,
+		RequireMFA:            h.requireMFA,
+		RequireReasonOnReject: h.requireReasonOnReject,
 	})
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
+	updated := res.Story
+	audit := res.Audit
 
 	h.log.Info("story decision recorded",
-		slog.String("story_id", updated.ID),
+		slog.String("story_id", updated.ID.String()),
 		slog.String("decision", string(decision)),
 		slog.String("status", string(updated.Status)),
 		slog.Int64("audit_id", audit.ID),
@@ -539,62 +492,12 @@ func (h *StoriesHandler) handleStoryDecision(w http.ResponseWriter, r *http.Requ
 
 	dto := toStoryDTO(updated)
 	writeJSON(w, http.StatusOK, StoryDecisionResponse{
-		StoryID:  updated.ID,
+		StoryID:  updated.ID.String(),
 		Status:   updated.Status,
 		Decision: audit.Decision,
 		AuditID:  audit.ID,
 		Story:    &dto,
 	})
-}
-
-// decodeBoundedJSON reads up to maxBytes from r and decodes JSON into dst.
-// When allowEmpty is true, an empty or whitespace-only body succeeds without error.
-func decodeBoundedJSON(r io.Reader, maxBytes int64, dst any, allowEmpty bool) error {
-	if r == nil {
-		if allowEmpty {
-			return nil
-		}
-		return errors.New("request body is required")
-	}
-	raw, err := io.ReadAll(io.LimitReader(r, maxBytes+1))
-	if err != nil {
-		return errors.New("failed to read request body")
-	}
-	if int64(len(raw)) > maxBytes {
-		return errors.New("request body exceeds maximum allowed size")
-	}
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 {
-		if allowEmpty {
-			return nil
-		}
-		return errors.New("request body is required")
-	}
-	if err := json.Unmarshal(trimmed, dst); err != nil {
-		return errors.New("invalid JSON payload")
-	}
-	return nil
-}
-
-func writeDomainError(w http.ResponseWriter, err error) {
-	if de, ok := errors.AsType[*domain.Error](err); ok {
-		switch de.Code {
-		case domain.ErrCodeValidation:
-			writeError(w, http.StatusBadRequest, string(de.Code), de.Message)
-		case domain.ErrCodeUnauthorized:
-			writeError(w, http.StatusUnauthorized, string(de.Code), de.Message)
-		case domain.ErrCodeForbidden:
-			writeError(w, http.StatusForbidden, string(de.Code), de.Message)
-		case domain.ErrCodeNotFound:
-			writeError(w, http.StatusNotFound, string(de.Code), de.Message)
-		case domain.ErrCodeConflict, domain.ErrCodeInvalidTransition:
-			writeError(w, http.StatusConflict, string(de.Code), de.Message)
-		default:
-			writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
-		}
-		return
-	}
-	writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
 }
 
 func timeToUnixFloat(t time.Time) float64 {

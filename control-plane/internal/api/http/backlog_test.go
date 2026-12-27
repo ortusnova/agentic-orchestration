@@ -7,6 +7,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
 )
 
 func TestBacklogProjection_ReadyBlockedInProgressAndDeliveries(t *testing.T) {
@@ -18,13 +19,14 @@ func TestBacklogProjection_ReadyBlockedInProgressAndDeliveries(t *testing.T) {
 		t.Fatalf("open store: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	seedTenants(t, st, testTenantID)
 
 	// Create 4 stories:
 	// s1 (delivered via CNPG delivery) -> unblocks s2
 	// s2 (draft, depends on s1) -> READY
 	// s3 (running) -> IN_PROGRESS
 	// s4 (draft, depends on s3) -> BLOCKED by s3
-	if err := st.WithTx(ctx, domain.DefaultTenantID, func(repos store.Repos) error {
+	if err := st.WithTx(ctx, testTenantID, func(repos store.Repos) error {
 		for _, s := range []domain.Story{
 			{ID: "demo:c1/s1", PlanKey: "c1/s1", Project: "demo", ChangeName: "c1", StoryKey: "s1", Title: "Delivered story", Status: domain.StoryStatusApproved},
 			{ID: "demo:c1/s2", PlanKey: "c1/s2", Project: "demo", ChangeName: "c1", StoryKey: "s2", Title: "Ready draft story", Status: domain.StoryStatusDraft},
@@ -59,7 +61,7 @@ func TestBacklogProjection_ReadyBlockedInProgressAndDeliveries(t *testing.T) {
 		t.Fatalf("seed backlog stories and delivery: %v", err)
 	}
 
-	proj, err := ComputeBacklogProjection(ctx, st, "demo", nil)
+	proj, err := ComputeBacklogProjection(authtest.ContextWithTenantID(ctx, testTenantID), st, "demo", nil)
 	if err != nil {
 		t.Fatalf("ComputeBacklogProjection: %v", err)
 	}
@@ -85,7 +87,7 @@ func TestBacklogProjection_ReadyBlockedInProgressAndDeliveries(t *testing.T) {
 		t.Fatalf("ProjectBacklogToAttentionItems = %+v, want 1 draft_approval_batch", items)
 	}
 	var res store.ReconcileResult
-	err = st.WithTx(ctx, domain.DefaultTenantID, func(repos store.Repos) error {
+	err = st.WithTx(ctx, testTenantID, func(repos store.Repos) error {
 		var txErr error
 		res, txErr = repos.Execution.ReconcileBacklogItems(ctx, "demo", items)
 		return txErr

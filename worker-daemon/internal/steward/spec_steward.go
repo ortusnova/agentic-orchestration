@@ -703,8 +703,8 @@ func inferChangeID(storyID, branch string) string {
 			return ch
 		}
 	}
-	if b := strings.TrimSpace(branch); strings.HasPrefix(b, "ao/") || strings.HasPrefix(b, "sortie/") {
-		rest := strings.TrimPrefix(strings.TrimPrefix(b, "ao/"), "sortie/")
+	if b := strings.TrimSpace(branch); strings.HasPrefix(b, "ao/") {
+		rest := strings.TrimPrefix(b, "ao/")
 		if ch, slug, ok := strings.Cut(rest, "--"); ok && ch != "" && slug != "" {
 			return ch
 		}
@@ -748,9 +748,9 @@ func collectEvidenceTokens(storyID string, taskRefs []string, branch, title stri
 	for _, tr := range taskRefs {
 		add(tr)
 	}
-	// Extract branch story slug if formatted as ao/<change>--<story> (or legacy sortie/).
-	if b := strings.TrimSpace(branch); strings.HasPrefix(b, "ao/") || strings.HasPrefix(b, "sortie/") {
-		rest := strings.TrimPrefix(strings.TrimPrefix(b, "ao/"), "sortie/")
+	// Extract branch story slug if formatted as ao/<change>--<story>.
+	if b := strings.TrimSpace(branch); strings.HasPrefix(b, "ao/") {
+		rest := strings.TrimPrefix(b, "ao/")
 		add(rest)
 		if _, slug, ok := strings.Cut(rest, "--"); ok && slug != "" {
 			add(slug)
@@ -965,6 +965,8 @@ func classifyChange(
 			if !slices.Contains(parkedStatuses, st) {
 				parkedStatuses = append(parkedStatuses, st)
 			}
+		case GoalStatusDone:
+			// Completed goals do not keep a change directory active.
 		}
 	}
 

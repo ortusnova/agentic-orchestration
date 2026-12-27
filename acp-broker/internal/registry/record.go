@@ -141,7 +141,7 @@ func List(dir, key string) ([]Record, error) {
 		if e.IsDir() || !strings.HasSuffix(name, recordSuffix) {
 			continue
 		}
-		data, err := os.ReadFile(filepath.Join(dir, name)) //nolint:gosec // a file in our own registry directory
+		data, err := os.ReadFile(filepath.Join(dir, name)) //nolint:gosec // G304: a file in our own registry directory
 		if err != nil {
 			continue
 		}

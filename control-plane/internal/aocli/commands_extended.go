@@ -41,7 +41,7 @@ func runLogoutCmd(ctx context.Context, args []string, g *globalFlags, opts Optio
 	if baseURL != "" {
 		savedURL := g.URL
 		g.URL = baseURL
-		client, _, rc := newClientFromFlags(g, opts)
+		client, _, rc := newClientFromFlags(ctx, g, opts)
 		g.URL = savedURL
 		if rc == ExitOK && client != nil {
 			if _, err := client.Logout(ctx); err != nil {
@@ -126,7 +126,7 @@ func runWorkstreamCmd(ctx context.Context, args []string, g *globalFlags, opts O
 			}
 			return ExitUsage
 		}
-		client, project, rc := newClientFromFlags(g, opts)
+		client, project, rc := newClientFromFlags(ctx, g, opts)
 		if rc != ExitOK {
 			return rc
 		}
@@ -225,7 +225,7 @@ func runWorkstreamCmd(ctx context.Context, args []string, g *globalFlags, opts O
 			_, _ = fmt.Fprintln(opts.Stderr, "ao: workstream get requires <task-id>")
 			return ExitUsage
 		}
-		client, _, rc := newClientFromFlags(g, opts)
+		client, _, rc := newClientFromFlags(ctx, g, opts)
 		if rc != ExitOK {
 			return rc
 		}
@@ -274,7 +274,7 @@ func runWorkstreamCmd(ctx context.Context, args []string, g *globalFlags, opts O
 			_, _ = fmt.Fprintln(opts.Stderr, "ao: workstream create requires --title or --prompt")
 			return ExitUsage
 		}
-		client, project, rc := newClientFromFlags(g, opts)
+		client, project, rc := newClientFromFlags(ctx, g, opts)
 		if rc != ExitOK {
 			return rc
 		}
@@ -338,7 +338,7 @@ func runWorkstreamCmd(ctx context.Context, args []string, g *globalFlags, opts O
 			_, _ = fmt.Fprintln(opts.Stderr, "ao: workstream cancel requires <task-id>")
 			return ExitUsage
 		}
-		client, _, rc := newClientFromFlags(g, opts)
+		client, _, rc := newClientFromFlags(ctx, g, opts)
 		if rc != ExitOK {
 			return rc
 		}
@@ -406,7 +406,7 @@ func runBudgetOverrideCmd(ctx context.Context, args []string, g *globalFlags, op
 		return ExitUsage
 	}
 
-	client, project, rc := newClientFromFlags(g, opts)
+	client, project, rc := newClientFromFlags(ctx, g, opts)
 	if rc != ExitOK {
 		return rc
 	}
@@ -502,7 +502,7 @@ func runCatalogCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 			}
 			return ExitUsage
 		}
-		client, _, rc := newClientFromFlags(g, opts)
+		client, _, rc := newClientFromFlags(ctx, g, opts)
 		if rc != ExitOK {
 			return rc
 		}
@@ -536,7 +536,7 @@ func runCatalogCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 			_, _ = fmt.Fprintf(opts.Stderr, "ao: catalog %s get requires <id>\n", resource)
 			return ExitUsage
 		}
-		client, _, rc := newClientFromFlags(g, opts)
+		client, _, rc := newClientFromFlags(ctx, g, opts)
 		if rc != ExitOK {
 			return rc
 		}
@@ -572,7 +572,7 @@ func runCatalogCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 		if rc != ExitOK {
 			return rc
 		}
-		client, _, rc := newClientFromFlags(g, opts)
+		client, _, rc := newClientFromFlags(ctx, g, opts)
 		if rc != ExitOK {
 			return rc
 		}
@@ -612,7 +612,7 @@ func runCatalogCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 		if rc != ExitOK {
 			return rc
 		}
-		client, _, rc := newClientFromFlags(g, opts)
+		client, _, rc := newClientFromFlags(ctx, g, opts)
 		if rc != ExitOK {
 			return rc
 		}
@@ -642,7 +642,7 @@ func runCatalogCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 			_, _ = fmt.Fprintf(opts.Stderr, "ao: catalog %s delete requires <id>\n", resource)
 			return ExitUsage
 		}
-		client, _, rc := newClientFromFlags(g, opts)
+		client, _, rc := newClientFromFlags(ctx, g, opts)
 		if rc != ExitOK {
 			return rc
 		}

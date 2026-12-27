@@ -32,7 +32,7 @@ func TestStewardReadOnlyMCPClientsSendWorkerIdentityHeader(t *testing.T) {
 			_, _ = w.Write([]byte(`{"error":{"code":-32003,"message":"missing bearer token"}}`))
 			return
 		}
-		gotID := r.Header.Get("X-Sortie-Worker-Identity")
+		gotID := r.Header.Get("X-AO-Worker-Identity")
 		if gotID == "" {
 			gotID = r.Header.Get("X-Custom-Worker-ID")
 		}
@@ -65,7 +65,7 @@ func TestStewardReadOnlyMCPClientsSendWorkerIdentityHeader(t *testing.T) {
 	}
 	ctx := context.Background()
 
-	// 1. HTTPFactoryStateClient targeting /mcp/ro/factory-state (default X-Sortie-Worker-Identity).
+	// 1. HTTPFactoryStateClient targeting /mcp/ro/factory-state (default X-AO-Worker-Identity).
 	fsClient := &HTTPFactoryStateClient{
 		BaseURL:   srv.URL + "/mcp/ro/factory-state",
 		TokenFile: tokFile,
@@ -76,7 +76,7 @@ func TestStewardReadOnlyMCPClientsSendWorkerIdentityHeader(t *testing.T) {
 		t.Fatalf("HTTPFactoryStateClient.ReadFactoryState: %v", err)
 	}
 
-	// 2. HTTPOpenObserveClient targeting /mcp/ro/openobserve-ro (default X-Sortie-Worker-Identity).
+	// 2. HTTPOpenObserveClient targeting /mcp/ro/openobserve-ro (default X-AO-Worker-Identity).
 	ooClient := &HTTPOpenObserveClient{
 		BaseURL:   srv.URL + "/mcp/ro/openobserve-ro",
 		TokenFile: tokFile,

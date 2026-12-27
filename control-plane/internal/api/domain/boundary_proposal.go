@@ -87,7 +87,7 @@ func ExtractBoundaryProposalReview(item AttentionItem, waitingStoryIDs []string)
 
 	return BoundaryProposalReview{
 		AttentionItemID:      strings.TrimSpace(item.ID),
-		WorkstreamID:         strings.TrimSpace(item.WorkstreamID),
+		WorkstreamID:         item.WorkstreamID.Normalized().String(),
 		Project:              strings.TrimSpace(item.Project),
 		WorkClassID:          wcID,
 		PRURL:                prURL,

@@ -32,13 +32,12 @@ func (f *fakeHarness) StartFreshWithHandoff(_ context.Context, workstreamID, wor
 	return "resumed-" + workstreamID, nil
 }
 
-func initTestRepo(t *testing.T) string {
+func initTestRepo(ctx context.Context, t *testing.T) string {
 	t.Helper()
 	dir := filepath.Join(t.TempDir(), "worker-a-repo")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	ctx := context.Background()
 	for _, args := range [][]string{
 		{"init", "-b", "main"},
 		{"config", "user.name", "Test Agent"},
@@ -89,7 +88,7 @@ func TestTwoWorkerCrossHostRehydration(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		workerADir := initTestRepo(t)
+		workerADir := initTestRepo(ctx, t)
 
 		// Worker A starts session and records transcript + workspace checkpoint.
 		if err := tStore.SaveMetadata(ctx, transcript.Metadata{
@@ -153,7 +152,7 @@ func TestTwoWorkerCrossHostRehydration(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		workerADir := initTestRepo(t)
+		workerADir := initTestRepo(ctx, t)
 
 		if err := tStore.SaveMetadata(ctx, transcript.Metadata{
 			WorkstreamID:        "ws-migrate-2",

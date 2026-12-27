@@ -50,9 +50,9 @@ func TestACPBrokerStarterMintsScopedAttemptTokenAndNeverLeaksWorkerControlToken(
 		gotReq = req
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(cp.TokenMintResponse{
-			Token:     mintedAttemptToken,
-			ExpiresAt: time.Now().UTC().Add(15 * time.Minute),
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"token":      mintedAttemptToken,
+			"expires_at": time.Now().UTC().Add(15 * time.Minute),
 		})
 	}))
 	defer cpSrv.Close()
@@ -146,7 +146,7 @@ func TestACPBrokerStarterMintsScopedAttemptTokenAndNeverLeaksWorkerControlToken(
 			if merr != nil {
 				return "", merr
 			}
-			return resp.Token, nil
+			return resp.Token.Expose(), nil
 		},
 	})
 	handle, err := scopedStarter.Start(ctx, BrokerSpec{

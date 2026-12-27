@@ -70,6 +70,7 @@ func newTestStore(t *testing.T) *store.Store {
 		t.Fatalf("store.Open failed: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	seedTenants(t, st, testTenantID)
 	return st
 }
 
@@ -78,13 +79,14 @@ func newTestAuthenticator(t *testing.T) *Authenticator {
 	auth, err := NewAuthenticator(AuthConfig{
 		SessionSecret: "test-session-secret-0123456789abcdef",
 		BearerTokens: []BearerTokenConfig{
-			{Token: "op-token", Username: "alice", Name: "Alice", Roles: []domain.Role{domain.RoleOperator}},
-			{Token: "plan-token", Username: "bob", Name: "Bob", Roles: []domain.Role{domain.RolePlanner}},
-			{Token: "appr-token", Username: "carol", Name: "Carol", Roles: []domain.Role{domain.RoleApprover}},
+			{Token: "op-token", Username: "alice", Name: "Alice", TenantID: testTenantID, Roles: []domain.Role{domain.RoleOperator}},
+			{Token: "plan-token", Username: "bob", Name: "Bob", TenantID: testTenantID, Roles: []domain.Role{domain.RolePlanner}},
+			{Token: "appr-token", Username: "carol", Name: "Carol", TenantID: testTenantID, Roles: []domain.Role{domain.RoleApprover}},
 		},
 		Local: LocalAuthConfig{
 			Enabled:      true,
 			Username:     "local-op",
+			TenantID:     testTenantID,
 			PasswordHash: "scrypt$16384$8$1$MDEyMzQ1Njc4OWFiY2RlZg$vK7sw-Yba2IMaNhqkKluGSlIdH_qm-2wiiVNsrUbq-8",
 			Roles:        []domain.Role{domain.RoleOperator, domain.RolePlanner, domain.RoleApprover},
 		},
@@ -313,13 +315,13 @@ func TestRemoteTasksSSEStreamReplayLiveAndHeartbeat(t *testing.T) {
 	// Publish a live event with a secret and then a terminal completed event.
 	go func() {
 		time.Sleep(70 * time.Millisecond)
-		svc.PublishEvent(taskID, TaskEvent{
+		svc.PublishEventForTenant(testTenantID, taskID, TaskEvent{
 			Seq:   2,
 			Event: "progress",
 			Data:  map[string]any{"msg": "leaked AIzaSyAbCdEfGhIjKlMnOpQrStUvWxYz1234"},
 		})
 		time.Sleep(20 * time.Millisecond)
-		svc.PublishEvent(taskID, TaskEvent{
+		svc.PublishEventForTenant(testTenantID, taskID, TaskEvent{
 			Seq:   3,
 			Event: "completed",
 			Data:  map[string]any{"status": "completed"},

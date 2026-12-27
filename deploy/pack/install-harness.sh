@@ -5,7 +5,7 @@
 # harnesses' policy files, and opencode's plugins. Shared by the stage-0 pack (agent.Dockerfile,
 # as root) and the homelab pack (homelab-pack/Dockerfile, as builder), so the
 # harness and its pin live in one place. It also gives git a credential
-# helper for GitHub (git-credential-sortie-github).
+# helper for GitHub (git-credential-ao-github).
 #
 #   install-harness.sh USER HOME
 #
@@ -22,13 +22,13 @@ install -m 0755 "$dir/agent-acp" "$dir/agent-usage" /usr/local/bin/
 # Git over HTTPS to GitHub: one placeholder per owner the job is granted,
 # which the egress gate replaces with that owner's token (spec store
 # job-scoped-github-tokens, design D6). System-wide, for any user.
-install -m 0755 "$dir/git-credential-sortie-github" /usr/local/bin/
-install -m 0644 "$dir/gitconfig-github" /etc/sortie-github.gitconfig
-printf '[include]\n\tpath = /etc/sortie-github.gitconfig\n' >> /etc/gitconfig
+install -m 0755 "$dir/git-credential-ao-github" /usr/local/bin/
+install -m 0644 "$dir/gitconfig-github" /etc/ao-github.gitconfig
+printf '[include]\n\tpath = /etc/ao-github.gitconfig\n' >> /etc/gitconfig
 install -d -o "$user" -g "$group" "$home/.claude" "$home/.config" "$home/.config/opencode" "$home/.config/opencode/plugins"
 install -m 0644 -o "$user" -g "$group" "$dir/claude-settings.json" "$home/.claude/settings.json"
 install -m 0644 -o "$user" -g "$group" "$dir/opencode.json" "$home/.config/opencode/opencode.json"
 # The run's token usage, for agent-usage: opencode loads every plugin in this directory.
-install -m 0644 -o "$user" -g "$group" "$dir/sortie-usage.js" "$home/.config/opencode/plugins/sortie-usage.js"
+install -m 0644 -o "$user" -g "$group" "$dir/ao-usage.js" "$home/.config/opencode/plugins/ao-usage.js"
 "$dir/install-opencode-plugins.sh" "$user" "$home" "$home/.config/opencode/opencode.json"
 agent-acp --which

@@ -8,7 +8,6 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine/k8ssandbox"
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 )
 
 // InClusterBackendOptions configures building a Kubernetes agent-sandbox
@@ -132,15 +131,4 @@ func NewInClusterK8sSandboxDaemon(cfg config.Config, opt InClusterDaemonOptions)
 		Now:       opt.Now,
 		YieldHook: opt.YieldHook,
 	})
-}
-
-// validateSandboxTunnelOffer checks incoming ACP gateway sandbox parameters,
-// taking the worker's configured k8s_sandbox.sandbox_register_url into account
-// for cluster-internal HTTP registration.
-func (d *Daemon) validateSandboxTunnelOffer(o *protocol.Offer) error {
-	var k8sRegisterURL string
-	if d.isK8sSandbox() {
-		k8sRegisterURL = d.cfg.K8sSandboxSettings().SandboxRegisterURL
-	}
-	return validateSandboxTunnelOfferWith(o, k8sRegisterURL)
 }

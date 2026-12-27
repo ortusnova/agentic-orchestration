@@ -89,10 +89,9 @@ func TestOpenObserveMultiTenantIsolationAllTools(t *testing.T) {
 		"tok-beta": {TenantID: "beta", Worker: "w2", Job: "j2"},
 	}}
 
-	// 1. Unconfigured tenant mapping/filtering in MultiTenant mode MUST FAIL CLOSED across all tools.
+	// 1. Unconfigured tenant mapping/filtering MUST FAIL CLOSED across all tools.
 	unconfSrv, err := NewOpenObserveServer(OpenObserveConfig{
 		BaseURL:       ooSrv.URL,
-		MultiTenant:   true,
 		Authenticator: auth,
 	})
 	if err != nil {
@@ -119,11 +118,11 @@ func TestOpenObserveMultiTenantIsolationAllTools(t *testing.T) {
 	// 2. Configured tenant orgs/streams + tenant_id predicate injection & cross-tenant rejection.
 	srv, err := NewOpenObserveServer(OpenObserveConfig{
 		BaseURL:             ooSrv.URL,
-		MultiTenant:         true,
 		EnforceTenantFilter: true,
 		TenantOrgs:          map[string][]string{"acme": {"acme-org"}, "beta": {"beta-org"}},
 		TenantStreams:       map[string][]string{"acme": {"acme-logs"}, "beta": {"beta-logs"}},
 		Authenticator:       auth,
+		HTTPClient:          ooSrv.Client(),
 	})
 	if err != nil {
 		t.Fatalf("NewOpenObserveServer configured: %v", err)
@@ -210,9 +209,9 @@ func TestOpenObserveSharedOrgSQLAndPromQLBypassDefense(t *testing.T) {
 	srv, err := NewOpenObserveServer(OpenObserveConfig{
 		BaseURL:             ooSrv.URL,
 		Org:                 "shared-org",
-		MultiTenant:         true,
 		EnforceTenantFilter: true,
 		Authenticator:       auth,
+		HTTPClient:          ooSrv.Client(),
 	})
 	if err != nil {
 		t.Fatalf("NewOpenObserveServer shared-org: %v", err)
@@ -394,9 +393,9 @@ func TestClusterROMultiTenantNamespaceIsolationAllTools(t *testing.T) {
 
 	srv, err := NewClusterServer(ClusterConfig{
 		APIServerURL:     k8sSrv.URL,
-		MultiTenant:      true,
 		TenantNamespaces: map[string][]string{"acme": {"ns-acme"}},
 		Authenticator:    auth,
+		HTTPClient:       k8sSrv.Client(),
 	})
 	if err != nil {
 		t.Fatalf("NewClusterServer: %v", err)
@@ -484,7 +483,6 @@ func TestFactoryStateMultiTenantIsolationAll7Tools(t *testing.T) {
 	}}
 
 	srv, err := NewFactoryStateServer(FactoryStateConfig{
-		MultiTenant:   true,
 		Authenticator: auth,
 		PlanningProvider: funcPlanningProvider{
 			goalsFn: func(ctx context.Context, _ string, _ int) (any, error) {
@@ -513,6 +511,7 @@ func TestFactoryStateMultiTenantIsolationAll7Tools(t *testing.T) {
 			mu.Unlock()
 			return map[string]any{"tenant_id": tenantID, "usd": 1.25}, nil
 		},
+		HTTPClient: forgeSrv.Client(),
 	})
 	if err != nil {
 		t.Fatalf("NewFactoryStateServer: %v", err)
@@ -596,7 +595,6 @@ func TestFactoryStateListHatchetRunsRespectsTenantHatchetMapWithInjectedLister(t
 		"tok-acme": {TenantID: "acme", Worker: "w1", Job: "j1"},
 	}}
 	srv, err := NewFactoryStateServer(FactoryStateConfig{
-		MultiTenant:      true,
 		Authenticator:    auth,
 		HatchetTenant:    "shared-default",
 		TenantHatchetMap: map[string]string{"acme": "hatchet-acme-dedicated"},

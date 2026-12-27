@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
@@ -123,7 +124,7 @@ type GatewayAdversarialReviewer struct {
 	// TokenFile optionally points to a file containing the gateway bearer token.
 	TokenFile string
 	// BearerToken optionally carries the gateway bearer token directly (for tests).
-	BearerToken string
+	BearerToken secret.Secret
 	// TokenFunc optionally mints a short-lived tenant-scoped attempt token per
 	// review request. When set, TokenFunc takes precedence and fails closed
 	// without falling back to TokenFile or BearerToken.
@@ -288,7 +289,7 @@ func (g *GatewayAdversarialReviewer) token(ctx context.Context, req AdversarialR
 		}
 		return tok, nil
 	}
-	return strings.TrimSpace(g.BearerToken), nil
+	return strings.TrimSpace(g.BearerToken.Expose()), nil
 }
 
 func (g *GatewayAdversarialReviewer) buildUserPrompt(req AdversarialReviewRequest) string {

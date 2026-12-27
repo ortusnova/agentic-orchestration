@@ -21,6 +21,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func generateTestRSAKeyPEM(t *testing.T, bits int, pkcs8 bool) (*rsa.PrivateKey, string) {
@@ -95,7 +96,7 @@ func TestServiceFailClosedAuthAndConfig(t *testing.T) {
 		t.Fatal("NewService with no control tokens must fail closed")
 	}
 
-	svc, err := NewService(Config{ControlTokens: []string{"secret-control-tok"}})
+	svc, err := NewService(Config{ControlTokens: []secret.Secret{secret.New("secret-control-tok")}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -153,6 +154,7 @@ func TestServiceMintIntrospectRevokeAndExpiry(t *testing.T) {
 
 	// Mint full claim set matching egress.Grant and acpgateway.TokenGrant + ForgeGrant.
 	mintResp := doJSON(PathMint, MintRequest{
+		TenantID:           "tenant-test",
 		Job:                "ONS-42",
 		Attempt:            2,
 		Flow:               "egress",
@@ -198,7 +200,7 @@ func TestServiceMintIntrospectRevokeAndExpiry(t *testing.T) {
 	if err := json.NewDecoder(inResp.Body).Decode(&got); err != nil {
 		t.Fatal(err)
 	}
-	if got.TenantID != string(domain.DefaultTenantID) || got.Job != "ONS-42" || got.Attempt != 2 || got.Flow != "egress" || got.WorkstreamID != "ws-42" ||
+	if got.TenantID != "tenant-test" || got.Job != "ONS-42" || got.Attempt != 2 || got.Flow != "egress" || got.WorkstreamID != "ws-42" ||
 		got.WorkClass != "autonomous-feature" || got.SpawnDepth != 1 || len(got.AllowedMCP) != 2 ||
 		got.Principal != "alice@example.org" || got.DelegatedBy != "bob@example.org" ||
 		got.SessionID != "sess-42" || got.SessionMode != "autonomous" ||
@@ -209,7 +211,7 @@ func TestServiceMintIntrospectRevokeAndExpiry(t *testing.T) {
 	}
 
 	// Revoke by job + attempt.
-	revResp := doJSON(PathRevoke, RevokeRequest{Job: "ONS-42", Attempt: 2})
+	revResp := doJSON(PathRevoke, RevokeRequest{TenantID: "tenant-test", Job: "ONS-42", Attempt: 2})
 	defer func() { _ = revResp.Body.Close() }()
 	if revResp.StatusCode != http.StatusOK {
 		t.Fatalf("revoke status = %d, want 200", revResp.StatusCode)
@@ -231,6 +233,7 @@ func TestServiceMintIntrospectRevokeAndExpiry(t *testing.T) {
 
 	// Mint session-flow token and verify TTL expiry.
 	sessMint := doJSON(PathMint, MintRequest{
+		TenantID:   "tenant-test",
 		Flow:       "session",
 		SessionID:  "sess-live",
 		Principal:  "carol@example.org",
@@ -257,13 +260,13 @@ func TestGitHubAppMinterAndForgeHydration(t *testing.T) {
 	privKey, keyPEM := generateTestRSAKeyPEM(t, 2048, true)
 
 	// Invalid config checks fail closed.
-	if _, err := NewGitHubAppMinter(GitHubAppConfig{InstallationID: 1, PrivateKeyPEM: keyPEM}); err == nil {
+	if _, err := NewGitHubAppMinter(GitHubAppConfig{InstallationID: 1, PrivateKeyPEM: secret.New(keyPEM)}); err == nil {
 		t.Fatal("missing app_id must fail")
 	}
-	if _, err := NewGitHubAppMinter(GitHubAppConfig{AppID: "12345", PrivateKeyPEM: keyPEM}); err == nil {
+	if _, err := NewGitHubAppMinter(GitHubAppConfig{AppID: "12345", PrivateKeyPEM: secret.New(keyPEM)}); err == nil {
 		t.Fatal("missing installation_id must fail")
 	}
-	if _, err := NewGitHubAppMinter(GitHubAppConfig{AppID: "12345", InstallationID: 99, PrivateKeyPEM: "not-a-pem"}); err == nil {
+	if _, err := NewGitHubAppMinter(GitHubAppConfig{AppID: "12345", InstallationID: 99, PrivateKeyPEM: secret.New("not-a-pem")}); err == nil {
 		t.Fatal("invalid pem must fail")
 	}
 
@@ -316,16 +319,32 @@ func TestGitHubAppMinterAndForgeHydration(t *testing.T) {
 	minter, err := NewGitHubAppMinter(GitHubAppConfig{
 		AppID:          "12345",
 		InstallationID: 98765,
-		PrivateKeyPEM:  keyPEM,
+		PrivateKeyPEM:  secret.New(keyPEM),
 		BaseURL:        fakeGH.URL,
+		HTTPClient:     fakeGH.Client(),
 		Now:            func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
+	// Default minter (without test HTTPClient) blocks loopback and metadata SSRF targets.
+	ssrfMinter, err := NewGitHubAppMinter(GitHubAppConfig{
+		AppID:          "12345",
+		InstallationID: 98765,
+		PrivateKeyPEM:  secret.New(keyPEM),
+		BaseURL:        fakeGH.URL,
+		Now:            func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ssrfMinter.MintRepositoryToken(t.Context(), ForgeRepoGrant{Repository: "acme/app", Access: ForgeAccessRead}); err == nil {
+		t.Fatal("expected default GitHubAppMinter to block loopback SSRF target")
+	}
+
 	svc, err := NewService(Config{
-		ControlTokens:      []string{"ctrl"},
+		ControlTokens:      []secret.Secret{secret.New("ctrl")},
 		ForgeMinter:        minter,
 		ForgeRefreshLeeway: 5 * time.Minute,
 		Now:                func() time.Time { return now },
@@ -337,6 +356,7 @@ func TestGitHubAppMinterAndForgeHydration(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	minted, err := svc.Mint(t.Context(), MintRequest{
+		TenantID:   "tenant-test",
 		Job:        "ONS-77",
 		Attempt:    1,
 		Flow:       "egress",
@@ -411,7 +431,7 @@ func TestGitHubAppMinterAndForgeHydration(t *testing.T) {
 	mu.Unlock()
 
 	// Revoke attempt -> forge-token fails closed with 404.
-	if _, err := svc.Revoke(t.Context(), RevokeRequest{Token: minted.Token}); err != nil {
+	if _, err := svc.Revoke(t.Context(), RevokeRequest{TenantID: "tenant-test", Token: minted.Token}); err != nil {
 		t.Fatal(err)
 	}
 	r4 := callForge(minted.Token)
@@ -650,9 +670,8 @@ func TestCrossTenantTokenRevocationIsolation(t *testing.T) {
 			now := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
 
 			svc, err := NewService(Config{
-				ControlTokens: []string{"ctrl"},
+				ControlTokens: []secret.Secret{secret.New("ctrl")},
 				Store:         backend.makeStore(t),
-				MultiTenant:   true,
 				Now:           func() time.Time { return now },
 			})
 			if err != nil {
@@ -742,24 +761,14 @@ func TestCrossTenantTokenRevocationIsolation(t *testing.T) {
 	}
 }
 
-func TestMultiTenantFailClosedAndSingleTenantCompat(t *testing.T) {
+func TestMultiTenantFailClosed(t *testing.T) {
 	now := time.Date(2026, 7, 1, 14, 0, 0, 0, time.UTC)
 
-	t.Run("invalid default tenant fails NewService", func(t *testing.T) {
-		if _, err := NewService(Config{
-			ControlTokens:   []string{"ctrl"},
-			DefaultTenantID: "bad/tenant",
-		}); err == nil {
-			t.Fatal("NewService with invalid DefaultTenantID must fail closed")
-		}
-	})
-
-	t.Run("multi_tenant fail closed over HTTP", func(t *testing.T) {
+	t.Run("always multi-tenant fail closed over HTTP", func(t *testing.T) {
 		sqlStore := openTestSQLStore(t, "tenant-a", "tenant-b")
 		svc, err := NewService(Config{
-			ControlTokens: []string{"ctrl"},
+			ControlTokens: []secret.Secret{secret.New("ctrl")},
 			Store:         sqlStore,
-			MultiTenant:   true,
 			Now:           func() time.Time { return now },
 		})
 		if err != nil {
@@ -855,58 +864,6 @@ func TestMultiTenantFailClosedAndSingleTenantCompat(t *testing.T) {
 		_ = rr.Body.Close()
 		if rr.StatusCode != http.StatusOK || revOut.Revoked != 1 {
 			t.Fatalf("same-tenant revoke by token = (%d, %+v), want 200 revoked=1", rr.StatusCode, revOut)
-		}
-	})
-
-	t.Run("single_tenant compatibility defaults to default tenant", func(t *testing.T) {
-		ctx := t.Context()
-		sqlStore := openTestSQLStore(t, "tenant-b")
-		svc, err := NewService(Config{
-			ControlTokens: []string{"ctrl"},
-			Store:         sqlStore,
-			MultiTenant:   false,
-			Now:           func() time.Time { return now },
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-
-		// Omitted tenant_id binds to "default".
-		defMint, err := svc.Mint(ctx, MintRequest{Job: "story-compat", Attempt: 1, Flow: "egress"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if defMint.Grant.TenantID != string(domain.DefaultTenantID) {
-			t.Fatalf("default tenant_id = %q, want %q", defMint.Grant.TenantID, domain.DefaultTenantID)
-		}
-
-		// Explicit tenant_id on another tenant stays isolated from omitted-tenant revoke.
-		otherMint, err := svc.Mint(ctx, MintRequest{TenantID: "tenant-b", Job: "story-compat", Attempt: 1, Flow: "egress"})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if otherMint.Grant.TenantID != "tenant-b" {
-			t.Fatalf("explicit tenant_id = %q, want tenant-b", otherMint.Grant.TenantID)
-		}
-
-		// Revoke by job without tenant_id revokes only "default", leaving tenant-b intact.
-		if res, err := svc.Revoke(ctx, RevokeRequest{Job: "story-compat", Attempt: 1}); err != nil || res.Revoked != 1 {
-			t.Fatalf("single-tenant revoke by job = (%+v, %v), want 1", res, err)
-		}
-		if g, err := svc.Introspect(ctx, defMint.Token); err != nil || g != nil {
-			t.Fatalf("default token must be revoked, got (%+v, %v)", g, err)
-		}
-		if g, err := svc.Introspect(ctx, otherMint.Token); err != nil || g == nil || g.TenantID != "tenant-b" {
-			t.Fatalf("tenant-b token must remain active, got (%+v, %v)", g, err)
-		}
-
-		// Revoke by token with mismatched tenant_id in single-tenant mode does NOT revoke.
-		if res, err := svc.Revoke(ctx, RevokeRequest{TenantID: "default", Token: otherMint.Token}); err != nil || res.Revoked != 0 {
-			t.Fatalf("mismatched tenant revoke by token = (%+v, %v), want 0", res, err)
-		}
-		// Revoke by token without tenant_id in single-tenant mode revokes cleanly.
-		if res, err := svc.Revoke(ctx, RevokeRequest{Token: otherMint.Token}); err != nil || res.Revoked != 1 {
-			t.Fatalf("single-tenant revoke by token = (%+v, %v), want 1", res, err)
 		}
 	})
 }

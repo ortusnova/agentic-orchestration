@@ -126,13 +126,16 @@ func newTestMCPServer(t *testing.T, grants map[string]TokenGrant, spawnerCfg Spa
 			mu.RLock()
 			defer mu.RUnlock()
 			if token == "trigger-introspect-err" {
-				return nil, errors.New("sortie down")
+				return nil, errors.New("control plane down")
 			}
 			g, ok := grants[token]
 			if !ok {
 				return nil, nil
 			}
 			cp := g
+			if cp.TenantID == "" && token != "tok-no-tenant" {
+				cp.TenantID = "tenant-test"
+			}
 			return &cp, nil
 		},
 	}
@@ -469,7 +472,7 @@ func TestSpawnWorkstream_TriggerDepthPRBudgetCaps(t *testing.T) {
 	}
 
 	// 5. max_open_prs exceeded (ops-repair max_open_prs=3)
-	state.SetOpenPRs(workclass.PresetOpsRepair, 3)
+	state.SetOpenPRsForTenant("tenant-test", workclass.PresetOpsRepair, 3)
 	rec, resp = callSpawnMCP(t, srv, "w1", "tok-planner-d0", map[string]any{
 		"workclass": workclass.PresetOpsRepair,
 		"title":     "PR cap hit",
@@ -478,7 +481,7 @@ func TestSpawnWorkstream_TriggerDepthPRBudgetCaps(t *testing.T) {
 	if rec.Code != http.StatusTooManyRequests || decodeTypedError(t, resp).Code != ErrCodeOpenPRsExceeded {
 		t.Fatalf("max_open_prs = %d %s, want 429 open_prs_limit_exceeded", rec.Code, rec.Body.String())
 	}
-	state.SetOpenPRs(workclass.PresetOpsRepair, 0)
+	state.SetOpenPRsForTenant("tenant-test", workclass.PresetOpsRepair, 0)
 
 	// 6. Exhausted cp-egress budget (blocked, insufficient remaining USD, token exhaustion, provider error)
 	budget.set(BudgetSnapshot{SpentUSD: 5.0, LimitUSD: 5.0, Blocked: true, StopReason: "quota_exceeded"}, nil)

@@ -201,8 +201,8 @@ func TestChatCompletionsMultiTurnToolCalls(t *testing.T) {
 		{"type":"function","function":{"name":"sandbox__run_command","description":"Run command"}}
 	]`
 
-	// Turn 1: non-streaming tool call with [e2e:edit-file:hello.txt] + .sortie/status hint
-	turn1Req := `{"model":"dev-default","messages":[{"role":"system","content":"Write .sortie/status when done."},{"role":"user","content":"[e2e:edit-file:hello.txt] please update"}],"tools":` + toolsJSON + `}`
+	// Turn 1: non-streaming tool call with [e2e:edit-file:hello.txt] + .ao/status hint
+	turn1Req := `{"model":"dev-default","messages":[{"role":"system","content":"Write .ao/status when done."},{"role":"user","content":"[e2e:edit-file:hello.txt] please update"}],"tools":` + toolsJSON + `}`
 	resp1, err := http.Post(ts.URL+"/v1/chat/completions", "application/json", strings.NewReader(turn1Req))
 	if err != nil {
 		t.Fatalf("turn 1: %v", err)
@@ -231,12 +231,12 @@ func TestChatCompletionsMultiTurnToolCalls(t *testing.T) {
 	}
 	tcs := out1.Choices[0].Message.ToolCalls
 	if len(tcs) != 2 {
-		t.Fatalf("expected 2 tool calls (hello.txt + .sortie/status), got %d: %+v", len(tcs), tcs)
+		t.Fatalf("expected 2 tool calls (hello.txt + .ao/status), got %d: %+v", len(tcs), tcs)
 	}
 	if tcs[0].Function.Name != "sandbox__write_file" || !strings.Contains(tcs[0].Function.Arguments, `"hello.txt"`) {
 		t.Fatalf("unexpected first tool call: %+v", tcs[0])
 	}
-	if tcs[1].Function.Name != "sandbox__write_file" || !strings.Contains(tcs[1].Function.Arguments, `".sortie/status"`) {
+	if tcs[1].Function.Name != "sandbox__write_file" || !strings.Contains(tcs[1].Function.Arguments, `".ao/status"`) {
 		t.Fatalf("unexpected second tool call: %+v", tcs[1])
 	}
 

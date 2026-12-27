@@ -33,9 +33,6 @@ const (
 	// snapshots (/v1/snapshots).
 	NamespaceSnapshots Namespace = "snapshots"
 
-	// DefaultTenantID is the single-tenant compatibility tenant identifier.
-	DefaultTenantID = "default"
-
 	// BundlesPrefix is the HTTP route prefix for Git seed/snapshot bundles.
 	BundlesPrefix = "/api/v1/bundles/"
 	// CheckpointsPrefix is the HTTP route prefix for interactive checkpoints.

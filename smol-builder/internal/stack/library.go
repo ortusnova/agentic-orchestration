@@ -84,14 +84,14 @@ func ExtractLibrary(fsys fs.FS, dir string) error {
 		case d.IsDir():
 			// Layer files are world-readable like a git checkout, so a COPY
 			// in a layer yields the same file mode as building from a clone.
-			return os.MkdirAll(target, 0o755) //nolint:gosec // build context, no secrets
+			return os.MkdirAll(target, 0o755) //nolint:gosec // G301: build context, no secrets
 
 		case d.Type().IsRegular():
 			data, err := fs.ReadFile(fsys, path)
 			if err != nil {
 				return err
 			}
-			return os.WriteFile(target, data, 0o644) //nolint:gosec // build context, no secrets
+			return os.WriteFile(target, data, 0o644) //nolint:gosec // G306: build context, no secrets
 		default:
 			return errors.New("layer library: unsupported file type at " + path)
 		}

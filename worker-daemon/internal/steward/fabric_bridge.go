@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/ops"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/fabric"
 )
 
@@ -170,6 +171,105 @@ func (b *FabricBridge) Dispatch(ctx context.Context, req FabricDispatchRequest) 
 		return fabric.JobStatus{}, err
 	}
 	return b.executor.Execute(ctx, spec)
+}
+
+// DefaultOpsVerifyPack is the fallback sandbox pack identifier used by
+// NewOpsDevVerifier when a repair plan does not specify one.
+const DefaultOpsVerifyPack = "ops-verify-dev-vm"
+
+// NewOpsDevVerifier builds an ops.DevVerifier backed by b so ops-repair
+// dev/ENV=vm verification executes through the least-privilege compute-fabric
+// job contract (FabricBridge -> deliverable.FabricExecutor -> fabric.JobClient).
+func (b *FabricBridge) NewOpsDevVerifier(deployEnv, tenantID, defaultPack string) ops.DevVerifier {
+	pack := strings.TrimSpace(defaultPack)
+	if pack == "" {
+		pack = DefaultOpsVerifyPack
+	}
+	return &fabricOpsDevVerifier{
+		bridge:      b,
+		deployEnv:   strings.TrimSpace(deployEnv),
+		tenantID:    strings.TrimSpace(tenantID),
+		defaultPack: pack,
+	}
+}
+
+type fabricOpsDevVerifier struct {
+	bridge      *FabricBridge
+	deployEnv   string
+	tenantID    string
+	defaultPack string
+}
+
+func (v *fabricOpsDevVerifier) VerifyDevVM(ctx context.Context, ws deliverable.WorkstreamContext, spec ops.RepairSpec, out ops.RepairOutput) (ops.VerificationResult, error) {
+	if v == nil || v.bridge == nil {
+		return ops.VerificationResult{}, errors.New("steward: fabric dev verifier is not configured")
+	}
+	env := strings.ToLower(strings.TrimSpace(spec.VerificationEnv))
+	if env == "" {
+		env = "dev"
+	}
+	mode := strings.ToLower(strings.TrimSpace(spec.EnvMode))
+	if mode == "" {
+		mode = "vm"
+	}
+	if env != "dev" || mode != "vm" {
+		return ops.VerificationResult{}, fmt.Errorf("steward: ops-repair verification must target dev/vm, got %s/%s", env, mode)
+	}
+	tenantID := firstNonEmptyStr(ws.TenantID, v.tenantID)
+	if tenantID == "" {
+		return ops.VerificationResult{}, errors.New("steward: tenant_id is required for fabric dev verification")
+	}
+	workstreamID := firstNonEmptyStr(ws.WorkstreamID, spec.WorkstreamID)
+	deployEnv := firstNonEmptyStr(ws.DeployEnv, v.deployEnv)
+
+	cmd := []string{"sh", "-c", "ao-verify-dev-vm"}
+	jobEnv := map[string]string{
+		"ENV":                 "vm",
+		"AO_VERIFICATION_ENV": "dev",
+		"AO_REPOSITORY":       spec.Repository,
+		"AO_BRANCH":           firstNonEmptyStr(out.Branch, spec.Branch),
+		"AO_HEAD_SHA":         out.HeadSHA,
+	}
+	status, err := v.bridge.Dispatch(ctx, FabricDispatchRequest{
+		Steward:        WorkflowOpsRepair,
+		TenantID:       tenantID,
+		WorkstreamID:   workstreamID,
+		DeployEnv:      deployEnv,
+		IdempotencyKey: fmt.Sprintf("ops-verify:%s:%s", workstreamID, out.HeadSHA),
+		PackOrImage:    v.defaultPack,
+		Command:        cmd,
+		Env:            jobEnv,
+		Resources: fabric.ComputeResources{
+			TimeoutSecs: spec.TimeoutSeconds,
+		},
+	})
+	if err != nil {
+		return ops.VerificationResult{}, err
+	}
+	passed := status.State == fabric.JobStateSucceeded && status.ExitCode == 0
+	summary := fmt.Sprintf("fabric job %s finished with state=%s exit=%d", status.JobID, status.State, status.ExitCode)
+	if !passed && strings.TrimSpace(status.Error) != "" {
+		summary = summary + ": " + strings.TrimSpace(status.Error)
+	}
+	evidence := map[string]string{
+		"fabric_job_id":  status.JobID,
+		"fabric_state":   string(status.State),
+		"fabric_backend": status.Backend,
+	}
+	if status.StdoutTail != "" {
+		evidence["stdout_tail"] = status.StdoutTail
+	}
+	if status.StderrTail != "" {
+		evidence["stderr_tail"] = status.StderrTail
+	}
+	return ops.VerificationResult{
+		Passed:      passed,
+		Environment: "dev",
+		EnvMode:     "vm",
+		Summary:     summary,
+		Commands:    cmd,
+		Evidence:    evidence,
+	}, nil
 }
 
 func validateCapabilityPredicate(raw string) error {

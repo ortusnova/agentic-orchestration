@@ -29,7 +29,6 @@ func TestOnboardingRoutes_IdempotentBootstrapAndPlatformAdminGuard(t *testing.T)
 
 	auth, err := NewAuthenticator(AuthConfig{
 		SystemStore: st,
-		MultiTenant: true,
 		BearerTokens: []BearerTokenConfig{
 			{
 				Token:    "admin-tok",

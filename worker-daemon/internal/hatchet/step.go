@@ -157,8 +157,10 @@ func (w *Worker) consumeActionStream(workerCtx, attemptCtx context.Context, clie
 }
 
 func (w *Worker) endOfStream(listenCtx context.Context, resetFired *atomic.Bool, err error) error {
-	if listenCtx.Err() != nil {
+	select {
+	case <-listenCtx.Done():
 		return nil
+	default:
 	}
 	if resetFired != nil && resetFired.Load() {
 		return errListenReset
@@ -274,7 +276,7 @@ func (w *Worker) runStep(workerCtx, stepCtx context.Context, client dispatcher.D
 		// it never runs here, and Hatchet must not offer it to this worker
 		// again.
 		log.Warn("not running a step whose payload cannot be read", slog.String("error", err.Error()))
-		refused := fmt.Errorf("%w: task run %s: %v", ErrStepRefused, a.GetTaskRunExternalId(), err)
+		refused := fmt.Errorf("%w: task run %s: %w", ErrStepRefused, a.GetTaskRunExternalId(), err)
 		w.sendFailed(workerCtx, client, a, failurePayload(ErrorKindRefused, "", "", refused), ErrorKindRefused, nil)
 		return
 	}
@@ -401,7 +403,7 @@ func (w *Worker) runStep(workerCtx, stepCtx context.Context, client dispatcher.D
 	reportCtx := workerCtx
 	var stopReport context.CancelFunc
 	if workerCtx.Err() != nil {
-		reportCtx, stopReport = context.WithTimeout(context.Background(), time.Second)
+		reportCtx, stopReport = context.WithTimeout(context.WithoutCancel(workerCtx), time.Second)
 		defer stopReport()
 	}
 	if wait, reason := humanWait(out); wait {
@@ -513,7 +515,7 @@ func (w *Worker) send(ctx context.Context, client dispatcher.DispatcherClient, a
 
 // deregister unsubscribes this worker from the engine so it takes no step
 // after shutdown.
-func (w *Worker) deregister(client dispatcher.DispatcherClient) {
+func (w *Worker) deregister(ctx context.Context, client dispatcher.DispatcherClient) {
 	id := w.WorkerID()
 	if id == "" {
 		return
@@ -525,9 +527,9 @@ func (w *Worker) deregister(client dispatcher.DispatcherClient) {
 		}
 		client = dispatcher.NewDispatcherClient(conn)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), DeregisterTimeout)
+	dctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), DeregisterTimeout)
 	defer cancel()
-	if _, err := client.Unsubscribe(ctx, &dispatcher.WorkerUnsubscribeRequest{WorkerId: id}); err != nil {
+	if _, err := client.Unsubscribe(dctx, &dispatcher.WorkerUnsubscribeRequest{WorkerId: id}); err != nil {
 		w.log.Warn("deregistering from hatchet failed", slog.String("error", Redact(err.Error())))
 	}
 }

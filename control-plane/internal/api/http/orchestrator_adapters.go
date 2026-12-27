@@ -2,6 +2,7 @@ package apihttp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -74,7 +75,7 @@ func (r *canonicalHatchetReader) ListWorkers(ctx context.Context) ([]HatchetWork
 }
 
 func (r *canonicalHatchetReader) ListRuns(ctx context.Context, limit int) ([]HatchetRun, error) {
-	tid, _ := tenantIDFromContext(ctx, "")
+	tid, _ := tenantIDFromContext(ctx)
 	rows, err := r.client.ListRunsFiltered(ctx, orchestrator.RunListOptions{
 		TenantID: string(tid),
 		Limit:    limit,
@@ -224,7 +225,7 @@ func (d *canonicalHatchetTaskDispatcher) DispatchTask(ctx context.Context, req T
 	wfName := resolveCanonicalTaskWorkflowName(req)
 	tenantStr := string(req.TenantID.Normalized())
 	if tenantStr == "" {
-		if tid, err := tenantIDFromContext(ctx, ""); err == nil && !tid.IsEmpty() {
+		if tid, err := tenantIDFromContext(ctx); err == nil && !tid.IsEmpty() {
 			tenantStr = string(tid)
 		}
 	}
@@ -288,7 +289,7 @@ func (d *canonicalHatchetTaskDispatcher) GetTaskStatus(ctx context.Context, _, w
 	}
 	st, err := d.client.GetRunStatus(ctx, workflowRunID)
 	if err != nil {
-		if he, ok := err.(*orchestrator.HTTPError); ok && he.StatusCode == http.StatusNotFound {
+		if he, ok := errors.AsType[*orchestrator.HTTPError](err); ok && he.StatusCode == http.StatusNotFound {
 			return TaskLiveStatus{}, nil
 		}
 		return TaskLiveStatus{}, err

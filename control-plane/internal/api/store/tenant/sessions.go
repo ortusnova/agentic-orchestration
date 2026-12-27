@@ -75,7 +75,7 @@ func (r *SessionRepo) CreateSession(ctx context.Context, sess domain.Session) (d
 	if idleTimeout <= 0 {
 		return domain.Session{}, domain.NewError(domain.ErrCodeValidation, "idle_timeout_seconds must be positive")
 	}
-	sid := strings.TrimSpace(sess.ID)
+	sid := sess.ID.Normalized().String()
 	if sid == "" {
 		sid = "isess-" + randomHex(6)
 	}
@@ -109,6 +109,22 @@ func (r *SessionRepo) CreateSession(ctx context.Context, sess domain.Session) (d
 		stoppedAt = nowEpoch
 	}
 
+	ownerGroupsJSON, err := marshalJSONSlice(sess.OwnerGroups)
+	if err != nil {
+		return domain.Session{}, err
+	}
+	bindingsJSON, err := marshalJSONSlice(sess.WorkspaceBindings)
+	if err != nil {
+		return domain.Session{}, err
+	}
+	grantJSON, err := marshalJSONObj(sess.CapabilityGrant)
+	if err != nil {
+		return domain.Session{}, err
+	}
+	metaJSON, err := marshalJSONObj(sess.Metadata)
+	if err != nil {
+		return domain.Session{}, err
+	}
 	if _, err := r.dbtx.ExecContext(
 		ctx,
 		r.rebind(`
@@ -123,15 +139,15 @@ func (r *SessionRepo) CreateSession(ctx context.Context, sess domain.Session) (d
 		tid,
 		sid,
 		string(mode),
-		strings.TrimSpace(sess.WorkstreamID),
+		sess.WorkstreamID.Normalized().String(),
 		strings.TrimSpace(sess.OwnerPrincipal),
 		strings.TrimSpace(sess.OwnerKey),
-		marshalJSONSlice(sess.OwnerGroups),
+		ownerGroupsJSON,
 		strings.TrimSpace(sess.Profile),
 		strings.TrimSpace(sess.WorkClass),
 		string(status),
 		strings.TrimSpace(sess.WorkspaceURI),
-		marshalJSONSlice(sess.WorkspaceBindings),
+		bindingsJSON,
 		strings.TrimSpace(sess.Model),
 		strings.TrimSpace(sess.Provider),
 		boolToInt(sess.Nested),
@@ -142,14 +158,14 @@ func (r *SessionRepo) CreateSession(ctx context.Context, sess domain.Session) (d
 		strings.TrimSpace(sess.BrokerURL),
 		acpSessionID,
 		strings.TrimSpace(sess.CheckpointRef),
-		marshalJSONObj(sess.CapabilityGrant),
+		grantJSON,
 		idleTimeout,
 		nowEpoch,
 		hibernatedAt,
 		nowEpoch,
 		nowEpoch,
 		stoppedAt,
-		marshalJSONObj(sess.Metadata),
+		metaJSON,
 	); err != nil {
 		return domain.Session{}, fmt.Errorf("insert interactive_session %q: %w", sid, err)
 	}
@@ -284,6 +300,8 @@ func (r *SessionRepo) UpdateSession(ctx context.Context, sessionID string, patch
 	case domain.SessionStatusStopped:
 		t := now
 		stoppedAt = &t
+	case domain.SessionStatusCreating, domain.SessionStatusResuming, domain.SessionStatusFailed:
+		// Preserve existing hibernated/stopped timestamps for other transitions.
 	}
 
 	nextIdle := existing.IdleTimeoutSeconds
@@ -316,6 +334,14 @@ func (r *SessionRepo) UpdateSession(ctx context.Context, sessionID string, patch
 		return strings.TrimSpace(*p)
 	}
 
+	grantJSON, err := marshalJSONObj(grant)
+	if err != nil {
+		return domain.Session{}, err
+	}
+	mergedMetaJSON, err := marshalJSONObj(mergedMeta)
+	if err != nil {
+		return domain.Session{}, err
+	}
 	if _, err := r.dbtx.ExecContext(
 		ctx,
 		r.rebind(`
@@ -328,7 +354,7 @@ func (r *SessionRepo) UpdateSession(ctx context.Context, sessionID string, patch
 			WHERE tenant_id = ? AND id = ?
 		`),
 		string(nextMode),
-		applyStr(existing.WorkstreamID, patch.WorkstreamID),
+		applyStr(existing.WorkstreamID.String(), patch.WorkstreamID),
 		string(nextStatus),
 		applyStr(existing.Model, patch.Model),
 		applyStr(existing.Provider, patch.Provider),
@@ -339,20 +365,20 @@ func (r *SessionRepo) UpdateSession(ctx context.Context, sessionID string, patch
 		applyStr(existing.BrokerURL, patch.BrokerURL),
 		applyStr(existing.ACPSessionID, patch.ACPSessionID),
 		applyStr(existing.CheckpointRef, patch.CheckpointRef),
-		marshalJSONObj(grant),
+		grantJSON,
 		nextIdle,
 		timeToEpoch(lastActivity),
 		nullableTimeToEpoch(hibernatedAt),
 		timeToEpoch(now),
 		nullableTimeToEpoch(stoppedAt),
-		marshalJSONObj(mergedMeta),
+		mergedMetaJSON,
 		tid,
 		existing.ID,
 	); err != nil {
 		return domain.Session{}, fmt.Errorf("update interactive_session %q: %w", existing.ID, err)
 	}
 
-	return r.GetSession(ctx, existing.ID)
+	return r.GetSession(ctx, existing.ID.String())
 }
 
 // DeleteSession soft-deletes a tenant-scoped interactive session and revokes
@@ -438,7 +464,7 @@ func (r *SessionRepo) RecordSessionGrant(ctx context.Context, grant domain.Sessi
 	if target == "" {
 		return domain.SessionGrant{}, domain.NewError(domain.ErrCodeValidation, "grant target is required")
 	}
-	sid := strings.TrimSpace(grant.SessionID)
+	sid := grant.SessionID.Normalized().String()
 	if _, err := r.GetSession(ctx, sid); err != nil {
 		return domain.SessionGrant{}, err
 	}
@@ -540,6 +566,10 @@ func (r *SessionRepo) AppendSessionEvent(ctx context.Context, sessionID, eventTy
 	if sid == "" || et == "" {
 		return domain.SessionEvent{}, domain.NewError(domain.ErrCodeValidation, "session_id and event_type are required")
 	}
+	payloadJSON, err := marshalJSONObj(payload)
+	if err != nil {
+		return domain.SessionEvent{}, err
+	}
 	now := r.now()
 	var seq int64
 	if err := r.dbtx.QueryRowContext(
@@ -549,15 +579,19 @@ func (r *SessionRepo) AppendSessionEvent(ctx context.Context, sessionID, eventTy
 			VALUES (?, ?, ?, ?, ?)
 			RETURNING seq
 		`),
-		tid, sid, et, marshalJSONObj(payload), timeToEpoch(now),
+		tid, sid, et, payloadJSON, timeToEpoch(now),
 	).Scan(&seq); err != nil {
 		return domain.SessionEvent{}, fmt.Errorf("append session event: %w", err)
 	}
+	decodedPayload, err := unmarshalJSONObj(payloadJSON)
+	if err != nil {
+		return domain.SessionEvent{}, fmt.Errorf("decode session event payload: %w", err)
+	}
 	return domain.SessionEvent{
 		Seq:       seq,
-		SessionID: sid,
+		SessionID: domain.SessionID(sid),
 		EventType: et,
-		Payload:   unmarshalJSONObj(marshalJSONObj(payload)),
+		Payload:   decodedPayload,
 		CreatedAt: now,
 	}, nil
 }
@@ -596,7 +630,11 @@ func (r *SessionRepo) ListSessionEvents(ctx context.Context, sessionID string, a
 		if scanErr := rows.Scan(&ev.Seq, &ev.SessionID, &ev.EventType, &payloadRaw, &createdEpoch); scanErr != nil {
 			return nil, fmt.Errorf("scan session event: %w", scanErr)
 		}
-		ev.Payload = unmarshalJSONObj(payloadRaw)
+		decodedPayload, uErr := unmarshalJSONObj(payloadRaw)
+		if uErr != nil {
+			return nil, fmt.Errorf("decode session event payload: %w", uErr)
+		}
+		ev.Payload = decodedPayload
 		ev.CreatedAt = epochToTime(createdEpoch)
 		out = append(out, ev)
 	}
@@ -623,17 +661,33 @@ func scanSession(sc scanner) (domain.Session, error) {
 	if sess.Mode == "" {
 		sess.Mode = domain.SessionModeInteractive
 	}
-	sess.OwnerGroups = unmarshalJSONStringSlice(groupsRaw)
+	ownerGroups, err := unmarshalJSONStringSlice(groupsRaw)
+	if err != nil {
+		return domain.Session{}, fmt.Errorf("decode session owner_groups: %w", err)
+	}
+	bindings, err := unmarshalJSONMapSlice(bindingsRaw)
+	if err != nil {
+		return domain.Session{}, fmt.Errorf("decode session workspace_bindings: %w", err)
+	}
+	capGrant, err := unmarshalJSONObj(grantRaw)
+	if err != nil {
+		return domain.Session{}, fmt.Errorf("decode session capability_grant: %w", err)
+	}
+	meta, err := unmarshalJSONObj(metaRaw)
+	if err != nil {
+		return domain.Session{}, fmt.Errorf("decode session metadata: %w", err)
+	}
+	sess.OwnerGroups = ownerGroups
 	sess.Status = domain.SessionStatus(status)
-	sess.WorkspaceBindings = unmarshalJSONMapSlice(bindingsRaw)
+	sess.WorkspaceBindings = bindings
 	sess.Nested = nested != 0
-	sess.CapabilityGrant = unmarshalJSONObj(grantRaw)
+	sess.CapabilityGrant = capGrant
 	sess.LastActivityAt = epochToTime(lastActEpoch)
 	sess.HibernatedAt = nullFloatToTimePtr(hibEpoch)
 	sess.CreatedAt = epochToTime(createdEpoch)
 	sess.UpdatedAt = epochToTime(updatedEpoch)
 	sess.StoppedAt = nullFloatToTimePtr(stopEpoch)
-	sess.Metadata = unmarshalJSONObj(metaRaw)
+	sess.Metadata = meta
 	return sess, nil
 }
 

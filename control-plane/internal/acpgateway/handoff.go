@@ -3,9 +3,10 @@ package acpgateway
 import (
 	"encoding/base64"
 	"net/http"
-	"regexp"
 	"strings"
 	"unicode/utf8"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
@@ -14,17 +15,8 @@ const (
 	DefaultMaxHandoffPromptBytes = 32 << 10
 )
 
-var (
-	handoffBearerRe = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[^\s"',;]+`)
-	handoffKVAuthRe = regexp.MustCompile(`(?i)\b(authorization|x-api-key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|sandbox[_-]?token|client_secret|password)\s*([:=])\s*("[^"]*"|'[^']*'|[^\s,;]+)`)
-	handoffTokenRe  = regexp.MustCompile(`\b(ya29\.[A-Za-z0-9._-]+|AIza[A-Za-z0-9_-]{20,}|sk-[A-Za-z0-9_-]{16,}|gh[ps]_[A-Za-z0-9]{20,})\b`)
-)
-
 func redactHandoffSecrets(s string) string {
-	s = handoffBearerRe.ReplaceAllString(s, "$1 [REDACTED]")
-	s = handoffKVAuthRe.ReplaceAllString(s, "$1$2[REDACTED]")
-	s = handoffTokenRe.ReplaceAllString(s, "[REDACTED]")
-	return s
+	return secret.Scrub(s)
 }
 
 // CompactHandoffPrompt trims, redacts any secret-shaped tokens while

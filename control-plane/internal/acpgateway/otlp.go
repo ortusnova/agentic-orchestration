@@ -55,21 +55,37 @@ type OTLPEvent struct {
 	Errored               bool
 }
 
-type otlpExporter struct {
-	endpoint  string
-	deployEnv string
-	client    *http.Client
-	log       *slog.Logger
+const (
+	defaultOTLPRequestTimeout = 5 * time.Second
+	defaultOTLPDrainTimeout   = 2 * time.Second
+)
 
-	ch     chan OTLPEvent
-	wg     sync.WaitGroup
-	mu     sync.Mutex
-	closed bool
+type otlpExporter struct {
+	endpoint       string
+	deployEnv      string
+	client         *http.Client
+	log            *slog.Logger
+	requestTimeout time.Duration
+	drainTimeout   time.Duration
+	onEmit         func(OTLPEvent)
+
+	shutdownCancel  context.CancelFunc
+	stopParentWatch func() bool
+
+	ch          chan OTLPEvent
+	wg          sync.WaitGroup
+	mu          sync.Mutex
+	closed      bool
+	parentTimer *time.Timer
 }
 
-func newOTLPExporter(endpoint, deployEnv string, log *slog.Logger) *otlpExporter {
+func newOTLPExporter(ctx context.Context, endpoint, deployEnv string) *otlpExporter {
+	return newOTLPExporterWithHook(ctx, endpoint, deployEnv, nil, nil)
+}
+
+func newOTLPExporterWithHook(ctx context.Context, endpoint, deployEnv string, log *slog.Logger, onEmit func(OTLPEvent)) *otlpExporter {
 	ep := strings.TrimRight(strings.TrimSpace(endpoint), "/")
-	if ep == "" {
+	if ep == "" && onEmit == nil {
 		return nil
 	}
 	if strings.TrimSpace(deployEnv) == "" {
@@ -78,20 +94,45 @@ func newOTLPExporter(endpoint, deployEnv string, log *slog.Logger) *otlpExporter
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
+	shutdownCtx, shutdownCancel := context.WithCancel(context.WithoutCancel(ctx))
 	e := &otlpExporter{
-		endpoint:  ep,
-		deployEnv: deployEnv,
-		client:    &http.Client{Timeout: 5 * time.Second},
-		log:       log,
-		ch:        make(chan OTLPEvent, 256),
+		endpoint:       ep,
+		deployEnv:      deployEnv,
+		client:         &http.Client{Timeout: defaultOTLPRequestTimeout},
+		log:            log,
+		requestTimeout: defaultOTLPRequestTimeout,
+		drainTimeout:   defaultOTLPDrainTimeout,
+		onEmit:         onEmit,
+		shutdownCancel: shutdownCancel,
 	}
-	e.wg.Add(1)
-	go e.loop()
+	if ep != "" {
+		e.ch = make(chan OTLPEvent, 256)
+		e.stopParentWatch = context.AfterFunc(ctx, func() {
+			e.mu.Lock()
+			defer e.mu.Unlock()
+			if e.closed || e.parentTimer != nil {
+				return
+			}
+			drain := e.drainTimeout
+			if drain <= 0 {
+				drain = defaultOTLPDrainTimeout
+			}
+			e.parentTimer = time.AfterFunc(drain, e.shutdownCancel)
+		})
+		e.wg.Add(1)
+		go e.loop(shutdownCtx)
+	}
 	return e
 }
 
 func (e *otlpExporter) emit(ev OTLPEvent) {
 	if e == nil {
+		return
+	}
+	if e.onEmit != nil {
+		e.onEmit(ev)
+	}
+	if e.endpoint == "" {
 		return
 	}
 	if ev.Start.IsZero() {
@@ -130,27 +171,74 @@ func (e *otlpExporter) close() {
 	if e == nil {
 		return
 	}
+	if e.stopParentWatch != nil {
+		e.stopParentWatch()
+	}
 	e.mu.Lock()
 	if !e.closed {
 		e.closed = true
-		close(e.ch)
+		if e.ch != nil {
+			close(e.ch)
+		}
+	}
+	drain := e.drainTimeout
+	e.mu.Unlock()
+
+	if e.ch != nil {
+		if drain <= 0 {
+			drain = defaultOTLPDrainTimeout
+		}
+		timer := time.AfterFunc(drain, e.shutdownCancel)
+		e.wg.Wait()
+		timer.Stop()
+	}
+	e.mu.Lock()
+	if e.parentTimer != nil {
+		e.parentTimer.Stop()
+		e.parentTimer = nil
 	}
 	e.mu.Unlock()
-	e.wg.Wait()
+	e.shutdownCancel()
 }
 
-func (e *otlpExporter) loop() {
-	defer e.wg.Done()
-	for ev := range e.ch {
-		e.sendEvent(ev)
+func (e *otlpExporter) loop(ctx context.Context) {
+	defer func() {
+		if rec := recover(); rec != nil {
+			e.log.Error("acp-gateway otlp: panic recovered in export loop", slog.Any("panic", rec))
+		}
+		e.wg.Done()
+	}()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev, ok := <-e.ch:
+			if !ok {
+				return
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			e.sendEvent(ctx, ev)
+		}
 	}
 }
 
-func (e *otlpExporter) sendEvent(ev OTLPEvent) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func (e *otlpExporter) sendEvent(ctx context.Context, ev OTLPEvent) {
+	if ctx.Err() != nil {
+		return
+	}
+	timeout := e.requestTimeout
+	if timeout <= 0 {
+		timeout = defaultOTLPRequestTimeout
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	e.postJSON(ctx, e.endpoint+"/v1/metrics", e.buildMetricsPayload(ev))
-	e.postJSON(ctx, e.endpoint+"/v1/traces", e.buildTracesPayload(ev))
+	e.postJSON(reqCtx, e.endpoint+"/v1/metrics", e.buildMetricsPayload(ev))
+	if ctx.Err() != nil {
+		return
+	}
+	e.postJSON(reqCtx, e.endpoint+"/v1/traces", e.buildTracesPayload(ev))
 }
 
 func (e *otlpExporter) postJSON(ctx context.Context, targetURL string, payload any) {

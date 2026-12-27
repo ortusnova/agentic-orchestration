@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/daemon"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/fakecp"
@@ -71,8 +72,7 @@ func TestK8sSandboxDeclarationDeclaresNoKVMNoNested(t *testing.T) {
 		"control_plane": {"url": %q},
 		"reserve": {"mem_gib": 4},
 		"floor": {"disk_gib": 10},
-		"state_dir": %q,
-		"enable_sortie_polling": true
+		"state_dir": %q
 	}`, fake.URL(), state)))
 	if err != nil {
 		t.Fatal(err)
@@ -88,7 +88,7 @@ func TestK8sSandboxDeclarationDeclaresNoKVMNoNested(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { defer close(done); _ = d.Run(ctx) }()
+	go func() { defer close(done); _ = d.RunWorkerAPIForTest(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
 
 	deadline := time.Now().Add(5 * time.Second)
@@ -141,8 +141,7 @@ func TestK8sSandboxRefusesNestedOffersFailClosed(t *testing.T) {
 				"control_plane": {"url": %q},
 				"reserve": {"mem_gib": 4},
 				"floor": {"disk_gib": 10},
-				"state_dir": %q,
-				"enable_sortie_polling": true
+				"state_dir": %q
 			}`, fake.URL(), t.TempDir())))
 			if err != nil {
 				t.Fatal(err)
@@ -158,7 +157,7 @@ func TestK8sSandboxRefusesNestedOffersFailClosed(t *testing.T) {
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			done := make(chan struct{})
-			go func() { defer close(done); _ = d.Run(ctx) }()
+			go func() { defer close(done); _ = d.RunWorkerAPIForTest(ctx) }()
 			t.Cleanup(func() { cancel(); <-done })
 
 			fake.Offer(fakecp.Job{
@@ -170,7 +169,7 @@ func TestK8sSandboxRefusesNestedOffersFailClosed(t *testing.T) {
 					Image:   "ghcr.io/ortusnova/agent:v1",
 					Command: "true",
 				},
-				Seed: seedBundle(t, "sortie/ONS-NESTED"),
+				Seed: seedBundle(t, "ao/ONS-NESTED"),
 			})
 
 			deadline := time.Now().Add(5 * time.Second)
@@ -237,8 +236,7 @@ func TestK8sSandboxWaivesSmolvmPackLookupAndPreservesSmolvmDefault(t *testing.T)
 		"control_plane": {"url": %q},
 		"reserve": {"mem_gib": 4},
 		"floor": {"disk_gib": 10},
-		"state_dir": %q,
-		"enable_sortie_polling": true
+		"state_dir": %q
 	}`, fake.URL(), state)))
 	if err != nil {
 		t.Fatal(err)
@@ -254,7 +252,7 @@ func TestK8sSandboxWaivesSmolvmPackLookupAndPreservesSmolvmDefault(t *testing.T)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { defer close(done); _ = d.Run(ctx) }()
+	go func() { defer close(done); _ = d.RunWorkerAPIForTest(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
 
 	fake.Offer(fakecp.Job{
@@ -267,12 +265,12 @@ func TestK8sSandboxWaivesSmolvmPackLookupAndPreservesSmolvmDefault(t *testing.T)
 			Command: self,
 			Args:    []string{"fake-agent"},
 			Env: map[string]string{
-				"SORTIE_ISSUE_IDENTIFIER": "ONS-K8S-IMG",
-				"SORTIE_ISSUE_BRANCH":     "sortie/ONS-K8S-IMG",
-				"GIT_CONFIG_GLOBAL":       "/dev/null",
+				"AO_ISSUE_IDENTIFIER": "ONS-K8S-IMG",
+				"AO_ISSUE_BRANCH":     "ao/ONS-K8S-IMG",
+				"GIT_CONFIG_GLOBAL":   "/dev/null",
 			},
 		},
-		Seed:       seedBundle(t, "sortie/ONS-K8S-IMG"),
+		Seed:       seedBundle(t, "ao/ONS-K8S-IMG"),
 		StdioInput: []string{"go\n"},
 	})
 
@@ -408,8 +406,7 @@ func TestK8sSandboxEndToEndWithFakeK8sAPIServer(t *testing.T) {
 		"reserve": {"mem_gib": 4},
 		"floor": {"disk_gib": 10},
 		"state_dir": %q,
-		"usage_commands": {"*": [%q, "fake-usage"]},
-		"enable_sortie_polling": true
+		"usage_commands": {"*": [%q, "fake-usage"]}
 	}`, fakeCP.URL(), state, self)))
 	if err != nil {
 		t.Fatal(err)
@@ -437,7 +434,7 @@ func TestK8sSandboxEndToEndWithFakeK8sAPIServer(t *testing.T) {
 		ClientConfig: k8ssandbox.ClientConfig{
 			APIServer:   k8sSrv.URL,
 			CAData:      caPEM,
-			BearerToken: "e2e-sa-token",
+			BearerToken: secret.New("e2e-sa-token"),
 			Namespace:   "sandboxes",
 		},
 		Namespace:      "sandboxes",
@@ -462,7 +459,7 @@ func TestK8sSandboxEndToEndWithFakeK8sAPIServer(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { defer close(done); _ = d.Run(ctx) }()
+	go func() { defer close(done); _ = d.RunWorkerAPIForTest(ctx) }()
 	t.Cleanup(func() {
 		cancel()
 		<-done
@@ -481,14 +478,14 @@ func TestK8sSandboxEndToEndWithFakeK8sAPIServer(t *testing.T) {
 			Command: self,
 			Args:    []string{"fake-agent"},
 			Env: map[string]string{
-				"SORTIE_ISSUE_IDENTIFIER": "ONS-K8S-E2E",
-				"SORTIE_ISSUE_BRANCH":     "sortie/ONS-K8S-E2E",
-				"GIT_CONFIG_GLOBAL":       "/dev/null",
-				"AGENT_USE_LLM_FLOW":      "1",
+				"AO_ISSUE_IDENTIFIER": "ONS-K8S-E2E",
+				"AO_ISSUE_BRANCH":     "ao/ONS-K8S-E2E",
+				"GIT_CONFIG_GLOBAL":   "/dev/null",
+				"AGENT_USE_LLM_FLOW":  "1",
 			},
 		},
 		IncludeLLM: true,
-		Seed:       seedBundle(t, "sortie/ONS-K8S-E2E"),
+		Seed:       seedBundle(t, "ao/ONS-K8S-E2E"),
 		StdioInput: []string{"build feature\n"},
 	})
 
@@ -539,13 +536,13 @@ func TestK8sSandboxEndToEndWithFakeK8sAPIServer(t *testing.T) {
 			t.Errorf("flow %s token leaked into guest environment", flow)
 		}
 	}
-	// Verify result bundle and .sortie/pr.json were returned via /run/worker copy.
+	// Verify result bundle and .ao/pr.json were returned via /run/worker copy.
 	res, ok := fakeCP.Result("ONS-K8S-E2E", 1)
 	if !ok || len(res.Bundle) == 0 {
 		t.Fatal("expected result.bundle to be copied from /run/worker and uploaded")
 	}
 	if gotPR := string(res.PR); gotPR != testPR {
-		t.Errorf("uploaded .sortie/pr.json = %q, want %q", gotPR, testPR)
+		t.Errorf("uploaded .ao/pr.json = %q, want %q", gotPR, testPR)
 	}
 }
 
@@ -638,7 +635,7 @@ func serveDaemonTestExec(w http.ResponseWriter, r *http.Request, podRoot string)
 		return sendFrame(0x2, msg)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
 	var stdinR io.Reader
 	var stdinW *io.PipeWriter

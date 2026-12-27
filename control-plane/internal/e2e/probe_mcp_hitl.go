@@ -214,7 +214,7 @@ func (r *Runner) callROMCPTool(ctx context.Context, actor *ActorAuth, path, tool
 		if tok, merr := r.mintTenantToken(ctx, tenantID, "romcp-"+r.runID, "mcp", []string{"cluster-ro", "factory-state"}); merr == nil {
 			scopedActor := &ActorAuth{Role: "romcp-worker", BearerToken: tok}
 			st, doc, raw, err = r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+path, scopedActor, map[string]string{
-				"X-Sortie-Worker-Identity": "e2e-romcp",
+				"X-AO-Worker-Identity": "e2e-romcp",
 			}, payload)
 			if err != nil {
 				return err
@@ -267,12 +267,12 @@ func probeHITLEscalationSSEAndBudgetOverride(ctx context.Context, r *Runner, _ F
 	if sessionID == "" {
 		return ProbeResult{}, errors.New("HITL probe session missing id")
 	}
-	defer func() {
-		_, _, _, _ = r.doJSON(context.Background(), http.MethodPost, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID)+"/stop", operator, nil, map[string]any{
+	defer func(parentCtx context.Context) {
+		r.cleanupJSON(parentCtx, http.MethodPost, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID)+"/stop", operator, map[string]any{
 			"reason": "e2e cleanup " + r.runID,
 		})
-		_, _, _, _ = r.doJSON(context.Background(), http.MethodDelete, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID), operator, nil, nil)
-	}()
+		r.cleanupJSON(parentCtx, http.MethodDelete, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID), operator, nil)
+	}(ctx)
 
 	// 2. Raise a HITL escalation on the session.
 	escTitle := fmt.Sprintf("[%s] HITL escalation gate", r.runID)
@@ -303,7 +303,7 @@ func probeHITLEscalationSSEAndBudgetOverride(ctx context.Context, r *Runner, _ F
 	if inboxItems == nil {
 		ist, idoc, iraw, ierr := r.doJSON(ctx, http.MethodGet, r.cfg.ControlURL+"/api/v1/inbox", approver, nil, nil)
 		if ierr != nil || ist != http.StatusOK {
-			return ProbeResult{}, fmt.Errorf("list inbox failed (HTTP %d): %v %s", ist, ierr, truncateStr(string(iraw), 200))
+			return ProbeResult{}, formatProbeHTTPError("list inbox failed", ist, ierr, iraw)
 		}
 		inboxItems = toMapList(idoc["items"])
 	}
@@ -368,7 +368,7 @@ func probeHITLEscalationSSEAndBudgetOverride(ctx context.Context, r *Runner, _ F
 			"reason":   "e2e hitl approval",
 		})
 		if gerr != nil || gst != http.StatusOK {
-			return ProbeResult{}, fmt.Errorf("resolve HITL gate %s failed (HTTP %d): %v %s", gateID, gst, gerr, truncateStr(string(graw), 200))
+			return ProbeResult{}, formatProbeHTTPError("resolve HITL gate "+gateID+" failed", gst, gerr, graw)
 		}
 		auditID = asInt64(gdoc["audit_id"])
 	}

@@ -24,11 +24,47 @@ func TestPrincipalRBACAndFailClosed(t *testing.T) {
 		}
 	})
 
+	t.Run("unsealed raw struct literal fails closed even with valid AuthMethod and approver role", func(t *testing.T) {
+		forged := Principal{
+			TenantID:   "tenant-a",
+			Issuer:     "proxy",
+			Subject:    "admin",
+			Username:   "admin",
+			Roles:      []Role{RoleApprover, RolePlanner, RoleOperator},
+			AuthMethod: AuthMethodBearerToken,
+			AMR:        []string{"mfa", "hwk"},
+		}
+		if forged.IsVerified() {
+			t.Fatal("expected raw Principal struct literal IsVerified()=false")
+		}
+		if forged.IsAuthenticated() {
+			t.Fatal("expected raw Principal struct literal IsAuthenticated()=false")
+		}
+		if forged.HasRole(RoleApprover) || forged.CanApprove() || forged.CanPlan() || forged.CanOperate() || forged.HasMFA() {
+			t.Fatal("expected raw Principal struct literal to fail closed for all RBAC/MFA checks")
+		}
+		if _, err := forged.WithTenantAndRoles("tenant-a", []Role{RoleApprover}); !IsCode(err, ErrCodeUnauthorized) {
+			t.Fatalf("WithTenantAndRoles on unsealed Principal = %v, want ErrCodeUnauthorized", err)
+		}
+		ctx := ContextWithVerifiedPrincipal(t.Context(), forged)
+		if _, ok := PrincipalFromContext(ctx); ok {
+			t.Fatal("expected ContextWithVerifiedPrincipal to reject unsealed Principal fail-closed")
+		}
+	})
+
 	t.Run("invalid auth method fails closed even with approver role", func(t *testing.T) {
+		if _, err := NewVerifiedPrincipal(VerifiedPrincipalClaims{
+			Username:   "alice",
+			Roles:      []Role{RoleApprover},
+			AuthMethod: AuthMethod("spoofed"),
+		}); !IsCode(err, ErrCodeUnauthorized) {
+			t.Fatalf("NewVerifiedPrincipal invalid AuthMethod err = %v, want ErrCodeUnauthorized", err)
+		}
 		p := Principal{
 			Username:   "alice",
 			Roles:      []Role{RoleApprover},
 			AuthMethod: AuthMethod("spoofed"),
+			verified:   true,
 		}
 		if p.IsAuthenticated() {
 			t.Fatal("expected unknown AuthMethod to be rejected")
@@ -39,16 +75,19 @@ func TestPrincipalRBACAndFailClosed(t *testing.T) {
 	})
 
 	t.Run("planner and operator cannot approve", func(t *testing.T) {
-		p := Principal{
+		p, err := NewVerifiedPrincipal(VerifiedPrincipalClaims{
 			Issuer:     "proxy",
 			Subject:    "uid-42",
 			Username:   "alice",
 			Name:       "Alice Operator",
 			Roles:      []Role{RoleOperator, RolePlanner},
 			AuthMethod: AuthMethodAuthentikProxy,
+		})
+		if err != nil {
+			t.Fatalf("NewVerifiedPrincipal: %v", err)
 		}
-		if !p.IsAuthenticated() {
-			t.Fatal("expected authenticated")
+		if !p.IsVerified() || !p.IsAuthenticated() {
+			t.Fatal("expected verified and authenticated")
 		}
 		if !p.CanOperate() || !p.CanPlan() {
 			t.Fatal("expected operator and planner privileges")
@@ -65,13 +104,16 @@ func TestPrincipalRBACAndFailClosed(t *testing.T) {
 	})
 
 	t.Run("approver role and MFA claims", func(t *testing.T) {
-		p := Principal{
+		p, err := NewVerifiedPrincipal(VerifiedPrincipalClaims{
 			Issuer:     "https://idp.example.test",
 			Subject:    "sub-1",
 			Username:   "carol",
 			Roles:      []Role{RoleApprover, Role("unknown"), Role("APPROVER")},
 			AuthMethod: AuthMethodOIDC,
 			AMR:        []string{"pwd", "HWK", "hwk"},
+		})
+		if err != nil {
+			t.Fatalf("NewVerifiedPrincipal: %v", err)
 		}
 		if !p.CanApprove() || !p.CanPlan() || !p.CanOperate() {
 			t.Fatal("expected approver to satisfy approve/plan/operate")
@@ -88,10 +130,69 @@ func TestPrincipalRBACAndFailClosed(t *testing.T) {
 			t.Fatalf("NormalizedAMR = %v, want [pwd hwk]", amr)
 		}
 	})
+
+	t.Run("WithTenantAndRoles rebinds verified principal, normalizes roles, clones slices, and rejects invalid tenant", func(t *testing.T) {
+		origRoles := []Role{RoleOperator}
+		origGroups := []string{"eng"}
+		origAMR := []string{"pwd", "hwk"}
+		base, err := NewVerifiedPrincipal(VerifiedPrincipalClaims{
+			TenantID:   "tenant-a",
+			Issuer:     "https://idp.example.test",
+			Subject:    "sub-rebind",
+			Username:   "alice",
+			Roles:      origRoles,
+			Groups:     origGroups,
+			AuthMethod: AuthMethodOIDC,
+			AMR:        origAMR,
+		})
+		if err != nil {
+			t.Fatalf("NewVerifiedPrincipal: %v", err)
+		}
+
+		// Invalid and empty tenant IDs fail closed.
+		if _, err := base.WithTenantAndRoles("", []Role{RoleApprover}); !IsCode(err, ErrCodeValidation) {
+			t.Fatalf("WithTenantAndRoles(empty) err = %v, want ErrCodeValidation", err)
+		}
+		if _, err := base.WithTenantAndRoles("bad tenant!", []Role{RoleApprover}); !IsCode(err, ErrCodeValidation) {
+			t.Fatalf("WithTenantAndRoles(invalid) err = %v, want ErrCodeValidation", err)
+		}
+
+		// Empty roles preserves existing roles and defensively clones all slices.
+		preserved, err := base.WithTenantAndRoles("  tenant-b  ", nil)
+		if err != nil {
+			t.Fatalf("WithTenantAndRoles(preserve): %v", err)
+		}
+		if !preserved.IsVerified() || preserved.TenantID != "tenant-b" || !preserved.CanOperate() || preserved.CanApprove() {
+			t.Fatalf("unexpected preserved principal: %+v", preserved)
+		}
+		base.Roles[0] = RoleApprover
+		base.Groups[0] = "mutated-group"
+		base.AMR[1] = "mutated-amr"
+		if preserved.CanApprove() || preserved.Groups[0] != "eng" || preserved.AMR[1] != "hwk" {
+			t.Fatalf("WithTenantAndRoles aliased base slices: %+v", preserved)
+		}
+
+		// Non-empty roles replaces and normalizes (filtering unknown/duplicate roles) and clones input slice.
+		newRoles := []Role{Role("APPROVER"), Role("unknown"), Role("planner"), Role("approver")}
+		rebound, err := preserved.WithTenantAndRoles("tenant-c", newRoles)
+		if err != nil {
+			t.Fatalf("WithTenantAndRoles(rebind): %v", err)
+		}
+		newRoles[0] = RoleOperator
+		if !rebound.IsVerified() || rebound.TenantID != "tenant-c" {
+			t.Fatalf("unexpected rebound principal: %+v", rebound)
+		}
+		if len(rebound.Roles) != 2 || rebound.Roles[0] != RoleApprover || rebound.Roles[1] != RolePlanner {
+			t.Fatalf("rebound.Roles = %v, want [approver planner]", rebound.Roles)
+		}
+		if !rebound.CanApprove() || !rebound.CanPlan() || !rebound.HasMFA() {
+			t.Fatalf("expected rebound principal to hold approver, planner, and MFA: %+v", rebound)
+		}
+	})
 }
 
 func TestValidateDecisionFailClosed(t *testing.T) {
-	approver := Principal{
+	approver, err := NewVerifiedPrincipal(VerifiedPrincipalClaims{
 		Issuer:     "proxy",
 		Subject:    "u1",
 		Username:   "approver-user",
@@ -99,21 +200,38 @@ func TestValidateDecisionFailClosed(t *testing.T) {
 		Roles:      []Role{RolePlanner, RoleApprover},
 		AuthMethod: AuthMethodAuthentikProxy,
 		AMR:        []string{"pwd", "mfa"},
+	})
+	if err != nil {
+		t.Fatalf("NewVerifiedPrincipal(approver): %v", err)
 	}
-	plannerOnly := Principal{
+	plannerOnly, err := NewVerifiedPrincipal(VerifiedPrincipalClaims{
 		Issuer:     "proxy",
 		Subject:    "u2",
 		Username:   "planner-user",
 		Roles:      []Role{RolePlanner},
 		AuthMethod: AuthMethodAuthentikProxy,
+	})
+	if err != nil {
+		t.Fatalf("NewVerifiedPrincipal(plannerOnly): %v", err)
 	}
-	approverNoMFA := Principal{
+	approverNoMFA, err := NewVerifiedPrincipal(VerifiedPrincipalClaims{
 		Issuer:     "oidc",
 		Subject:    "u3",
 		Username:   "approver-nomfa",
 		Roles:      []Role{RoleApprover},
 		AuthMethod: AuthMethodOIDC,
 		AMR:        []string{"pwd"},
+	})
+	if err != nil {
+		t.Fatalf("NewVerifiedPrincipal(approverNoMFA): %v", err)
+	}
+	unsealedApprover := Principal{
+		Issuer:     "proxy",
+		Subject:    "u-forged",
+		Username:   "forged-admin",
+		Roles:      []Role{RoleApprover},
+		AuthMethod: AuthMethodBearerToken,
+		AMR:        []string{"mfa"},
 	}
 
 	cases := []struct {
@@ -125,6 +243,12 @@ func TestValidateDecisionFailClosed(t *testing.T) {
 		{
 			name:      "unauthenticated rejected",
 			principal: Principal{},
+			req:       DecisionRequest{StoryID: "c1/s1", Decision: DecisionApprove},
+			wantCode:  ErrCodeUnauthorized,
+		},
+		{
+			name:      "unsealed struct literal approver rejected",
+			principal: unsealedApprover,
 			req:       DecisionRequest{StoryID: "c1/s1", Decision: DecisionApprove},
 			wantCode:  ErrCodeUnauthorized,
 		},

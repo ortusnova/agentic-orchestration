@@ -433,11 +433,10 @@ func makeTreeWritable(root string) error {
 	defer func() { _ = r.Close() }()
 	_ = os.Chmod(root, 0o700) // #nosec G302 -- workspace root directory needs owner rwx for cleanup
 	return filepath.WalkDir(root, func(p string, d os.DirEntry, werr error) error {
-		if werr != nil || !d.IsDir() || p == root {
-			return nil
-		}
-		if rel, rerr := filepath.Rel(root, p); rerr == nil && rel != "." {
-			_ = r.Chmod(rel, 0o700) // #nosec G302 -- directory needs owner rwx for traversal and cleanup
+		if werr == nil && d.IsDir() && p != root {
+			if rel, rerr := filepath.Rel(root, p); rerr == nil && rel != "." {
+				_ = r.Chmod(rel, 0o700) // #nosec G302 -- directory needs owner rwx for traversal and cleanup
+			}
 		}
 		return nil
 	})

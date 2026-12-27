@@ -8,6 +8,8 @@ import (
 	"net/http"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 )
 
 const defaultSSEHeartbeatInterval = 15 * time.Second
@@ -24,34 +26,20 @@ func (r *ProjectRegistry) RegisterProjectRoutes(mux *http.ServeMux, auth *Authen
 	if auth == nil {
 		return
 	}
-	mux.Handle("GET /api/projects", auth.RequireOperator(http.HandlerFunc(r.handleListProjects)))
-	mux.Handle("GET /api/projects/{slug}", auth.RequireOperator(http.HandlerFunc(r.handleGetProject)))
-	mux.Handle("POST /api/projects/{slug}/sync/retry", auth.RequireOrigin(auth.RequireOperator(http.HandlerFunc(r.handleSyncRetry))))
-	mux.Handle("GET /api/projects/{slug}/validation", auth.RequireOperator(http.HandlerFunc(r.handleValidation)))
-	mux.Handle("GET /api/projects/{slug}/graph", auth.RequireOperator(http.HandlerFunc(r.handleGraph)))
-	mux.Handle("GET /api/projects/{slug}/events", auth.RequireOperator(http.HandlerFunc(r.handleEvents)))
-	mux.Handle("GET /api/projects/{slug}/changes/{change}/requirements", auth.RequireOperator(http.HandlerFunc(r.handleChangeRequirements)))
+	tr := NewTypedRouter(mux, auth)
+	tr.HandleTenantFunc("GET /api/projects", RouteSecurity{Role: domain.RoleOperator, AuditAction: "project.list"}, r.handleListProjects)
+	tr.HandleTenantFunc("GET /api/projects/{slug}", RouteSecurity{Role: domain.RoleOperator, AuditAction: "project.get"}, r.handleGetProject)
+	tr.HandleTenantFunc("POST /api/projects/{slug}/sync/retry", RouteSecurity{Role: domain.RoleOperator, AuditAction: "project.sync.retry"}, r.handleSyncRetry)
+	tr.HandleTenantFunc("GET /api/projects/{slug}/validation", RouteSecurity{Role: domain.RoleOperator, AuditAction: "project.validation"}, r.handleValidation)
+	tr.HandleTenantFunc("GET /api/projects/{slug}/graph", RouteSecurity{Role: domain.RoleOperator, AuditAction: "project.graph"}, r.handleGraph)
+	tr.HandleTenantFunc("GET /api/projects/{slug}/events", RouteSecurity{Role: domain.RoleOperator, AuditAction: "project.events"}, r.handleEvents)
+	tr.HandleTenantFunc("GET /api/projects/{slug}/changes/{change}/requirements", RouteSecurity{Role: domain.RoleOperator, AuditAction: "project.change.requirements"}, r.handleChangeRequirements)
 }
 
 func (r *ProjectRegistry) projectSummary(ctx context.Context, ps *projectState) ProjectSummary {
-	var g MergedGraph
-	if r.multiTenant {
-		rebuilt, err := r.rebuildOne(ctx, ps.cfg.Slug)
-		if err == nil {
-			g = rebuilt
-		} else {
-			g = emptyMergedGraph(r.nowFn().UTC())
-		}
-	} else {
-		ps.mu.RLock()
-		needInit := ps.version == 0
-		ps.mu.RUnlock()
-		if needInit {
-			_, _ = r.rebuildOne(ctx, ps.cfg.Slug)
-		}
-		ps.mu.RLock()
-		g = ps.graph
-		ps.mu.RUnlock()
+	g, err := r.rebuildOne(ctx, ps.cfg.Slug)
+	if err != nil {
+		g = emptyMergedGraph(r.nowFn().UTC())
 	}
 	epics := 0
 	stories := 0

@@ -215,6 +215,23 @@ onto.Play(ref.component("api_store_system")) {
     ]
 }
 
+onto.Play(ref.component("api_service")) {
+    roles = [onto.arch_ref("control_plane_feature"), onto.arch_ref("core_service")]
+    traits = [onto.trait_ref("injectable")]
+    relates = [
+        onto.Relation { verb = "opens_uow_via", target = ref.component("api_store_system"), via = "Store.System / Store.Read / Store.WithTx" }
+        onto.Relation { verb = "uses_repos", target = ref.component("api_store_tenant"), via = "Repos" }
+    ]
+}
+
+onto.Play(ref.component("ao_admin")) {
+    roles = [onto.arch_ref("control_plane_feature")]
+    relates = [
+        onto.Relation { verb = "calls_service", target = ref.component("api_service"), via = "TenantService" }
+        onto.Relation { verb = "opens_store", target = ref.component("api_store_system"), via = "store.Open" }
+    ]
+}
+
 onto.Play(ref.component("api_http")) {
     roles = [onto.arch_ref("control_plane_feature"), onto.arch_ref("wire_format")]
     relates = [

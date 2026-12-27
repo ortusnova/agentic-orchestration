@@ -45,7 +45,7 @@ func main() {
 }
 
 func usage(w io.Writer) {
-	fmt.Fprintln(w, "usage: worker-daemon version | run -config FILE | check -config FILE | check -workflows FILE [-release-steward FILE] [-workclasses FILE] [-steward-roles ROLES] [-dry-run] | run -workflows FILE [-release-steward FILE] [-workclasses FILE] [-steward-roles ROLES] [-dry-run] [-register-workflows]")
+	_, _ = fmt.Fprintln(w, "usage: worker-daemon version | run -config FILE | check -config FILE | check -workflows FILE [-release-steward FILE] [-workclasses FILE] [-steward-roles ROLES] [-dry-run] | run -workflows FILE [-release-steward FILE] [-workclasses FILE] [-steward-roles ROLES] [-dry-run] [-register-workflows]")
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
@@ -114,23 +114,23 @@ func run(args []string, stdout, stderr io.Writer) int {
 
 		cfg, err := loadConfig(*configPath)
 		if err != nil {
-			fmt.Fprintln(stderr, err)
+			_, _ = fmt.Fprintln(stderr, err)
 			return 1
 		}
 		if hasStewardFlag {
 			if err := applyStewardFlags(&cfg, visited, *workflowsPath, *releasePath, *workClassesPath, parseRoles(*stewardRoles), *dryRun, *registerWorkflows); err != nil {
-				fmt.Fprintln(stderr, err)
+				_, _ = fmt.Fprintln(stderr, err)
 				return 1
 			}
 		}
 		if args[0] == "check" {
 			if cfg.Hatchet != nil && (cfg.Hatchet.StewardWorkflowsConfig != "" || cfg.Hatchet.ReleaseStewardConfig != "") {
 				if _, err := daemon.LoadStewardRunner(cfg, nil, slog.New(slog.DiscardHandler)); err != nil {
-					fmt.Fprintln(stderr, err)
+					_, _ = fmt.Fprintln(stderr, err)
 					return 1
 				}
 			}
-			fmt.Fprintf(stdout, "%s: ok\n", *configPath)
+			_, _ = fmt.Fprintf(stdout, "%s: ok\n", *configPath)
 			return 0
 		}
 		return serve(cfg, stderr)
@@ -145,7 +145,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 func runSteward(mode, workflowsPath, releasePath, workClassesPath string, roles []string, dryRun, registerWorkflows bool, stdout, stderr io.Writer) int {
 	cfg, err := steward.LoadRunnerConfigFiles(workflowsPath, releasePath, workClassesPath, dryRun)
 	if err != nil {
-		fmt.Fprintln(stderr, err)
+		_, _ = fmt.Fprintln(stderr, err)
 		return 1
 	}
 	cfg.Roles = roles
@@ -159,7 +159,7 @@ func runSteward(mode, workflowsPath, releasePath, workClassesPath string, roles 
 	}
 	runner, err := steward.NewRunner(cfg, deps)
 	if err != nil {
-		fmt.Fprintln(stderr, err)
+		_, _ = fmt.Fprintln(stderr, err)
 		return 1
 	}
 
@@ -176,7 +176,7 @@ func runSteward(mode, workflowsPath, releasePath, workClassesPath string, roles 
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
 		if err := enc.Encode(summary); err != nil {
-			fmt.Fprintln(stderr, err)
+			_, _ = fmt.Fprintln(stderr, err)
 			return 1
 		}
 		return 0
@@ -195,7 +195,7 @@ func runSteward(mode, workflowsPath, releasePath, workClassesPath string, roles 
 		slog.Bool("dry_run", cfg.Workflows.DryRun || cfg.ForceDryRun),
 	)
 	if err := runner.Run(ctx); err != nil && ctx.Err() == nil {
-		fmt.Fprintln(stderr, err)
+		_, _ = fmt.Fprintln(stderr, err)
 		return 1
 	}
 	return 0
@@ -298,7 +298,7 @@ func printVersion(w io.Writer) {
 	for i, v := range protocol.Versions {
 		vs[i] = strconv.Itoa(v)
 	}
-	fmt.Fprintf(w, "worker-daemon %s\nworker API protocol %s\n", version, strings.Join(vs, ", "))
+	_, _ = fmt.Fprintf(w, "worker-daemon %s\nworker API protocol %s\n", version, strings.Join(vs, ", "))
 }
 
 func buildBackend(cfg config.Config, log *slog.Logger) (machine.Backend, error) {

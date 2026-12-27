@@ -1,6 +1,7 @@
 package acpgateway
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -12,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -19,6 +21,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/billing"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // Route paths exposed by acp-gateway.
@@ -48,13 +51,13 @@ type Config struct {
 	ControlPlaneURL string
 	// ControlToken is the shared control token authenticating /v1/acp/session,
 	// /v1/acp/breaker/reset, /v1/sandbox/register, and control-plane introspection.
-	ControlToken string
+	ControlToken secret.Secret
 	// ControlTokenFile is read when ControlToken is empty.
 	ControlTokenFile string
 	// WorkerToken optionally supplies a least-privilege worker-fabric token
 	// accepted ONLY on /v1/acp/session, /v1/sandbox/register, and /v1/sandbox/tunnel
 	// (never on /v1/acp/status, /v1/acp/breaker/reset, or provider custody routes).
-	WorkerToken string
+	WorkerToken secret.Secret
 	// WorkerTokenFile is read when WorkerToken is empty.
 	WorkerTokenFile string
 	// IdentityHeader is Pomerium's worker identity header (defaults to
@@ -71,6 +74,10 @@ type Config struct {
 	OTLPEndpoint string
 	// DeployEnv tags all OTLP telemetry (deploy.env).
 	DeployEnv string
+	// ProviderRouteLookupFunc optionally resolves enabled tenant-scoped
+	// provider_routes entries from the Control Plane catalog without importing
+	// SQL stores (PRODUCT.md Invariant 11).
+	ProviderRouteLookupFunc func(ctx context.Context, tenantID string) ([]TenantProviderRoute, error)
 	// WorkBaseDir is the base directory for per-session empty workdirs.
 	// Defaults to os.TempDir().
 	WorkBaseDir string
@@ -94,7 +101,7 @@ type Config struct {
 	EgressURL string
 	// EgressToken is an optional bearer token used by pi-http when calling
 	// cp-egress without a caller X-Session-Token.
-	EgressToken string
+	EgressToken secret.Secret
 	// EgressTokenFile is read when EgressToken is empty.
 	EgressTokenFile string
 	// EgressHTTPClient optionally overrides the HTTP client used by pi-http to
@@ -116,12 +123,6 @@ type Config struct {
 	// AllowUnauthenticatedStatus explicitly permits unauthenticated
 	// GET /v1/acp/status calls when RequireStatusAuth is false (dev/test only).
 	AllowUnauthenticatedStatus bool
-	// MultiTenant enables fail-closed tenant enforcement on token introspection
-	// and sandbox/session bindings.
-	MultiTenant bool
-	// DefaultTenantID is the fallback tenant identifier used when MultiTenant == false
-	// (defaults to DefaultTenantID = "default").
-	DefaultTenantID string
 	// CredentialBaseDir overrides the pod-local emptyDir base directory for
 	// OpenBao credential hydration.
 	CredentialBaseDir string
@@ -141,44 +142,56 @@ type UsageSnapshot struct {
 	SubscriptionQuotas  []SubscriptionQuotaStatus          `json:"subscription_quotas"`
 }
 
+type tenantSessionCounters struct {
+	active    int64
+	total     int64
+	fallbacks int64
+}
+
 // Gateway is the centralized control-plane ACP gateway HTTP service.
 type Gateway struct {
-	policy            *PolicyStore
-	drivers           *DriverRegistry
-	proxy             *ConnectProxy
-	sandboxes         *SandboxRegistry
-	breaker           *CircuitBreaker
-	scopedBreakers    *ScopedBreakerRegistry
-	acpSubPool        *ACPSubPool
-	openBaoMu         sync.RWMutex
-	openBao           *OpenBaoCredentialStore
-	custodian         ProviderSecretCustodian
-	requireStatusAuth bool
-	multiTenant       bool
-	defaultTenantID   string
-	egressURL         string
-	egressToken       string
-	egressHTTPClient  *http.Client
-	credBaseDir       string
-	otlp              *otlpExporter
-	introspector      *TokenIntrospector
-	pricing           *billing.PricingConfig
-	estimator         *QuotaEstimator
-	usageMu           sync.Mutex
-	jobUsage          map[string]*billing.SubjectUsage
-	wsUsage           map[string]*billing.SubjectUsage
-	billingModes      map[BillingMode]*BillingModeUsageSummary
-	billingModeJobs   map[BillingMode]map[string]struct{}
-	controlDigest     [sha256.Size]byte
-	workerDigest      [sha256.Size]byte
-	hasWorkerToken    bool
-	identityHeader    string
-	workBaseDir       string
-	now               func() time.Time
-	log               *slog.Logger
+	policy              *PolicyStore
+	drivers             *DriverRegistry
+	proxy               *ConnectProxy
+	sandboxes           *SandboxRegistry
+	breaker             *CircuitBreaker
+	scopedBreakers      *ScopedBreakerRegistry
+	acpSubPool          *ACPSubPool
+	openBaoMu           sync.RWMutex
+	openBao             *OpenBaoCredentialStore
+	custodian           ProviderSecretCustodian
+	requireStatusAuth   bool
+	egressURL           string
+	egressToken         secret.Secret
+	egressHTTPClient    *http.Client
+	credBaseDir         string
+	otlp                *otlpExporter
+	introspector        *TokenIntrospector
+	pricing             *billing.PricingConfig
+	estimator           *QuotaEstimator
+	usageMu             sync.Mutex
+	jobUsage            map[string]*billing.SubjectUsage
+	wsUsage             map[string]*billing.SubjectUsage
+	billingModes        map[BillingMode]*BillingModeUsageSummary
+	billingModeJobs     map[BillingMode]map[string]struct{}
+	tenantSessionsMu    sync.Mutex
+	tenantSessions      map[string]*tenantSessionCounters
+	controlDigest       [sha256.Size]byte
+	workerDigest        [sha256.Size]byte
+	hasWorkerToken      bool
+	identityHeader      string
+	workBaseDir         string
+	providerRouteLookup func(ctx context.Context, tenantID string) ([]TenantProviderRoute, error)
+	now                 func() time.Time
+	log                 *slog.Logger
 
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
+
+	shutdownMu     sync.Mutex
+	shutdownClosed bool
+	shutdownHooks  map[uint64]context.CancelFunc
+	nextHookID     uint64
 
 	activeSessions   atomic.Int64
 	totalSessions    atomic.Int64
@@ -191,6 +204,12 @@ type Gateway struct {
 // New validates configuration, loads declarative policy, starts the internal
 // loopback CONNECT proxy, and returns a ready [Gateway].
 func New(cfg Config, log *slog.Logger) (*Gateway, error) {
+	return NewContext(context.Background(), cfg, log)
+}
+
+// NewContext validates configuration, loads declarative policy, starts the
+// internal loopback CONNECT proxy, and returns a ready [Gateway] bound to ctx.
+func NewContext(ctx context.Context, cfg Config, log *slog.Logger) (*Gateway, error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
@@ -210,7 +229,7 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 		}
 	}
 
-	controlToken := strings.TrimSpace(cfg.ControlToken)
+	controlToken := strings.TrimSpace(cfg.ControlToken.Expose())
 	if controlToken == "" {
 		if strings.TrimSpace(cfg.ControlTokenFile) == "" {
 			return nil, errors.New("acp-gateway: control_token or control_token_file is required")
@@ -222,7 +241,7 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 		controlToken = tok
 	}
 
-	workerToken := strings.TrimSpace(cfg.WorkerToken)
+	workerToken := strings.TrimSpace(cfg.WorkerToken.Expose())
 	if workerToken == "" && strings.TrimSpace(cfg.WorkerTokenFile) != "" {
 		tok, err := ReadSecret(cfg.WorkerTokenFile)
 		if err != nil {
@@ -236,13 +255,12 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 		workerDigest = sha256.Sum256([]byte(workerToken))
 	}
 
-	introspector, err := NewTokenIntrospector(strings.TrimSpace(cfg.ControlPlaneURL), controlToken, cfg.AllowedTunnelFlows, cfg.ControlPlaneHTTPClient)
+	introspector, err := NewTokenIntrospector(strings.TrimSpace(cfg.ControlPlaneURL), secret.New(controlToken), cfg.AllowedTunnelFlows, cfg.ControlPlaneHTTPClient)
 	if err != nil {
 		return nil, err
 	}
-	introspector.SetTenantConfig(cfg.MultiTenant, cfg.DefaultTenantID)
 
-	baseCtx, baseCancel := context.WithCancel(context.Background())
+	baseCtx, baseCancel := context.WithCancel(ctx)
 	proxy, err := StartConnectProxy(baseCtx, store, cfg.ProxyDial, log)
 	if err != nil {
 		baseCancel()
@@ -281,7 +299,7 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 		workBase = os.TempDir()
 	}
 
-	egressToken := strings.TrimSpace(cfg.EgressToken)
+	egressToken := strings.TrimSpace(cfg.EgressToken.Expose())
 	if egressToken == "" && strings.TrimSpace(cfg.EgressTokenFile) != "" {
 		tok, err := ReadSecret(cfg.EgressTokenFile)
 		if err != nil {
@@ -304,9 +322,6 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 	if openBaoCfg.HydrationBaseDir == "" && strings.TrimSpace(cfg.CredentialBaseDir) != "" {
 		openBaoCfg.HydrationBaseDir = strings.TrimSpace(cfg.CredentialBaseDir)
 	}
-	if cfg.MultiTenant {
-		openBaoCfg.MultiTenant = true
-	}
 	openBaoStore, err := NewOpenBaoCredentialStore(openBaoCfg, log)
 	if err != nil {
 		baseCancel()
@@ -320,39 +335,39 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 	}
 
 	g := &Gateway{
-		policy:            store,
-		drivers:           drivers,
-		proxy:             proxy,
-		sandboxes:         NewSandboxRegistry(SandboxRegistryConfig{ClusterSuffixes: cfg.ClusterSuffixes, AllowLoopbackURL: cfg.AllowLoopbackSandboxURL, Now: nowFn}),
-		breaker:           NewCircuitBreaker(nowFn),
-		scopedBreakers:    NewScopedBreakerRegistry(nowFn),
-		openBao:           openBaoStore,
-		custodian:         custodian,
-		requireStatusAuth: cfg.RequireStatusAuth || !cfg.AllowUnauthenticatedStatus,
-		multiTenant:       cfg.MultiTenant,
-		defaultTenantID:   strings.TrimSpace(cfg.DefaultTenantID),
-		egressURL:         strings.TrimRight(strings.TrimSpace(cfg.EgressURL), "/"),
-		egressToken:       egressToken,
-		egressHTTPClient:  cfg.EgressHTTPClient,
-		credBaseDir:       strings.TrimSpace(cfg.CredentialBaseDir),
-		otlp:              newOTLPExporter(cfg.OTLPEndpoint, cfg.DeployEnv, log),
-		introspector:      introspector,
-		pricing:           pricing,
-		estimator:         estimator,
-		jobUsage:          map[string]*billing.SubjectUsage{},
-		wsUsage:           map[string]*billing.SubjectUsage{},
-		billingModes:      map[BillingMode]*BillingModeUsageSummary{},
-		billingModeJobs:   map[BillingMode]map[string]struct{}{},
-		controlDigest:     sha256.Sum256([]byte(controlToken)),
-		workerDigest:      workerDigest,
-		hasWorkerToken:    hasWorkerToken,
-		identityHeader:    cmp.Or(strings.TrimSpace(cfg.IdentityHeader), DefaultIdentityHeader),
-		workBaseDir:       workBase,
-		now:               nowFn,
-		log:               log,
-		baseCtx:           baseCtx,
-		baseCancel:        baseCancel,
+		policy:              store,
+		drivers:             drivers,
+		proxy:               proxy,
+		sandboxes:           NewSandboxRegistry(SandboxRegistryConfig{ClusterSuffixes: cfg.ClusterSuffixes, AllowLoopbackURL: cfg.AllowLoopbackSandboxURL, Now: nowFn}),
+		breaker:             NewCircuitBreaker(nowFn),
+		scopedBreakers:      NewScopedBreakerRegistry(nowFn),
+		openBao:             openBaoStore,
+		custodian:           custodian,
+		requireStatusAuth:   cfg.RequireStatusAuth || !cfg.AllowUnauthenticatedStatus,
+		egressURL:           strings.TrimRight(strings.TrimSpace(cfg.EgressURL), "/"),
+		egressToken:         secret.New(egressToken),
+		egressHTTPClient:    cfg.EgressHTTPClient,
+		credBaseDir:         strings.TrimSpace(cfg.CredentialBaseDir),
+		introspector:        introspector,
+		pricing:             pricing,
+		estimator:           estimator,
+		jobUsage:            map[string]*billing.SubjectUsage{},
+		wsUsage:             map[string]*billing.SubjectUsage{},
+		billingModes:        map[BillingMode]*BillingModeUsageSummary{},
+		billingModeJobs:     map[BillingMode]map[string]struct{}{},
+		tenantSessions:      map[string]*tenantSessionCounters{},
+		controlDigest:       sha256.Sum256([]byte(controlToken)),
+		workerDigest:        workerDigest,
+		hasWorkerToken:      hasWorkerToken,
+		identityHeader:      cmp.Or(strings.TrimSpace(cfg.IdentityHeader), DefaultIdentityHeader),
+		workBaseDir:         workBase,
+		providerRouteLookup: cfg.ProviderRouteLookupFunc,
+		now:                 nowFn,
+		log:                 log,
+		baseCtx:             baseCtx,
+		baseCancel:          baseCancel,
 	}
+	g.otlp = newOTLPExporterWithHook(ctx, cfg.OTLPEndpoint, cfg.DeployEnv, log, g.recordTenantSessionEvent)
 	g.acpSubPool = NewACPSubPool(baseCtx, workBase, g.openBaoStore, nowFn, log)
 	return g, nil
 }
@@ -403,6 +418,30 @@ func (g *Gateway) openBaoStore() *OpenBaoCredentialStore {
 // process pool (for stats and deterministic clock sweeps in tests).
 func (g *Gateway) ACPSubPool() *ACPSubPool { return g.acpSubPool }
 
+// bindShutdown registers cancel to run when the gateway closes, returning an
+// idempotent unregister function. If the gateway is already closing, cancel is
+// invoked immediately.
+func (g *Gateway) bindShutdown(cancel context.CancelFunc) func() {
+	g.shutdownMu.Lock()
+	if g.shutdownClosed {
+		g.shutdownMu.Unlock()
+		cancel()
+		return func() {}
+	}
+	if g.shutdownHooks == nil {
+		g.shutdownHooks = make(map[uint64]context.CancelFunc)
+	}
+	g.nextHookID++
+	id := g.nextHookID
+	g.shutdownHooks[id] = cancel
+	g.shutdownMu.Unlock()
+	return func() {
+		g.shutdownMu.Lock()
+		delete(g.shutdownHooks, id)
+		g.shutdownMu.Unlock()
+	}
+}
+
 // Run sweeps expired sandbox leases and idle multiplexed acp-sub processes
 // until ctx is cancelled, then closes the gateway cleanly.
 func (g *Gateway) Run(ctx context.Context) {
@@ -411,13 +450,15 @@ func (g *Gateway) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			g.Close()
+			closeCtx, cancelClose := context.WithTimeout(context.WithoutCancel(ctx), defaultRetireSyncTimeout)
+			g.CloseContext(closeCtx)
+			cancelClose()
 			return
 		case <-ticker.C:
 			now := g.now()
 			g.sandboxes.Sweep(now)
 			if g.acpSubPool != nil {
-				g.acpSubPool.SweepIdle(now)
+				g.acpSubPool.SweepIdleContext(ctx, now)
 			}
 		}
 	}
@@ -427,11 +468,30 @@ func (g *Gateway) Run(ctx context.Context) {
 // CONNECT proxy, in-memory sandbox registrations/tokens, and flushes OTLP
 // telemetry.
 func (g *Gateway) Close() {
+	closeCtx, cancelClose := context.WithTimeout(context.WithoutCancel(g.baseCtx), defaultRetireSyncTimeout)
+	defer cancelClose()
+	g.CloseContext(closeCtx)
+}
+
+// CloseContext tears down active sessions, pooled acp-sub processes, the
+// loopback CONNECT proxy, in-memory sandbox registrations/tokens, and flushes
+// OTLP telemetry, bounding pool teardown against ctx.
+func (g *Gateway) CloseContext(ctx context.Context) {
 	g.closeOnce.Do(func() {
+		g.shutdownMu.Lock()
+		g.shutdownClosed = true
+		hooks := g.shutdownHooks
+		g.shutdownHooks = nil
+		g.shutdownMu.Unlock()
+		for _, fn := range hooks {
+			fn()
+		}
 		g.baseCancel()
 		g.sessionsWG.Wait()
 		if g.acpSubPool != nil {
-			g.acpSubPool.Close()
+			poolCtx, cancelPool := context.WithTimeout(context.WithoutCancel(ctx), defaultRetireSyncTimeout)
+			g.acpSubPool.CloseContext(poolCtx)
+			cancelPool()
 		}
 		_ = g.proxy.Close()
 		g.sandboxes.Close()
@@ -449,7 +509,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case PathACPBreakerReset:
 		g.serveBreakerReset(w, r)
 	case PathACPSession:
-		g.serveACPSession(w, r)
+		g.serveACPSessionWithTenantAccounting(w, r)
 	case PathProviders, PathACPCatalog:
 		g.serveProviders(w, r)
 	case PathSandboxTunnel:
@@ -508,19 +568,9 @@ func usageSnapshotKey(tenantFilter string, u *billing.SubjectUsage) string {
 	return u.TenantID + "/" + u.ID
 }
 
-// openBaoTenant returns the tenant prefix to use for OpenBao KV v2 paths:
-// always non-empty in MultiTenant mode, or the explicit tenant when supplied,
-// preserving legacy users/<uid>/<provider> paths when single-tenant callers
-// omit an explicit tenant.
+// openBaoTenant returns the trimmed verified tenant prefix for OpenBao KV v2 paths.
 func (g *Gateway) openBaoTenant(tenantID string) string {
-	t := strings.TrimSpace(tenantID)
-	if g.multiTenant {
-		return t
-	}
-	if t == effectiveDefaultTenantID(g.defaultTenantID) {
-		return ""
-	}
-	return t
+	return strings.TrimSpace(tenantID)
 }
 
 // SessionStats summarizes ACP gateway session counts.
@@ -739,6 +789,149 @@ func (g *Gateway) recordQuotaTripForTenant(tenantID string, resolved ResolvedPol
 	return &snap
 }
 
+type sessionAccountingResponseWriter struct {
+	http.ResponseWriter
+	onHijack func()
+	once     sync.Once
+}
+
+func (w *sessionAccountingResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *sessionAccountingResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	if w.onHijack != nil {
+		w.once.Do(w.onHijack)
+	}
+	return conn, rw, nil
+}
+
+func (g *Gateway) resolveHijackedSessionTenant(r *http.Request) string {
+	pc := parsePrincipalContextFromRequest(r)
+	t := strings.TrimSpace(pc.TenantID)
+	if t == "" {
+		if key, err := parseSandboxKeyFromRequest(r); err == nil {
+			g.sandboxes.mu.RLock()
+			for _, e := range g.sandboxes.entries {
+				if e.claimed &&
+					e.key.DispatchID == key.DispatchID &&
+					e.key.JobID == key.JobID &&
+					e.key.Attempt == key.Attempt {
+					t = strings.TrimSpace(cmp.Or(e.key.TenantID, e.tenantID))
+					break
+				}
+			}
+			g.sandboxes.mu.RUnlock()
+		}
+	}
+	resolved, _ := resolveTenantID(t)
+	return strings.TrimSpace(resolved)
+}
+
+func (g *Gateway) serveACPSessionWithTenantAccounting(w http.ResponseWriter, r *http.Request) {
+	var trackedTenant string
+	wrapped := &sessionAccountingResponseWriter{
+		ResponseWriter: w,
+		onHijack: func() {
+			t := g.resolveHijackedSessionTenant(r)
+			if t == "" {
+				return
+			}
+			g.tenantSessionsMu.Lock()
+			c, ok := g.tenantSessions[t]
+			if !ok {
+				c = &tenantSessionCounters{}
+				g.tenantSessions[t] = c
+			}
+			c.active++
+			c.total++
+			g.tenantSessionsMu.Unlock()
+			trackedTenant = t
+		},
+	}
+	defer func() {
+		if trackedTenant == "" {
+			return
+		}
+		g.tenantSessionsMu.Lock()
+		if c := g.tenantSessions[trackedTenant]; c != nil && c.active > 0 {
+			c.active--
+		}
+		g.tenantSessionsMu.Unlock()
+	}()
+	g.serveACPSession(wrapped, r)
+}
+
+func (g *Gateway) recordTenantSessionEvent(ev OTLPEvent) {
+	if ev.FallbackCount == 0 {
+		return
+	}
+	t := strings.TrimSpace(ev.TenantID)
+	if t == "" {
+		return
+	}
+	g.tenantSessionsMu.Lock()
+	c, ok := g.tenantSessions[t]
+	if !ok {
+		c = &tenantSessionCounters{}
+		g.tenantSessions[t] = c
+	}
+	c.fallbacks += ev.FallbackCount
+	g.tenantSessionsMu.Unlock()
+}
+
+func (g *Gateway) sandboxStatsForTenant(tenantID string) SandboxStats {
+	t := strings.TrimSpace(tenantID)
+	if t == "" {
+		return g.sandboxes.Stats()
+	}
+	g.sandboxes.mu.RLock()
+	defer g.sandboxes.mu.RUnlock()
+	var s SandboxStats
+	for _, e := range g.sandboxes.entries {
+		if e.key.TenantID != t && e.tenantID != t {
+			continue
+		}
+		s.Registered++
+		switch e.mode {
+		case SandboxModeTunnel:
+			s.TunnelCount++
+		case SandboxModeHTTP:
+			s.HTTPCount++
+		}
+		if e.claimed {
+			s.Claimed++
+		}
+	}
+	return s
+}
+
+func (g *Gateway) sessionStatsForTenant(tenantID string) SessionStats {
+	t := strings.TrimSpace(tenantID)
+	if t == "" {
+		return SessionStats{
+			Active:    g.activeSessions.Load(),
+			Total:     g.totalSessions.Load(),
+			Fallbacks: g.fallbackSessions.Load(),
+		}
+	}
+	g.tenantSessionsMu.Lock()
+	var stats SessionStats
+	if c := g.tenantSessions[t]; c != nil {
+		stats = SessionStats{
+			Active:    c.active,
+			Total:     c.total,
+			Fallbacks: c.fallbacks,
+		}
+	}
+	g.tenantSessionsMu.Unlock()
+	return stats
+}
+
 func (g *Gateway) serveStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
@@ -757,29 +950,41 @@ func (g *Gateway) serveStatus(w http.ResponseWriter, r *http.Request) {
 		requestTenantHeader(r),
 		strings.TrimSpace(r.URL.Query().Get("tenant_id")),
 	)
-	if g.multiTenant && tenantID == "" {
-		writeJSONError(w, http.StatusBadRequest, "tenant_id is required for status in multi-tenant mode")
+	if tenantID == "" {
+		writeJSONError(w, http.StatusBadRequest, "tenant_id is required for status")
 		return
 	}
 	pol := g.policy.Current()
 	usage := g.UsageSnapshotForTenant(tenantID)
-	var scopedBreakers map[string]BreakerStatus
-	if tenantID != "" {
-		scopedBreakers = g.scopedBreakers.StatusForTenant(tenantID)
+	scopedBreakers := g.scopedBreakers.StatusForTenant(tenantID)
+	breaker := BreakerStatus{TenantID: tenantID, State: BreakerStateClosed}
+	if len(scopedBreakers) > 0 {
+		keys := make([]string, 0, len(scopedBreakers))
+		for k := range scopedBreakers {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			if st := scopedBreakers[k]; st.State == BreakerStateOpen {
+				breaker = st
+				break
+			}
+		}
 	}
+	sandboxStats := g.sandboxStatsForTenant(tenantID)
+	// Proxy CONNECT metrics are process-global; never expose cross-tenant totals on tenant-scoped status.
+	proxyStats := ConnectProxyStats{}
+	sessionStats := g.sessionStatsForTenant(tenantID)
+	poolStats := g.acpSubPool.StatsForTenant(tenantID)
 	writeJSON(w, http.StatusOK, StatusResponse{
-		TenantID:       tenantID,
-		Policy:         pol.Summary(),
-		Breaker:        g.breaker.Status(),
-		ScopedBreakers: scopedBreakers,
-		Sandbox:        g.sandboxes.Stats(),
-		Proxy:          g.proxy.Stats(),
-		Session: SessionStats{
-			Active:    g.activeSessions.Load(),
-			Total:     g.totalSessions.Load(),
-			Fallbacks: g.fallbackSessions.Load(),
-		},
-		Pool:               g.acpSubPool.Stats(),
+		TenantID:           tenantID,
+		Policy:             pol.Summary(),
+		Breaker:            breaker,
+		ScopedBreakers:     scopedBreakers,
+		Sandbox:            sandboxStats,
+		Proxy:              proxyStats,
+		Session:            sessionStats,
+		Pool:               poolStats,
 		Usage:              usage,
 		BillingModes:       usage.BillingModes,
 		SubscriptionQuotas: usage.SubscriptionQuotas,
@@ -802,23 +1007,16 @@ func (g *Gateway) serveBreakerReset(w http.ResponseWriter, r *http.Request) {
 		requestTenantHeader(r),
 		strings.TrimSpace(r.URL.Query().Get("tenant_id")),
 	)
-	if g.multiTenant && tenantID == "" {
-		writeJSONError(w, http.StatusBadRequest, "tenant_id is required to reset circuit breakers in multi-tenant mode")
+	if tenantID == "" {
+		writeJSONError(w, http.StatusBadRequest, "tenant_id is required to reset circuit breakers")
 		return
 	}
-	if tenantID != "" {
-		resetCount := g.scopedBreakers.ResetTenant(tenantID)
-		g.log.Info("acp-gateway: tenant circuit breakers reset by operator",
-			slog.String("tenant_id", tenantID),
-			slog.Int("reset_count", resetCount),
-		)
-		writeJSON(w, http.StatusOK, BreakerStatus{TenantID: tenantID, State: BreakerStateClosed})
-		return
-	}
-	snap := g.breaker.Reset()
-	g.scopedBreakers.ResetAll()
-	g.log.Info("acp-gateway: circuit breaker reset by operator")
-	writeJSON(w, http.StatusOK, snap)
+	resetCount := g.scopedBreakers.ResetTenant(tenantID)
+	g.log.Info("acp-gateway: tenant circuit breakers reset by operator",
+		slog.String("tenant_id", tenantID),
+		slog.Int("reset_count", resetCount),
+	)
+	writeJSON(w, http.StatusOK, BreakerStatus{TenantID: tenantID, State: BreakerStateClosed})
 }
 
 func (g *Gateway) serveSandboxTunnel(w http.ResponseWriter, r *http.Request) {
@@ -855,7 +1053,7 @@ func (g *Gateway) serveSandboxTunnel(w http.ResponseWriter, r *http.Request) {
 
 	jobTok := bearerToken(r.Header.Get("Authorization"))
 	if jobTok == "" {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="sortie-job"`)
+		w.Header().Set("WWW-Authenticate", `Bearer realm="ao-job"`)
 		writeJSONError(w, http.StatusUnauthorized, "missing job bearer token")
 		return
 	}
@@ -900,9 +1098,9 @@ func (g *Gateway) serveSandboxTunnel(w http.ResponseWriter, r *http.Request) {
 	} else {
 		candidateTenant := cmp.Or(TenantIDFromContext(r.Context()), requestTenantHeader(r))
 		var ok bool
-		tenantID, ok = resolveTenantID(candidateTenant, g.multiTenant, g.defaultTenantID)
+		tenantID, ok = resolveTenantID(candidateTenant)
 		if !ok {
-			writeJSONError(w, http.StatusForbidden, "sandbox tunnel lacks required tenant_id in multi-tenant mode")
+			writeJSONError(w, http.StatusForbidden, "sandbox tunnel lacks required tenant_id")
 			return
 		}
 	}
@@ -1051,9 +1249,9 @@ func (g *Gateway) serveSandboxRegister(w http.ResponseWriter, r *http.Request) {
 				strings.TrimSpace(req.TenantID),
 			)
 			var ok bool
-			tenantID, ok = resolveTenantID(candidateTenant, g.multiTenant, g.defaultTenantID)
+			tenantID, ok = resolveTenantID(candidateTenant)
 			if !ok {
-				writeJSONError(w, http.StatusForbidden, "sandbox registration lacks required tenant_id in multi-tenant mode")
+				writeJSONError(w, http.StatusForbidden, "sandbox registration lacks required tenant_id")
 				return
 			}
 		}
@@ -1097,9 +1295,9 @@ func (g *Gateway) serveSandboxRegister(w http.ResponseWriter, r *http.Request) {
 		} else {
 			candidateTenant := cmp.Or(TenantIDFromContext(r.Context()), requestTenantHeader(r), key.TenantID)
 			var ok bool
-			deleteTenant, ok = resolveTenantID(candidateTenant, g.multiTenant, g.defaultTenantID)
+			deleteTenant, ok = resolveTenantID(candidateTenant)
 			if !ok {
-				writeJSONError(w, http.StatusForbidden, "sandbox deletion lacks required tenant_id in multi-tenant mode")
+				writeJSONError(w, http.StatusForbidden, "sandbox deletion lacks required tenant_id")
 				return
 			}
 		}
@@ -1222,7 +1420,7 @@ func hasSandboxKeyInRequest(r *http.Request) bool {
 			return true
 		}
 	}
-	for _, h := range []string{HeaderDispatchID, HeaderSortieDispatchID, HeaderJobID, HeaderAttempt} {
+	for _, h := range []string{HeaderDispatchID, HeaderJobID, HeaderAttempt} {
 		if strings.TrimSpace(r.Header.Get(h)) != "" {
 			return true
 		}
@@ -1235,7 +1433,6 @@ func parseSandboxKeyFromRequest(r *http.Request) (SandboxKey, error) {
 	dispatchID := cmp.Or(
 		strings.TrimSpace(q.Get("dispatch_id")),
 		strings.TrimSpace(r.Header.Get(HeaderDispatchID)),
-		strings.TrimSpace(r.Header.Get(HeaderSortieDispatchID)),
 	)
 	jobID := cmp.Or(strings.TrimSpace(q.Get("job_id")), strings.TrimSpace(r.Header.Get(HeaderJobID)))
 	attemptStr := cmp.Or(strings.TrimSpace(q.Get("attempt")), strings.TrimSpace(r.Header.Get(HeaderAttempt)))
@@ -1269,7 +1466,6 @@ func validateSandboxKeyConsistency(r *http.Request, key SandboxKey) error {
 	}{
 		{"query dispatch_id", q.Get("dispatch_id"), key.DispatchID},
 		{HeaderDispatchID, r.Header.Get(HeaderDispatchID), key.DispatchID},
-		{HeaderSortieDispatchID, r.Header.Get(HeaderSortieDispatchID), key.DispatchID},
 		{"query job_id", q.Get("job_id"), key.JobID},
 		{HeaderJobID, r.Header.Get(HeaderJobID), key.JobID},
 	} {

@@ -91,9 +91,9 @@ func ValidateSessionTransition(from, to SessionStatus) error {
 // Session represents a unified sandbox session (interactive, autonomous, or
 // hybrid) persisted in interactive_sessions.
 type Session struct {
-	ID                 string
+	ID                 SessionID
 	Mode               SessionMode
-	WorkstreamID       string
+	WorkstreamID       WorkstreamID
 	OwnerPrincipal     string
 	OwnerKey           string
 	OwnerGroups        []string
@@ -139,7 +139,7 @@ func IsValidSessionGrantKind(k SessionGrantKind) bool {
 // SessionGrant is a time-bounded capability or path grant attached to a Session.
 type SessionGrant struct {
 	ID        string
-	SessionID string
+	SessionID SessionID
 	GrantKind SessionGrantKind
 	Target    string
 	GrantedBy string
@@ -160,7 +160,7 @@ func (g SessionGrant) IsActive(now time.Time) bool {
 // SessionEvent is one ordered audit/lifecycle event emitted for a Session.
 type SessionEvent struct {
 	Seq       int64
-	SessionID string
+	SessionID SessionID
 	EventType string
 	Payload   map[string]any
 	CreatedAt time.Time

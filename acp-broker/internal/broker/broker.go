@@ -564,6 +564,8 @@ func (b *Broker) handle(ev event, toDriver, toAgent func([]byte)) {
 		b.onCommand(ev, toDriver, toAgent)
 		// A command over HTTP may take the floor with nobody watching.
 		b.armHandbackGrace()
+	case evDriverClosed, evAgentClosed:
+		// Handled by the outer loop before calling handle.
 	}
 }
 

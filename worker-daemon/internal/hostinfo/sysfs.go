@@ -102,7 +102,7 @@ func vramMiB(dev string) int {
 	for _, f := range []string{"mem_info_vram_total", "tile0/mem_info_vram_total"} {
 		if n, err := readUintFile(filepath.Join(dev, f)); err == nil {
 			mib := min(n/(1<<20), math.MaxInt)
-			return int(mib) //nolint:gosec // clamped to MaxInt
+			return int(mib)
 		}
 	}
 	return 0

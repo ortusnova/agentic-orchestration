@@ -53,11 +53,10 @@ func (hostSource) BootTime() Duration {
 
 // Stat reads /proc/stat's aggregated cpu line.
 func (hs hostSource) Stat() (CPUTicks, bool, error) {
-	b, err := os.ReadFile("/proc/stat") // #nosec G304 -- a fixed procfs path
-	if err != nil {
-		return CPUTicks{}, false, nil
+	if b, err := os.ReadFile("/proc/stat"); err == nil { // #nosec G304 -- a fixed procfs path
+		return parseProcStat(b, hs.BootTime())
 	}
-	return parseProcStat(b, hs.BootTime())
+	return CPUTicks{}, false, nil
 }
 
 // Pressure reads /proc/pressure/<res>, or the sandbox slice's own
@@ -77,24 +76,20 @@ func (hs hostSource) Pressure(res string) (Pressure, bool, error) {
 	if !cgroup.V2() || !validSlice(hs.slice) {
 		return Pressure{}, false, nil
 	}
-	b, err := os.ReadFile(cgroup.Root + "/" + hs.slice + "/" + res + ".pressure") // #nosec G304 -- validSlice verified above
-	if err != nil {
-		return Pressure{}, false, nil
+	if b, err := os.ReadFile(cgroup.Root + "/" + hs.slice + "/" + res + ".pressure"); err == nil { // #nosec G304 -- validSlice verified above
+		if p, err := parsePSI(b); err == nil {
+			return p, true, nil
+		}
 	}
-	p, err := parsePSI(b)
-	if err != nil {
-		return Pressure{}, false, nil
-	}
-	return p, true, nil
+	return Pressure{}, false, nil
 }
 
 // SwapIn reads /proc/vmstat's pswpin, in pages.
 func (hostSource) SwapIn() (uint64, bool, error) {
-	b, err := os.ReadFile("/proc/vmstat") // #nosec G304 -- a fixed procfs path
-	if err != nil {
-		return 0, false, nil
+	if b, err := os.ReadFile("/proc/vmstat"); err == nil { // #nosec G304 -- a fixed procfs path
+		return parseSwapInPages(b)
 	}
-	return parseSwapInPages(b)
+	return 0, false, nil
 }
 
 // Cgroup reads a cgroup v2 slice: its cpu.stat usage and its memory

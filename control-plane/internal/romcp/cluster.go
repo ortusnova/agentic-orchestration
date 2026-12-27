@@ -15,6 +15,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // ServerNameCluster is the canonical MCP server name for read-only Kubernetes cluster tools.
@@ -23,7 +26,7 @@ const ServerNameCluster = "cluster-ro"
 // ClusterConfig configures the cluster-ro MCP server.
 type ClusterConfig struct {
 	APIServerURL     string              `json:"api_server_url,omitempty"`
-	Token            string              `json:"-"`
+	Token            secret.Secret       `json:"-"`
 	TokenFile        string              `json:"token_file,omitempty"`
 	CAFile           string              `json:"ca_file,omitempty"`
 	DefaultNamespace string              `json:"default_namespace,omitempty"`
@@ -32,18 +35,16 @@ type ClusterConfig struct {
 	MaxResponseBytes int                 `json:"-"`
 	RequestTimeout   time.Duration
 	Authenticator    Authenticator
-	MultiTenant      bool   `json:"-"`
-	DefaultTenantID  string `json:"-"`
 	Logger           *slog.Logger
 	HTTPClient       *http.Client
+	allowLoopback    bool
 }
 
 type clusterClient struct {
 	baseURL          *url.URL
 	defaultNamespace string
-	multiTenant      bool
 	tenantNamespaces map[string][]string
-	bearerToken      string
+	bearerToken      secret.Secret
 	httpClient       *http.Client
 	redactor         *Redactor
 	maxReadBytes     int64
@@ -65,7 +66,7 @@ func (t *k8sGuardTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	}
 	base := t.base
 	if base == nil {
-		base = http.DefaultTransport
+		base = defaultROTransport
 	}
 	return base.RoundTrip(req)
 }
@@ -236,12 +237,21 @@ func NewClusterServer(cfg ClusterConfig) (*Server, error) {
 		if !pool.AppendCertsFromPEM(pemBytes) {
 			return nil, fmt.Errorf("kubernetes ca_file %q: no valid PEM certificates", cfg.CAFile)
 		}
-		tr := http.DefaultTransport.(*http.Transport).Clone()
-		tr.TLSClientConfig = &tls.Config{
-			MinVersion: tls.VersionTLS12,
-			RootCAs:    pool,
-		}
-		baseTransport = tr
+		baseTransport = httpx.NewOutboundTransport(httpx.OutboundPolicy{
+			AllowPrivateNetworks:  true,
+			AllowLoopback:         cfg.allowLoopback,
+			ProxyFromEnv:          true,
+			DialTimeout:           30 * time.Second,
+			KeepAlive:             30 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			IdleConnTimeout:       90 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			MaxIdleConns:          100,
+			TLSConfig: &tls.Config{
+				MinVersion: tls.VersionTLS12,
+				RootCAs:    pool,
+			},
+		})
 	}
 
 	httpClient := &http.Client{
@@ -254,15 +264,14 @@ func NewClusterServer(cfg ClusterConfig) (*Server, error) {
 	if maxResp <= 0 {
 		maxResp = DefaultMaxResponseBytes
 	}
-	maxRead := max(int64(maxResp)*4, 512<<10)
+	maxRead := max(int64(maxResp)*4, DefaultMaxUpstreamReadBytes)
 
 	redactor := NewRedactor(token)
 	cc := &clusterClient{
 		baseURL:          baseURL,
 		defaultNamespace: strings.TrimSpace(cfg.DefaultNamespace),
-		multiTenant:      cfg.MultiTenant,
 		tenantNamespaces: cloneStringSliceMap(cfg.TenantNamespaces),
-		bearerToken:      token,
+		bearerToken:      secret.New(token),
 		httpClient:       httpClient,
 		redactor:         redactor,
 		maxReadBytes:     maxRead,
@@ -367,8 +376,6 @@ func NewClusterServer(cfg ClusterConfig) (*Server, error) {
 		Version:          "1",
 		Instructions:     "Read-only Kubernetes cluster observability server. Strictly HTTP GET only; Kubernetes Secret resources are unconditionally refused.",
 		Authenticator:    cfg.Authenticator,
-		MultiTenant:      cfg.MultiTenant,
-		DefaultTenantID:  cfg.DefaultTenantID,
 		Redactor:         redactor,
 		MaxRequestBytes:  cfg.MaxRequestBytes,
 		MaxResponseBytes: maxResp,
@@ -395,25 +402,21 @@ func (c *clusterClient) resolveNamespace(id Identity, args map[string]any, requi
 	if err != nil {
 		return "", err
 	}
-	if c.multiTenant {
-		tid := strings.TrimSpace(id.TenantID)
-		if tid == "" {
-			return "", fmt.Errorf("%w: verified tenant_id is required on cluster-ro in multi-tenant mode", ErrForbidden)
-		}
-		allowed := c.tenantNamespaces[tid]
-		if len(allowed) == 0 {
-			return "", fmt.Errorf("%w: no Kubernetes namespaces configured for tenant %q", ErrForbidden, tid)
-		}
-		if allNS {
-			return "", fmt.Errorf("%w: all_namespaces is forbidden in multi-tenant mode", ErrForbidden)
-		}
-		if ns == "" {
-			ns = allowed[0]
-		} else if !containsCaseFold(allowed, ns) {
-			return "", fmt.Errorf("%w: namespace %q is not allowed for tenant %q", ErrForbidden, ns, tid)
-		}
-	} else if ns == "" && !allNS {
-		ns = c.defaultNamespace
+	tid := strings.TrimSpace(id.TenantID)
+	if tid == "" {
+		return "", fmt.Errorf("%w: verified tenant_id is required on cluster-ro", ErrForbidden)
+	}
+	allowed := c.tenantNamespaces[tid]
+	if len(allowed) == 0 {
+		return "", fmt.Errorf("%w: no Kubernetes namespaces configured for tenant %q", ErrForbidden, tid)
+	}
+	if allNS {
+		return "", fmt.Errorf("%w: all_namespaces is forbidden", ErrForbidden)
+	}
+	if ns == "" {
+		ns = allowed[0]
+	} else if !containsCaseFold(allowed, ns) {
+		return "", fmt.Errorf("%w: namespace %q is not allowed for tenant %q", ErrForbidden, ns, tid)
 	}
 	if required && ns == "" {
 		return "", fmt.Errorf("%w: missing required %q", ErrBadArgs, "namespace")
@@ -434,8 +437,8 @@ func (c *clusterClient) doGetRaw(ctx context.Context, apiPath string, query url.
 		return nil, false, err
 	}
 	req.Header.Set("Accept", "application/json, text/plain")
-	if c.bearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.bearerToken)
+	if !c.bearerToken.IsEmpty() {
+		req.Header.Set("Authorization", "Bearer "+c.bearerToken.Expose())
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -461,9 +464,12 @@ func (c *clusterClient) doGetRaw(ctx context.Context, apiPath string, query url.
 }
 
 func (c *clusterClient) doGetJSON(ctx context.Context, apiPath string, query url.Values, dst any) error {
-	raw, _, err := c.doGetRaw(ctx, apiPath, query, c.maxReadBytes)
+	raw, truncated, err := c.doGetRaw(ctx, apiPath, query, c.maxReadBytes)
 	if err != nil {
 		return err
+	}
+	if truncated {
+		return fmt.Errorf("kubernetes API response exceeded %d-byte read limit; narrow query with namespace, label_selector, field_selector, or limit", c.maxReadBytes)
 	}
 	if err := json.Unmarshal(raw, dst); err != nil {
 		return fmt.Errorf("kubernetes API returned invalid JSON: %w", err)

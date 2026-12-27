@@ -376,14 +376,14 @@ func TestGatewayConfigResolveFailsClosed(t *testing.T) {
 
 // newGatewayTestGate builds a gate with the declarative gateway configured and
 // no other optional subsystem.
-func newGatewayTestGate(t *testing.T, raw string) (*Gate, *fakeSortie, *syncBuffer) {
+func newGatewayTestGate(t *testing.T, raw string) (*Gate, *fakeControlPlane, *syncBuffer) {
 	t.Helper()
-	sortie := newFakeSortie(t)
+	cp := newFakeControlPlane(t)
 	cfg := mustParseGateway(t, raw)
 	certFile, keyFile := writeTestCAPEM(t, newTestCA(t))
 	logBuf := &syncBuffer{}
 	g, err := New(Config{
-		ControlPlane:     sortie.URL,
+		ControlPlane:     cp.URL,
 		ControlTokenFile: writeSecret(t, "control-token", controlToken),
 		Nono:             "nono:7690",
 		NonoPassFile:     writeSecret(t, "nono-pass", "pass"),
@@ -394,12 +394,12 @@ func newGatewayTestGate(t *testing.T, raw string) (*Gate, *fakeSortie, *syncBuff
 		t.Fatal(err)
 	}
 	t.Cleanup(g.Close)
-	return g, sortie, logBuf
+	return g, cp, logBuf
 }
 
 func TestGatewayModelsEndpointDeterministic(t *testing.T) {
-	g, sortie, _ := newGatewayTestGate(t, gatewayTestJSON)
-	tok := sortie.mint("ONS-MODELS", Flow)
+	g, cp, _ := newGatewayTestGate(t, gatewayTestJSON)
+	tok := cp.mint("ONS-MODELS", Flow)
 
 	want := `{"object":"list","data":[` +
 		`{"id":"build","object":"model","owned_by":"control-plane"},` +
@@ -431,8 +431,8 @@ func TestGatewayModelsEndpointDeterministic(t *testing.T) {
 }
 
 func TestGatewayModelsEndpointWhenUnconfigured(t *testing.T) {
-	g, sortie, _ := newGatewayTestGate(t, `{"backends": {}, "aliases": {}}`)
-	tok := sortie.mint("ONS-EMPTY", Flow)
+	g, cp, _ := newGatewayTestGate(t, `{"backends": {}, "aliases": {}}`)
+	tok := cp.mint("ONS-EMPTY", Flow)
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, GatewayPath, nil)
 	req.Header.Set(DefaultIdentityHeader, "worker-1")
@@ -458,11 +458,11 @@ func TestGatewayModelsEndpointWhenUnconfigured(t *testing.T) {
 }
 
 func TestGatewayModelsEndpointRejectsPost(t *testing.T) {
-	g, sortie, _ := newGatewayTestGate(t, gatewayTestJSON)
+	g, cp, _ := newGatewayTestGate(t, gatewayTestJSON)
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodPost, GatewayPath, strings.NewReader(`{}`))
 	req.Header.Set(DefaultIdentityHeader, "worker-1")
-	req.Header.Set("Authorization", "Bearer "+sortie.mint("ONS-POST", Flow))
+	req.Header.Set("Authorization", "Bearer "+cp.mint("ONS-POST", Flow))
 	g.ServeHTTP(rec, req)
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("POST %s = %d, want 405", GatewayPath, rec.Code)
@@ -535,7 +535,7 @@ func TestGatewayRefusesUnknownAliasInMITMPath(t *testing.T) {
 		m.Gateway = mustParseGateway(t, gatewayHostJSON("api.openai.com", "upstream-build-model"))
 	})
 
-	tok := env.sortie.mintWithWorkstream("ONS-GW", "ws-gw")
+	tok := env.cp.mintWithWorkstream("ONS-GW", "ws-gw")
 	client := env.agentClient(tok)
 
 	for _, model := range []string{"upstream-build-model", "gpt-4o", "undeclared"} {
@@ -597,7 +597,7 @@ func TestGatewayRewritesAliasOnMITMPath(t *testing.T) {
 		m.Gateway = mustParseGateway(t, gatewayHostJSON("api.openai.com", "upstream-build-model"))
 	})
 
-	tok := env.sortie.mintWithWorkstream("ONS-GW2", "ws-gw2")
+	tok := env.cp.mintWithWorkstream("ONS-GW2", "ws-gw2")
 	client := env.agentClient(tok)
 
 	for _, body := range []string{
@@ -676,7 +676,7 @@ func TestGatewayDefaultStartupUnchanged(t *testing.T) {
 	}
 
 	want := `{"model":"upstream-model","messages":[{"role":"user","content":"hi"}]}`
-	tok := env.sortie.mintWithWorkstream("ONS-GW0", "ws-gw0")
+	tok := env.cp.mintWithWorkstream("ONS-GW0", "ws-gw0")
 	req, _ := http.NewRequest(http.MethodPost, "https://api.openai.com/v1/chat/completions", strings.NewReader(want))
 	req.Header.Set("Authorization", "Bearer "+placeholder)
 	r, err := env.agentClient(tok).Do(req)
@@ -717,7 +717,7 @@ func TestGatewayRefusesTargetOnAnotherHost(t *testing.T) {
 		m.Gateway = mustParseGateway(t, gatewayHostJSON("llm.elsewhere.internal", "upstream-build-model"))
 	})
 
-	tok := env.sortie.mintWithWorkstream("ONS-GW3", "ws-gw3")
+	tok := env.cp.mintWithWorkstream("ONS-GW3", "ws-gw3")
 	req, _ := http.NewRequest(http.MethodPost, "https://api.openai.com/v1/chat/completions",
 		strings.NewReader(`{"model":"build","messages":[{"role":"user","content":"hi"}]}`))
 	req.Header.Set("Authorization", "Bearer "+placeholder)
@@ -774,7 +774,7 @@ func TestGatewayConfiguredRefusesWhatTheDefaultForwards(t *testing.T) {
 	}, func(m *LLMMetering) {
 		m.Gateway = mustParseGateway(t, gatewayHostJSON("api.openai.com", "build-model"))
 	})
-	client := env.agentClient(env.sortie.mintWithWorkstream("ONS-GW5", "ws-gw5"))
+	client := env.agentClient(env.cp.mintWithWorkstream("ONS-GW5", "ws-gw5"))
 	req, _ := http.NewRequest(http.MethodPost, "https://api.openai.com/v1/chat/completions",
 		strings.NewReader(`{"model":"upstream-model","messages":[{"role":"user","content":"hi"}]}`))
 	req.Header.Set("Authorization", "Bearer "+placeholder)

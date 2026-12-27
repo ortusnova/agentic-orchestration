@@ -31,6 +31,25 @@ func ServeUnix(ln net.Listener, b *broker.Broker) error {
 	}
 }
 
+const maxUnixCommandBytes = maxCommandBytes
+
+var errUnixLineTooLong = errors.New("unix viewer command line exceeds maximum length")
+
+func readBoundedLine(r *bufio.Reader, maxBytes int) ([]byte, error) {
+	var out []byte
+	for {
+		frag, err := r.ReadSlice('\n')
+		if len(out)+len(frag) > maxBytes {
+			return nil, errUnixLineTooLong
+		}
+		out = append(out, frag...)
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		return out, err
+	}
+}
+
 func serveConn(conn net.Conn, b *broker.Broker) {
 	v := b.Attach()
 
@@ -50,14 +69,15 @@ func serveConn(conn net.Conn, b *broker.Broker) {
 		_ = conn.Close()
 	}()
 
-	r := bufio.NewReader(conn)
+	r := bufio.NewReaderSize(conn, 4096)
 	for {
-		line, err := r.ReadBytes('\n')
+		line, err := readBoundedLine(r, maxUnixCommandBytes)
 		if len(line) > 0 {
 			v.CommandLine(line)
 		}
 		if err != nil {
 			v.Close()
+			_ = conn.Close()
 			return
 		}
 	}
@@ -71,7 +91,7 @@ func ListenUnix(ctx context.Context, path string) (net.Listener, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // a directory needs its search bit
+	if err := os.Chmod(dir, 0o700); err != nil { //nolint:gosec // G302: a directory needs its search bit
 		return nil, err
 	}
 	_ = os.Remove(path)

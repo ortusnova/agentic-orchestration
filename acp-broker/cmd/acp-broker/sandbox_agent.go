@@ -18,6 +18,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
@@ -30,7 +32,7 @@ const (
 type sandboxAgentConfig struct {
 	SessionID    string
 	EgressURL    string
-	SessionToken string
+	SessionToken secret.Secret
 	Model        string
 	Workdir      string
 	HTTPClient   *http.Client
@@ -50,7 +52,7 @@ func runSandboxAgent(_ []string) int {
 	cfg := sandboxAgentConfig{
 		SessionID:    os.Getenv("AO_SESSION_ID"),
 		EgressURL:    os.Getenv("AO_EGRESS_URL"),
-		SessionToken: os.Getenv("AO_SESSION_TOKEN"),
+		SessionToken: secret.New(os.Getenv("AO_SESSION_TOKEN")),
 		Model:        os.Getenv("AO_MODEL"),
 		Workdir:      wd,
 	}
@@ -115,7 +117,7 @@ func serveSandboxAgentWithConfig(ctx context.Context, r io.Reader, w io.Writer, 
 		sessionID = newSandboxSessionID()
 	}
 	egressURL := strings.TrimRight(strings.TrimSpace(cfg.EgressURL), "/")
-	sessionTok := strings.TrimSpace(cfg.SessionToken)
+	sessionTok := strings.TrimSpace(cfg.SessionToken.Expose())
 	model := strings.TrimSpace(cfg.Model)
 	if model == "" {
 		model = "default"

@@ -28,7 +28,7 @@ Deterministic demo Go repository hosted by local ` + "`fake-git`" + ` for intera
 ## Running Tests
 
 ` + "```bash\ngo test ./...\n```\n",
-				".gitignore": `.sortie/
+				".gitignore": `.ao/
 *.test
 *.out
 .DS_Store

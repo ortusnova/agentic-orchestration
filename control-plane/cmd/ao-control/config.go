@@ -15,6 +15,7 @@ import (
 	apihttp "github.com/ortusnova/agentic-orchestration/control-plane/internal/api/http"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/romcp"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
@@ -61,17 +62,15 @@ type Config struct {
 	ACPListen     string
 	DeployEnv     string
 
-	// Multi-tenant isolation settings
-	MultiTenant         bool
-	DefaultTenantID     string
+	// Multi-tenant isolation settings (ao-control is always multi-tenant).
 	PlatformAdminGroups []string
 
 	// Shared policy & internal tokens
 	WorkClassConfigFile string
 	WorkClasses         *workclass.Catalog
-	ControlToken        string
+	ControlToken        secret.Secret
 	ControlTokenFile    string
-	WorkerToken         string
+	WorkerToken         secret.Secret
 	WorkerTokenFile     string
 	ControlPlaneURL     string
 
@@ -82,7 +81,7 @@ type Config struct {
 	SpecStoreRepo         string
 	SpecStoreBranch       string
 	PlanSyncInterval      time.Duration
-	SessionSecret         string
+	SessionSecret         secret.Secret
 	SessionSecretFile     string
 	CookieSecure          bool
 	TrustProxyHeaders     bool
@@ -94,7 +93,7 @@ type Config struct {
 	ProxyDefaultRole      string
 	OIDCIssuer            string
 	OIDCClientID          string
-	OIDCClientSecret      string
+	OIDCClientSecret      secret.Secret
 	OIDCRedirectURL       string
 	OIDCDeviceClientID    string
 	OIDCScopes            []string
@@ -108,7 +107,7 @@ type Config struct {
 	LocalAuthEnable       bool
 	LocalPasswordHash     string
 	LocalUsername         string
-	OperatorToken         string
+	OperatorToken         secret.Secret
 	OperatorTokenFile     string
 	OperatorTokenRoles    []domain.Role
 	OperatorTokenTenant   string
@@ -117,27 +116,26 @@ type Config struct {
 	RequireReasonOnReject bool
 
 	FilesPolicyFile    string
-	FilesSigningSecret string
+	FilesSigningSecret secret.Secret
 
 	BundlesDir        string
 	BundlesS3Endpoint string
 	BundlesS3Bucket   string
 	BundlesS3Region   string
-	BundlesS3Access   string
-	BundlesS3Secret   string
+	BundlesS3Access   secret.Secret
+	BundlesS3Secret   secret.Secret
 
 	HatchetURL       string
 	HatchetGRPCURL   string
 	HatchetTenant    string
-	HatchetToken     string
+	HatchetToken     secret.Secret
 	HatchetTokenFile string
 
 	ForgeKind          string
 	ForgeURL           string
-	ForgeToken         string
+	ForgeToken         secret.Secret
 	ForgeTokenFile     string
-	ForgeWebhookSecret string
-	ForgeRepos         []string
+	ForgeWebhookSecret secret.Secret
 	ForgeSyncInterval  time.Duration
 
 	CIRehearsalEnable             bool
@@ -161,7 +159,7 @@ type Config struct {
 	DefaultInteractiveModel       string
 	EscalationWebhookURL          string
 	EscalationNtfyURL             string
-	EscalationToken               string
+	EscalationToken               secret.Secret
 	OTLPEndpoint                  string
 	SplitEgressURL                string
 	SplitEgressTokenFile          string
@@ -198,15 +196,13 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	fs.StringVar(&cfg.ACPListen, "acp-listen", firstNonEmpty(os.Getenv("AO_ACP_LISTEN"), DefaultACPListen), "ACP gateway HTTP listen address (env: AO_ACP_LISTEN)")
 	fs.StringVar(&cfg.DeployEnv, "deploy-env", firstNonEmpty(os.Getenv("DEPLOY_ENV"), "dev"), "deployment environment tag (env: DEPLOY_ENV)")
 	var platformAdminGroupsCSV string
-	fs.BoolVar(&cfg.MultiTenant, "multi-tenant", parseBoolEnv("AO_MULTI_TENANT"), "enforce strict fail-closed multi-tenant isolation (env: AO_MULTI_TENANT)")
-	fs.StringVar(&cfg.DefaultTenantID, "default-tenant-id", firstNonEmpty(os.Getenv("AO_DEFAULT_TENANT_ID"), string(domain.DefaultTenantID)), "default tenant ID bound in single-tenant compatibility mode (env: AO_DEFAULT_TENANT_ID)")
 	fs.StringVar(&platformAdminGroupsCSV, "platform-admin-groups", os.Getenv("AO_PLATFORM_ADMIN_GROUPS"), "comma-separated IdP groups granted cross-tenant platform admin privileges for tenant onboarding (env: AO_PLATFORM_ADMIN_GROUPS)")
 
 	// Shared policy & internal tokens
 	fs.StringVar(&cfg.WorkClassConfigFile, "workclass-config", os.Getenv("AO_WORKCLASS_CONFIG"), "optional declarative JSON WorkClass deployment overlay config (fail-closed on invalid overlay)")
-	fs.StringVar(&cfg.ControlToken, "control-token", os.Getenv("AO_CONTROL_TOKEN"), "internal control-plane bearer token (env: AO_CONTROL_TOKEN)")
+	fs.TextVar(&cfg.ControlToken, "control-token", secret.New(os.Getenv("AO_CONTROL_TOKEN")), "internal control-plane bearer token (env: AO_CONTROL_TOKEN)")
 	fs.StringVar(&cfg.ControlTokenFile, "control-token-file", firstNonEmpty(os.Getenv("CP_CONTROL_TOKEN_FILE"), os.Getenv("CONTROL_TOKEN_FILE")), "path to internal control bearer token file")
-	fs.StringVar(&cfg.WorkerToken, "worker-token", os.Getenv("AO_WORKER_TOKEN"), "least-privilege worker-fabric bearer token for mint/OTLP/ACP sandbox registration (env: AO_WORKER_TOKEN)")
+	fs.TextVar(&cfg.WorkerToken, "worker-token", secret.New(os.Getenv("AO_WORKER_TOKEN")), "least-privilege worker-fabric bearer token for mint/OTLP/ACP sandbox registration (env: AO_WORKER_TOKEN)")
 	fs.StringVar(&cfg.WorkerTokenFile, "worker-token-file", os.Getenv("AO_WORKER_TOKEN_FILE"), "path to least-privilege worker-fabric bearer token file (env: AO_WORKER_TOKEN_FILE)")
 	fs.StringVar(&cfg.ControlPlaneURL, "control-plane", firstNonEmpty(os.Getenv("CP_CONTROL_PLANE_URL"), os.Getenv("CONTROL_PLANE_URL")), "control-plane internal base URL used by split egress/acp roles")
 
@@ -223,7 +219,7 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	var proxyApproverCSV, proxyPlannerCSV, proxyOperatorCSV string
 	var oidcScopesRaw, oidcDeviceScopesRaw string
 	var oidcApproverCSV, oidcPlannerCSV, oidcOperatorCSV, oidcAudiencesCSV string
-	fs.StringVar(&cfg.SessionSecret, "session-secret", os.Getenv("AO_SESSION_SECRET"), "HMAC-SHA256 secret signing session and OIDC login cookies")
+	fs.TextVar(&cfg.SessionSecret, "session-secret", secret.New(os.Getenv("AO_SESSION_SECRET")), "HMAC-SHA256 secret signing session and OIDC login cookies")
 	fs.StringVar(&cfg.SessionSecretFile, "session-secret-file", os.Getenv("AO_SESSION_SECRET_FILE"), "file containing HMAC-SHA256 session secret")
 	fs.BoolVar(&cfg.CookieSecure, "cookie-secure", parseBoolEnv("AO_COOKIE_SECURE"), "set Secure attribute on session cookies")
 	fs.BoolVar(&cfg.TrustProxyHeaders, "trust-proxy-headers", parseBoolEnv("AO_TRUST_PROXY_HEADERS"), "trust Authentik/reverse-proxy X-authentik-* and X-Forwarded-* headers")
@@ -235,7 +231,7 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	fs.StringVar(&cfg.ProxyDefaultRole, "proxy-default-role", os.Getenv("AO_PROXY_DEFAULT_ROLE"), "optional non-approver baseline role for proxy users")
 	fs.StringVar(&cfg.OIDCIssuer, "oidc-issuer", os.Getenv("AO_OIDC_ISSUER"), "OIDC issuer URL for PKCE/JWKS/Device-Flow")
 	fs.StringVar(&cfg.OIDCClientID, "oidc-client-id", os.Getenv("AO_OIDC_CLIENT_ID"), "OIDC browser PKCE client ID")
-	fs.StringVar(&cfg.OIDCClientSecret, "oidc-client-secret", os.Getenv("AO_OIDC_CLIENT_SECRET"), "OIDC confidential client secret")
+	fs.TextVar(&cfg.OIDCClientSecret, "oidc-client-secret", secret.New(os.Getenv("AO_OIDC_CLIENT_SECRET")), "OIDC confidential client secret")
 	fs.StringVar(&cfg.OIDCRedirectURL, "oidc-redirect-url", os.Getenv("AO_OIDC_REDIRECT_URL"), "OIDC browser callback redirect URL")
 	fs.StringVar(&cfg.OIDCDeviceClientID, "oidc-device-client-id", os.Getenv("AO_OIDC_DEVICE_CLIENT_ID"), "OIDC RFC 8628 device flow client ID")
 	fs.StringVar(&oidcScopesRaw, "oidc-scopes", os.Getenv("AO_OIDC_SCOPES"), "space- or comma-separated OIDC scopes for browser PKCE flow")
@@ -249,38 +245,37 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	fs.BoolVar(&cfg.LocalAuthEnable, "local-auth-enable", parseBoolEnv("AO_LOCAL_AUTH_ENABLE"), "enable local scrypt password login for dev")
 	fs.StringVar(&cfg.LocalPasswordHash, "local-password-hash", os.Getenv("AO_LOCAL_PASSWORD_HASH"), "local scrypt password hash")
 	fs.StringVar(&cfg.LocalUsername, "local-username", firstNonEmpty(os.Getenv("AO_LOCAL_USERNAME"), "operator"), "local dev login username")
-	fs.StringVar(&cfg.OperatorToken, "operator-token", os.Getenv("AO_OPERATOR_TOKEN"), "static Bearer operator token (defaults to least-privilege operator role only)")
+	fs.TextVar(&cfg.OperatorToken, "operator-token", secret.New(os.Getenv("AO_OPERATOR_TOKEN")), "static Bearer operator token (defaults to least-privilege operator role only)")
 	fs.StringVar(&cfg.OperatorTokenFile, "operator-token-file", os.Getenv("AO_OPERATOR_TOKEN_FILE"), "file containing static Bearer operator token")
 	fs.StringVar(&operatorTokenRolesCSV, "operator-token-roles", os.Getenv("AO_OPERATOR_TOKEN_ROLES"), "optional comma-separated canonical roles for static --operator-token (operator,planner,approver; env: AO_OPERATOR_TOKEN_ROLES)")
-	fs.StringVar(&cfg.OperatorTokenTenant, "operator-token-tenant", os.Getenv("AO_OPERATOR_TOKEN_TENANT"), "optional tenant ID pinning static --operator-token in multi-tenant mode (defaults to -default-tenant-id; env: AO_OPERATOR_TOKEN_TENANT)")
+	fs.StringVar(&cfg.OperatorTokenTenant, "operator-token-tenant", os.Getenv("AO_OPERATOR_TOKEN_TENANT"), "required tenant ID pinning static --operator-token (env: AO_OPERATOR_TOKEN_TENANT)")
 	fs.StringVar(&allowedOriginsCSV, "allowed-origins", os.Getenv("AO_ALLOWED_ORIGINS"), "comma-separated extra allowed CSRF/WS origins")
 	fs.BoolVar(&cfg.RequireMFA, "require-mfa", parseBoolEnv("AO_REQUIRE_MFA"), "require MFA amr claim for approver actions")
 	fs.BoolVar(&cfg.RequireReasonOnReject, "require-reason-on-reject", false, "require non-empty reason on story rejection")
 
 	// Files policy & bundles/checkpoints
 	fs.StringVar(&cfg.FilesPolicyFile, "files-policy", os.Getenv("AO_FILES_POLICY"), "optional files-policy.json path")
-	fs.StringVar(&cfg.FilesSigningSecret, "files-signing-secret", os.Getenv("AO_FILES_SIGNING_SECRET"), "HMAC-SHA256 secret for WebDAV files:// capability grants")
+	fs.TextVar(&cfg.FilesSigningSecret, "files-signing-secret", secret.New(os.Getenv("AO_FILES_SIGNING_SECRET")), "HMAC-SHA256 secret for WebDAV files:// capability grants")
 	fs.StringVar(&cfg.BundlesDir, "bundles-dir", os.Getenv("AO_BUNDLES_DIR"), "local filesystem root for /api/v1/bundles and /api/v1/checkpoints")
 	fs.StringVar(&cfg.BundlesS3Endpoint, "bundles-s3-endpoint", os.Getenv("AO_BUNDLES_S3_ENDPOINT"), "optional S3/MinIO endpoint for shared bundle/checkpoint storage")
 	fs.StringVar(&cfg.BundlesS3Bucket, "bundles-s3-bucket", os.Getenv("AO_BUNDLES_S3_BUCKET"), "S3/MinIO bucket for bundle/checkpoint storage")
 	fs.StringVar(&cfg.BundlesS3Region, "bundles-s3-region", firstNonEmpty(os.Getenv("AO_BUNDLES_S3_REGION"), "us-east-1"), "S3/MinIO region")
-	fs.StringVar(&cfg.BundlesS3Access, "bundles-s3-access-key", os.Getenv("AO_BUNDLES_S3_ACCESS_KEY"), "S3/MinIO access key")
-	fs.StringVar(&cfg.BundlesS3Secret, "bundles-s3-secret-key", os.Getenv("AO_BUNDLES_S3_SECRET_KEY"), "S3/MinIO secret key")
+	fs.TextVar(&cfg.BundlesS3Access, "bundles-s3-access-key", secret.New(os.Getenv("AO_BUNDLES_S3_ACCESS_KEY")), "S3/MinIO access key")
+	fs.TextVar(&cfg.BundlesS3Secret, "bundles-s3-secret-key", secret.New(os.Getenv("AO_BUNDLES_S3_SECRET_KEY")), "S3/MinIO secret key")
 
 	// Hatchet, forge sync, CI rehearsal, dispatcher, escalations, split-role URLs
 	fs.StringVar(&cfg.HatchetURL, "hatchet-url", firstNonEmpty(os.Getenv("CP_HATCHET_URL"), os.Getenv("HATCHET_URL")), "Hatchet v1 REST API base URL")
 	fs.StringVar(&cfg.HatchetGRPCURL, "hatchet-grpc-url", os.Getenv("CP_HATCHET_GRPC_URL"), "Hatchet engine gRPC URL")
 	fs.StringVar(&cfg.HatchetTenant, "hatchet-tenant", firstNonEmpty(os.Getenv("CP_HATCHET_TENANT"), os.Getenv("HATCHET_TENANT")), "Hatchet tenant UUID")
-	fs.StringVar(&cfg.HatchetToken, "hatchet-token", os.Getenv("HATCHET_TOKEN"), "Hatchet API bearer token")
+	fs.TextVar(&cfg.HatchetToken, "hatchet-token", secret.New(os.Getenv("HATCHET_TOKEN")), "Hatchet API bearer token")
 	fs.StringVar(&cfg.HatchetTokenFile, "hatchet-token-file", firstNonEmpty(os.Getenv("CP_HATCHET_TOKEN_FILE"), os.Getenv("HATCHET_TOKEN_FILE")), "file containing Hatchet bearer token")
 
-	var forgeReposCSV, ciRehearsalReposCSV, ciRehearsalBoundaryPathsRaw string
+	var ciRehearsalReposCSV, ciRehearsalBoundaryPathsRaw string
 	fs.StringVar(&cfg.ForgeKind, "forge-kind", os.Getenv("AO_FORGE_KIND"), "forge kind: github or forgejo")
 	fs.StringVar(&cfg.ForgeURL, "forge-url", os.Getenv("AO_FORGE_URL"), "GitHub or Forgejo API base URL")
-	fs.StringVar(&cfg.ForgeToken, "forge-token", os.Getenv("AO_FORGE_TOKEN"), "forge API bearer token")
+	fs.TextVar(&cfg.ForgeToken, "forge-token", secret.New(os.Getenv("AO_FORGE_TOKEN")), "forge API bearer token")
 	fs.StringVar(&cfg.ForgeTokenFile, "forge-token-file", os.Getenv("AO_FORGE_TOKEN_FILE"), "file containing forge API token")
-	fs.StringVar(&cfg.ForgeWebhookSecret, "forge-webhook-secret", os.Getenv("AO_FORGE_WEBHOOK_SECRET"), "HMAC secret verifying /api/v1/webhooks/{forge}")
-	fs.StringVar(&forgeReposCSV, "forge-repos", os.Getenv("AO_FORGE_REPOS"), "deprecated no-op (register repositories in the tenant DB catalog via Control API)")
+	fs.TextVar(&cfg.ForgeWebhookSecret, "forge-webhook-secret", secret.New(os.Getenv("AO_FORGE_WEBHOOK_SECRET")), "HMAC secret verifying /api/v1/webhooks/{forge}")
 	fs.DurationVar(&cfg.ForgeSyncInterval, "forge-sync-interval", 60*time.Second, "forge sync background poll interval")
 
 	fs.BoolVar(&cfg.CIRehearsalEnable, "ci-rehearsal-enable", parseBoolEnv("AO_CI_REHEARSAL_ENABLE"), "enable /api/v1/ci/rehearse and outbound GitHub App PR poller")
@@ -306,7 +301,7 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 
 	fs.StringVar(&cfg.EscalationWebhookURL, "escalation-webhook-url", os.Getenv("AO_ESCALATION_WEBHOOK_URL"), "optional webhook URL for human-attention escalations")
 	fs.StringVar(&cfg.EscalationNtfyURL, "escalation-ntfy-url", os.Getenv("AO_ESCALATION_NTFY_URL"), "optional ntfy topic URL for human-attention escalations")
-	fs.StringVar(&cfg.EscalationToken, "escalation-token", os.Getenv("AO_ESCALATION_TOKEN"), "optional bearer token for escalation backend")
+	fs.TextVar(&cfg.EscalationToken, "escalation-token", secret.New(os.Getenv("AO_ESCALATION_TOKEN")), "optional bearer token for escalation backend")
 	fs.StringVar(&cfg.OTLPEndpoint, "otlp-endpoint", os.Getenv("OTLP_ENDPOINT"), "optional OTLP/HTTP collector endpoint (e.g. http://otel-collector:4318)")
 
 	fs.StringVar(&cfg.SplitEgressURL, "egress-url", firstNonEmpty(os.Getenv("AO_EGRESS_URL"), os.Getenv("EGRESS_URL")), "egress HTTP base URL used by split --role=control and acp pi-http")
@@ -360,7 +355,7 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	fs.StringVar(&cfg.Egress.IdentityHeader, "identity-header", egress.DefaultIdentityHeader, "worker identity header name")
 	fs.DurationVar(&cfg.Egress.ForgeHydrateTTL, "forge-hydrate-ttl", 0, "local cache TTL for on-demand hydrated ForgeTokens (default 5m)")
 	fs.StringVar(&cfg.Egress.Nono, "nono", firstNonEmpty(os.Getenv("AO_NONO_ADDR"), "nono:7690"), "nono proxy host:port")
-	fs.StringVar(&cfg.Egress.NonoPass, "nono-pass", os.Getenv("AO_NONO_PASS"), "in-memory nono proxy credential")
+	fs.TextVar(&cfg.Egress.NonoPass, "nono-pass", secret.New(os.Getenv("AO_NONO_PASS")), "in-memory nono proxy credential")
 	fs.StringVar(&cfg.Egress.NonoPassFile, "nono-pass-file", firstNonEmpty(os.Getenv("AO_NONO_PASS_FILE"), "/run/secrets/nono-pass"), "path to nono proxy credential file")
 	fs.StringVar(&lp.Nono, "live-proof-nono", "", "live-proof nono proxy host:port")
 	fs.StringVar(&lp.JobsFile, "live-proof-jobs-file", "", "live-proof active jobs file")
@@ -409,20 +404,15 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
 	}
+	if err := validateParsedSecrets(cfg); err != nil {
+		return Config{}, err
+	}
 
 	role, err := ParseRole(roleRaw)
 	if err != nil {
 		return Config{}, err
 	}
 	cfg.Role = role
-
-	defaultTenant := domain.TenantID(cfg.DefaultTenantID).Normalized()
-	if !cfg.MultiTenant || !defaultTenant.IsEmpty() {
-		if err := defaultTenant.Validate(); err != nil {
-			return Config{}, fmt.Errorf("-default-tenant-id: %w", err)
-		}
-	}
-	cfg.DefaultTenantID = string(defaultTenant)
 
 	// Always validate -workclass-config fail-closed whenever provided!
 	workclasses, err := workclass.LoadOverlay(cfg.WorkClassConfigFile)
@@ -452,7 +442,6 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	cfg.OIDCAllowedAudiences = splitCSV(oidcAudiencesCSV)
 	cfg.AllowedOrigins = splitCSV(allowedOriginsCSV)
 	cfg.PlatformAdminGroups = splitCSV(platformAdminGroupsCSV)
-	cfg.ForgeRepos = splitCSV(forgeReposCSV)
 	cfg.CIRehearsalRepos = splitCSV(ciRehearsalReposCSV)
 	if strings.TrimSpace(ciRehearsalBoundaryPathsRaw) != "" {
 		boundaries, berr := parseBoundaryPathsJSON(ciRehearsalBoundaryPathsRaw)
@@ -519,8 +508,6 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	cfg.ACP.EgressURL = cfg.SplitEgressURL
 	cfg.ACP.EgressTokenFile = cfg.SplitEgressTokenFile
 	cfg.ACP.RequireStatusAuth = true
-	cfg.ACP.MultiTenant = cfg.MultiTenant
-	cfg.ACP.DefaultTenantID = cfg.DefaultTenantID
 
 	// Control-only features (NEVER parsed/mounted in --role=egress or --role=acp!)
 	if cfg.Role.runsControl() {
@@ -562,8 +549,35 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	return cfg, nil
 }
 
+func validateParsedSecrets(cfg Config) error {
+	checks := []struct {
+		name string
+		val  secret.Secret
+	}{
+		{"control-token", cfg.ControlToken},
+		{"worker-token", cfg.WorkerToken},
+		{"session-secret", cfg.SessionSecret},
+		{"oidc-client-secret", cfg.OIDCClientSecret},
+		{"operator-token", cfg.OperatorToken},
+		{"files-signing-secret", cfg.FilesSigningSecret},
+		{"bundles-s3-access-key", cfg.BundlesS3Access},
+		{"bundles-s3-secret-key", cfg.BundlesS3Secret},
+		{"hatchet-token", cfg.HatchetToken},
+		{"forge-token", cfg.ForgeToken},
+		{"forge-webhook-secret", cfg.ForgeWebhookSecret},
+		{"escalation-token", cfg.EscalationToken},
+		{"nono-pass", cfg.Egress.NonoPass},
+	}
+	for _, c := range checks {
+		if strings.TrimSpace(c.val.Expose()) == secret.Redacted {
+			return fmt.Errorf("-%s: refusing to accept redacted placeholder %q", c.name, secret.Redacted)
+		}
+	}
+	return nil
+}
+
 func (c Config) buildAuthConfig() (apihttp.AuthConfig, error) {
-	sessionSecret := strings.TrimSpace(c.SessionSecret)
+	sessionSecret := strings.TrimSpace(c.SessionSecret.Expose())
 	if sessionSecret == "" && strings.TrimSpace(c.SessionSecretFile) != "" {
 		s, err := readTrimmedSecret(c.SessionSecretFile)
 		if err != nil {
@@ -573,7 +587,7 @@ func (c Config) buildAuthConfig() (apihttp.AuthConfig, error) {
 	}
 
 	var bearerTokens []apihttp.BearerTokenConfig
-	opTok := strings.TrimSpace(c.OperatorToken)
+	opTok := strings.TrimSpace(c.OperatorToken.Expose())
 	if opTok == "" && strings.TrimSpace(c.OperatorTokenFile) != "" {
 		s, err := readTrimmedSecret(c.OperatorTokenFile)
 		if err != nil {
@@ -593,11 +607,9 @@ func (c Config) buildAuthConfig() (apihttp.AuthConfig, error) {
 				roles = append(roles, norm)
 			}
 		}
-		opTenant := domain.TenantID(firstNonEmpty(c.OperatorTokenTenant, c.DefaultTenantID)).Normalized()
-		if !opTenant.IsEmpty() {
-			if err := opTenant.Validate(); err != nil {
-				return apihttp.AuthConfig{}, fmt.Errorf("-operator-token-tenant: %w", err)
-			}
+		opTenant := domain.TenantID(c.OperatorTokenTenant).Normalized()
+		if err := opTenant.Validate(); err != nil {
+			return apihttp.AuthConfig{}, fmt.Errorf("-operator-token-tenant is required when -operator-token is set: %w", err)
 		}
 		bearerTokens = append(bearerTokens, apihttp.BearerTokenConfig{
 			Token:    opTok,
@@ -614,7 +626,7 @@ func (c Config) buildAuthConfig() (apihttp.AuthConfig, error) {
 		oidcCfg = &apihttp.OIDCConfig{
 			Issuer:           strings.TrimSpace(c.OIDCIssuer),
 			ClientID:         strings.TrimSpace(c.OIDCClientID),
-			ClientSecret:     strings.TrimSpace(c.OIDCClientSecret),
+			ClientSecret:     strings.TrimSpace(c.OIDCClientSecret.Expose()),
 			RedirectURL:      strings.TrimSpace(c.OIDCRedirectURL),
 			Scopes:           c.OIDCScopes,
 			RolesClaim:       strings.TrimSpace(c.OIDCRolesClaim),
@@ -646,15 +658,13 @@ func (c Config) buildAuthConfig() (apihttp.AuthConfig, error) {
 			PasswordHash: strings.TrimSpace(c.LocalPasswordHash),
 			Username:     strings.TrimSpace(c.LocalUsername),
 		},
-		BearerTokens:    bearerTokens,
-		AllowedOrigins:  c.AllowedOrigins,
-		MultiTenant:     c.MultiTenant,
-		DefaultTenantID: domain.TenantID(c.DefaultTenantID).Normalized(),
+		BearerTokens:   bearerTokens,
+		AllowedOrigins: c.AllowedOrigins,
 	}, nil
 }
 
 func (c Config) resolveControlToken() (string, error) {
-	if tok := strings.TrimSpace(c.ControlToken); tok != "" {
+	if tok := strings.TrimSpace(c.ControlToken.Expose()); tok != "" {
 		return tok, nil
 	}
 	if path := strings.TrimSpace(c.ControlTokenFile); path != "" {
@@ -664,7 +674,7 @@ func (c Config) resolveControlToken() (string, error) {
 }
 
 func (c Config) resolveWorkerToken() (string, error) {
-	if tok := strings.TrimSpace(c.WorkerToken); tok != "" {
+	if tok := strings.TrimSpace(c.WorkerToken.Expose()); tok != "" {
 		return tok, nil
 	}
 	if path := strings.TrimSpace(c.WorkerTokenFile); path != "" {

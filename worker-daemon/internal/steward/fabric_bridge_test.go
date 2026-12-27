@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/ops"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/fabric"
 )
 
@@ -245,5 +246,85 @@ func TestFabricBridgeCancellationPropagatesToFabricClient(t *testing.T) {
 	}
 	if len(client.canceled) != 1 || client.canceled[0] != "steward-job-1" {
 		t.Fatalf("expected CancelJob to be called for steward-job-1, got %v", client.canceled)
+	}
+}
+
+func TestFabricBridgeOpsDevVerifierRoutesThroughComputeFabric(t *testing.T) {
+	t.Parallel()
+
+	client := &recordingFabricClient{
+		statuses: []fabric.JobStatus{
+			{
+				JobID:      "steward-job-1",
+				State:      fabric.JobStateSucceeded,
+				Backend:    string(fabric.BackendSmolVM),
+				ExitCode:   0,
+				StdoutTail: "dev-vm ok",
+			},
+		},
+	}
+	exec, err := deliverable.NewFabricExecutor(client, time.Millisecond)
+	if err != nil {
+		t.Fatalf("NewFabricExecutor: %v", err)
+	}
+
+	wfPath, rsPath, wcPath := writeTestStewardConfigFiles(t, true)
+	cfg, err := LoadRunnerConfigFiles(wfPath, rsPath, wcPath, true)
+	if err != nil {
+		t.Fatalf("LoadRunnerConfigFiles: %v", err)
+	}
+	runner, err := NewRunner(cfg, RunnerDependencies{
+		SkipWorkerInit: true,
+		FabricExecutor: exec,
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	if runner.FabricBridge() == nil {
+		t.Fatal("expected Runner.FabricBridge() to be wired")
+	}
+	if runner.OpsAdapter() == nil || runner.OpsAdapter().Verifier == nil {
+		t.Fatal("expected OpsAdapter.Verifier to be wired via FabricBridge")
+	}
+
+	res, err := runner.OpsAdapter().Verifier.VerifyDevVM(
+		context.Background(),
+		deliverable.WorkstreamContext{
+			TenantID:     "tenant-alpha",
+			WorkstreamID: "ws-ops-42",
+			RunID:        "run-1",
+			Deliverable:  ops.Kind,
+			DeployEnv:    "prod",
+		},
+		ops.RepairSpec{
+			WorkstreamID:    "ws-ops-42",
+			Repository:      "org/repo",
+			Branch:          "ops-repair/fix",
+			VerificationEnv: "dev",
+			EnvMode:         "vm",
+		},
+		ops.RepairOutput{HeadSHA: "abcdef1234", Branch: "ops-repair/fix"},
+	)
+	if err != nil {
+		t.Fatalf("VerifyDevVM: %v", err)
+	}
+	if !res.Passed || res.Environment != "dev" || res.EnvMode != "vm" || res.Evidence["fabric_job_id"] != "steward-job-1" {
+		t.Fatalf("unexpected VerificationResult: %+v", res)
+	}
+	if len(client.specs) != 1 || client.specs[0].TenantID != "tenant-alpha" || client.specs[0].Env["ENV"] != "vm" {
+		t.Fatalf("unexpected submitted ComputeJobSpec: %+v", client.specs)
+	}
+
+	// Non-dev/vm target must fail closed before submitting any compute job.
+	if _, err := runner.OpsAdapter().Verifier.VerifyDevVM(
+		context.Background(),
+		deliverable.WorkstreamContext{TenantID: "tenant-alpha", WorkstreamID: "ws-ops-43", DeployEnv: "prod"},
+		ops.RepairSpec{VerificationEnv: "prod", EnvMode: "metal"},
+		ops.RepairOutput{},
+	); err == nil {
+		t.Fatal("expected prod/metal verification target to fail closed")
+	}
+	if len(client.specs) != 1 {
+		t.Fatalf("prod/metal rejection must submit 0 additional jobs, got %d", len(client.specs))
 	}
 }

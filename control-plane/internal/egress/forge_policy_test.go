@@ -42,7 +42,7 @@ func (fh *forgeHarness) doReq(egressToken, method, rawURL, owner, body string) (
 	if err != nil {
 		fh.t.Fatal(err)
 	}
-	req.Header.Set("Authorization", "Bearer sortie-credential-github-"+owner)
+	req.Header.Set("Authorization", "Bearer ao-credential-github-"+owner)
 	resp, err := fh.agent(egressToken).Do(req)
 	if err != nil {
 		fh.t.Fatal(err)
@@ -79,7 +79,7 @@ func TestForgePerRepoEnforcementSameOwnerMixedRORW(t *testing.T) {
 	if st := fh.send(http.MethodPost, "", reg, controlToken); st != http.StatusNoContent {
 		t.Fatalf("register multi-repo attempt: %d, want 204", st)
 	}
-	tok := fh.sortie.mint("ONS-MULTI-1", Flow)
+	tok := fh.cp.mint("ONS-MULTI-1", Flow)
 
 	// 1. Authorized read operations on RO sibling ortusnova/homelab receive ONLY its RO token.
 	allowedCases := []struct {
@@ -164,7 +164,7 @@ func TestForgePerRepoEnforcementSameOwnerMixedRORW(t *testing.T) {
 		t.Fatal(err)
 	}
 	hostMismatchReq.Host = "api.github.com"
-	hostMismatchReq.Header.Set("Authorization", "Bearer sortie-credential-github-ortusnova")
+	hostMismatchReq.Header.Set("Authorization", "Bearer ao-credential-github-ortusnova")
 	resp, err := fh.agent(tok).Do(hostMismatchReq)
 	if err != nil {
 		t.Fatal(err)
@@ -179,7 +179,7 @@ func TestForgePerRepoEnforcementSameOwnerMixedRORW(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	overrideReq.Header.Set("Authorization", "Bearer sortie-credential-github-ortusnova")
+	overrideReq.Header.Set("Authorization", "Bearer ao-credential-github-ortusnova")
 	overrideReq.Header.Set("X-HTTP-Method-Override", "DELETE")
 	resp2, err := fh.agent(tok).Do(overrideReq)
 	if err != nil {
@@ -214,7 +214,7 @@ func TestForgePerRepoEnforcementWithSharedOwnerToken(t *testing.T) {
 	if st := fh.send(http.MethodPost, "", reg, controlToken); st != http.StatusNoContent {
 		t.Fatalf("register shared-owner multi-repo attempt: %d, want 204", st)
 	}
-	tok := fh.sortie.mint("ONS-SHARED-1", Flow)
+	tok := fh.cp.mint("ONS-SHARED-1", Flow)
 
 	if st, got := fh.doReq(tok, http.MethodGet, "https://api.github.com/repos/ortusnova/homelab/contents/README.md", "ortusnova", ""); st != http.StatusOK || got != "Bearer ghs_shared_owner_token" {
 		t.Fatalf("RO GET: %d %q, want 200 Bearer ghs_shared_owner_token", st, got)
@@ -299,7 +299,7 @@ func TestForgePerRepoValidationAndRestoreAndCleanup(t *testing.T) {
 		t.Fatalf("register restore attempt: %d, want 204", st)
 	}
 	// Direct Credential check: undeclared repo and non-repo scope fail closed even at capture level.
-	attemptDir := fh.g.forge.reg["ONS-RESTORE#1"].dir
+	attemptDir := fh.g.forge.reg[attemptKey("tenant-test", "ONS-RESTORE", 1)].dir
 	var buf bytes.Buffer
 	if err := Credential(attemptDir, "bearer", "ortusnova/undeclared", &buf); err == nil {
 		t.Errorf("Credential granted token for undeclared repo: %q", buf.String())
@@ -322,7 +322,7 @@ func TestForgePerRepoValidationAndRestoreAndCleanup(t *testing.T) {
 	f2.restore(time.Now())
 	fh.g.forge = f2
 
-	tok := fh.sortie.mint("ONS-RESTORE", Flow)
+	tok := fh.cp.mint("ONS-RESTORE", Flow)
 	if st, body := fh.doReq(tok, http.MethodPost, "https://github.com/ortusnova/homelab.git/git-receive-pack", "ortusnova", ""); st != http.StatusForbidden {
 		t.Fatalf("after restore, RO push = %d %q, want 403", st, body)
 	}

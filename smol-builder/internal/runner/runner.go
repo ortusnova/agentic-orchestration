@@ -78,7 +78,7 @@ func (x Exec) log() io.Writer {
 }
 
 func (x Exec) run(ctx context.Context, stdout io.Writer, name string, args []string) error {
-	cmd := exec.CommandContext(ctx, name, args...) //nolint:gosec // callers name fixed programs: the engine and smolvm
+	cmd := exec.CommandContext(ctx, name, args...) //nolint:gosec // G204: callers name fixed programs: the engine and smolvm
 	// Interrupt first so the program can clean up, then kill.
 	cmd.Cancel = func() error { return cmd.Process.Signal(os.Interrupt) }
 	cmd.WaitDelay = 30 * time.Second

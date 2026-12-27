@@ -18,6 +18,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
@@ -28,13 +30,14 @@ const (
 	DefaultMaxRequestBytes = 1 << 20 // 1 MiB
 	// DefaultMaxResponseBytes bounds the serialized JSON payload of one tool call.
 	DefaultMaxResponseBytes = 64 << 10 // 64 KiB
+	// DefaultMaxUpstreamReadBytes bounds raw upstream JSON responses (e.g.
+	// Kubernetes PodList/EventList, OpenObserve search/PromQL, or Forge PR
+	// lists) before projection down to DefaultMaxResponseBytes.
+	DefaultMaxUpstreamReadBytes = 16 << 20 // 16 MiB
 	// DefaultRequestTimeout bounds a single tool call and its upstream HTTP calls.
 	DefaultRequestTimeout = 15 * time.Second
 	// DefaultIdentityHeader is Pomerium's worker identity header.
-	DefaultIdentityHeader = "X-Sortie-Worker-Identity"
-	// DefaultTenantID is the fallback tenant identifier used in single-tenant
-	// compatibility mode (MultiTenant == false).
-	DefaultTenantID = "default"
+	DefaultIdentityHeader = "X-AO-Worker-Identity"
 
 	// JSON-RPC 2.0 error codes.
 	codeParse          = -32700
@@ -99,21 +102,11 @@ func IdentityFromContext(ctx context.Context) (Identity, bool) {
 	return id, ok
 }
 
-func effectiveDefaultTenantID(defaultTenantID string) string {
-	if clean := strings.TrimSpace(defaultTenantID); clean != "" {
-		return clean
-	}
-	return DefaultTenantID
-}
-
-func resolveTenantID(candidate string, multiTenant bool, defaultTenantID string) (string, bool) {
+func resolveTenantID(candidate string) (string, bool) {
 	if clean := strings.TrimSpace(candidate); clean != "" {
 		return clean, true
 	}
-	if multiTenant {
-		return "", false
-	}
-	return effectiveDefaultTenantID(defaultTenantID), true
+	return "", false
 }
 
 // Identity is the authenticated caller context asserted by Pomerium +
@@ -160,12 +153,10 @@ type IntrospectFunc func(ctx context.Context, token string) (*TokenGrant, error)
 // services (such as steward-worker) presenting Authorization: Bearer <token>
 // without Pomerium's worker identity header.
 type IntrospectAuthenticator struct {
-	IdentityHeader  string
-	AllowedFlows    []string
-	Introspect      IntrospectFunc
-	InternalTokens  []string
-	MultiTenant     bool
-	DefaultTenantID string
+	IdentityHeader string
+	AllowedFlows   []string
+	Introspect     IntrospectFunc
+	InternalTokens []secret.Secret
 }
 
 // Authenticate verifies worker identity and job-token scope fail-closed.
@@ -175,9 +166,9 @@ func (a *IntrospectAuthenticator) Authenticate(ctx context.Context, serverName s
 	}
 	token, hasToken := extractBearerToken(r.Header.Values("Authorization"))
 	if hasToken && matchInternalToken(a.InternalTokens, token) {
-		tenantID, ok := resolveTenantID(TenantIDFromContext(ctx), a.MultiTenant, a.DefaultTenantID)
+		tenantID, ok := resolveTenantID(TenantIDFromContext(ctx))
 		if !ok {
-			return Identity{}, &AuthError{Status: http.StatusForbidden, Message: "unscoped internal token is forbidden in multi-tenant mode without verified tenant context"}
+			return Identity{}, &AuthError{Status: http.StatusForbidden, Message: "unscoped internal token requires verified tenant context"}
 		}
 		return Identity{
 			TenantID: tenantID,
@@ -216,7 +207,7 @@ func (a *IntrospectAuthenticator) Authenticate(ctx context.Context, serverName s
 	if len(grant.AllowedMCP) > 0 && !slices.Contains(grant.AllowedMCP, serverName) {
 		return Identity{}, &AuthError{Status: http.StatusForbidden, Message: fmt.Sprintf("job token is not scoped for MCP server %q", serverName)}
 	}
-	tenantID, ok := resolveTenantID(grant.TenantID, a.MultiTenant, a.DefaultTenantID)
+	tenantID, ok := resolveTenantID(grant.TenantID)
 	if !ok {
 		return Identity{}, &AuthError{Status: http.StatusForbidden, Message: "job token lacks required tenant_id"}
 	}
@@ -231,14 +222,14 @@ func (a *IntrospectAuthenticator) Authenticate(ctx context.Context, serverName s
 	}, nil
 }
 
-func matchInternalToken(allowed []string, candidate string) bool {
+func matchInternalToken(allowed []secret.Secret, candidate string) bool {
 	if candidate == "" || len(allowed) == 0 {
 		return false
 	}
 	candHash := sha256.Sum256([]byte(candidate))
 	matched := 0
 	for _, tok := range allowed {
-		trimmed := strings.TrimSpace(tok)
+		trimmed := strings.TrimSpace(tok.Expose())
 		if trimmed == "" {
 			continue
 		}
@@ -296,8 +287,6 @@ type ServerOptions struct {
 	Version          string
 	Instructions     string
 	Authenticator    Authenticator
-	MultiTenant      bool
-	DefaultTenantID  string
 	Redactor         *Redactor
 	MaxRequestBytes  int64
 	MaxResponseBytes int
@@ -425,7 +414,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if candidateTenant == "" {
 		candidateTenant = TenantIDFromContext(r.Context())
 	}
-	resolvedTenant, ok := resolveTenantID(candidateTenant, s.opts.MultiTenant, s.opts.DefaultTenantID)
+	resolvedTenant, ok := resolveTenantID(candidateTenant)
 	if !ok {
 		s.opts.Logger.Info("readonly mcp auth refused: missing tenant_id",
 			slog.String("server", s.opts.Name),

@@ -101,10 +101,10 @@ func (b repoBase) now() time.Time {
 	return b.nowFn().UTC()
 }
 
-// rebind converts SQLite-style '?' positional placeholders outside single-quoted
+// Rebind converts SQLite-style '?' positional placeholders outside single-quoted
 // literals into PostgreSQL '$1, $2, ...' placeholders when using Postgres.
-func (b repoBase) rebind(query string) string {
-	if b.dialect != DialectPostgres {
+func Rebind(dialect Dialect, query string) string {
+	if dialect != DialectPostgres {
 		return query
 	}
 	var out strings.Builder
@@ -141,25 +141,35 @@ func (b repoBase) rebind(query string) string {
 	return out.String()
 }
 
+func (b repoBase) rebind(query string) string {
+	return Rebind(b.dialect, query)
+}
+
 type scanner interface {
 	Scan(dest ...any) error
 }
 
-func timeToEpoch(t time.Time) float64 {
+// TimeToEpoch converts a UTC timestamp to fractional Unix epoch seconds.
+func TimeToEpoch(t time.Time) float64 {
 	if t.IsZero() {
 		return 0
 	}
 	return float64(t.UTC().UnixNano()) / 1e9
 }
 
+func timeToEpoch(t time.Time) float64 {
+	return TimeToEpoch(t)
+}
+
 func nullableTimeToEpoch(t *time.Time) any {
 	if t == nil || t.IsZero() {
 		return nil
 	}
-	return timeToEpoch(*t)
+	return TimeToEpoch(*t)
 }
 
-func epochToTime(epoch float64) time.Time {
+// EpochToTime converts fractional Unix epoch seconds back to a UTC time.Time.
+func EpochToTime(epoch float64) time.Time {
 	if epoch == 0 || math.IsNaN(epoch) || math.IsInf(epoch, 0) {
 		return time.Time{}
 	}
@@ -167,79 +177,89 @@ func epochToTime(epoch float64) time.Time {
 	return time.Unix(int64(sec), int64(math.Round(frac*1e9))).UTC()
 }
 
+func epochToTime(epoch float64) time.Time {
+	return EpochToTime(epoch)
+}
+
 func nullFloatToTimePtr(nf sql.NullFloat64) *time.Time {
 	if !nf.Valid {
 		return nil
 	}
-	t := epochToTime(nf.Float64)
+	t := EpochToTime(nf.Float64)
 	return &t
 }
 
-func marshalJSONObj(m map[string]any) string {
+func marshalJSONObj(m map[string]any) (string, error) {
 	if len(m) == 0 {
-		return "{}"
+		return "{}", nil
 	}
 	raw, err := json.Marshal(m)
 	if err != nil {
-		return "{}"
+		return "", domain.WrapError(domain.ErrCodeValidation, "invalid JSON object metadata", err)
 	}
-	return string(raw)
+	return string(raw), nil
 }
 
-func marshalJSONSlice[T any](items []T) string {
+func marshalJSONSlice[T any](items []T) (string, error) {
 	if len(items) == 0 {
-		return "[]"
+		return "[]", nil
 	}
 	raw, err := json.Marshal(items)
 	if err != nil {
-		return "[]"
+		return "", domain.WrapError(domain.ErrCodeValidation, "invalid JSON array payload", err)
 	}
-	return string(raw)
+	return string(raw), nil
 }
 
-func unmarshalJSONObj(raw string) map[string]any {
+func unmarshalJSONObj(raw string) (map[string]any, error) {
 	out := map[string]any{}
 	if strings.TrimSpace(raw) == "" {
-		return out
+		return out, nil
 	}
-	if err := json.Unmarshal([]byte(raw), &out); err != nil || out == nil {
-		return map[string]any{}
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil, fmt.Errorf("decode persisted JSON object: %w", err)
 	}
-	return out
+	if out == nil {
+		return map[string]any{}, nil
+	}
+	return out, nil
 }
 
-func unmarshalJSONStringSlice(raw string) []string {
-	var out []string
+func unmarshalJSONSlice[T any](raw string) ([]T, error) {
 	if strings.TrimSpace(raw) == "" {
-		return []string{}
+		return []T{}, nil
 	}
-	if err := json.Unmarshal([]byte(raw), &out); err != nil || out == nil {
-		return []string{}
+	var out []T
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil, fmt.Errorf("decode persisted JSON array: %w", err)
 	}
-	return out
+	if out == nil {
+		return []T{}, nil
+	}
+	return out, nil
 }
 
-func unmarshalJSONRoleSlice(raw string) []domain.Role {
-	strs := unmarshalJSONStringSlice(raw)
+func unmarshalJSONStringSlice(raw string) ([]string, error) {
+	return unmarshalJSONSlice[string](raw)
+}
+
+func unmarshalJSONRoleSlice(raw string) ([]domain.Role, error) {
+	strs, err := unmarshalJSONStringSlice(raw)
+	if err != nil {
+		return nil, err
+	}
 	if len(strs) == 0 {
-		return []domain.Role{}
+		return []domain.Role{}, nil
 	}
 	roles := make([]domain.Role, 0, len(strs))
 	for _, s := range strs {
 		roles = append(roles, domain.Role(s))
 	}
-	return domain.NormalizeRoles(roles)
+	return domain.NormalizeRoles(roles), nil
 }
 
-func unmarshalJSONMapSlice(raw string) []map[string]any {
-	var out []map[string]any
-	if strings.TrimSpace(raw) == "" {
-		return []map[string]any{}
-	}
-	if err := json.Unmarshal([]byte(raw), &out); err != nil || out == nil {
-		return []map[string]any{}
-	}
-	return out
+func unmarshalJSONMapSlice(raw string) ([]map[string]any, error) {
+	return unmarshalJSONSlice[map[string]any](raw)
 }
 
 func boolToInt(b bool) int {

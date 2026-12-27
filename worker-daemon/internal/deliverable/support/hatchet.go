@@ -7,7 +7,6 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
-	v1 "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/v1"
 )
 
 var errNilRegistry = errors.New("support: a deliverable registry is required")
@@ -21,8 +20,8 @@ func Steps(reg *deliverable.Registry) ([]hatchet.Step, error) {
 	if _, err := reg.Get(Kind); err != nil {
 		return nil, err
 	}
-	steps := make([]hatchet.Step, 0, len(hatchet.StepActions))
-	for _, stepName := range hatchet.StepActions {
+	steps := make([]hatchet.Step, 0, len(deliverable.StepActions))
+	for _, stepName := range deliverable.StepActions {
 		steps = append(steps, hatchet.Step{
 			Name:        hatchet.Action(Kind, stepName),
 			Deliverable: Kind,
@@ -36,7 +35,7 @@ func Steps(reg *deliverable.Registry) ([]hatchet.Step, error) {
 }
 
 func runSupportStep(ctx context.Context, reg *deliverable.Registry, step string, in hatchet.StepInput) (any, error) {
-	ws, err := hatchet.WorkstreamFrom(in, Kind)
+	ws, err := deliverable.WorkstreamFrom(in, Kind)
 	if err != nil {
 		return nil, err
 	}
@@ -44,7 +43,7 @@ func runSupportStep(ctx context.Context, reg *deliverable.Registry, step string,
 	if err != nil {
 		return nil, err
 	}
-	p := hatchet.StepInputPayload(in)
+	p := deliverable.StepInputPayload(in)
 	switch step {
 	case deliverable.StepPrepareWorkspace:
 		return adapter.PrepareWorkspace(ctx, ws)
@@ -59,44 +58,42 @@ func runSupportStep(ctx context.Context, reg *deliverable.Registry, step string,
 	}
 }
 
-// WorkflowDefinition returns the Hatchet v1 workflow definition for the support
+// WorkflowDefinition returns the Hatchet workflow declaration for the support
 // deliverable, deduplicated concurrently per input.ticket_id with a durable
 // verify_gate task supporting Hatchet HITL human-wait pauses.
-func WorkflowDefinition() *v1.CreateWorkflowVersionRequest {
-	maxRuns := int32(1)
-	cancelNewest := v1.ConcurrencyLimitStrategy_CANCEL_NEWEST
-	return &v1.CreateWorkflowVersionRequest{
+func WorkflowDefinition() hatchet.WorkflowSpec {
+	return hatchet.WorkflowSpec{
 		Name:          WorkflowSupport,
 		Description:   "Support ticket triage, PII-redacted intake, citation-grounded response drafting, escalation classification, mandatory HITL approval gate, and exact-SHA-verified external dispatch.",
 		EventTriggers: []string{EventTicketReceived, EventTicketUpdated, EventReplyApproved},
-		ConcurrencyArr: []*v1.Concurrency{
+		Concurrency: []hatchet.ConcurrencySpec{
 			{
 				Expression:    "input.ticket_id",
-				MaxRuns:       &maxRuns,
-				LimitStrategy: &cancelNewest,
+				MaxRuns:       1,
+				LimitStrategy: hatchet.ConcurrencyCancelNewest,
 			},
 		},
-		Tasks: []*v1.CreateTaskOpts{
+		Tasks: []hatchet.TaskSpec{
 			{
-				ReadableId: deliverable.StepPrepareWorkspace,
+				ReadableID: deliverable.StepPrepareWorkspace,
 				Action:     hatchet.Action(Kind, deliverable.StepPrepareWorkspace),
 				Timeout:    "2m",
 			},
 			{
-				ReadableId: deliverable.StepExecuteSession,
+				ReadableID: deliverable.StepExecuteSession,
 				Action:     hatchet.Action(Kind, deliverable.StepExecuteSession),
 				Parents:    []string{deliverable.StepPrepareWorkspace},
 				Timeout:    "10m",
 			},
 			{
-				ReadableId: deliverable.StepVerifyGate,
+				ReadableID: deliverable.StepVerifyGate,
 				Action:     hatchet.Action(Kind, deliverable.StepVerifyGate),
 				Parents:    []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession},
 				Timeout:    "5m",
 				IsDurable:  true,
 			},
 			{
-				ReadableId: deliverable.StepShipDeliverable,
+				ReadableID: deliverable.StepShipDeliverable,
 				Action:     hatchet.Action(Kind, deliverable.StepShipDeliverable),
 				Parents:    []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession, deliverable.StepVerifyGate},
 				Timeout:    "5m",
@@ -105,13 +102,12 @@ func WorkflowDefinition() *v1.CreateWorkflowVersionRequest {
 	}
 }
 
-// RegisterWorkflows registers the support workflow definition on the Hatchet v1
-// AdminService.
-func RegisterWorkflows(ctx context.Context, admin v1.AdminServiceClient) error {
-	if admin == nil {
-		return errors.New("support: hatchet admin service client is required")
+// RegisterWorkflows registers the support workflow definition on reg.
+func RegisterWorkflows(ctx context.Context, reg hatchet.WorkflowRegistrar) error {
+	if reg == nil {
+		return errors.New("support: hatchet workflow registrar is required")
 	}
-	if _, err := admin.PutWorkflow(ctx, WorkflowDefinition()); err != nil {
+	if _, err := reg.PutWorkflow(ctx, WorkflowDefinition()); err != nil {
 		return fmt.Errorf("support: register %s workflow: %w", WorkflowSupport, err)
 	}
 	return nil

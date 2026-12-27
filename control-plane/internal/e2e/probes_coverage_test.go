@@ -131,8 +131,27 @@ func TestProbeMultitenantCrossTenantIsolation(t *testing.T) {
 	tokens := map[string]string{}      // tok -> tenant
 
 	orgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		tid := strings.TrimSpace(r.Header.Get("X-Tenant-ID"))
-		if tid == "" {
+		auth := r.Header.Get("Authorization")
+		if auth == "" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		// Tenant A's pinned operator token rejects X-Tenant-ID spoof for tenant-b.
+		if auth == "Bearer "+ctrlTok {
+			if tid := strings.TrimSpace(r.Header.Get("X-Tenant-ID")); tid != "" && tid != "tenant-a" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"demo-sample-app"}]}}`))
+			return
+		}
+		// Worker attempt token path resolves tenant from token registry.
+		tok := strings.TrimPrefix(auth, "Bearer ")
+		mu.Lock()
+		tid := tokens[tok]
+		mu.Unlock()
+		if tid == "" || strings.TrimSpace(r.Header.Get("X-AO-Worker-Identity")) == "" {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}

@@ -151,8 +151,28 @@ func (c *oidcClient) Discovery(ctx context.Context) (*OIDCDiscovery, error) {
 	if strings.TrimRight(strings.TrimSpace(doc.Issuer), "/") != c.cfg.issuer {
 		return nil, errors.New("oidc discovery issuer mismatch")
 	}
-	if strings.TrimSpace(doc.JWKSURI) == "" {
-		return nil, errors.New("oidc discovery missing jwks_uri")
+	if err := validateOIDCDiscoveryEndpoint("jwks_uri", doc.JWKSURI, c.cfg.issuer); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(doc.TokenEndpoint) != "" {
+		if err := validateOIDCDiscoveryEndpoint("token_endpoint", doc.TokenEndpoint, c.cfg.issuer); err != nil {
+			return nil, err
+		}
+	}
+	if strings.TrimSpace(doc.DeviceAuthorizationEndpoint) != "" {
+		if err := validateOIDCDiscoveryEndpoint("device_authorization_endpoint", doc.DeviceAuthorizationEndpoint, c.cfg.issuer); err != nil {
+			return nil, err
+		}
+	}
+	if strings.TrimSpace(doc.AuthorizationEndpoint) != "" {
+		if err := validateOIDCDiscoveryEndpoint("authorization_endpoint", doc.AuthorizationEndpoint, c.cfg.issuer); err != nil {
+			return nil, err
+		}
+	}
+	if strings.TrimSpace(doc.EndSessionEndpoint) != "" {
+		if err := validateOIDCDiscoveryEndpoint("end_session_endpoint", doc.EndSessionEndpoint, c.cfg.issuer); err != nil {
+			return nil, err
+		}
 	}
 
 	c.discovery = &doc
@@ -166,8 +186,8 @@ func (c *oidcClient) AuthorizeURL(ctx context.Context, state, nonce, codeChallen
 	if err != nil {
 		return "", err
 	}
-	if strings.TrimSpace(doc.AuthorizationEndpoint) == "" {
-		return "", errors.New("oidc discovery missing authorization_endpoint")
+	if err := validateOIDCDiscoveryEndpoint("authorization_endpoint", doc.AuthorizationEndpoint, c.cfg.issuer); err != nil {
+		return "", err
 	}
 	endpoint, err := url.Parse(doc.AuthorizationEndpoint)
 	if err != nil {
@@ -191,7 +211,14 @@ func (c *oidcClient) EndSessionURL(ctx context.Context) string {
 	if err != nil {
 		return ""
 	}
-	return strings.TrimSpace(doc.EndSessionEndpoint)
+	endSession := strings.TrimSpace(doc.EndSessionEndpoint)
+	if endSession == "" {
+		return ""
+	}
+	if err := validateOIDCDiscoveryEndpoint("end_session_endpoint", endSession, c.cfg.issuer); err != nil {
+		return ""
+	}
+	return endSession
 }
 
 func (c *oidcClient) ExchangeCode(ctx context.Context, code, codeVerifier, expectedNonce string) (map[string]any, error) {
@@ -199,8 +226,8 @@ func (c *oidcClient) ExchangeCode(ctx context.Context, code, codeVerifier, expec
 	if err != nil {
 		return nil, err
 	}
-	if strings.TrimSpace(doc.TokenEndpoint) == "" {
-		return nil, errors.New("oidc discovery missing token_endpoint")
+	if err := validateOIDCDiscoveryEndpoint("token_endpoint", doc.TokenEndpoint, c.cfg.issuer); err != nil {
+		return nil, err
 	}
 
 	form := url.Values{}
@@ -296,7 +323,7 @@ func (c *oidcClient) principalFromClaims(claims map[string]any, isBrowserLogin b
 		method = domain.AuthMethodOIDCDevice
 	}
 
-	return domain.Principal{
+	p, err := domain.NewVerifiedPrincipal(domain.VerifiedPrincipalClaims{
 		TenantID:   tenantID,
 		Issuer:     iss,
 		Subject:    sub,
@@ -309,7 +336,11 @@ func (c *oidcClient) principalFromClaims(claims map[string]any, isBrowserLogin b
 		Groups:     groups,
 		AuthMethod: method,
 		AMR:        amr,
+	})
+	if err != nil {
+		return domain.Principal{}
 	}
+	return p
 }
 
 func (c *oidcClient) isDeviceFlowClaims(claims map[string]any, amr []string) bool {

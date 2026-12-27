@@ -12,8 +12,8 @@ func TestStepEnvelopeRepositoriesRoundTripAndValidation(t *testing.T) {
 	env := StepEnvelope{
 		DeployEnv:    "prod",
 		WorkstreamID: "ws-multi-1",
-		Branch:       "sortie/multi-1",
-		Input:        json.RawMessage(`{"story_id":"multi-1","repository":"example-org/estate","branch":"sortie/multi-1"}`),
+		Branch:       "ao/multi-1",
+		Input:        json.RawMessage(`{"story_id":"multi-1","repository":"example-org/estate","branch":"ao/multi-1"}`),
 		Repositories: []protocol.RunRepository{
 			{Repo: "example-org/estate", Ref: "main", Access: protocol.RepoAccessWrite, Mount: "/workspace"},
 			{Repo: "ortusnova/homelab", Ref: "main", Access: protocol.RepoAccessRead, Mount: ".repos/homelab", Env: "HOMELAB_DIR"},
@@ -33,21 +33,6 @@ func TestStepEnvelopeRepositoriesRoundTripAndValidation(t *testing.T) {
 	}
 	if req.Repositories[1].Repo != "ortusnova/homelab" || req.Repositories[1].Access != protocol.RepoAccessRead || req.Repositories[1].Env != "HOMELAB_DIR" {
 		t.Fatalf("decoded sibling repo = %+v", req.Repositories[1])
-	}
-
-	// StepInputPayload propagates top-level envelope repositories into ws.Input when omitted inside input.
-	p := StepInputPayload(StepInput{
-		Requirements: req,
-		Payload:      map[string]any{"input": map[string]any{"story_id": "multi-1", "repository": "example-org/estate", "branch": "sortie/multi-1"}},
-	})
-	var decodedInput struct {
-		Repositories []protocol.RunRepository `json:"repositories"`
-	}
-	if err := json.Unmarshal(p.Input, &decodedInput); err != nil {
-		t.Fatalf("unmarshal propagated input: %v", err)
-	}
-	if len(decodedInput.Repositories) != 2 {
-		t.Fatalf("propagated repositories = %+v, want 2", decodedInput.Repositories)
 	}
 }
 

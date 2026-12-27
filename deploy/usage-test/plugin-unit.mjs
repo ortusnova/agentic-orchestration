@@ -1,4 +1,4 @@
-// Checks pack/sortie-usage.js against a fake plugin context, for
+// Checks pack/ao-usage.js against a fake plugin context, for
 // test-opencode-usage.sh:
 //
 //   node plugin-unit.mjs PLUGIN.mjs DIR
@@ -61,10 +61,10 @@ for (const k of ["log", "error", "warn", "info", "debug"]) console[k] = ((orig) 
 const plugin = (await import(path.resolve(pluginPath))).default
 check("the plugin has an ID and a setup", typeof plugin?.id === "string" && typeof plugin?.setup === "function")
 
-// Without SORTIE_USAGE_FILE (an opencode agent-acp did not start), nothing.
-delete process.env.SORTIE_USAGE_FILE
+// Without AO_USAGE_FILE (an opencode agent-acp did not start), nothing.
+delete process.env.AO_USAGE_FILE
 const idle = fakeContext({})
-check("without SORTIE_USAGE_FILE it does nothing", plugin.setup(idle) === undefined && !fs.existsSync(file))
+check("without AO_USAGE_FILE it does nothing", plugin.setup(idle) === undefined && !fs.existsSync(file))
 
 const start = Date.now()
 const old = start - 3_600_000
@@ -74,11 +74,11 @@ const sessions = {
   // A session of an earlier run that this run resumed.
   ses_old: { id: "ses_old", time: { created: old }, tokens: tokens(90_000, 9_000, 0, 50_000, 1_000) },
 }
-process.env.SORTIE_USAGE_FILE = file
+process.env.AO_USAGE_FILE = file
 const ctx = fakeContext(sessions)
 const cleanup = plugin.setup(ctx)
 check("setup returns a cleanup", typeof cleanup === "function")
-check("it takes SORTIE_USAGE_FILE out of the environment, so no opencode the agent starts writes the file", process.env.SORTIE_USAGE_FILE === undefined)
+check("it takes AO_USAGE_FILE out of the environment, so no opencode the agent starts writes the file", process.env.AO_USAGE_FILE === undefined)
 check("it writes zero totals at once", fs.existsSync(file) && read().input_tokens === 0 && read().output_tokens === 0, fs.existsSync(file) ? JSON.stringify(read()) : "no file")
 await tick()
 
@@ -122,15 +122,15 @@ check("errors go to the usage file's log", log.includes("no session ses_gone"), 
 check("nothing goes to the console, which may be ACP's stdout", consoleCalls.length === 0, JSON.stringify(consoleCalls))
 
 // A second location in the same process joins the first, without a reset.
-process.env.SORTIE_USAGE_FILE = file
+process.env.AO_USAGE_FILE = file
 check("a second setup in the process does nothing", plugin.setup(fakeContext({})) === undefined && read().input_tokens === 200)
-delete process.env.SORTIE_USAGE_FILE
+delete process.env.AO_USAGE_FILE
 
 // The shell hook keeps the path out of every command the agent runs.
 check("it registers a shell hook", ctx.shellHooks.length === 1 && ctx.shellHooks[0][0] === "create.before")
-const shellEvent = { env: { PATH: "/bin", SORTIE_USAGE_FILE: file } }
+const shellEvent = { env: { PATH: "/bin", AO_USAGE_FILE: file } }
 ctx.shellHooks[0]?.[1](shellEvent)
-check("the shell hook drops SORTIE_USAGE_FILE", !("SORTIE_USAGE_FILE" in shellEvent.env) && shellEvent.env.PATH === "/bin")
+check("the shell hook drops AO_USAGE_FILE", !("AO_USAGE_FILE" in shellEvent.env) && shellEvent.env.PATH === "/bin")
 
 // The file is always whole: no temporary file left beside it.
 check("the file is written atomically", fs.readdirSync(path.dirname(file)).every((f) => !f.endsWith(".tmp")))

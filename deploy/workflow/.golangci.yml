@@ -4,33 +4,63 @@ linters:
   default: standard
   enable:
     - bodyclose
+    - contextcheck
     - copyloopvar
     - errcheck
+    - errorlint
+    - exhaustive
+    - forbidigo
     - gosec
     - misspell
     - modernize
+    - nilerr
     - noctx
+    - nolintlint
+    - rowserrcheck
     - sloglint
+    - spancheck
+    - sqlclosecheck
     - unconvert
     - unparam
   settings:
+    errcheck:
+      check-type-assertions: true
+    exhaustive:
+      default-signifies-exhaustive: true
+    forbidigo:
+      analyze-types: true
+      forbid:
+        - pattern: '^http\.(Get|Post|PostForm|Head|ListenAndServe|ListenAndServeTLS)$'
+          msg: "Use explicit http.Client/http.Server with timeouts and context instead of net/http package globals."
+        - pattern: '^http\.(DefaultClient|DefaultTransport)$'
+          msg: "Use an explicitly configured http.Client/http.Transport instead of package-global defaults."
     govet:
       enable:
         - unusedwrite
-    sloglint:
-      attr-only: true
-      static-msg: true
-      key-naming-case: snake
     modernize:
       disable:
         # omitzero changes how struct-typed fields marshal to JSON.
         - omitzero
+    nolintlint:
+      require-specific: true
+      require-explanation: true
+      allow-unused: false
+    sloglint:
+      attr-only: true
+      static-msg: true
+      key-naming-case: snake
   exclusions:
     rules:
       - path: _test\.go
         linters:
+          - errorlint
+          - forbidigo
           - gosec
           - noctx
+      - path: _test\.go
+        linters:
+          - errcheck
+        text: '^Error return value is not checked$'
 
 formatters:
   enable:
@@ -39,7 +69,7 @@ formatters:
   settings:
     goimports:
       local-prefixes:
-        - github.com/ortusnova/agentic-orchestration/deploy/workflow
+        - github.com/ortusnova/agentic-orchestration
 
 issues:
   max-issues-per-linter: 0

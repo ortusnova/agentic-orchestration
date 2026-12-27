@@ -82,6 +82,7 @@ func TestSecurityRegression_ProxyAuthCSRFFailsClosedWithoutOriginOrReferer(t *te
 	withOriginReq.RemoteAddr = "10.0.0.10:5000"
 	withOriginReq.Header.Set("X-authentik-username", "alice")
 	withOriginReq.Header.Set("X-authentik-groups", "approvers")
+	withOriginReq.Header.Set(DefaultProxyTenantIDHeader, string(testTenantID))
 	withOriginReq.Header.Set("Origin", "https://ao.example.com")
 	rec2 := httptest.NewRecorder()
 	handler.ServeHTTP(rec2, withOriginReq)
@@ -99,7 +100,6 @@ func TestSecurityRegression_NonExistentClaimTenantRejected(t *testing.T) {
 	t.Cleanup(func() { _ = st.Close() })
 
 	auth, err := NewAuthenticator(AuthConfig{
-		MultiTenant:       true,
 		SystemStore:       st,
 		TrustProxyHeaders: true,
 		TrustedProxyCIDRs: []string{"10.0.0.0/8"},
@@ -151,6 +151,7 @@ func TestSecurityRegression_ApprovalPolicyMFAAndRejectReasonEnforced(t *testing.
 		t.Fatalf("store.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	seedTenants(t, st, testTenantID)
 
 	auth, err := NewAuthenticator(AuthConfig{
 		TrustProxyHeaders: true,
@@ -165,7 +166,7 @@ func TestSecurityRegression_ApprovalPolicyMFAAndRejectReasonEnforced(t *testing.
 	}
 
 	const gateID = "gate-mfa-reason-1"
-	if err := st.WithTx(ctx, domain.DefaultTenantID, func(repos store.Repos) error {
+	if err := st.WithTx(ctx, testTenantID, func(repos store.Repos) error {
 		_, _, err := repos.Execution.CreateAttentionItem(ctx, domain.AttentionItem{
 			ID:           "att-mfa-1",
 			GateID:       gateID,
@@ -198,6 +199,7 @@ func TestSecurityRegression_ApprovalPolicyMFAAndRejectReasonEnforced(t *testing.
 	inboxNoMFA.RemoteAddr = "10.0.0.1:443"
 	inboxNoMFA.Header.Set("X-authentik-username", "alice")
 	inboxNoMFA.Header.Set("X-authentik-groups", "approvers")
+	inboxNoMFA.Header.Set(DefaultProxyTenantIDHeader, string(testTenantID))
 	inboxNoMFA.Header.Set("Origin", "https://ao.example.com")
 	rec := httptest.NewRecorder()
 	mux.ServeHTTP(rec, inboxNoMFA)
@@ -210,6 +212,7 @@ func TestSecurityRegression_ApprovalPolicyMFAAndRejectReasonEnforced(t *testing.
 	rejNoReason.RemoteAddr = "10.0.0.1:443"
 	rejNoReason.Header.Set("X-authentik-username", "alice")
 	rejNoReason.Header.Set("X-authentik-groups", "approvers")
+	rejNoReason.Header.Set(DefaultProxyTenantIDHeader, string(testTenantID))
 	rejNoReason.Header.Set("X-authentik-amr", "mfa,hwk")
 	rejNoReason.Header.Set("Origin", "https://ao.example.com")
 	rec2 := httptest.NewRecorder()
@@ -223,6 +226,7 @@ func TestSecurityRegression_ApprovalPolicyMFAAndRejectReasonEnforced(t *testing.
 	rejWithReason.RemoteAddr = "10.0.0.1:443"
 	rejWithReason.Header.Set("X-authentik-username", "alice")
 	rejWithReason.Header.Set("X-authentik-groups", "approvers")
+	rejWithReason.Header.Set(DefaultProxyTenantIDHeader, string(testTenantID))
 	rejWithReason.Header.Set("X-authentik-amr", "mfa,hwk")
 	rejWithReason.Header.Set("Origin", "https://ao.example.com")
 	rec3 := httptest.NewRecorder()
@@ -240,14 +244,14 @@ func TestSecurityRegression_BoundaryProposalsFailClosedInMultiTenant(t *testing.
 	}
 	t.Cleanup(func() { _ = st.Close() })
 
-	svc := NewStoreBoundaryProposalServiceWithTenantConfig(st, true, "")
+	svc := NewStoreBoundaryProposalService(st)
 	if _, err := svc.ListBoundaryProposals(ctx, "", false); err == nil {
 		t.Fatal("expected ListBoundaryProposals without tenant context in multi-tenant mode to fail closed")
 	}
 }
 
 func TestSecurityRegression_RemoteTasksSSESubscriberTenantIsolation(t *testing.T) {
-	svc := NewRemoteTaskService(RemoteTaskConfig{MultiTenant: true})
+	svc := NewRemoteTaskService(RemoteTaskConfig{})
 	chA, unsubA := svc.subscribe(domain.TenantID("tenant-a"), "ws-shared")
 	defer unsubA()
 	chB, unsubB := svc.subscribe(domain.TenantID("tenant-b"), "ws-shared")
@@ -279,6 +283,7 @@ func TestSecurityRegression_WorkClassCatalogValidationAndPUTEndpoints(t *testing
 		t.Fatalf("store.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	seedTenants(t, st, testTenantID)
 
 	auth, err := NewAuthenticator(AuthConfig{
 		BearerTokens: []BearerTokenConfig{
@@ -286,6 +291,7 @@ func TestSecurityRegression_WorkClassCatalogValidationAndPUTEndpoints(t *testing
 				Token:    "approver-tok",
 				Subject:  "sub-app",
 				Username: "alice",
+				TenantID: testTenantID,
 				Roles:    []domain.Role{domain.RoleOperator, domain.RolePlanner, domain.RoleApprover},
 			},
 		},
@@ -355,7 +361,7 @@ func TestSecurityRegression_WorkClassCatalogValidationAndPUTEndpoints(t *testing
 
 	// Verify TenantWorkClassResolver compiles the tenant's DB override onto the catalog.
 	resolver := NewTenantWorkClassResolver(st, nil)
-	cat, err := resolver.ResolveCatalog(ctx, domain.DefaultTenantID)
+	cat, err := resolver.ResolveCatalog(ctx, testTenantID)
 	if err != nil {
 		t.Fatalf("ResolveCatalog: %v", err)
 	}
@@ -386,7 +392,6 @@ func TestSecurityRegression_TenantsAndMembershipsAPI(t *testing.T) {
 	}
 
 	auth, err := NewAuthenticator(AuthConfig{
-		MultiTenant: true,
 		SystemStore: st,
 		BearerTokens: []BearerTokenConfig{
 			{

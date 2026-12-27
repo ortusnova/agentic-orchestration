@@ -132,6 +132,7 @@ func (fh *forgeHarness) send(method, query string, body any, token string) int {
 		rd = bytes.NewReader(b)
 	}
 	req, _ := http.NewRequest(method, fh.gate.URL+ForgeTokensPath+query, rd)
+	req.Header.Set("X-Tenant-ID", "tenant-test")
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -156,7 +157,7 @@ func (fh *forgeHarness) register(job string, tokens map[string]string) {
 func (fh *forgeHarness) get(egressToken, rawURL, owner string) (int, string) {
 	fh.t.Helper()
 	req, _ := http.NewRequest(http.MethodGet, rawURL, nil)
-	req.Header.Set("Authorization", "Bearer sortie-credential-github-"+owner)
+	req.Header.Set("Authorization", "Bearer ao-credential-github-"+owner)
 	resp, err := fh.agent(egressToken).Do(req)
 	if err != nil {
 		fh.t.Fatal(err)
@@ -176,7 +177,7 @@ func TestTwoAttemptsEachGetOnlyTheirOwnTokens(t *testing.T) {
 	fh := newForgeHarness(t)
 	fh.register("ONS-7", map[string]string{"ortusnova": "ghs_seven_ortusnova"})
 	fh.register("ONS-8", map[string]string{"ortusnova": "ghs_eight_ortusnova", "example-org": "ghs_eight_example"})
-	seven, eight, nine := fh.sortie.mint("ONS-7", Flow), fh.sortie.mint("ONS-8", Flow), fh.sortie.mint("ONS-9", Flow)
+	seven, eight, nine := fh.cp.mint("ONS-7", Flow), fh.cp.mint("ONS-8", Flow), fh.cp.mint("ONS-9", Flow)
 
 	for _, c := range []struct {
 		name, token, url, owner, want string
@@ -236,7 +237,7 @@ func TestTwoAttemptsEachGetOnlyTheirOwnTokens(t *testing.T) {
 func TestGitHubWithoutTheAttemptsTokensIsRefused(t *testing.T) {
 	fh := newForgeHarness(t)
 	fh.register("ONS-7", map[string]string{"ortusnova": "ghs_seven"})
-	seven, nine := fh.sortie.mint("ONS-7", Flow), fh.sortie.mint("ONS-9", Flow)
+	seven, nine := fh.cp.mint("ONS-7", Flow), fh.cp.mint("ONS-9", Flow)
 	for _, host := range []string{"api.github.com", "github.com"} {
 		if st := fh.connect(host+":443", "Bearer "+nine); st != http.StatusForbidden {
 			t.Errorf("ONS-9, which the gate holds no tokens for, on %s: %d, want the shared nono's 403", host, st)
@@ -246,7 +247,7 @@ func TestGitHubWithoutTheAttemptsTokensIsRefused(t *testing.T) {
 			t.Errorf("the refusal is not in the gate's journal; want %s in:\n%s", want, fh.log)
 		}
 	}
-	if _, ok := fh.nonos["ONS-9#1"]; ok {
+	if _, ok := fh.nonos[attemptKey("tenant-test", "ONS-9", 1)]; ok {
 		t.Error("the gate started a nono for ONS-9, which it holds no tokens for")
 	}
 	for _, c := range []struct{ url, want string }{
@@ -267,7 +268,7 @@ func TestGitHubWithoutTheAttemptsTokensIsRefused(t *testing.T) {
 func TestARefreshReachesTheNextRequest(t *testing.T) {
 	fh := newForgeHarness(t)
 	fh.register("ONS-7", map[string]string{"ortusnova": "ghs_first"})
-	tok := fh.sortie.mint("ONS-7", Flow)
+	tok := fh.cp.mint("ONS-7", Flow)
 	if _, got := fh.get(tok, "https://api.github.com/repos/ortusnova/fleet-vm", "ortusnova"); got != "Bearer ghs_first" {
 		t.Fatalf("before the refresh: %q", got)
 	}
@@ -306,13 +307,13 @@ func TestUnregisteringLeavesNothing(t *testing.T) {
 		}
 		return nil
 	})
-	if _, err := net.Dial("tcp", fh.nonos["ONS-7#1"].l.Addr().String()); err == nil {
+	if _, err := net.Dial("tcp", fh.nonos[attemptKey("tenant-test", "ONS-7", 1)].l.Addr().String()); err == nil {
 		t.Error("ONS-7's nono still listens")
 	}
-	if st := fh.connect("api.github.com:443", "Bearer "+fh.sortie.mint("ONS-7", Flow)); st != http.StatusForbidden {
+	if st := fh.connect("api.github.com:443", "Bearer "+fh.cp.mint("ONS-7", Flow)); st != http.StatusForbidden {
 		t.Errorf("after the attempt: %d, want the shared nono's 403", st)
 	}
-	if _, got := fh.get(fh.sortie.mint("ONS-8", Flow), "https://api.github.com/repos/ortusnova/fleet-vm", "ortusnova"); got != "Bearer ghs_eight" {
+	if _, got := fh.get(fh.cp.mint("ONS-8", Flow), "https://api.github.com/repos/ortusnova/fleet-vm", "ortusnova"); got != "Bearer ghs_eight" {
 		t.Errorf("ONS-8 after ONS-7's end: %q", got)
 	}
 	// An attempt the gate does not hold is unregistered all the same.
@@ -331,7 +332,7 @@ func TestForgeRegistrationsTheGateRefuses(t *testing.T) {
 		want          int
 	}{
 		"no token":               {http.MethodPost, "", ok, "", http.StatusUnauthorized},
-		"an egress job token":    {http.MethodPost, "", ok, fh.sortie.mint("ONS-7", Flow), http.StatusUnauthorized},
+		"an egress job token":    {http.MethodPost, "", ok, fh.cp.mint("ONS-7", Flow), http.StatusUnauthorized},
 		"delete, no token":       {http.MethodDelete, "?job=ONS-7&attempt=1", nil, "", http.StatusUnauthorized},
 		"no job":                 {http.MethodPost, "", ForgeRegistration{Attempt: 1, Tokens: ok.Tokens}, controlToken, http.StatusBadRequest},
 		"no attempt":             {http.MethodPost, "", ForgeRegistration{Job: "ONS-7", Tokens: ok.Tokens}, controlToken, http.StatusBadRequest},
@@ -371,7 +372,7 @@ func TestRegistrationsOutliveTheGateNotTheirHour(t *testing.T) {
 	fh := newForgeHarness(t)
 	fh.register("ONS-7", map[string]string{"ortusnova": "ghs_seven"})
 	fh.register("ONS-8", map[string]string{"ortusnova": "ghs_eight"})
-	eight := fh.g.forge.reg["ONS-8#1"]
+	eight := fh.g.forge.reg[attemptKey("tenant-test", "ONS-8", 1)]
 	fh.g.forge.close()
 	old := time.Now().Add(-forgeIdle - time.Minute)
 	if err := os.Chtimes(filepath.Join(eight.dir, "tokens", "ortusnova"), old, old); err != nil {
@@ -385,7 +386,7 @@ func TestRegistrationsOutliveTheGateNotTheirHour(t *testing.T) {
 	f.start = fh.start
 	f.restore(time.Now())
 	fh.g.forge = f
-	if _, got := fh.get(fh.sortie.mint("ONS-7", Flow), "https://api.github.com/repos/ortusnova/fleet-vm", "ortusnova"); got != "Bearer ghs_seven" {
+	if _, got := fh.get(fh.cp.mint("ONS-7", Flow), "https://api.github.com/repos/ortusnova/fleet-vm", "ortusnova"); got != "Bearer ghs_seven" {
 		t.Errorf("ONS-7 after the gate's restart: %q, want its token", got)
 	}
 	if _, ok := f.route("ONS-8", 1, "api.github.com:443"); ok {

@@ -121,13 +121,6 @@ func (s *onDemandBundleSeeder) verifiedTenantID(ctx context.Context) (domain.Ten
 		}
 		return "", false
 	}
-	if !s.cfg.MultiTenant {
-		tid := domain.TenantID(s.cfg.DefaultTenantID).Normalized()
-		if tid.IsEmpty() {
-			tid = domain.DefaultTenantID
-		}
-		return tid, true
-	}
 	return "", false
 }
 
@@ -251,8 +244,7 @@ func (s *onDemandBundleSeeder) resolveTarget(ctx context.Context, tenantID domai
 }
 
 func (s *onDemandBundleSeeder) repoAllowed(ctx context.Context, tenantID domain.TenantID, repo string) bool {
-	// Single configuration plane: both single-tenant (1 tenant row) and
-	// multi-tenant (N tenant rows) authorize strictly against repositories
+	// Single configuration plane: authorize strictly against repositories
 	// registered in the verified tenant's DB catalog (or the tenant's own
 	// workstream ledger record via fromLedger). Fail closed otherwise.
 	if s.workStore == nil || tenantID.IsEmpty() {
@@ -276,7 +268,7 @@ func (s *onDemandBundleSeeder) repoAllowed(ctx context.Context, tenantID domain.
 }
 
 func (s *onDemandBundleSeeder) resolveForgeToken() string {
-	if tok := strings.TrimSpace(s.cfg.ForgeToken); tok != "" {
+	if tok := strings.TrimSpace(s.cfg.ForgeToken.Expose()); tok != "" {
 		return tok
 	}
 	if path := strings.TrimSpace(s.cfg.ForgeTokenFile); path != "" {

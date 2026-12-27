@@ -12,6 +12,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // DefaultRoutePrefix is the URL path prefix under which read-only MCP servers
@@ -28,8 +31,6 @@ type Config struct {
 	MaxResponseBytes int                `json:"max_response_bytes,omitempty"`
 	RequestTimeout   time.Duration      `json:"-"`
 	TimeoutSeconds   int                `json:"timeout_seconds,omitempty"`
-	MultiTenant      bool               `json:"multi_tenant,omitempty"`
-	DefaultTenantID  string             `json:"default_tenant_id,omitempty"`
 	OpenObserve      OpenObserveConfig  `json:"openobserve"`
 	Cluster          ClusterConfig      `json:"cluster"`
 	FactoryState     FactoryStateConfig `json:"factory_state"`
@@ -166,21 +167,21 @@ func NewRouter(cfg Config) (*Router, error) {
 	}
 
 	ooCfg := cfg.OpenObserve
-	applyShared(&ooCfg.MaxRequestBytes, &ooCfg.MaxResponseBytes, &ooCfg.RequestTimeout, &ooCfg.Authenticator, &ooCfg.MultiTenant, &ooCfg.DefaultTenantID, &ooCfg.Logger, cfg)
+	applyShared(&ooCfg.MaxRequestBytes, &ooCfg.MaxResponseBytes, &ooCfg.RequestTimeout, &ooCfg.Authenticator, &ooCfg.Logger, cfg)
 	ooSrv, err := NewOpenObserveServer(ooCfg)
 	if err != nil {
 		return nil, err
 	}
 
 	clCfg := cfg.Cluster
-	applyShared(&clCfg.MaxRequestBytes, &clCfg.MaxResponseBytes, &clCfg.RequestTimeout, &clCfg.Authenticator, &clCfg.MultiTenant, &clCfg.DefaultTenantID, &clCfg.Logger, cfg)
+	applyShared(&clCfg.MaxRequestBytes, &clCfg.MaxResponseBytes, &clCfg.RequestTimeout, &clCfg.Authenticator, &clCfg.Logger, cfg)
 	clSrv, err := NewClusterServer(clCfg)
 	if err != nil {
 		return nil, err
 	}
 
 	fsCfg := cfg.FactoryState
-	applyShared(&fsCfg.MaxRequestBytes, &fsCfg.MaxResponseBytes, &fsCfg.RequestTimeout, &fsCfg.Authenticator, &fsCfg.MultiTenant, &fsCfg.DefaultTenantID, &fsCfg.Logger, cfg)
+	applyShared(&fsCfg.MaxRequestBytes, &fsCfg.MaxResponseBytes, &fsCfg.RequestTimeout, &fsCfg.Authenticator, &fsCfg.Logger, cfg)
 	fsSrv, err := NewFactoryStateServer(fsCfg)
 	if err != nil {
 		return nil, err
@@ -196,7 +197,7 @@ func NewRouter(cfg Config) (*Router, error) {
 	}, nil
 }
 
-func applyShared(maxReq *int64, maxResp *int, timeout *time.Duration, auth *Authenticator, multiTenant *bool, defaultTenantID *string, logger **slog.Logger, cfg Config) {
+func applyShared(maxReq *int64, maxResp *int, timeout *time.Duration, auth *Authenticator, logger **slog.Logger, cfg Config) {
 	if *maxReq <= 0 {
 		*maxReq = cfg.MaxRequestBytes
 	}
@@ -208,12 +209,6 @@ func applyShared(maxReq *int64, maxResp *int, timeout *time.Duration, auth *Auth
 	}
 	if *auth == nil {
 		*auth = cfg.Authenticator
-	}
-	if !*multiTenant && cfg.MultiTenant {
-		*multiTenant = true
-	}
-	if strings.TrimSpace(*defaultTenantID) == "" {
-		*defaultTenantID = cfg.DefaultTenantID
 	}
 	if *logger == nil {
 		*logger = cfg.Logger
@@ -262,8 +257,8 @@ func (rt *Router) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // --- Shared helpers ---
 
-func resolveSecret(inline, file string) (string, error) {
-	if s := strings.TrimSpace(inline); s != "" {
+func resolveSecret(inline secret.Secret, file string) (string, error) {
+	if s := strings.TrimSpace(inline.Expose()); s != "" {
 		return s, nil
 	}
 	file = strings.TrimSpace(file)
@@ -309,17 +304,24 @@ func splitNonEmpty(p string) []string {
 // GitHub repositories) while refusing cross-host, scheme-downgrading, or
 // credential-bearing redirects fail-closed to prevent SSRF and secret leakage.
 func sameOriginCheckRedirect(req *http.Request, via []*http.Request) error {
-	if len(via) >= 5 {
-		return fmt.Errorf("%w: too many upstream redirects", ErrForbidden)
-	}
-	if req.URL == nil || (req.URL.Scheme != "http" && req.URL.Scheme != "https") || req.URL.User != nil {
-		return fmt.Errorf("%w: unsafe upstream redirect target", ErrForbidden)
-	}
-	if len(via) > 0 && via[0].URL != nil {
-		orig := via[0].URL
-		if !strings.EqualFold(req.URL.Scheme, orig.Scheme) || !strings.EqualFold(req.URL.Host, orig.Host) {
-			return fmt.Errorf("%w: cross-origin upstream redirect to %s is forbidden", ErrForbidden, req.URL.Host)
-		}
+	if err := httpx.SameOriginCheckRedirect(5)(req, via); err != nil {
+		return fmt.Errorf("%w: %w", ErrForbidden, err)
 	}
 	return nil
+}
+
+var defaultROTransport = newDefaultTransport()
+
+func newDefaultTransport() *http.Transport {
+	return httpx.NewOutboundTransport(httpx.OutboundPolicy{
+		AllowPrivateNetworks:  true,
+		AllowLoopback:         false,
+		ProxyFromEnv:          true,
+		DialTimeout:           30 * time.Second,
+		KeepAlive:             30 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+		MaxIdleConns:          100,
+	})
 }

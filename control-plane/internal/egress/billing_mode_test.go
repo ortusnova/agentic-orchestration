@@ -186,7 +186,7 @@ func TestBillingModeCostUSDAndOTLPAcrossModes(t *testing.T) {
 
 	send := func(job, ws, alias string) {
 		t.Helper()
-		tok := env.sortie.mintWithWorkstream(job, ws)
+		tok := env.cp.mintWithWorkstream(job, ws)
 		reply := env.post(tok, GatewayChatPath, `{"model":"`+alias+`","stream":false,"messages":[{"role":"user","content":"`+secretPrompt+` `+secretKey+`"}]}`)
 		if reply.Status != http.StatusOK {
 			t.Fatalf("alias %s status = %d, body = %s", alias, reply.Status, reply.Body)
@@ -201,6 +201,7 @@ func TestBillingModeCostUSDAndOTLPAcrossModes(t *testing.T) {
 	// Inspect raw /v1/usage JSON to verify cost_usd is present & non-null for api/legacy,
 	// and omitted/null (never 0 / $0.0000) for subscription and local.
 	req, _ := http.NewRequest(http.MethodGet, env.gate.URL+UsagePath, nil)
+	req.Header.Set("X-Tenant-ID", "tenant-test")
 	req.Header.Set("Authorization", "Bearer "+controlToken)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
@@ -472,7 +473,7 @@ func TestMITMBillingModeOmitsCostForLocalModel(t *testing.T) {
 		m.OTLPEndpoint = collectorURL
 	})
 
-	tok := env.sortie.mintWithWorkstream("ONS-MITM-LOCAL", "ws-mitm-local")
+	tok := env.cp.mintWithWorkstream("ONS-MITM-LOCAL", "ws-mitm-local")
 	req, _ := http.NewRequest(http.MethodPost, "https://api.openai.com/v1/chat/completions",
 		strings.NewReader(`{"model":"qwen3-coder","messages":[{"role":"user","content":"hi"}]}`))
 	req.Header.Set("Authorization", "Bearer "+placeholder)

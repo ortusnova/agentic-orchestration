@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/pkg/openspec"
 )
@@ -137,42 +138,28 @@ func ComputeBacklogProjection(
 	if st == nil {
 		return doc, nil
 	}
-	tenantID, err := tenantIDFromContext(ctx, domain.DefaultTenantID)
+	tenantID, err := tenantIDFromContext(ctx)
 	if err != nil {
 		return doc, err
 	}
-	err = st.Read(ctx, tenantID, func(repos store.Repos) error {
-		var projErr error
-		doc, projErr = computeBacklogProjectionFromRepos(ctx, repos, project, validationResult)
-		return projErr
-	})
-	return doc, err
+	snap, err := service.NewGovernanceService(st).LoadBacklogSnapshot(ctx, tenantID, project)
+	if err != nil {
+		return doc, err
+	}
+	return computeBacklogProjectionFromSnapshot(snap, project, validationResult), nil
 }
 
-func computeBacklogProjectionFromRepos(
-	ctx context.Context,
-	repos store.Repos,
+func computeBacklogProjectionFromSnapshot(
+	snap service.BacklogSnapshot,
 	project string,
 	validationResult *openspec.ValidationResult,
-) (BacklogProjection, error) {
+) BacklogProjection {
 	doc := EmptyBacklog(project)
 
-	stories, err := repos.Work.ListStories(ctx, store.StoryFilter{Project: project, Limit: 2000})
-	if err != nil {
-		return doc, err
-	}
-	deps, err := repos.Work.ListStoryDependencies(ctx, "")
-	if err != nil {
-		return doc, err
-	}
-	deliveredKeys, err := repos.Execution.DeliveredPlanKeys(ctx, project)
-	if err != nil {
-		return doc, err
-	}
-	workstreams, err := repos.Execution.ListWorkstreams(ctx, store.WorkstreamFilter{Project: project})
-	if err != nil {
-		return doc, err
-	}
+	stories := snap.Stories
+	deps := snap.Dependencies
+	deliveredKeys := snap.DeliveredPlanKeys
+	workstreams := snap.Workstreams
 
 	doc.Offline = len(deliveredKeys) == 0
 
@@ -189,7 +176,7 @@ func computeBacklogProjectionFromRepos(
 	storyByPlanKey := make(map[string]domain.Story, len(stories))
 	storiesByChange := make(map[string][]domain.Story)
 	for _, s := range stories {
-		storyByID[s.ID] = s
+		storyByID[s.ID.String()] = s
 		if pk := strings.ToLower(strings.TrimSpace(s.PlanKey)); pk != "" {
 			storyByPlanKey[pk] = s
 		}
@@ -206,6 +193,7 @@ func computeBacklogProjectionFromRepos(
 	recordedSet := make(map[string]struct{})
 
 	for _, s := range stories {
+		sid := s.ID.String()
 		pk := strings.ToLower(strings.TrimSpace(s.PlanKey))
 		_, inCNPG := deliveredKeys[pk]
 		if inCNPG && pk != "" {
@@ -213,16 +201,16 @@ func computeBacklogProjectionFromRepos(
 		}
 		switch {
 		case s.Status == domain.StoryStatusDelivered || len(s.DeliveredBy) > 0 || (pk != "" && inCNPG):
-			deliveredIDs[s.ID] = struct{}{}
+			deliveredIDs[sid] = struct{}{}
 		case s.Status == domain.StoryStatusCanceled || s.Status == domain.StoryStatusRejected:
-			droppedIDs[s.ID] = struct{}{}
+			droppedIDs[sid] = struct{}{}
 		default:
-			openIDs[s.ID] = struct{}{}
+			openIDs[sid] = struct{}{}
 			if s.Status == domain.StoryStatusRunning || s.Status == domain.StoryStatusQueued {
-				inProgressIDs[s.ID] = struct{}{}
+				inProgressIDs[sid] = struct{}{}
 			} else if pk != "" {
 				if _, running := activeWS[pk]; running {
-					inProgressIDs[s.ID] = struct{}{}
+					inProgressIDs[sid] = struct{}{}
 				}
 			}
 		}
@@ -243,10 +231,12 @@ func computeBacklogProjectionFromRepos(
 	blockersOf := make(map[string][]string)
 	epicBlockersOf := make(map[string][]string)
 	for _, dep := range deps {
+		blockedID := dep.BlockedID.String()
+		blockerID := dep.BlockerID.String()
 		if dep.Kind == domain.DependencyEpicBlocks {
-			epicBlockersOf[dep.BlockedID] = append(epicBlockersOf[dep.BlockedID], dep.BlockerID)
+			epicBlockersOf[blockedID] = append(epicBlockersOf[blockedID], blockerID)
 		} else {
-			blockersOf[dep.BlockedID] = append(blockersOf[dep.BlockedID], dep.BlockerID)
+			blockersOf[blockedID] = append(blockersOf[blockedID], blockerID)
 		}
 	}
 
@@ -313,7 +303,7 @@ func computeBacklogProjectionFromRepos(
 			}
 		}
 		for _, st := range storiesByChange[changeName] {
-			if _, isOpen := openIDs[st.ID]; isOpen {
+			if _, isOpen := openIDs[st.ID.String()]; isOpen {
 				return true
 			}
 		}
@@ -355,18 +345,19 @@ func computeBacklogProjectionFromRepos(
 
 	// Partition open stories into in_progress, blocked, and ready.
 	for _, s := range stories {
-		if _, isOpen := openIDs[s.ID]; !isOpen {
+		sid := s.ID.String()
+		if _, isOpen := openIDs[sid]; !isOpen {
 			continue
 		}
 		item := backlogItemFromStory(s)
 
-		if _, running := inProgressIDs[s.ID]; running {
+		if _, running := inProgressIDs[sid]; running {
 			doc.InProgress = append(doc.InProgress, item)
 			continue
 		}
 
 		var openBlockers []string
-		for _, blockerID := range blockersOf[s.ID] {
+		for _, blockerID := range blockersOf[sid] {
 			if _, blockerOpen := openIDs[blockerID]; blockerOpen {
 				openBlockers = append(openBlockers, blockerID)
 			} else if _, known := storyByID[blockerID]; !known {
@@ -379,7 +370,7 @@ func computeBacklogProjectionFromRepos(
 				}
 			}
 		}
-		openBlockers = append(openBlockers, epicAncestorsUnfinished(s.EpicID, s.ChangeName)...)
+		openBlockers = append(openBlockers, epicAncestorsUnfinished(s.EpicID.String(), s.ChangeName)...)
 		if len(openBlockers) > 0 {
 			item.BlockedBy = dedupSorted(openBlockers)
 			doc.Blocked = append(doc.Blocked, item)
@@ -417,7 +408,7 @@ func computeBacklogProjectionFromRepos(
 		}
 	}
 
-	return doc, nil
+	return doc
 }
 
 func backlogItemFromStory(s domain.Story) BacklogStoryItem {
@@ -425,14 +416,15 @@ func backlogItemFromStory(s domain.Story) BacklogStoryItem {
 	switch s.Status {
 	case domain.StoryStatusApproved, domain.StoryStatusQueued, domain.StoryStatusRunning, domain.StoryStatusDelivered:
 		approval = "approved"
+	case domain.StoryStatusDraft, domain.StoryStatusRejected, domain.StoryStatusCanceled:
 	}
 	planKey := s.PlanKey
 	if planKey == "" {
-		planKey = s.ID
+		planKey = s.ID.String()
 	}
 	storyKey := s.StoryKey
 	if storyKey == "" {
-		storyKey = s.ID
+		storyKey = s.ID.String()
 	}
 	return BacklogStoryItem{
 		ID:         storyKey,

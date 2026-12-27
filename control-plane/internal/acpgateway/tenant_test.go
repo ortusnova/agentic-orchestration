@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpclient"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestTokenIntrospector_TenantResolutionAndFailClosed(t *testing.T) {
@@ -47,41 +48,20 @@ func TestTokenIntrospector_TenantResolutionAndFailClosed(t *testing.T) {
 	}))
 	t.Cleanup(cp.Close)
 
-	// 1. Single-tenant mode defaults empty tenant_id to "default".
-	st, err := NewTokenIntrospector(cp.URL, "cp-secret", nil, cp.Client())
+	// Always multi-tenant: empty tenant_id fails closed with ErrMissingTenantID,
+	// and explicit tenant_id is preserved.
+	mt, err := NewTokenIntrospector(cp.URL, secret.New("cp-secret"), nil, cp.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
-	grant, err := st.Introspect(t.Context(), "tok-empty-tenant")
-	if err != nil || grant == nil || grant.TenantID != DefaultTenantID {
-		t.Fatalf("single-tenant empty grant = (%+v, %v), want tenant %q", grant, err, DefaultTenantID)
-	}
-	grantA, err := st.Introspect(t.Context(), "tok-tenant-a")
-	if err != nil || grantA == nil || grantA.TenantID != "tenant-a" {
-		t.Fatalf("single-tenant explicit grant = (%+v, %v), want tenant-a", grantA, err)
-	}
-
-	// Custom DefaultTenantID when MultiTenant == false.
-	st.SetTenantConfig(false, "custom-default")
-	grantCustom, err := st.Introspect(t.Context(), "tok-empty-tenant")
-	if err != nil || grantCustom == nil || grantCustom.TenantID != "custom-default" {
-		t.Fatalf("custom default grant = (%+v, %v), want custom-default", grantCustom, err)
-	}
-
-	// 2. Multi-tenant mode fails closed on empty tenant_id and passes explicit tenant_id.
-	mt, err := NewTokenIntrospector(cp.URL, "cp-secret", nil, cp.Client())
-	if err != nil {
-		t.Fatal(err)
-	}
-	mt.SetTenantConfig(true, DefaultTenantID)
 
 	gotEmpty, err := mt.Introspect(t.Context(), "tok-empty-tenant")
 	if !errors.Is(err, ErrMissingTenantID) || gotEmpty != nil {
-		t.Fatalf("multi-tenant empty grant = (%+v, %v), want (nil, ErrMissingTenantID)", gotEmpty, err)
+		t.Fatalf("empty tenant grant = (%+v, %v), want (nil, ErrMissingTenantID)", gotEmpty, err)
 	}
 	gotA, err := mt.Introspect(t.Context(), "tok-tenant-a")
 	if err != nil || gotA == nil || gotA.TenantID != "tenant-a" {
-		t.Fatalf("multi-tenant explicit grant = (%+v, %v), want tenant-a", gotA, err)
+		t.Fatalf("explicit tenant grant = (%+v, %v), want tenant-a", gotA, err)
 	}
 }
 
@@ -184,10 +164,9 @@ func TestGateway_MultiTenantSandboxAndSessionPropagation(t *testing.T) {
 		PolicyStore:             NewPolicyStore(pol, drivers),
 		Drivers:                 drivers,
 		ControlPlaneURL:         introspect.URL,
-		ControlToken:            controlToken,
+		ControlToken:            secret.New(controlToken),
 		ControlPlaneHTTPClient:  introspect.Client(),
 		AllowLoopbackSandboxURL: true,
-		MultiTenant:             true,
 	}, nil)
 	if err != nil {
 		t.Fatalf("New gateway: %v", err)
@@ -389,7 +368,7 @@ func TestPiHTTPBuildEgressRequestSetsCanonicalTenantHeader(t *testing.T) {
 	sess := &piHTTPSession{
 		egressURL: egressSrv.URL,
 		opts: DriverStartOptions{
-			EgressToken: "internal-egress-tok",
+			EgressToken: secret.New("internal-egress-tok"),
 			Principal: PrincipalContext{
 				TenantID: "tenant-a",
 			},

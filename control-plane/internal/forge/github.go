@@ -163,7 +163,7 @@ func (p *GitHubProvider) ParsePullRequestWebhook(headers http.Header, body []byt
 func (p *GitHubProvider) setHeaders(req *http.Request) {
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-	if p.http.token != "" {
-		req.Header.Set("Authorization", "Bearer "+p.http.token)
+	if !p.http.token.IsEmpty() {
+		req.Header.Set("Authorization", "Bearer "+p.http.token.Expose())
 	}
 }

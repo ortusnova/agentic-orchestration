@@ -7,9 +7,12 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
 )
 
 func TestConnectProxyL7DomainAllowlist(t *testing.T) {
@@ -107,5 +110,69 @@ func TestConnectProxyL7DomainAllowlist(t *testing.T) {
 	}
 	if stats.BlockedConnects < int64(len(blocked)+2) {
 		t.Fatalf("blocked connects = %d, want >= %d", stats.BlockedConnects, len(blocked)+2)
+	}
+	if proxy.srv.IdleTimeout <= 0 {
+		t.Fatalf("expected ConnectProxy IdleTimeout > 0, got %v", proxy.srv.IdleTimeout)
+	}
+}
+
+type staticProxyResolver struct {
+	ips map[string][]netip.Addr
+}
+
+func (r *staticProxyResolver) LookupNetIP(_ context.Context, _, host string) ([]netip.Addr, error) {
+	if addrs, ok := r.ips[strings.ToLower(host)]; ok {
+		return addrs, nil
+	}
+	return nil, &net.DNSError{Err: "no such host", Name: host, IsNotFound: true}
+}
+
+func TestConnectProxyBlocksDNSRebindingToPrivateAndMetadataIPs(t *testing.T) {
+	pol, err := ParsePolicy([]byte(`{
+		"agents": {"agy": {"driver": "agy"}},
+		"policies": {"default": {"agent": "agy", "model": "gemini-2.5-pro"}}
+	}`), DefaultDrivers())
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := NewPolicyStore(pol, DefaultDrivers())
+
+	rebindResolver := &staticProxyResolver{
+		ips: map[string][]netip.Addr{
+			"daily-cloudcode-pa.googleapis.com": {netip.MustParseAddr("127.0.0.1")},
+			"cloudcode-pa.googleapis.com":       {netip.MustParseAddr("169.254.169.254")},
+			"oauth2.googleapis.com":             {netip.MustParseAddr("10.0.0.1")},
+			"accounts.google.com":               {netip.MustParseAddr("93.184.216.34"), netip.MustParseAddr("127.0.0.1")},
+		},
+	}
+	safeDial := httpx.SafeDialContext(httpx.OutboundPolicy{
+		AllowPrivateNetworks: false,
+		AllowLoopback:        false,
+		Resolver:             rebindResolver,
+	})
+	proxy, err := StartConnectProxy(context.Background(), store, safeDial, nil)
+	if err != nil {
+		t.Fatalf("StartConnectProxy: %v", err)
+	}
+	defer func() { _ = proxy.Close() }()
+
+	proxyURL, err := url.Parse(proxy.URL())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for host := range rebindResolver.ips {
+		rawConn, err := (&net.Dialer{}).Dial("tcp", proxyURL.Host)
+		if err != nil {
+			t.Fatalf("dial proxy: %v", err)
+		}
+		_, _ = io.WriteString(rawConn, "CONNECT "+host+":443 HTTP/1.1\r\nHost: "+host+":443\r\nConnection: close\r\n\r\n")
+		rawResp, _ := io.ReadAll(rawConn)
+		_ = rawConn.Close()
+		if !strings.Contains(string(rawResp), "403 Forbidden") {
+			t.Fatalf("DNS rebind %s: response = %q, want 403 Forbidden", host, string(rawResp))
+		}
+	}
+	if stats := proxy.Stats(); stats.AllowedConnects != 0 || stats.BlockedConnects != int64(len(rebindResolver.ips)) {
+		t.Fatalf("unexpected stats: %+v", stats)
 	}
 }

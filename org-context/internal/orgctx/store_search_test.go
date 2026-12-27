@@ -43,7 +43,7 @@ func (f *fakeEmbedder) Embed(_ context.Context, texts []string) ([][]float64, er
 
 func TestSQLiteHybridSearchAndACLIsolation(t *testing.T) {
 	ctx := context.Background()
-	store, err := NewSQLiteStore(":memory:", 3)
+	store, err := NewSQLiteStore(ctx, ":memory:", 3)
 	if err != nil {
 		t.Fatalf("NewSQLiteStore: %v", err)
 	}
@@ -57,12 +57,13 @@ func TestSQLiteHybridSearchAndACLIsolation(t *testing.T) {
 		t.Fatalf("expected 3 migrations applied, got %v", applied)
 	}
 
+	const testTenant = "tenant-search"
 	// Seed public, workstream, operator-private, and space-scoped docs.
 	sources := []ContextSource{
-		{TenantID: DefaultTenantID, ID: "pub", Name: "Public Docs", SourceType: "git", URI: "https://git.example/pub", ACLScope: "public", Namespace: "default"},
-		{TenantID: DefaultTenantID, ID: "ws1", Name: "WS1", SourceType: "git", URI: "https://git.example/ws1", ACLScope: "workstream:ws-1", Namespace: "default"},
-		{TenantID: DefaultTenantID, ID: "priv", Name: "Ops", SourceType: "git", URI: "https://git.example/ops", ACLScope: "operator-private", Namespace: "default"},
-		{TenantID: DefaultTenantID, ID: "space:team-a", Name: "Team A", SourceType: "webdav", URI: "files://team-a", ACLScope: "space:team-a", Namespace: "files", SpaceID: "team-a", OwnerPrincipal: "user:alice", AllowedGroups: []string{"eng"}},
+		{TenantID: testTenant, ID: "pub", Name: "Public Docs", SourceType: "git", URI: "https://git.example/pub", ACLScope: "public", Namespace: "default"},
+		{TenantID: testTenant, ID: "ws1", Name: "WS1", SourceType: "git", URI: "https://git.example/ws1", ACLScope: "workstream:ws-1", Namespace: "default"},
+		{TenantID: testTenant, ID: "priv", Name: "Ops", SourceType: "git", URI: "https://git.example/ops", ACLScope: "operator-private", Namespace: "default"},
+		{TenantID: testTenant, ID: "space:team-a", Name: "Team A", SourceType: "webdav", URI: "files://team-a", ACLScope: "space:team-a", Namespace: "files", SpaceID: "team-a", OwnerPrincipal: "user:alice", AllowedGroups: []string{"eng"}},
 	}
 	for _, s := range sources {
 		if err := store.UpsertSource(ctx, s); err != nil {
@@ -75,19 +76,19 @@ func TestSQLiteHybridSearchAndACLIsolation(t *testing.T) {
 		ch  ContextChunk
 	}{
 		{
-			doc: ContextDocument{TenantID: DefaultTenantID, ID: "pub:README.md", SourceID: "pub", ExternalID: "README.md", Title: "Public Guide", ACLScope: "public", Namespace: "default"},
+			doc: ContextDocument{TenantID: testTenant, ID: "pub:README.md", SourceID: "pub", ExternalID: "README.md", Title: "Public Guide", ACLScope: "public", Namespace: "default"},
 			ch:  ContextChunk{ID: "pub:README.md::chunk-0", ChunkIndex: 0, Content: "Kubernetes deployment runbook for platform services", Embedding: []float64{1, 0, 0}},
 		},
 		{
-			doc: ContextDocument{TenantID: DefaultTenantID, ID: "ws1:plan.md", SourceID: "ws1", ExternalID: "plan.md", Title: "WS1 Plan", ACLScope: "workstream:ws-1", Namespace: "default"},
+			doc: ContextDocument{TenantID: testTenant, ID: "ws1:plan.md", SourceID: "ws1", ExternalID: "plan.md", Title: "WS1 Plan", ACLScope: "workstream:ws-1", Namespace: "default"},
 			ch:  ContextChunk{ID: "ws1:plan.md::chunk-0", ChunkIndex: 0, Content: "Kubernetes deployment secret plan for ws1", Embedding: []float64{0.9, 0.1, 0}},
 		},
 		{
-			doc: ContextDocument{TenantID: DefaultTenantID, ID: "priv:ops.md", SourceID: "priv", ExternalID: "ops.md", Title: "Ops Secret", ACLScope: "operator-private", Namespace: "default"},
+			doc: ContextDocument{TenantID: testTenant, ID: "priv:ops.md", SourceID: "priv", ExternalID: "ops.md", Title: "Ops Secret", ACLScope: "operator-private", Namespace: "default"},
 			ch:  ContextChunk{ID: "priv:ops.md::chunk-0", ChunkIndex: 0, Content: "Kubernetes deployment operator private key rotation", Embedding: []float64{0.95, 0.05, 0}},
 		},
 		{
-			doc: ContextDocument{TenantID: DefaultTenantID, ID: "space:team-a::notes.md", SourceID: "space:team-a", ExternalID: "notes.md", Title: "Team A Notes", ACLScope: "space:team-a", Namespace: "files", SpaceID: "team-a", OwnerPrincipal: "user:alice", AllowedGroups: []string{"eng"}},
+			doc: ContextDocument{TenantID: testTenant, ID: "space:team-a::notes.md", SourceID: "space:team-a", ExternalID: "notes.md", Title: "Team A Notes", ACLScope: "space:team-a", Namespace: "files", SpaceID: "team-a", OwnerPrincipal: "user:alice", AllowedGroups: []string{"eng"}},
 			ch:  ContextChunk{ID: "space:team-a::notes.md::chunk-0", ChunkIndex: 0, Content: "Kubernetes deployment notes for Team A space", Embedding: []float64{0.85, 0.15, 0}},
 		},
 	}
@@ -101,6 +102,7 @@ func TestSQLiteHybridSearchAndACLIsolation(t *testing.T) {
 
 	// Worker on ws-2 with no space identity sees ONLY public.
 	ws2ACL, _ := CallerACLForWorkstream("ws-2", true, "", nil)
+	ws2ACL, _ = ws2ACL.WithTenant(testTenant)
 	hits, err := HybridSearch(ctx, store, emb, "Kubernetes deployment", ws2ACL, nil, 10, SearchOptions{}, nil)
 	if err != nil {
 		t.Fatalf("HybridSearch(ws2): %v", err)
@@ -114,6 +116,7 @@ func TestSQLiteHybridSearchAndACLIsolation(t *testing.T) {
 
 	// User alice sees public + space:team-a, NOT ws1 or operator-private.
 	aliceACL, _ := CallerACLForUser("alice", nil, true)
+	aliceACL, _ = aliceACL.WithTenant(testTenant)
 	aliceHits, err := HybridSearch(ctx, store, emb, "Kubernetes deployment", aliceACL, nil, 10, SearchOptions{}, nil)
 	if err != nil {
 		t.Fatalf("HybridSearch(alice): %v", err)
@@ -123,7 +126,7 @@ func TestSQLiteHybridSearchAndACLIsolation(t *testing.T) {
 	}
 
 	// Revoking alice via SyncSpaceACL immediately hides space:team-a from alice.
-	if err := store.SyncSpaceACL(ctx, DefaultTenantID, "team-a", "user:bob", []string{"finance"}); err != nil {
+	if err := store.SyncSpaceACL(ctx, testTenant, "team-a", "user:bob", []string{"finance"}); err != nil {
 		t.Fatalf("SyncSpaceACL: %v", err)
 	}
 	aliceAfter, err := HybridSearch(ctx, store, emb, "Kubernetes deployment", aliceACL, nil, 10, SearchOptions{}, nil)
@@ -171,12 +174,12 @@ func TestOpenAndMigrateWithRetry(t *testing.T) {
 	}
 
 	calls := 0
-	st, err := openAndMigrateWithRetry(context.Background(), 200*time.Millisecond, 5*time.Millisecond, func(context.Context) (ContextStore, error) {
+	st, err := openAndMigrateWithRetry(context.Background(), 200*time.Millisecond, 5*time.Millisecond, func(callCtx context.Context) (ContextStore, error) {
 		calls++
 		if calls < 3 {
 			return nil, &StoreError{Message: "ping postgres", Err: errors.New(`FATAL: database "org_context" does not exist`)}
 		}
-		return NewSQLiteStore(":memory:", 3)
+		return NewSQLiteStore(callCtx, ":memory:", 3)
 	})
 	if err != nil || st == nil || calls != 3 {
 		t.Fatalf("expected retry success on call 3, calls=%d err=%v", calls, err)

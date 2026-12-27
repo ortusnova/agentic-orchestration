@@ -25,6 +25,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
@@ -60,13 +62,12 @@ var (
 type OpenBaoConfig struct {
 	Addr             string
 	TokenFile        string
-	Token            string // tests only; never parsed from JSON config
+	Token            secret.Secret // tests only; never parsed from JSON config
 	Mount            string
 	PathPrefix       string
 	Namespace        string
 	CAFile           string
 	AllowHTTP        bool
-	MultiTenant      bool
 	HydrationBaseDir string
 	HTTPClient       *http.Client
 }
@@ -91,7 +92,7 @@ func (c OpenBaoConfig) Validate() error {
 	default:
 		return fmt.Errorf("acp-gateway openbao: unsupported scheme %q in %q", u.Scheme, c.Addr)
 	}
-	if strings.TrimSpace(c.Token) == "" && strings.TrimSpace(c.TokenFile) == "" {
+	if strings.TrimSpace(c.Token.Expose()) == "" && strings.TrimSpace(c.TokenFile) == "" {
 		return errors.New("acp-gateway openbao: openbao_token_file is required when openbao_addr is set")
 	}
 	return nil
@@ -108,7 +109,7 @@ type ProviderCredentialRecord struct {
 	TenantID        string
 	UID             string
 	Provider        string
-	Credential      string            // raw API key, OAuth token, or JSON credential blob (never logged or echoed)
+	Credential      secret.Secret     // raw API key, OAuth token, or JSON credential blob (never logged or echoed)
 	Account         string            // optional non-secret account label
 	OptInAutonomous bool              // whether autonomous delegation is permitted
 	Scopes          []string          // optional non-secret OAuth/provider scopes
@@ -274,10 +275,9 @@ func validTenantSegment(seg string) bool {
 func (s *OpenBaoCredentialStore) scopedPath(tenantID, uid, provider string) (string, error) {
 	tenantID = strings.TrimSpace(tenantID)
 	if tenantID == "" {
-		if s.cfg.MultiTenant {
-			return "", ErrMissingTenantID
-		}
-	} else if !validTenantSegment(tenantID) {
+		return "", ErrMissingTenantID
+	}
+	if !validTenantSegment(tenantID) {
 		return "", fmt.Errorf("acp-gateway openbao: invalid tenant_id %q", tenantID)
 	}
 	if !validUserSegment(uid) {
@@ -286,10 +286,7 @@ func (s *OpenBaoCredentialStore) scopedPath(tenantID, uid, provider string) (str
 	if provider != "" && !validCredentialSegment(provider) {
 		return "", fmt.Errorf("acp-gateway openbao: invalid provider %q", provider)
 	}
-	prefix := s.cfg.PathPrefix
-	if tenantID != "" {
-		prefix = "tenants/" + tenantID + "/" + s.cfg.PathPrefix
-	}
+	prefix := "tenants/" + tenantID + "/" + s.cfg.PathPrefix
 	if provider == "" {
 		return prefix + "/" + uid, nil
 	}
@@ -326,11 +323,15 @@ func (s *OpenBaoCredentialStore) listMetadataEndpointForTenant(tenantID, uid str
 	return fmt.Sprintf("%s/v1/%s/metadata/%s?list=true", s.cfg.Addr, s.cfg.Mount, rel), nil
 }
 
-func (s *OpenBaoCredentialStore) token() (string, error) {
-	if tok := strings.TrimSpace(s.cfg.Token); tok != "" {
-		return tok, nil
+func (s *OpenBaoCredentialStore) token() (secret.Secret, error) {
+	if tok := strings.TrimSpace(s.cfg.Token.Expose()); tok != "" {
+		return secret.New(tok), nil
 	}
-	return ReadSecret(s.cfg.TokenFile)
+	raw, err := ReadSecret(s.cfg.TokenFile)
+	if err != nil {
+		return secret.Secret{}, err
+	}
+	return secret.New(raw), nil
 }
 
 type openBaoSecretRecord struct {
@@ -354,7 +355,7 @@ func (s *OpenBaoCredentialStore) readSecret(ctx context.Context, tenantID, uid, 
 	if err != nil {
 		return nil, fmt.Errorf("acp-gateway openbao: build request: %w", err)
 	}
-	req.Header.Set("X-Vault-Token", tok)
+	req.Header.Set("X-Vault-Token", tok.Expose())
 	if s.cfg.Namespace != "" {
 		req.Header.Set("X-Vault-Namespace", s.cfg.Namespace)
 	}
@@ -418,8 +419,7 @@ func (s *OpenBaoCredentialStore) InspectMetadata(ctx context.Context, uid, provi
 }
 
 // InspectMetadataForTenant reads non-secret metadata for
-// tenants/<tenant>/users/<uid>/<provider> (or legacy users/<uid>/<provider>
-// when tenantID is empty and MultiTenant is false).
+// tenants/<tenant>/users/<uid>/<provider>.
 func (s *OpenBaoCredentialStore) InspectMetadataForTenant(ctx context.Context, tenantID, uid, provider string) (*OpenBaoCredentialMetadata, error) {
 	if s == nil {
 		return nil, ErrOpenBaoNotConfigured
@@ -461,7 +461,7 @@ func (s *OpenBaoCredentialStore) ListUserProvidersForTenant(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("X-Vault-Token", tok)
+	req.Header.Set("X-Vault-Token", tok.Expose())
 	if s.cfg.Namespace != "" {
 		req.Header.Set("X-Vault-Namespace", s.cfg.Namespace)
 	}
@@ -632,7 +632,7 @@ func (s *OpenBaoCredentialStore) SyncWriteBack(ctx context.Context, cred *Hydrat
 	if err != nil {
 		return false, fmt.Errorf("acp-gateway openbao: build writeback request: %w", err)
 	}
-	req.Header.Set("X-Vault-Token", tok)
+	req.Header.Set("X-Vault-Token", tok.Expose())
 	req.Header.Set("Content-Type", "application/json")
 	if s.cfg.Namespace != "" {
 		req.Header.Set("X-Vault-Namespace", s.cfg.Namespace)
@@ -694,7 +694,7 @@ func (s *OpenBaoCredentialStore) StoreProviderCredential(ctx context.Context, re
 		}
 		return ProviderCredentialReceipt{}, fmt.Errorf("%w: %w", ErrInvalidCredentialInput, err)
 	}
-	cred := strings.TrimSpace(rec.Credential)
+	cred := strings.TrimSpace(rec.Credential.Expose())
 	if cred == "" && len(rec.Files) == 0 && len(rec.Env) == 0 {
 		return ProviderCredentialReceipt{}, fmt.Errorf("%w: credential, files, or env is required", ErrInvalidCredentialInput)
 	}
@@ -792,7 +792,7 @@ func (s *OpenBaoCredentialStore) StoreProviderCredential(ctx context.Context, re
 	if err != nil {
 		return ProviderCredentialReceipt{}, errors.New("acp-gateway openbao: build store request failed")
 	}
-	req.Header.Set("X-Vault-Token", tok)
+	req.Header.Set("X-Vault-Token", tok.Expose())
 	req.Header.Set("Content-Type", "application/json")
 	if s.cfg.Namespace != "" {
 		req.Header.Set("X-Vault-Namespace", s.cfg.Namespace)
@@ -866,7 +866,7 @@ func (s *OpenBaoCredentialStore) RevokeProviderCredentialForTenant(ctx context.C
 	if err != nil {
 		return errors.New("acp-gateway openbao: build revoke request failed")
 	}
-	req.Header.Set("X-Vault-Token", tok)
+	req.Header.Set("X-Vault-Token", tok.Expose())
 	if s.cfg.Namespace != "" {
 		req.Header.Set("X-Vault-Namespace", s.cfg.Namespace)
 	}
@@ -1020,26 +1020,24 @@ func scanHydratedFiles(dir string, prev map[string][sha256.Size]byte) (map[strin
 		if strings.HasSuffix(base, ".tmp") || strings.HasSuffix(base, ".lock") {
 			return nil
 		}
-		relSlash, err := sanitizeRelativeCredPath(filepath.ToSlash(rel))
-		if err != nil {
-			return nil
+		if relSlash, sanitizeErr := sanitizeRelativeCredPath(filepath.ToSlash(rel)); sanitizeErr == nil {
+			if len(files) >= maxHydratedFilesPerCred {
+				return fmt.Errorf("acp-gateway openbao: hydrated directory exceeds %d files", maxHydratedFilesPerCred)
+			}
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			if info.Size() > maxHydratedFileBytes {
+				return fmt.Errorf("acp-gateway openbao: credential file %q exceeds %d bytes", relSlash, maxHydratedFileBytes)
+			}
+			data, err := root.ReadFile(relSlash)
+			if err != nil {
+				return err
+			}
+			files[relSlash] = data
+			hashes[relSlash] = sha256.Sum256(data)
 		}
-		if len(files) >= maxHydratedFilesPerCred {
-			return fmt.Errorf("acp-gateway openbao: hydrated directory exceeds %d files", maxHydratedFilesPerCred)
-		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		if info.Size() > maxHydratedFileBytes {
-			return fmt.Errorf("acp-gateway openbao: credential file %q exceeds %d bytes", relSlash, maxHydratedFileBytes)
-		}
-		data, err := root.ReadFile(relSlash)
-		if err != nil {
-			return err
-		}
-		files[relSlash] = data
-		hashes[relSlash] = sha256.Sum256(data)
 		return nil
 	})
 	if err != nil {

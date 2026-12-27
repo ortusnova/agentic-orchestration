@@ -16,10 +16,10 @@
 - [x] 3.2 `GitWorkspaces`: seed from a bundle, restore a snapshot, export the result.
 - [x] 3.3 `SandboxExecutor`: commit the agent's turn and read its stop word, holding no credential.
 - [x] 3.4 `CIGate` and `GitHubSCM`: checks, criteria, click proofs, human approval; push, PR, merge.
-- [x] 3.5 `daemon.NewHatchetRuntime` binds the adapter's four steps to the worker, and the daemon starts it beside Sortie polling.
+- [x] 3.5 `daemon.NewHatchetRuntime` binds the adapter's four steps to the Hatchet worker.
 
 ## 4. Verification
 
 - [x] 4.1 In-process mTLS mock engine: client certificate + bearer, labels, deploy_env refusal, end-to-end four steps, quota/human-wait mapping.
-- [x] 4.2 Sortie-only startup when the configuration omits Hatchet.
+- [x] 4.2 Startup without Hatchet worker when the configuration omits Hatchet.
 - [x] 4.3 `make -C worker-daemon test` (with `-race`) and `make -C worker-daemon lint` pass.

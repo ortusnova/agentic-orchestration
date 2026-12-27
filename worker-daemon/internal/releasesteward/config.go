@@ -175,7 +175,7 @@ type MCPEndpoint struct {
 	// TokenFile is an optional absolute path to a bearer token read per call.
 	TokenFile string `json:"token_file,omitempty"`
 	// IdentityHeader optionally overrides the worker identity HTTP header name
-	// (defaults to X-Sortie-Worker-Identity when WorkerID is non-empty).
+	// (defaults to X-AO-Worker-Identity when WorkerID is non-empty).
 	IdentityHeader string `json:"identity_header,omitempty"`
 	// WorkerID optionally identifies the calling worker for /mcp/ro/* endpoints.
 	WorkerID string `json:"worker_id,omitempty"`

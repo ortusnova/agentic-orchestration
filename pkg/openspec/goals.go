@@ -1,6 +1,7 @@
 package openspec
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -23,12 +24,48 @@ func isTerminalNonDoneStatus(status string) bool {
 // store's active changes, reporting missing_linked_changes,
 // done_goal_active_changes, and unlinked_changes.
 func DetectGoalsDrift(storeRoot string, activeChanges []string) GoalsDrift {
+	root, err := openStoreRoot(storeRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return GoalsDrift{
+				Present:               false,
+				Path:                  nil,
+				HasDrift:              false,
+				MissingLinkedChanges:  []GoalDriftEntry{},
+				DoneGoalActiveChanges: []GoalDriftEntry{},
+				UnlinkedChanges:       []string{},
+			}
+		}
+		return GoalsDrift{
+			Present:               true,
+			Path:                  nil,
+			HasDrift:              true,
+			Error:                 fmt.Sprintf("open store root: %v", err),
+			MissingLinkedChanges:  []GoalDriftEntry{},
+			DoneGoalActiveChanges: []GoalDriftEntry{},
+			UnlinkedChanges:       []string{},
+		}
+	}
+	defer func() { _ = root.Close() }()
+
 	chosen := ""
 	for _, rel := range goalsCandidates {
-		info, err := os.Stat(filepath.Join(storeRoot, filepath.FromSlash(rel)))
-		if err == nil && !info.IsDir() {
+		info, statErr := root.Stat(filepath.FromSlash(rel))
+		if statErr == nil && !info.IsDir() {
 			chosen = rel
 			break
+		}
+		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			pathCopy := rel
+			return GoalsDrift{
+				Present:               true,
+				Path:                  &pathCopy,
+				HasDrift:              true,
+				Error:                 fmt.Sprintf("read error: %v", statErr),
+				MissingLinkedChanges:  []GoalDriftEntry{},
+				DoneGoalActiveChanges: []GoalDriftEntry{},
+				UnlinkedChanges:       []string{},
+			}
 		}
 	}
 	if chosen == "" {
@@ -43,7 +80,7 @@ func DetectGoalsDrift(storeRoot string, activeChanges []string) GoalsDrift {
 	}
 
 	pathCopy := chosen
-	raw, err := os.ReadFile(filepath.Join(storeRoot, filepath.FromSlash(chosen))) // #nosec G304 -- store goals.yaml path
+	raw, err := readRootFileBounded(root, chosen, maxStoreFileBytes)
 	if err != nil {
 		return GoalsDrift{
 			Present:               true,

@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 )
 
@@ -658,17 +659,17 @@ type SandboxTunnelDialOptions struct {
 	// bearer token; empty selects sandbox, sandbox-tunnel, or acp.
 	Flow string
 	// TunnelURL optionally overrides the gateway base or tunnel URL (used
-	// when --acp-gateway-url is passed by a frozen Sortie workflow).
+	// when --acp-gateway-url is passed by a workflow).
 	TunnelURL string
 	// AllowEgressFallback admits the job's egress flow token (and derived
 	// /acp-tunnel URL on Pomerium when TunnelURL and SandboxFlow are empty)
-	// when frozen Sortie omits an explicit sandbox flow.
+	// when a workflow omits an explicit sandbox flow.
 	AllowEgressFallback bool
 	// DispatchID binds the reverse tunnel to one control-plane dispatch.
 	DispatchID string
 	// SandboxToken is the freshly generated 256-bit single-use bearer token
 	// sent strictly via header (never in the URL query string).
-	SandboxToken string
+	SandboxToken secret.Secret
 	// IdentityHeader and WorkerID optionally set the worker identity header
 	// (Pomerium overwrites this header from the mTLS client certificate in prod).
 	IdentityHeader string
@@ -677,12 +678,12 @@ type SandboxTunnelDialOptions struct {
 
 // DialSandboxTunnel opens the job's outbound Pomerium mTLS reverse tunnel
 // (Upgrade: ortus-sandbox-tunnel/1) authenticated with the job's flow token,
-// X-Sortie-Dispatch-ID, X-Ortus-Dispatch-ID, and X-Ortus-Sandbox-Token.
+// X-AO-Dispatch-ID, X-Ortus-Dispatch-ID, and X-Ortus-Sandbox-Token.
 func (j *Job) DialSandboxTunnel(ctx context.Context, opts SandboxTunnelDialOptions) (*TunnelMux, error) {
 	if strings.TrimSpace(opts.DispatchID) == "" {
 		return nil, errors.New("flows: sandbox tunnel: dispatch_id is required")
 	}
-	if strings.TrimSpace(opts.SandboxToken) == "" {
+	if strings.TrimSpace(opts.SandboxToken.Expose()) == "" {
 		return nil, errors.New("flows: sandbox tunnel: sandbox_token is required")
 	}
 	baseURL, token, err := j.resolveTunnelTarget(opts.Flow, opts.TunnelURL, opts.AllowEgressFallback)
@@ -699,7 +700,7 @@ func (j *Job) DialSandboxTunnel(ctx context.Context, opts SandboxTunnelDialOptio
 	h.Set(protocol.OrtusDispatchIDHeader, opts.DispatchID)
 	h.Set(protocol.OrtusJobIDHeader, j.ID)
 	h.Set(protocol.OrtusAttemptHeader, strconv.Itoa(j.Attempt))
-	h.Set(protocol.OrtusSandboxTokenHeader, opts.SandboxToken)
+	h.Set(protocol.OrtusSandboxTokenHeader, opts.SandboxToken.Expose())
 	if opts.WorkerID != "" {
 		idHdr := cmp.Or(strings.TrimSpace(opts.IdentityHeader), protocol.DefaultIdentityHeader)
 		h.Set(idHdr, opts.WorkerID)
@@ -715,7 +716,7 @@ type SandboxHTTPRegisterOptions struct {
 	AllowEgressFallback bool
 	DispatchID          string
 	EndpointURL         string
-	SandboxToken        string
+	SandboxToken        secret.Secret
 	TTLSeconds          int64
 	IdentityHeader      string
 	WorkerID            string
@@ -749,7 +750,7 @@ func (j *Job) RegisterSandboxHTTP(ctx context.Context, opts SandboxHTTPRegisterO
 	if strings.TrimSpace(opts.EndpointURL) == "" {
 		return errors.New("flows: sandbox register: endpoint_url is required")
 	}
-	if strings.TrimSpace(opts.SandboxToken) == "" {
+	if strings.TrimSpace(opts.SandboxToken.Expose()) == "" {
 		return errors.New("flows: sandbox register: sandbox_token is required")
 	}
 	if j.Attempt <= 0 {
@@ -764,7 +765,7 @@ func (j *Job) RegisterSandboxHTTP(ctx context.Context, opts SandboxHTTPRegisterO
 		JobID:        j.ID,
 		Attempt:      uint64(j.Attempt), // #nosec G115 -- validated positive above
 		EndpointURL:  opts.EndpointURL,
-		SandboxToken: opts.SandboxToken,
+		SandboxToken: opts.SandboxToken.Expose(),
 		TTLSeconds:   opts.TTLSeconds,
 	})
 	if err != nil {
@@ -856,19 +857,35 @@ func (j *Job) httpClient() *http.Client {
 	if j.HTTP != nil {
 		return j.HTTP
 	}
-	return http.DefaultClient
+	return defaultFlowsHTTPClient
 }
+
+var (
+	defaultFlowsTransport = &http.Transport{
+		Proxy: http.ProxyFromEnvironment,
+		DialContext: (&net.Dialer{
+			Timeout:   30 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+	defaultFlowsHTTPClient = &http.Client{Transport: defaultFlowsTransport}
+)
 
 func (j *Job) resolveTunnelTarget(preferredFlow, explicitURL string, allowEgressFallback bool) (*url.URL, string, error) {
 	_, access, hasFlow := j.SandboxFlow(preferredFlow)
 	token := ""
-	if hasFlow && !access.Token.Empty() {
-		token = access.Token.Reveal()
+	if hasFlow && !access.Token.IsEmpty() {
+		token = access.Token.Expose()
 	}
 	if !hasFlow && preferredFlow == "" && allowEgressFallback {
 		if egress, ok := j.Flows[protocol.FlowEgress]; ok {
-			if !egress.Token.Empty() {
-				token = egress.Token.Reveal()
+			if !egress.Token.IsEmpty() {
+				token = egress.Token.Expose()
 			}
 			if strings.TrimSpace(explicitURL) == "" && egress.URL != nil {
 				return deriveTunnelURLFromEgress(egress.URL), token, nil
@@ -907,11 +924,11 @@ func deriveTunnelURLFromEgress(egressURL *url.URL) *url.URL {
 func (j *Job) resolveRegisterTarget(preferredFlow, registerURL string, allowEgressFallback bool) (string, string, string, error) {
 	flowName, access, hasFlow := j.SandboxFlow(preferredFlow)
 	token := ""
-	if hasFlow && !access.Token.Empty() {
-		token = access.Token.Reveal()
+	if hasFlow && !access.Token.IsEmpty() {
+		token = access.Token.Expose()
 	} else if !hasFlow && preferredFlow == "" && allowEgressFallback {
-		if egress, ok := j.Flows[protocol.FlowEgress]; ok && !egress.Token.Empty() {
-			token = egress.Token.Reveal()
+		if egress, ok := j.Flows[protocol.FlowEgress]; ok && !egress.Token.IsEmpty() {
+			token = egress.Token.Expose()
 			flowName = protocol.FlowEgress
 		}
 	}

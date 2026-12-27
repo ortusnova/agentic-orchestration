@@ -7,6 +7,8 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // RedactionReport summarizes PII and credential tokens stripped from logs,
@@ -50,18 +52,17 @@ func (r *RedactionReport) merge(other RedactionReport) {
 }
 
 var (
-	piiBearerRE   = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[A-Za-z0-9._+/=-]{8,}`)
-	piiURLCredRE  = regexp.MustCompile(`(://)[^:@/\s]+:[^@/\s]+@`)
-	piiAPIKeyRE   = regexp.MustCompile(`\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{12,}|github_pat_[A-Za-z0-9_]{16,}|AKIA[0-9A-Z]{16})\b`)
-	piiEmailRE    = regexp.MustCompile(`(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}\b`)
-	piiSSNRE      = regexp.MustCompile(`\b\d{3}-\d{2}-\d{4}\b`)
-	piiCardCandRE = regexp.MustCompile(`\b(?:\d[ -]?){13,19}\b`)
-	piiPhoneRE    = regexp.MustCompile(`(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\b\d{3})[\s.-]\d{3}[\s.-]\d{4}\b`)
+	supportSecretRedactor = secret.NewRedactor()
+	piiEmailRE            = regexp.MustCompile(`(?i)\b[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}\b`)
+	piiSSNRE              = regexp.MustCompile(`\b\d{3}-\d{2}-\d{4}\b`)
+	piiCardCandRE         = regexp.MustCompile(`\b(?:\d[ -]?){13,19}\b`)
+	piiPhoneRE            = regexp.MustCompile(`(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\b\d{3})[\s.-]\d{3}[\s.-]\d{4}\b`)
 )
 
 // RedactPII scrubs common customer PII (emails, SSNs, Luhn-valid payment card
-// numbers, phone numbers) and credentials (bearer/basic tokens, API keys, URL
-// userinfo) from text intended for logs, telemetry, or diagnostics.
+// numbers, phone numbers) on top of the shared pkg/secret credential redactor
+// (bearer/basic tokens, API keys, JWTs, PEM keys, URL userinfo) from text
+// intended for logs, telemetry, or diagnostics.
 func RedactPII(input string) (string, RedactionReport) {
 	var rep RedactionReport
 	if input == "" {
@@ -70,23 +71,13 @@ func RedactPII(input string) (string, RedactionReport) {
 
 	s := strings.ToValidUTF8(input, "\uFFFD")
 
-	// 1. Credentials / secrets first so URL userinfo doesn't look like emails.
-	s = piiURLCredRE.ReplaceAllStringFunc(s, func(_ string) string {
-		rep.add("secret", 1)
-		return "://[redacted:secret]@"
-	})
-	s = piiBearerRE.ReplaceAllStringFunc(s, func(m string) string {
-		rep.add("secret", 1)
-		scheme := m
-		if idx := strings.IndexFunc(m, unicode.IsSpace); idx >= 0 {
-			scheme = m[:idx]
-		}
-		return scheme + " [redacted:secret]"
-	})
-	s = piiAPIKeyRE.ReplaceAllStringFunc(s, func(_ string) string {
-		rep.add("secret", 1)
-		return "[redacted:secret]"
-	})
+	// 1. Credentials / secrets first (via shared pkg/secret.Redactor) so URL
+	// userinfo doesn't look like emails.
+	var secretCount int
+	s, secretCount = supportSecretRedactor.ScrubWithCount(s)
+	if secretCount > 0 {
+		rep.add("secret", secretCount)
+	}
 
 	// 2. Email addresses.
 	s = piiEmailRE.ReplaceAllStringFunc(s, func(_ string) string {

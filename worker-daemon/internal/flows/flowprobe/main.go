@@ -5,7 +5,7 @@
 //
 //	flowprobe -offer FILE -cert C -key K -ca CA stdio
 //	    open the stdio stream with flows.Job.DialStdio; print the
-//	    protocol it agreed ("sortie-stdio/2"), then carry frames between
+//	    protocol it agreed ("ao-stdio/2"), then carry frames between
 //	    it and stdin and stdout until either ends
 //	flowprobe -offer FILE -cert C -key K -ca CA connect HOST:PORT
 //	    send CONNECT HOST:PORT through the daemon's egress forwarder

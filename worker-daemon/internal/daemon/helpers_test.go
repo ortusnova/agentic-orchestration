@@ -85,7 +85,7 @@ func fakeAgent() int {
 	if steps := os.Getenv("AGENT_STEPS"); steps != "" {
 		d, _ := time.ParseDuration(os.Getenv("AGENT_DELAY"))
 		for s := range strings.SplitSeq(steps, ",") {
-			f, err := os.OpenFile(os.Getenv("SORTIE_STEP_FILE"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+			f, err := os.OpenFile(os.Getenv("AO_STEP_FILE"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "step file:", err)
 				return 8
@@ -133,13 +133,13 @@ func fakeAgent() int {
 	if err := os.WriteFile("work.txt", []byte("done by the agent\n"), 0o600); err != nil {
 		return 6
 	}
-	if err := os.MkdirAll(".sortie", 0o700); err != nil {
+	if err := os.MkdirAll(".ao", 0o700); err != nil {
 		return 6
 	}
-	if err := os.WriteFile(".sortie/pr.json", []byte(testPR), 0o600); err != nil {
+	if err := os.WriteFile(".ao/pr.json", []byte(testPR), 0o600); err != nil {
 		return 6
 	}
-	for env, file := range map[string]string{"AGENT_STATUS": ".sortie/status", "AGENT_CRITERIA": ".sortie/criteria.json"} {
+	for env, file := range map[string]string{"AGENT_STATUS": ".ao/status", "AGENT_CRITERIA": ".ao/criteria.json"} {
 		if v := os.Getenv(env); v != "" {
 			if err := os.WriteFile(file, []byte(v), 0o600); err != nil {
 				return 6
@@ -151,7 +151,7 @@ func fakeAgent() int {
 	case "none":
 		gitSteps = nil
 	case "no-branch":
-		gitSteps = [][]string{{"checkout", "-q", "--detach"}, {"branch", "-q", "-D", os.Getenv("SORTIE_ISSUE_BRANCH")}}
+		gitSteps = [][]string{{"checkout", "-q", "--detach"}, {"branch", "-q", "-D", os.Getenv("AO_ISSUE_BRANCH")}}
 	}
 	for _, args := range gitSteps {
 		cmd := exec.Command("git", args...)
@@ -174,7 +174,7 @@ func fakeAgent() int {
 	return 0
 }
 
-// testPR is the .sortie/pr.json the fake agent writes.
+// testPR is the .ao/pr.json the fake agent writes.
 const testPR = `{"title": "Agent work", "body": "Adds work.txt."}`
 
 // modelRequest is an HTTPS model call as a client makes it: CONNECT
@@ -452,16 +452,15 @@ func newHarness(t *testing.T, s setup) *harness {
 		runSlots = 1
 	}
 	doc := map[string]any{
-		"worker_id":             workerID,
-		"control_plane":         map[string]any{"url": fake.URL()},
-		"run_slots":             runSlots,
-		"reserve":               map[string]any{"mem_gib": s.reserveMem},
-		"floor":                 map[string]any{"disk_gib": s.floorDisk},
-		"smallest_job":          s.smallest,
-		"state_dir":             state,
-		"smolvm":                map[string]any{"packs": map[string]string{testImage: pack}, "images": s.images, "nested": s.nested},
-		"log_level":             "debug",
-		"enable_sortie_polling": true,
+		"worker_id":     workerID,
+		"control_plane": map[string]any{"url": fake.URL()},
+		"run_slots":     runSlots,
+		"reserve":       map[string]any{"mem_gib": s.reserveMem},
+		"floor":         map[string]any{"disk_gib": s.floorDisk},
+		"smallest_job":  s.smallest,
+		"state_dir":     state,
+		"smolvm":        map[string]any{"packs": map[string]string{testImage: pack}, "images": s.images, "nested": s.nested},
+		"log_level":     "debug",
 	}
 	if s.autoSlots {
 		delete(doc, "run_slots")
@@ -528,8 +527,8 @@ func (h *harness) start() {
 	h.cancel = cancel
 	go func() {
 		defer close(h.done)
-		if err := h.d.Run(ctx); err != nil {
-			h.t.Errorf("Run: %v", err)
+		if err := h.d.RunWorkerAPIForTest(ctx); err != nil {
+			h.t.Errorf("RunWorkerAPIForTest: %v", err)
 		}
 	}()
 }
@@ -644,15 +643,15 @@ func (h *harness) offerJob(id string, attempt int, env map[string]string, adjust
 	if env == nil {
 		env = map[string]string{}
 	}
-	env["SORTIE_ISSUE_IDENTIFIER"] = id
-	env["SORTIE_ISSUE_BRANCH"] = "sortie/" + id
+	env["AO_ISSUE_IDENTIFIER"] = id
+	env["AO_ISSUE_BRANCH"] = "ao/" + id
 	env["GIT_CONFIG_GLOBAL"] = "/dev/null"
 	j := fakecp.Job{
 		ID: id, Attempt: attempt,
 		Requires: protocol.Requires{Capabilities: []string{"smolvm"}, CPU: protocol.Min(2), MemGiB: protocol.Min(4), DiskGiB: protocol.Min(10)},
 		Run: protocol.Run{Backend: "smolvm", Image: testImage, Command: self, Args: []string{"fake-agent"}, Env: env,
-			Credentials: []protocol.RunCredential{{Name: "anthropic", Env: "ANTHROPIC_API_KEY", Placeholder: "sortie-credential-anthropic", Hosts: []string{"api.anthropic.com"}}}},
-		Seed:       seedBundle(h.t, "sortie/"+id),
+			Credentials: []protocol.RunCredential{{Name: "anthropic", Env: "ANTHROPIC_API_KEY", Placeholder: "ao-credential-anthropic", Hosts: []string{"api.anthropic.com"}}}},
+		Seed:       seedBundle(h.t, "ao/"+id),
 		StdioInput: []string{"hello agent\n"},
 	}
 	if adjust != nil {

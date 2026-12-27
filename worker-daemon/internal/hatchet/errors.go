@@ -6,14 +6,54 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"regexp"
 	"strings"
 	"time"
 	"unicode"
 	"unicode/utf8"
 
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
+
+// Transport-agnostic RPC sentinel errors so callers outside internal/hatchet
+// can inspect or simulate orchestrator RPC failures without importing gRPC.
+var (
+	ErrNotFound      = errors.New("hatchet: resource not found")
+	ErrUnimplemented = errors.New("hatchet: rpc unimplemented")
+)
+
+// IsNotFound reports whether err represents a Hatchet "not found" error.
+func IsNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, ErrNotFound) || status.Code(err) == codes.NotFound
+}
+
+// IsUnimplemented reports whether err represents an unimplemented Hatchet RPC.
+func IsUnimplemented(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, ErrUnimplemented) || status.Code(err) == codes.Unimplemented
+}
+
+// ClassifiedError is implemented by domain errors that declare a specific
+// Hatchet ErrorKind string (e.g. "not_authorized", "quota_stopped",
+// "human_wait", "fail") without coupling package hatchet to domain packages.
+type ClassifiedError interface {
+	error
+	HatchetErrorKind() string
+}
+
+// RetryAfterProvider is implemented by domain errors that request a backoff
+// delay before Hatchet retries the step.
+type RetryAfterProvider interface {
+	error
+	RetryAfterDuration() time.Duration
+}
 
 // ErrorKind is how the durable wrapper should treat a failed step.
 type ErrorKind string
@@ -29,13 +69,11 @@ const (
 	// ErrorKindNotAuthorized is a step a worker may not run, or whose
 	// workstream the signed plan no longer approves.
 	ErrorKindNotAuthorized ErrorKind = "not_authorized"
-	// ErrorKindQuota maps deliverable.ErrQuotaStopped: cp-egress's quota or
-	// runaway breaker stopped the session. Another attempt would spend
-	// again, so the task is not retried.
+	// ErrorKindQuota maps egress quota or runaway loop cutoffs. Another attempt
+	// would spend again, so the task is not retried.
 	ErrorKindQuota ErrorKind = "quota_stopped"
-	// ErrorKindHumanWait maps deliverable.ErrHumanWait: a durable human
-	// approval is outstanding. The task is not retried in place; a new run
-	// starts once the approval lands.
+	// ErrorKindHumanWait indicates a durable human approval is outstanding. The
+	// task is not retried in place; a new run starts once the approval lands.
 	ErrorKindHumanWait ErrorKind = "human_wait"
 	// ErrorKindRefused maps hatchet.ErrStepRefused: this worker's
 	// deploy_env or capability labels do not match the step's.
@@ -49,27 +87,29 @@ const (
 
 // Classify returns how a step's error should be reported to Hatchet.
 func Classify(err error) ErrorKind {
-	switch {
-	case err == nil:
+	if err == nil {
 		return ""
-	case errors.Is(err, ErrCapacityUnavailable):
+	}
+	if errors.Is(err, ErrCapacityUnavailable) {
 		return ErrorKindRetry
-	case errors.Is(err, deliverable.ErrNotAuthorized):
-		return ErrorKindNotAuthorized
-	case errors.Is(err, deliverable.ErrQuotaStopped):
-		return ErrorKindQuota
-	case errors.Is(err, deliverable.ErrHumanWait):
-		return ErrorKindHumanWait
+	}
+	var ce ClassifiedError
+	hasCE := errors.As(err, &ce) && ce != nil && ce.HatchetErrorKind() != ""
+	if hasCE {
+		kind := ErrorKind(ce.HatchetErrorKind())
+		if kind != ErrorKindFail {
+			return kind
+		}
+	}
+	switch {
 	case errors.Is(err, ErrStepRefused):
 		return ErrorKindRefused
 	case errors.Is(err, ErrPressureYield):
 		return ErrorKindPressureYield
 	case errors.Is(err, ErrNonRetryable):
 		return ErrorKindFail
-	case errors.Is(err, deliverable.ErrGateFailed):
-		return ErrorKindFail
-	case errors.Is(err, deliverable.ErrUnknownAdapter):
-		return ErrorKindFail
+	case hasCE:
+		return ErrorKind(ce.HatchetErrorKind())
 	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
 		return ErrorKindCancel
 	}
@@ -84,11 +124,11 @@ func ShouldNotRetry(kind ErrorKind) bool { return kind != ErrorKindRetry }
 // RetryAfter returns how long Hatchet should wait before another attempt,
 // and false when it should start it at once.
 func RetryAfter(err error) (time.Duration, bool) {
-	var ra *deliverable.RetryAfterError
+	var ra RetryAfterProvider
 	if !errors.As(err, &ra) || ra == nil {
 		return 0, false
 	}
-	return ra.After, true
+	return ra.RetryAfterDuration(), true
 }
 
 // StepErrorEvent is the payload of a failed step's event. The engine stores
@@ -103,21 +143,17 @@ type StepErrorEvent struct {
 }
 
 var (
-	sensitive       = regexp.MustCompile(`(?i)(bearer\s+)[A-Za-z0-9._+/=-]+`)
-	githubTokenRE   = regexp.MustCompile(`\b(?:gh[pousr]_[A-Za-z0-9_]+|github_pat_[A-Za-z0-9_]+)\b`)
-	urlUserinfoRE   = regexp.MustCompile(`(://)[^:@/\s]+:[^@/\s]+@`)
 	nullEscapeBytes = []byte(`\u0000`)
 	replEscapeBytes = []byte(`\ufffd`)
 )
 
-// Redact removes anything that looks like a bearer token, GitHub token, or
-// embedded URL credential from a message bound for the engine, and ensures
-// valid UTF-8 without control characters so Postgres JSONB accepts it.
+// Redact removes anything that looks like a bearer token, GitHub token, API
+// key, JWT, private key, or embedded URL credential from a message bound for
+// the engine via the shared pkg/secret redactor, and ensures valid UTF-8
+// without control characters so Postgres JSONB accepts it.
 func Redact(s string) string {
 	s = strings.ToValidUTF8(s, "\uFFFD")
-	s = sensitive.ReplaceAllString(s, "${1}[redacted]")
-	s = githubTokenRE.ReplaceAllString(s, "[redacted]")
-	s = urlUserinfoRE.ReplaceAllString(s, "${1}[redacted]@")
+	s = secret.Scrub(s)
 	s = strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) && r != '\n' && r != '\t' {
 			return ' '

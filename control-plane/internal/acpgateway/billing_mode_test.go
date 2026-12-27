@@ -15,6 +15,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpclient"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/billing"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 type stubCustomDriver struct {
@@ -280,6 +281,7 @@ func runStubSessionPrompt(t *testing.T, gwURL, controlToken, dispatchID, jobID s
 	t.Helper()
 	hdr := http.Header{
 		"Authorization":    []string{"Bearer " + controlToken},
+		HeaderTenantID:     []string{"tenant-test"},
 		HeaderDispatchID:   []string{dispatchID},
 		HeaderJobID:        []string{jobID},
 		HeaderAttempt:      []string{strconvUint(attempt)},
@@ -334,6 +336,7 @@ func strconvUint(v uint64) string {
 func registerDummyHTTPSandbox(t *testing.T, gw *Gateway, dispatchID, jobID string, attempt uint64) {
 	t.Helper()
 	err := gw.sandboxes.RegisterHTTP(SandboxKey{
+		TenantID:   "tenant-test",
 		DispatchID: dispatchID,
 		JobID:      jobID,
 		Attempt:    attempt,
@@ -411,7 +414,7 @@ func TestGatewayBillingModesOTLPAndUsageTelemetry(t *testing.T) {
 		PolicyStore:             NewPolicyStore(pol, drivers),
 		Drivers:                 drivers,
 		ControlPlaneURL:         "http://127.0.0.1:1",
-		ControlToken:            controlToken,
+		ControlToken:            secret.New(controlToken),
 		RequireStatusAuth:       true,
 		AllowLoopbackSandboxURL: true,
 		OTLPEndpoint:            otlpSrv.URL,
@@ -438,6 +441,7 @@ func TestGatewayBillingModesOTLPAndUsageTelemetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	stReq.Header.Set("Authorization", "Bearer "+controlToken)
+	stReq.Header.Set(HeaderTenantID, "tenant-test")
 	resp, err := http.DefaultClient.Do(stReq)
 	if err != nil {
 		t.Fatal(err)
@@ -606,7 +610,7 @@ func TestGatewaySubscriptionRollingWindowAccumulationAndReset(t *testing.T) {
 		PolicyStore:             NewPolicyStore(pol, drivers),
 		Drivers:                 drivers,
 		ControlPlaneURL:         "http://127.0.0.1:1",
-		ControlToken:            controlToken,
+		ControlToken:            secret.New(controlToken),
 		AllowLoopbackSandboxURL: true,
 		Now:                     nowFn,
 	}, nil)

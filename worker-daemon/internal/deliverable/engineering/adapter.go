@@ -518,7 +518,7 @@ func (a *Adapter) ExecuteSession(ctx context.Context, ws deliverable.WorkstreamC
 }
 
 // VerifyGate enforces CI checks, criteria review, UI click-proofs (exact head
-// SHA parity with sortie), and explicit human review waits before shipping.
+// SHA parity with the control plane), and explicit human review waits before shipping.
 // When a WorkClass is attached, it also enforces PolicyEvaluator.CheckPaths,
 // the WorkClass verification_bar (CI, tests, lint, dev/VM proofs, required
 // checks), and the cross-model AdversarialReviewer stage.
@@ -1331,19 +1331,18 @@ func (a *Adapter) inspectLocalWorkspaceDiff(ctx context.Context, spec StorySpec,
 			rootDir = confined
 		}
 	}
-	dotGitInfo, err := os.Lstat(filepath.Join(rootDir, ".git"))
-	if err != nil {
-		return PRDiff{}, false, nil
+	if dotGitInfo, err := os.Lstat(filepath.Join(rootDir, ".git")); err == nil {
+		if dotGitInfo.Mode()&os.ModeSymlink != 0 {
+			return PRDiff{}, false, errors.New("engineering: refusing workspace with symlink .git")
+		}
+		baseRef := firstNonEmpty(space.Metadata["base_sha"], spec.BaseBranch)
+		if baseRef == "" || headSHA == "" {
+			return PRDiff{}, false, nil
+		}
+		diff, err := InspectLocalGitDiff(ctx, gitBin, rootDir, baseRef, headSHA, defaultMaxPRPatchBytes)
+		return diff, err == nil, err
 	}
-	if dotGitInfo.Mode()&os.ModeSymlink != 0 {
-		return PRDiff{}, false, errors.New("engineering: refusing workspace with symlink .git")
-	}
-	baseRef := firstNonEmpty(space.Metadata["base_sha"], spec.BaseBranch)
-	if baseRef == "" || headSHA == "" {
-		return PRDiff{}, false, nil
-	}
-	diff, err := InspectLocalGitDiff(ctx, gitBin, rootDir, baseRef, headSHA, defaultMaxPRPatchBytes)
-	return diff, err == nil, err
+	return PRDiff{}, false, nil
 }
 
 func (a *Adapter) inspectDiff(ctx context.Context, spec StorySpec, pr PullRequest, space deliverable.Workspace, headSHA string, ev *GateEvidence) (PRDiff, error) {

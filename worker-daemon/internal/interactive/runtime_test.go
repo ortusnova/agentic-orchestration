@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine/fakemachine"
 )
@@ -114,7 +115,7 @@ func TestBackendSandboxLeaserAndACPBrokerStarter(t *testing.T) {
 	starter := NewACPBrokerStarter(ACPBrokerConfig{
 		MachineLookup:   leaser.Machine,
 		ControlPlaneURL: "https://control.example",
-		BearerToken:     "sess-tok-1234",
+		BearerToken:     secret.New("sess-tok-1234"),
 		ListenAddr:      "127.0.0.1:7701",
 		PublicBaseURL:   "https://viewer.example",
 	})
@@ -227,7 +228,7 @@ func TestControlPlaneCallbacks_BrokerAndEscalateEndpoints(t *testing.T) {
 	cb := NewControlPlaneCallbacks(ControlPlaneCallbacksConfig{
 		BaseURL:        srv.URL,
 		HTTP:           srv.Client(),
-		BearerToken:    "cb-tok-1",
+		BearerToken:    secret.New("cb-tok-1"),
 		IdentityHeader: "X-Worker-ID",
 		WorkerID:       "worker-b",
 	})
@@ -348,8 +349,8 @@ while :; do sleep 1; done
 	if !ok || mode != "600" || len(tok) != 64 {
 		t.Fatalf("unexpected captured viewer token file info %q (want mode 600 and 64-char hex token)", captured)
 	}
-	if handle.ViewerToken != tok {
-		t.Fatalf("handle.ViewerToken = %q, want %q", handle.ViewerToken, tok)
+	if handle.ViewerToken.Expose() != tok {
+		t.Fatalf("handle.ViewerToken = %q, want %q", handle.ViewerToken.Expose(), tok)
 	}
 }
 
@@ -376,7 +377,7 @@ func TestACPBrokerStarterBindsAllInterfacesAndAdvertisesPodIP(t *testing.T) {
 			return nil, false
 		},
 		ControlPlaneURL: "http://ao-control:8793",
-		BearerToken:     "scoped-session-tok",
+		BearerToken:     secret.New("scoped-session-tok"),
 		EgressURL:       "http://ao-egress:7691",
 		ACPURL:          "http://ao-acp:7692",
 	})
@@ -399,8 +400,8 @@ func TestACPBrokerStarterBindsAllInterfacesAndAdvertisesPodIP(t *testing.T) {
 	if handle.URL != "http://10.244.0.42:7700" {
 		t.Fatalf("BrokerHandle.URL = %q, want http://10.244.0.42:7700", handle.URL)
 	}
-	if len(handle.ViewerToken) != 64 {
-		t.Fatalf("BrokerHandle.ViewerToken len = %d, want 64", len(handle.ViewerToken))
+	if len(handle.ViewerToken.Expose()) != 64 {
+		t.Fatalf("BrokerHandle.ViewerToken len = %d, want 64", len(handle.ViewerToken.Expose()))
 	}
 
 	select {

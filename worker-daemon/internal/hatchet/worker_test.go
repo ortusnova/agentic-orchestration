@@ -10,8 +10,9 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	dispatcher "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/dispatcher/contracts"
+	events "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/events/contracts"
+	v1 "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/v1"
 )
 
 // countingSteps are four steps that count how often they run.
@@ -97,17 +98,17 @@ func TestWorkerRunsOnlyMatchingStepsOverMTLSWithBearer(t *testing.T) {
 
 	// A dev step must never run on the prod worker: it is refused, and the
 	// engine is told not to retry it here.
-	e.step(assignedStep(Action(EngKind, deliverable.StepPrepareWorkspace), envelope(t, "dev")))
+	e.step(assignedStep(Action(EngKind, testStepPrepareWorkspace), envelope(t, "dev")))
 	waitFor(t, "the refusal", func() bool { return len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_FAILED)) == 1 })
-	if runs[deliverable.StepPrepareWorkspace] != 0 {
+	if runs[testStepPrepareWorkspace] != 0 {
 		t.Fatal("a dev step must never run on a prod worker")
 	}
 
 	// A prod step runs.
-	e.step(assignedStep(Action(EngKind, deliverable.StepPrepareWorkspace), envelope(t, "prod")))
+	e.step(assignedStep(Action(EngKind, testStepPrepareWorkspace), envelope(t, "prod")))
 	waitFor(t, "the step's output", func() bool { return len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 1 })
-	if runs[deliverable.StepPrepareWorkspace] != 1 {
-		t.Fatalf("the prod step ran %d times", runs[deliverable.StepPrepareWorkspace])
+	if runs[testStepPrepareWorkspace] != 1 {
+		t.Fatalf("the prod step ran %d times", runs[testStepPrepareWorkspace])
 	}
 
 	// Every RPC carried the Pomerium client certificate and the bearer
@@ -266,13 +267,13 @@ func TestClassifyMapsDeliverableSentinelErrors(t *testing.T) {
 		err  error
 		kind ErrorKind
 	}{
-		"quota":                {deliverable.ErrQuotaStopped, ErrorKindQuota},
-		"human wait":           {deliverable.ErrHumanWait, ErrorKindHumanWait},
-		"not authorized":       {deliverable.ErrNotAuthorized, ErrorKindNotAuthorized},
+		"quota":                {stubClassifiedError{msg: "quota", kind: string(ErrorKindQuota)}, ErrorKindQuota},
+		"human wait":           {stubClassifiedError{msg: "human wait", kind: string(ErrorKindHumanWait)}, ErrorKindHumanWait},
+		"not authorized":       {stubClassifiedError{msg: "not authorized", kind: string(ErrorKindNotAuthorized)}, ErrorKindNotAuthorized},
 		"refused":              {ErrStepRefused, ErrorKindRefused},
 		"capacity unavailable": {ErrCapacityUnavailable, ErrorKindRetry},
 		"non-retryable":        {ErrNonRetryable, ErrorKindFail},
-		"gate":                 {deliverable.ErrGateFailed, ErrorKindFail},
+		"gate":                 {stubClassifiedError{msg: "gate failed", kind: string(ErrorKindFail)}, ErrorKindFail},
 		"transient":            {errors.New("provider hiccup"), ErrorKindRetry},
 	}
 	for name, c := range cases {
@@ -329,7 +330,7 @@ func TestWorkerBouncesTransientCapacityRefusalBackToHatchet(t *testing.T) {
 	// Matching deploy_env/capabilities but host pressure gate is closed: worker
 	// must NOT execute locally and must bounce back to Hatchet as retryable
 	// (ShouldNotRetry=false, RetryAfterMs>0) so Hatchet routes elsewhere.
-	e.step(assignedStep(Action(EngKind, deliverable.StepPrepareWorkspace), envelope(t, "prod")))
+	e.step(assignedStep(Action(EngKind, testStepPrepareWorkspace), envelope(t, "prod")))
 	waitFor(t, "capacity bounce event", func() bool {
 		return len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_FAILED)) == 1
 	})
@@ -343,12 +344,12 @@ func TestWorkerBouncesTransientCapacityRefusalBackToHatchet(t *testing.T) {
 	if !strings.Contains(bounce.GetEventPayload(), `"kind":"retry"`) || !strings.Contains(bounce.GetEventPayload(), `"retryable":true`) {
 		t.Fatalf("unexpected bounce payload: %s", bounce.GetEventPayload())
 	}
-	if runs[deliverable.StepPrepareWorkspace] != 0 {
+	if runs[testStepPrepareWorkspace] != 0 {
 		t.Fatal("worker with closed pressure gate must not run step locally")
 	}
 
 	// Cross-env capability mismatch still refuses permanently (ShouldNotRetry=true).
-	e.step(assignedStep(Action(EngKind, deliverable.StepPrepareWorkspace), envelope(t, "dev")))
+	e.step(assignedStep(Action(EngKind, testStepPrepareWorkspace), envelope(t, "dev")))
 	waitFor(t, "capability refusal event", func() bool {
 		return len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_FAILED)) == 2
 	})
@@ -359,5 +360,73 @@ func TestWorkerBouncesTransientCapacityRefusalBackToHatchet(t *testing.T) {
 
 	if err := stop(); err != nil {
 		t.Fatalf("clean shutdown: %v", err)
+	}
+}
+
+// TestWorkerServesV1ServicesAcrossPomerium calls the engine's other v1
+// services over the worker's own Pomerium connection: WorkflowService,
+// EventsService, v1.AdminService and v1.V1Dispatcher.
+func TestWorkerServesV1ServicesAcrossPomerium(t *testing.T) {
+	f, e := newFixtures(t, "worker-gpu-1-prod")
+	e.deployEn = "prod"
+	cfg := f.config(e)
+	w := testWorker(t, cfg, f, countingSteps(&map[string]int{})...)
+	if err := w.Connect(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Conn().Close() }()
+	svc := w.Services()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	ev, err := svc.PushEvent(ctx, "workstream.approved", map[string]string{"workstream_id": "ws-1"})
+	if err != nil || ev.GetKey() != "workstream.approved" {
+		t.Fatalf("EventsService.Push: %v %v", ev, err)
+	}
+	run, err := svc.TriggerWorkflow(ctx, "engineering", map[string]string{"story_id": "ONS-1"})
+	if err != nil || run != "run-engineering" {
+		t.Fatalf("WorkflowService.TriggerWorkflow: %q %v", run, err)
+	}
+	details, err := svc.RunStatus(ctx, "run-engineering")
+	if err != nil || details.GetStatus() != v1.RunStatus_COMPLETED {
+		t.Fatalf("v1.AdminService.GetRunDetails: %v %v", details, err)
+	}
+	admin, err := svc.AdminService()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := admin.PutWorkflow(ctx, &v1.CreateWorkflowVersionRequest{Name: "engineering", Tasks: []*v1.CreateTaskOpts{{ReadableId: "execute_session"}}}); err != nil {
+		t.Fatalf("v1.AdminService.PutWorkflow: %v", err)
+	}
+	v1d, err := svc.V1Dispatcher()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := v1d.RegisterDurableEvent(ctx, &v1.RegisterDurableEventRequest{}); err != nil {
+		t.Fatalf("v1.V1Dispatcher.RegisterDurableEvent: %v", err)
+	}
+	wf, err := svc.WorkflowService()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wf.TriggerWorkflow(ctx, &v1.TriggerWorkflowRequest{Name: "engineering"}); err != nil {
+		t.Fatalf("WorkflowService client: %v", err)
+	}
+	es, err := svc.EventsService()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := es.Push(ctx, &events.PushEventRequest{Key: "again", Payload: "{}"}); err != nil {
+		t.Fatalf("EventsService client: %v", err)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if len(e.published) != 2 || len(e.workflows) != 1 {
+		t.Fatalf("the engine saw published=%d workflows=%d", len(e.published), len(e.workflows))
+	}
+	for _, tok := range e.tokens {
+		if tok != "hatchet-prod-token" {
+			t.Fatalf("every service call carries the tenant token, saw %q", tok)
+		}
 	}
 }

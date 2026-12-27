@@ -130,7 +130,7 @@ func TestPullRequestFullLifecycleGitPushDiffMergeAndCI(t *testing.T) {
 	// Clone demo/sample-app, create a feature branch, modify README.md + add feature.txt, push.
 	workDir := filepath.Join(t.TempDir(), "work")
 	runTestGit(t, "", "clone", "--quiet", ts.URL+"/demo/sample-app.git", workDir)
-	branch := "sortie/demo-greeting--add-greeting"
+	branch := "ao/demo-greeting--add-greeting"
 	runTestGit(t, workDir, "checkout", "-b", branch)
 
 	readmePath := filepath.Join(workDir, "README.md")

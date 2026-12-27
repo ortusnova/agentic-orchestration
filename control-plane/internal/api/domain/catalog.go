@@ -69,7 +69,7 @@ func (g FlowGate) Validate(stepIDs map[string]struct{}) error {
 // WorkstreamFlow is a tenant-scoped workflow template defining ordered stages,
 // HITL/policy gates, default WorkClass, and spend budget for Workstreams.
 type WorkstreamFlow struct {
-	ID               string         `json:"id"`
+	ID               FlowID         `json:"id"`
 	Slug             string         `json:"slug"`
 	Name             string         `json:"name"`
 	Description      string         `json:"description,omitempty"`
@@ -119,7 +119,7 @@ func (f WorkstreamFlow) Validate() error {
 // ProjectRecord is a tenant-owned organizational project persisted in the
 // control-plane catalog ledger.
 type ProjectRecord struct {
-	ID            string         `json:"id"`
+	ID            ProjectID      `json:"id"`
 	Slug          string         `json:"slug"`
 	Name          string         `json:"name"`
 	Description   string         `json:"description,omitempty"`
@@ -143,8 +143,8 @@ func (p ProjectRecord) Validate() error {
 
 // RepositoryRecord binds a Git forge repository to a tenant-owned ProjectRecord.
 type RepositoryRecord struct {
-	ID            string         `json:"id"`
-	ProjectID     string         `json:"project_id"`
+	ID            RepositoryID   `json:"id"`
+	ProjectID     ProjectID      `json:"project_id"`
 	ForgeKind     ForgeKind      `json:"forge_kind"`
 	Slug          string         `json:"slug"`
 	DefaultBranch string         `json:"default_branch,omitempty"`
@@ -155,7 +155,7 @@ type RepositoryRecord struct {
 
 // Validate enforces fail-closed invariants on a RepositoryRecord.
 func (r RepositoryRecord) Validate() error {
-	if strings.TrimSpace(r.ProjectID) == "" {
+	if r.ProjectID.IsEmpty() {
 		return NewError(ErrCodeValidation, "project_id is required")
 	}
 	fk := ForgeKind(strings.ToLower(strings.TrimSpace(string(r.ForgeKind))))
@@ -297,7 +297,7 @@ func validateWorkClassConfigJSON(raw string) error {
 // ProviderRoute configures a tenant-scoped logical model alias routing rule
 // for centralized LLM/ACP routing and failover.
 type ProviderRoute struct {
-	ID            string         `json:"id"`
+	ID            RouteID        `json:"id"`
 	Alias         string         `json:"alias"`
 	Provider      string         `json:"provider"`
 	Model         string         `json:"model"`
@@ -352,8 +352,8 @@ func IsValidBillingMode(raw string) bool {
 // UsageRecord is an append-only tenant-scoped LLM/ACP token and USD metering record.
 type UsageRecord struct {
 	ID           string         `json:"id"`
-	WorkstreamID string         `json:"workstream_id,omitempty"`
-	SessionID    string         `json:"session_id,omitempty"`
+	WorkstreamID WorkstreamID   `json:"workstream_id,omitempty"`
+	SessionID    SessionID      `json:"session_id,omitempty"`
 	Provider     string         `json:"provider"`
 	Model        string         `json:"model"`
 	BillingMode  string         `json:"billing_mode"`
@@ -435,6 +435,59 @@ func (q QuotaWindow) IsExceeded() bool {
 		return true
 	}
 	return false
+}
+
+// QuotaEvaluation summarizes the tightest active QuotaWindow ceilings and
+// fail-closed block status for a (tenant, workstream, job) execution scope.
+type QuotaEvaluation struct {
+	Blocked     bool
+	StopReason  string
+	LimitUSD    float64
+	SpentUSD    float64
+	LimitTokens int64
+	SpentTokens int64
+}
+
+// EvaluateQuotaWindows evaluates all active QuotaWindows matching tenantID,
+// workstreamID, or job at timestamp now, returning the tightest remaining
+// ceilings and fail-closed block status.
+func EvaluateQuotaWindows(windows []QuotaWindow, tenantID TenantID, workstreamID, job string, now time.Time) QuotaEvaluation {
+	var out QuotaEvaluation
+	tid := string(tenantID.Normalized())
+	for _, qw := range windows {
+		if !qw.WindowEnd.IsZero() && now.After(qw.WindowEnd) {
+			continue
+		}
+		matches := false
+		switch strings.ToLower(strings.TrimSpace(qw.Scope)) {
+		case "tenant":
+			matches = qw.ScopeID == "" || qw.ScopeID == tid
+		case "workstream":
+			matches = workstreamID != "" && qw.ScopeID == workstreamID
+		case "job":
+			matches = job != "" && qw.ScopeID == job
+		}
+		if !matches {
+			continue
+		}
+		if qw.IsExceeded() {
+			out.Blocked = true
+			out.StopReason = "quota_window_exceeded"
+		}
+		if qw.LimitUSD > 0 && (out.LimitUSD == 0 || qw.LimitUSD-qw.SpentUSD < out.LimitUSD-out.SpentUSD) {
+			out.LimitUSD = qw.LimitUSD
+			if qw.SpentUSD > out.SpentUSD {
+				out.SpentUSD = qw.SpentUSD
+			}
+		}
+		if qw.LimitTokens > 0 && (out.LimitTokens == 0 || qw.LimitTokens-qw.SpentTokens < out.LimitTokens-out.SpentTokens) {
+			out.LimitTokens = qw.LimitTokens
+			if qw.SpentTokens > out.SpentTokens {
+				out.SpentTokens = qw.SpentTokens
+			}
+		}
+	}
+	return out
 }
 
 // Validate enforces fail-closed invariants on a QuotaWindow.

@@ -7,6 +7,8 @@ import (
 	"log/slog"
 	"net/http"
 	"strings"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
@@ -209,11 +211,11 @@ func (g *Gateway) resolveCustodyTenant(r *http.Request, bodyTenant string) (stri
 	if tenantID == "" {
 		tenantID = bodyTenant
 	}
-	if tenantID != "" && !validTenantSegment(tenantID) {
-		return "", http.StatusBadRequest, "invalid tenant_id"
+	if tenantID == "" {
+		return "", http.StatusForbidden, "tenant_id is required for credential custody"
 	}
-	if g.multiTenant && tenantID == "" {
-		return "", http.StatusForbidden, "tenant_id is required for credential custody in multi-tenant mode"
+	if !validTenantSegment(tenantID) {
+		return "", http.StatusBadRequest, "invalid tenant_id"
 	}
 	return tenantID, 0, ""
 }
@@ -278,7 +280,7 @@ func (g *Gateway) serveAuthProviderConnect(w http.ResponseWriter, r *http.Reques
 		TenantID:        tenantID,
 		UID:             uid,
 		Provider:        credProvider,
-		Credential:      req.Credential,
+		Credential:      secret.New(req.Credential),
 		Account:         strings.TrimSpace(req.Account),
 		OptInAutonomous: req.OptInAutonomous,
 		Scopes:          req.Scopes,

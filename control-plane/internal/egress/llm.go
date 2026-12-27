@@ -9,7 +9,6 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -27,6 +26,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // maxLLMRequestBody caps the request body buffered for prompt-hash loop
@@ -98,7 +99,7 @@ type llmMeter struct {
 	transports map[string]*http.Transport
 }
 
-func newLLMMeter(cfg LLMMetering, log *slog.Logger) (*llmMeter, error) {
+func newLLMMeter(ctx context.Context, cfg LLMMetering, log *slog.Logger) (*llmMeter, error) {
 	hosts := map[string]bool{}
 	for _, raw := range cfg.Hosts {
 		h := strings.ToLower(strings.TrimSpace(raw))
@@ -157,7 +158,7 @@ func newLLMMeter(cfg LLMMetering, log *slog.Logger) (*llmMeter, error) {
 	if err != nil {
 		return nil, err
 	}
-	otlp := newOTLPExporter(cfg.OTLPEndpoint, cfg.DeployEnv, log)
+	otlp := newOTLPExporter(ctx, cfg.OTLPEndpoint, cfg.DeployEnv, log)
 
 	return &llmMeter{
 		cfg:        cfg,
@@ -278,7 +279,7 @@ func (g *Gate) llmTransportFor(nonoAddr string) *http.Transport {
 				deadline = d
 			}
 			_ = raw.SetDeadline(deadline)
-			_, err = fmt.Fprintf(raw, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: %s\r\n\r\n", addr, addr, g.nonoAuth)
+			_, err = fmt.Fprintf(raw, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: %s\r\n\r\n", addr, addr, g.nonoAuth.Expose())
 			br := bufio.NewReader(raw)
 			var resp *http.Response
 			if err == nil {
@@ -858,8 +859,8 @@ func isHopByHop(k string) bool {
 // requireControlAuth checks Authorization: Bearer <AO_CONTROL_TOKEN> in
 // constant time; answers 401 when missing or mismatched.
 func (g *Gate) requireControlAuth(w http.ResponseWriter, r *http.Request) bool {
-	if t := bearer(r.Header.Get("Authorization")); t == "" || subtle.ConstantTimeCompare([]byte(t), []byte(g.controlToken)) != 1 {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="sortie-control"`)
+	if t := bearer(r.Header.Get("Authorization")); t == "" || !g.controlToken.Equal(secret.New(t)) {
+		w.Header().Set("WWW-Authenticate", `Bearer realm="ao-control"`)
 		http.Error(w, "the control token is required", http.StatusUnauthorized)
 		return false
 	}
@@ -885,8 +886,8 @@ func (g *Gate) serveUsage(w http.ResponseWriter, r *http.Request) {
 	if tenantID == "" {
 		tenantID = strings.TrimSpace(r.Header.Get("X-Tenant-ID"))
 	}
-	if g.cfg.MultiTenant && tenantID == "" {
-		http.Error(w, "tenant_id is required in multi-tenant mode", http.StatusBadRequest)
+	if tenantID == "" {
+		http.Error(w, "tenant_id is required", http.StatusBadRequest)
 		return
 	}
 	snap := g.meter.store.snapshotForTenant(tenantID, q.Get("job"), q.Get("workstream_id"), q.Get("principal"), q.Get("session_id"))
@@ -917,12 +918,9 @@ func (g *Gate) serveBudgetOverride(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.TenantID) == "" {
 		req.TenantID = strings.TrimSpace(r.Header.Get("X-Tenant-ID"))
 	}
-	if g.cfg.MultiTenant && strings.TrimSpace(req.TenantID) == "" {
-		http.Error(w, "tenant_id is required in multi-tenant mode", http.StatusBadRequest)
+	if strings.TrimSpace(req.TenantID) == "" {
+		http.Error(w, "tenant_id is required", http.StatusBadRequest)
 		return
-	}
-	if !g.cfg.MultiTenant && strings.TrimSpace(req.TenantID) == "" && strings.TrimSpace(g.cfg.DefaultTenantID) != "" {
-		req.TenantID = strings.TrimSpace(g.cfg.DefaultTenantID)
 	}
 	subject, rec, err := g.meter.store.applyOverride(req)
 	if err != nil {

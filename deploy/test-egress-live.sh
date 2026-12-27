@@ -235,6 +235,21 @@ class UpstreamHandler(http.server.BaseHTTPRequestHandler):
 class IntrospectHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         pass
+    def do_GET(self):
+        if self.headers.get("Authorization") != f"Bearer {expected_ctrl}":
+            self.send_response(401)
+            self.end_headers()
+            return
+        if self.path.startswith("/api/v1/internal/provider-routes"):
+            body = json.dumps({"routes": []}).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        self.send_response(404)
+        self.end_headers()
     def do_POST(self):
         if self.headers.get("Authorization") != f"Bearer {expected_ctrl}":
             self.send_response(401)
@@ -293,7 +308,6 @@ PY
   "$ao_control_bin" \
     --role=egress \
     -egress-listen="127.0.0.1:${egress_port}" \
-    -multi-tenant=true \
     -control-plane="http://127.0.0.1:${cp_port}" \
     -control-token-file="$workdir/control-token" \
     -nono="127.0.0.1:${nono_port}" \
@@ -340,7 +354,7 @@ def llm_call(token):
     conn = http.client.HTTPConnection("127.0.0.1", egress_port, timeout=10)
     headers = {
         "Content-Type": "application/json",
-        "X-Sortie-Worker-Identity": "live-proof-worker",
+        "X-AO-Worker-Identity": "live-proof-worker",
     }
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -372,7 +386,7 @@ connect_req = (
     "CONNECT pastebin.com:443 HTTP/1.1\r\n"
     "Host: pastebin.com:443\r\n"
     f"Proxy-Authorization: Bearer {job_token}\r\n"
-    "X-Sortie-Worker-Identity: live-proof-worker\r\n\r\n"
+    "X-AO-Worker-Identity: live-proof-worker\r\n\r\n"
 ).encode()
 s.sendall(connect_req)
 status_line = s.recv(4096).decode("utf-8", errors="replace").splitlines()[0]

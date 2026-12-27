@@ -79,7 +79,7 @@ fake_tools() { # GOLANGCI_LINT SHELLCHECK PYTHON UV
   printf '#!/bin/sh\nexit 0\n' > "$tools/claude-agent-acp"
   printf '#!/bin/sh\necho "opencode"\n' > "$tools/agent-acp"
   printf '#!/bin/sh\nexit 0\n' > "$tools/agent-usage"
-  printf '#!/bin/sh\nexit 0\n' > "$tools/git-credential-sortie-github"
+  printf '#!/bin/sh\nexit 0\n' > "$tools/git-credential-ao-github"
   chmod 0755 "$tools"/*
 }
 
@@ -97,11 +97,6 @@ check_tools "base+go+node+python" > "$tmp/out" 2>&1 \
   && ok "check-tools.sh passes when all pack tools and layers match" \
   || fail "check-tools.sh pass case: $(cat "$tmp/out")"
 
-PATH=$tools:$base AO_STACK_LAYERS="" SORTIE_STACK_LAYERS="base+go+node+python" "$KIT/pack/check-tools.sh" "$gl_pin" "$sc_pin" > "$tmp/out" 2>&1 \
-  && grep -qx "AO_STACK_LAYERS base+go+node+python" "$tmp/out" \
-  && ok "check-tools.sh falls back to SORTIE_STACK_LAYERS when AO_STACK_LAYERS is unset" \
-  || fail "check-tools.sh legacy SORTIE_STACK_LAYERS fallback: $(cat "$tmp/out")"
-
 check_tools "base+go+node" > "$tmp/out" 2>&1 \
   && fail "check-tools.sh passed without +python layer" \
   || { grep -q '^AO_STACK_LAYERS: want base+go+node+python' "$tmp/out" && ok "check-tools.sh fails when +python is missing from AO_STACK_LAYERS"; } \
@@ -113,7 +108,7 @@ check_tools "base+go+node+python" > "$tmp/out" 2>&1 \
   || { grep -q '^golangci-lint: want ' "$tmp/out" && grep -q '^shellcheck: want ' "$tmp/out" && ok "check-tools.sh rejects wrong golangci-lint and shellcheck versions"; } \
   || fail "check-tools.sh wrong linter versions: $(cat "$tmp/out")"
 
-for missing in python3 uv shellcheck golangci-lint go node npm opencode claude-agent-acp agent-acp agent-usage git-credential-sortie-github; do
+for missing in python3 uv shellcheck golangci-lint go node npm opencode claude-agent-acp agent-acp agent-usage git-credential-ao-github; do
   fake_tools "$gl_pin" "$sc_pin" "$py_pin" "$uv_pin"
   rm "$tools/$missing"
   check_tools "base+go+node+python" > "$tmp/out" 2>&1 \

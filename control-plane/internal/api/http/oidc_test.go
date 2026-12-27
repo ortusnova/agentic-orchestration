@@ -1,6 +1,7 @@
 package apihttp
 
 import (
+	"context"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -10,10 +11,12 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"maps"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -22,6 +25,8 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
 )
 
 type fakeAuthCode struct {
@@ -70,6 +75,7 @@ func newFakeOIDCProvider(t *testing.T, now func() time.Time) *fakeOIDCProvider {
 			"preferred_username": "ana",
 			"name":               "Ana Ruiz",
 			"email":              "ana@example.com",
+			"tenant_id":          string(testTenantID),
 			"groups":             []string{"eng", "plan-approvers"},
 			"amr":                []string{"pwd", "hwk"},
 		},
@@ -292,9 +298,21 @@ func signFakeHS256(claims map[string]any, secret string) string {
 func TestOIDCPKCERoundTripOpenRedirectRotationAndRefusals(t *testing.T) {
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	provider := newFakeOIDCProvider(t, func() time.Time { return now })
+	st := newTestStore(t)
+	if err := st.System(context.Background(), func(sys system.Repos) error {
+		_, err := sys.Tenants.UpsertMembership(context.Background(), domain.TenantMembership{
+			Issuer:   provider.issuer(),
+			Subject:  "ana-sub-1",
+			TenantID: testTenantID,
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("seed membership: %v", err)
+	}
 
 	auth, err := NewAuthenticator(AuthConfig{
 		SessionSecret: "oidc-session-secret",
+		SystemStore:   st,
 		OIDC: &OIDCConfig{
 			Issuer:         provider.issuer(),
 			ClientID:       "ao-web",
@@ -558,6 +576,7 @@ func TestCoexistingAuthentikForwardAuthAndOIDCDeviceFlowBearerJWT(t *testing.T) 
 	proxyReq.RemoteAddr = "10.1.2.3:4444"
 	proxyReq.Header.Set("X-authentik-username", "web-user")
 	proxyReq.Header.Set("X-authentik-groups", "planners")
+	proxyReq.Header.Set(DefaultProxyTenantIDHeader, string(testTenantID))
 	proxyRec := httptest.NewRecorder()
 	mux.ServeHTTP(proxyRec, proxyReq)
 	if proxyRec.Code != http.StatusOK {
@@ -571,6 +590,7 @@ func TestCoexistingAuthentikForwardAuthAndOIDCDeviceFlowBearerJWT(t *testing.T) 
 		"preferred_username": "cli-operator",
 		"email":              "cli@example.com",
 		"aud":                "ao-cli",
+		"tenant_id":          string(testTenantID),
 		"groups":             []string{"approvers"},
 		"amr":                []string{"mfa", "hwk"},
 		"iat":                now.Unix(),
@@ -663,8 +683,22 @@ func TestOIDCZitadelMapKeyedRolesAndOrgIDClaim(t *testing.T) {
 		"urn:zitadel:iam:org:project:roles",
 		"urn:zitadel:iam:user:resourceowner",
 	}
+	st := newTestStore(t)
+	seedTenants(t, st, "org-acme-1", "org-beta-2")
+	if err := st.System(context.Background(), func(sys system.Repos) error {
+		_, err := sys.Tenants.UpsertMembership(context.Background(), domain.TenantMembership{
+			Issuer:   provider.issuer(),
+			Subject:  "zitadel-user-1",
+			TenantID: "org-acme-1",
+			Roles:    []domain.Role{domain.RoleOperator, domain.RolePlanner, domain.RoleApprover},
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("seed zitadel membership: %v", err)
+	}
 	auth, err := NewAuthenticator(AuthConfig{
 		SessionSecret: "zitadel-session-secret-0123456789",
+		SystemStore:   st,
 		CookieSecure:  false,
 		OIDC: &OIDCConfig{
 			Issuer:           provider.issuer(),
@@ -867,6 +901,7 @@ func TestOIDCZitadelMapKeyedRolesAndOrgIDClaim(t *testing.T) {
 		},
 		"urn:zitadel:iam:user:resourceowner:id": "org-acme-1",
 		"org_id":                                "org-acme-1",
+		"tenant_id":                             "org-acme-1",
 		"exp":                                   now.Add(10 * time.Minute).Unix(),
 		"iat":                                   now.Unix(),
 	}, nil)
@@ -883,5 +918,269 @@ func TestOIDCZitadelMapKeyedRolesAndOrgIDClaim(t *testing.T) {
 	}
 	if _, exists := noOrgMe["org_id"]; exists {
 		t.Fatalf("expected org_id omitted when OrgIDClaim is empty, got %+v", noOrgMe["org_id"])
+	}
+}
+
+func TestOIDC_DiscoverySSRFValidationAndRedirectBlocking(t *testing.T) {
+	t.Run("validateOIDCDiscoveryEndpoint rejects scheme downgrade, private/metadata/loopback IPs, and userinfo", func(t *testing.T) {
+		const pubIssuer = "https://idp.example.com"
+		badCases := []struct {
+			name     string
+			endpoint string
+			issuer   string
+		}{
+			{"http downgrade", "http://idp.example.com/token", pubIssuer},
+			{"metadata IP", "https://169.254.169.254/latest/meta-data", pubIssuer},
+			{"private RFC1918", "https://10.0.0.5/jwks", pubIssuer},
+			{"loopback IP on public issuer", "https://127.0.0.1:8443/jwks", pubIssuer},
+			{"localhost on public issuer", "https://localhost/jwks", pubIssuer},
+			{"userinfo embedded", "https://user:pass@idp.example.com/token", pubIssuer},
+			{"metadata IP even on loopback issuer", "https://169.254.169.254/jwks", "http://127.0.0.1:8080"},
+			{"private IP even on loopback issuer", "https://192.168.1.1/token", "http://127.0.0.1:8080"},
+			{"cross-host http on loopback issuer", "http://other.local/token", "http://127.0.0.1:8080"},
+		}
+		for _, tc := range badCases {
+			if err := validateOIDCDiscoveryEndpoint("jwks_uri", tc.endpoint, tc.issuer); err == nil {
+				t.Errorf("%s: expected error for endpoint %q (issuer %q), got nil", tc.name, tc.endpoint, tc.issuer)
+			}
+		}
+
+		goodCases := []struct {
+			endpoint string
+			issuer   string
+		}{
+			{"https://idp.example.com/jwks", pubIssuer},
+			{"https://keys.example.net/jwks", pubIssuer},
+			{"http://127.0.0.1:8080/jwks", "http://127.0.0.1:8080"},
+		}
+		for _, tc := range goodCases {
+			if err := validateOIDCDiscoveryEndpoint("jwks_uri", tc.endpoint, tc.issuer); err != nil {
+				t.Errorf("expected valid endpoint %q (issuer %q), got err=%v", tc.endpoint, tc.issuer, err)
+			}
+		}
+	})
+
+	t.Run("discovery rejects private metadata jwks_uri and token_endpoint", func(t *testing.T) {
+		var srvURL string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"issuer":         srvURL,
+				"jwks_uri":       "https://169.254.169.254/jwks",
+				"token_endpoint": srvURL + "/token",
+			})
+		}))
+		defer srv.Close()
+		srvURL = srv.URL
+
+		cfg, err := normalizeOIDCConfig(&OIDCConfig{
+			Issuer:     srv.URL,
+			ClientID:   "cid",
+			HTTPClient: srv.Client(),
+		})
+		if err != nil {
+			t.Fatalf("normalizeOIDCConfig: %v", err)
+		}
+		client := newOIDCClient(cfg, time.Now)
+		if _, err := client.Discovery(t.Context()); err == nil {
+			t.Fatal("expected Discovery to reject metadata jwks_uri, got nil")
+		}
+	})
+
+	t.Run("oidcClient blocks HTTP redirects on discovery and token exchange", func(t *testing.T) {
+		var targetHits int
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/.well-known/openid-configuration" {
+				http.Redirect(w, r, "/secret-target", http.StatusFound)
+				return
+			}
+			targetHits++
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		cfg, err := normalizeOIDCConfig(&OIDCConfig{
+			Issuer:     srv.URL,
+			ClientID:   "cid",
+			HTTPClient: srv.Client(),
+		})
+		if err != nil {
+			t.Fatalf("normalizeOIDCConfig: %v", err)
+		}
+		client := newOIDCClient(cfg, time.Now)
+		if _, err := client.Discovery(t.Context()); err == nil {
+			t.Fatal("expected Discovery to block 302 redirect, got nil")
+		}
+		if targetHits != 0 {
+			t.Fatalf("redirect target was hit %d times, want 0", targetHits)
+		}
+	})
+
+	t.Run("discovery rejects javascript/data/downgraded authorization_endpoint and end_session_endpoint", func(t *testing.T) {
+		for _, field := range []string{"authorization_endpoint", "end_session_endpoint"} {
+			for _, badURL := range []string{
+				"javascript:alert(1)",
+				"data:text/html,<script>alert(1)</script>",
+				"http://idp.example.com/auth",
+			} {
+				if err := validateOIDCDiscoveryEndpoint(field, badURL, "https://idp.example.com"); err == nil {
+					t.Errorf("%s accepted dangerous URL %q", field, badURL)
+				}
+			}
+		}
+
+		// Live Discovery rejects malicious authorization_endpoint / end_session_endpoint.
+		for _, badDoc := range []struct {
+			name string
+			auth string
+			end  string
+		}{
+			{"javascript authorization_endpoint", "javascript:alert(1)", ""},
+			{"data end_session_endpoint", "", "data:text/html,xss"},
+		} {
+			var srvURL string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"issuer":                 srvURL,
+					"jwks_uri":               srvURL + "/jwks",
+					"authorization_endpoint": badDoc.auth,
+					"end_session_endpoint":   badDoc.end,
+				})
+			}))
+			srvURL = srv.URL
+			cfg, err := normalizeOIDCConfig(&OIDCConfig{
+				Issuer:     srv.URL,
+				ClientID:   "cid",
+				HTTPClient: srv.Client(),
+			})
+			if err != nil {
+				srv.Close()
+				t.Fatalf("normalizeOIDCConfig: %v", err)
+			}
+			client := newOIDCClient(cfg, time.Now)
+			if _, err := client.Discovery(t.Context()); err == nil {
+				srv.Close()
+				t.Fatalf("%s: expected Discovery to reject malicious endpoint, got nil", badDoc.name)
+			}
+			srv.Close()
+		}
+	})
+
+	t.Run("outbound guard blocks 0.0.0.0/8, 240.0.0.0/4, NAT64 64:ff9b::/96 and disables HTTP_PROXY", func(t *testing.T) {
+		for _, rawIP := range []string{"0.1.2.3", "240.0.0.1", "255.255.255.255", "64:ff9b::10.0.0.1", "64:ff9b::169.254.169.254"} {
+			ip := netip.MustParseAddr(rawIP)
+			if !isBlockedOutboundIP(ip, true) {
+				t.Errorf("isBlockedOutboundIP(%s) = false, want true", rawIP)
+			}
+		}
+		if isBlockedOutboundIP(netip.MustParseAddr("93.184.216.34"), false) {
+			t.Error("isBlockedOutboundIP(93.184.216.34) = true, want false")
+		}
+		hc := newSSRFGuardedHTTPClient(5*time.Second, false)
+		tr, ok := hc.Transport.(*http.Transport)
+		if !ok || tr == nil {
+			t.Fatalf("expected *http.Transport, got %T", hc.Transport)
+		}
+		if tr.Proxy != nil {
+			t.Fatal("expected Proxy == nil on SSRF-guarded transport so ambient HTTP_PROXY cannot bypass IP filtering")
+		}
+	})
+}
+
+func TestNewOIDCHTTPClient_SplitHorizonAndSSRFPolicy(t *testing.T) {
+	t.Parallel()
+
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	mustURL := func(raw string) *url.URL {
+		t.Helper()
+		u, err := url.Parse(raw)
+		if err != nil {
+			t.Fatalf("parse %q: %v", raw, err)
+		}
+		return u
+	}
+
+	cases := []struct {
+		name        string
+		issuer      *url.URL
+		dialAddr    string
+		wantBlocked bool
+	}{
+		{
+			name:        "split-horizon dex.localhost allows RFC1918 ClusterIP",
+			issuer:      mustURL("http://dex.localhost:5556/dex"),
+			dialAddr:    "10.96.0.10:5556",
+			wantBlocked: false,
+		},
+		{
+			name:        "split-horizon dex.localhost allows loopback",
+			issuer:      mustURL("http://dex.localhost:5556/dex"),
+			dialAddr:    "127.0.0.1:5556",
+			wantBlocked: false,
+		},
+		{
+			name:        "split-horizon dex.localhost still blocks cloud metadata",
+			issuer:      mustURL("http://dex.localhost:5556/dex"),
+			dialAddr:    "169.254.169.254:80",
+			wantBlocked: true,
+		},
+		{
+			name:        "cluster-internal svc issuer allows RFC1918",
+			issuer:      mustURL("https://dex.ao-system.svc.cluster.local/dex"),
+			dialAddr:    "10.96.12.34:443",
+			wantBlocked: false,
+		},
+		{
+			name:        "cluster-internal svc issuer blocks loopback",
+			issuer:      mustURL("https://dex.ao-system.svc.cluster.local/dex"),
+			dialAddr:    "127.0.0.1:443",
+			wantBlocked: true,
+		},
+		{
+			name:        "cluster-internal svc issuer blocks cloud metadata",
+			issuer:      mustURL("https://dex.ao-system.svc.cluster.local/dex"),
+			dialAddr:    "169.254.169.254:80",
+			wantBlocked: true,
+		},
+		{
+			name:        "public issuer blocks RFC1918",
+			issuer:      mustURL("https://idp.example.com/dex"),
+			dialAddr:    "10.96.0.10:443",
+			wantBlocked: true,
+		},
+		{
+			name:        "public issuer blocks loopback",
+			issuer:      mustURL("https://idp.example.com/dex"),
+			dialAddr:    "127.0.0.1:443",
+			wantBlocked: true,
+		},
+		{
+			name:        "public issuer blocks cloud metadata",
+			issuer:      mustURL("https://idp.example.com/dex"),
+			dialAddr:    "169.254.169.254:80",
+			wantBlocked: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			hc := newOIDCHTTPClient(5*time.Second, tc.issuer)
+			tr, ok := hc.Transport.(*http.Transport)
+			if !ok || tr == nil || tr.DialContext == nil {
+				t.Fatalf("expected *http.Transport with DialContext, got %T", hc.Transport)
+			}
+			conn, err := tr.DialContext(canceledCtx, "tcp", tc.dialAddr)
+			if conn != nil {
+				_ = conn.Close()
+			}
+			gotBlocked := errors.Is(err, httpx.ErrBlockedIP)
+			if gotBlocked != tc.wantBlocked {
+				t.Fatalf("DialContext(%s) blocked=%v (err=%v), want blocked=%v", tc.dialAddr, gotBlocked, err, tc.wantBlocked)
+			}
+		})
 	}
 }

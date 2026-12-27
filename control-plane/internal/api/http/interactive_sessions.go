@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/filespolicy"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/ports"
@@ -122,7 +123,7 @@ func (e *HTTPOTLPInteractiveExporter) EmitSpan(ctx context.Context, span OTLPSpa
 	if span.Model != "" {
 		attrs["gen_ai.request.model"] = span.Model
 	}
-	tid, _ := tenantIDFromContext(ctx, "")
+	tid, _ := tenantIDFromContext(ctx)
 	if err := e.provider.EmitSpan(ctx, ports.TraceSpan{
 		Name:        span.Name,
 		ServiceName: "ao-control",
@@ -149,6 +150,7 @@ type PromptRunner func(ctx context.Context, sess domain.Session, promptText stri
 
 // InteractiveSessionConfig configures InteractiveSessionManager.
 type InteractiveSessionConfig struct {
+	Service             *service.InteractiveSessionService
 	Store               InteractiveSessionStore
 	Escalations         EscalationStore
 	FilesPolicy         *filespolicy.Engine
@@ -160,8 +162,6 @@ type InteractiveSessionConfig struct {
 	BrokerClient        *http.Client
 	DeployEnv           string
 	DefaultModel        string
-	MultiTenant         bool
-	DefaultTenantID     domain.TenantID
 	Logger              *slog.Logger
 	Clock               func() time.Time
 	AllowedModelsFn     func(ctx context.Context, principal domain.Principal, profile string) ([]string, error)
@@ -371,8 +371,7 @@ type BrokerCallbackResponse struct {
 // InteractiveSessionManager coordinates durable interactive sandbox sessions,
 // capability grants, Hatchet v1 leases, event fanout, and telemetry.
 type InteractiveSessionManager struct {
-	store               InteractiveSessionStore
-	escalations         EscalationStore
+	svc                 *service.InteractiveSessionService
 	filesPolicy         *filespolicy.Engine
 	catalog             *workclass.Catalog
 	hatchet             HatchetLeaseClient
@@ -382,7 +381,6 @@ type InteractiveSessionManager struct {
 	brokerClient        *http.Client
 	deployEnv           string
 	defaultModel        string
-	defaultTenantID     domain.TenantID
 	log                 *slog.Logger
 	clock               func() time.Time
 	allowedModelsFn     func(ctx context.Context, principal domain.Principal, profile string) ([]string, error)
@@ -403,14 +401,8 @@ type activePromptTurn struct {
 
 // NewInteractiveSessionManager builds a configured InteractiveSessionManager.
 func NewInteractiveSessionManager(cfg InteractiveSessionConfig) (*InteractiveSessionManager, error) {
-	if cfg.Store == nil {
+	if cfg.Service == nil && cfg.Store == nil {
 		return nil, errors.New("apihttp: interactive session store is required")
-	}
-	escalations := cfg.Escalations
-	if escalations == nil {
-		if es, ok := cfg.Store.(EscalationStore); ok {
-			escalations = es
-		}
 	}
 	hatchet := cfg.Hatchet
 	if hatchet == nil {
@@ -419,6 +411,25 @@ func NewInteractiveSessionManager(cfg InteractiveSessionConfig) (*InteractiveSes
 	log := cfg.Logger
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
+	}
+	svc := cfg.Service
+	if svc == nil {
+		var escalations store.TenantTxRunner
+		if cfg.Escalations != nil {
+			escalations = cfg.Escalations
+		} else if es, ok := cfg.Store.(EscalationStore); ok {
+			escalations = es
+		}
+		var sysStore service.SystemStore
+		if ss, ok := cfg.Store.(service.SystemStore); ok {
+			sysStore = ss
+		}
+		svc = service.NewInteractiveSessionService(service.InteractiveSessionServiceConfig{
+			Store:       cfg.Store,
+			Escalations: escalations,
+			SystemStore: sysStore,
+			Logger:      log,
+		})
 	}
 	otlp := cfg.OTLP
 	if otlp == nil {
@@ -433,15 +444,8 @@ func NewInteractiveSessionManager(cfg InteractiveSessionConfig) (*InteractiveSes
 	if brokerClient == nil {
 		brokerClient = &http.Client{Timeout: 30 * time.Second}
 	}
-	defTenant := cfg.DefaultTenantID.Normalized()
-	if cfg.MultiTenant {
-		defTenant = ""
-	} else if defTenant.IsEmpty() {
-		defTenant = domain.DefaultTenantID
-	}
 	return &InteractiveSessionManager{
-		store:               cfg.Store,
-		escalations:         escalations,
+		svc:                 svc,
 		filesPolicy:         cfg.FilesPolicy,
 		catalog:             cfg.Catalog,
 		hatchet:             hatchet,
@@ -451,7 +455,6 @@ func NewInteractiveSessionManager(cfg InteractiveSessionConfig) (*InteractiveSes
 		brokerClient:        brokerClient,
 		deployEnv:           strings.TrimSpace(cfg.DeployEnv),
 		defaultModel:        defModel,
-		defaultTenantID:     defTenant,
 		log:                 log,
 		clock:               clk,
 		allowedModelsFn:     cfg.AllowedModelsFn,
@@ -497,7 +500,7 @@ func (m *InteractiveSessionManager) requireAccess(ctx context.Context, principal
 	if !principal.IsAuthenticated() {
 		return domain.Session{}, "", newSessionError(http.StatusUnauthorized, "unauthorized", "authenticated principal is required")
 	}
-	tenantID, err := tenantIDFromPrincipal(principal, m.defaultTenantID)
+	tenantID, err := tenantIDFromPrincipal(principal)
 	if err != nil {
 		return domain.Session{}, "", mapPolicyOrStoreErr(err)
 	}
@@ -505,12 +508,7 @@ func (m *InteractiveSessionManager) requireAccess(ctx context.Context, principal
 	if sid == "" {
 		return domain.Session{}, "", newSessionError(http.StatusBadRequest, "missing_session_id", "session_id is required")
 	}
-	var sess domain.Session
-	err = m.store.Read(ctx, tenantID, func(repos store.Repos) error {
-		var getErr error
-		sess, getErr = repos.Sessions.GetSession(ctx, sid)
-		return getErr
-	})
+	sess, err := m.svc.GetSession(ctx, tenantID, sid)
 	if err != nil {
 		return domain.Session{}, "", mapPolicyOrStoreErr(err)
 	}

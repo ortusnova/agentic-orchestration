@@ -14,6 +14,9 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
@@ -131,27 +134,25 @@ func ResolveEmbeddingsURL(rawBase string) (string, error) {
 
 // EmbeddingConfig configures EgressEmbeddingClient.
 type EmbeddingConfig struct {
-	EgressURL       string
-	ModelAlias      string
-	Dimensions      int // 0 means omit dimensions field
-	BatchSize       int
-	Timeout         time.Duration
-	Token           string
-	DefaultTenantID string
-	HTTPClient      *http.Client
-	Tracer          *Tracer
+	EgressURL  string
+	ModelAlias string
+	Dimensions int // 0 means omit dimensions field
+	BatchSize  int
+	Timeout    time.Duration
+	Token      secret.Secret
+	HTTPClient *http.Client
+	Tracer     *Tracer
 }
 
 // EgressEmbeddingClient calls ao-control's OpenAI-compatible embeddings route.
 type EgressEmbeddingClient struct {
-	endpoint        string
-	model           string
-	dimensions      int
-	batchSize       int
-	token           string
-	defaultTenantID string
-	httpClient      *http.Client
-	tracer          *Tracer
+	endpoint   string
+	model      string
+	dimensions int
+	batchSize  int
+	token      secret.Secret
+	httpClient *http.Client
+	tracer     *Tracer
 }
 
 // NewEgressEmbeddingClient validates cfg and creates an EgressEmbeddingClient.
@@ -170,7 +171,7 @@ func NewEgressEmbeddingClient(cfg EmbeddingConfig) (*EgressEmbeddingClient, erro
 	if cfg.Dimensions < 0 || cfg.Dimensions > MaxEmbedDim {
 		return nil, &EmbeddingConfigError{Message: fmt.Sprintf("invalid embedding dimensions %d", cfg.Dimensions)}
 	}
-	tok := strings.TrimSpace(cfg.Token)
+	tok := strings.TrimSpace(cfg.Token.Expose())
 	for _, pfx := range forbiddenProviderTokenPrefixes {
 		if strings.HasPrefix(tok, pfx) {
 			return nil, &EmbeddingConfigError{Message: fmt.Sprintf("egress token looks like a direct provider key (prefix %q); refusing", pfx)}
@@ -186,38 +187,45 @@ func NewEgressEmbeddingClient(cfg EmbeddingConfig) (*EgressEmbeddingClient, erro
 	}
 	hc := cfg.HTTPClient
 	if hc == nil {
-		hc = &http.Client{Timeout: timeout}
-	}
-	defTenant := strings.TrimSpace(cfg.DefaultTenantID)
-	if defTenant == "" {
-		defTenant = strings.TrimSpace(os.Getenv("ORG_CONTEXT_DEFAULT_TENANT_ID"))
+		hc = httpx.NewOutboundClient(httpx.OutboundPolicy{
+			Timeout:              timeout,
+			AllowPrivateNetworks: true,
+			AllowLoopback:        isExplicitLoopbackURL(endpoint),
+			AllowedHosts:         pinnedOutboundHosts(endpoint),
+			RedirectMode:         httpx.RedirectReject,
+		})
+	} else {
+		cloned := *hc
+		if cloned.CheckRedirect == nil {
+			cloned.CheckRedirect = httpx.RejectRedirect
+		}
+		hc = &cloned
 	}
 	return &EgressEmbeddingClient{
-		endpoint:        endpoint,
-		model:           model,
-		dimensions:      cfg.Dimensions,
-		batchSize:       batch,
-		token:           tok,
-		defaultTenantID: defTenant,
-		httpClient:      hc,
-		tracer:          cfg.Tracer,
+		endpoint:   endpoint,
+		model:      model,
+		dimensions: cfg.Dimensions,
+		batchSize:  batch,
+		token:      secret.New(tok),
+		httpClient: hc,
+		tracer:     cfg.Tracer,
 	}, nil
 }
 
 // ReadTokenFromEnvOrFile resolves a token from value, file, or fallback keys.
-func ReadTokenFromEnvOrFile(directVal, filePath string) (string, error) {
+func ReadTokenFromEnvOrFile(directVal, filePath string) (secret.Secret, error) {
 	if v := strings.TrimSpace(directVal); v != "" {
-		return v, nil
+		return secret.New(v), nil
 	}
 	if f := strings.TrimSpace(filePath); f != "" {
 		// #nosec G304 -- explicitly configured token file path
 		b, err := os.ReadFile(f)
 		if err != nil {
-			return "", fmt.Errorf("read token file %s: %w", f, err)
+			return secret.Secret{}, fmt.Errorf("read token file %s: %w", f, err)
 		}
-		return strings.TrimSpace(string(b)), nil
+		return secret.New(strings.TrimSpace(string(b))), nil
 	}
-	return "", nil
+	return secret.Secret{}, nil
 }
 
 func (c *EgressEmbeddingClient) ModelAlias() string { return c.model }
@@ -268,16 +276,16 @@ func (c *EgressEmbeddingClient) embedBatch(ctx context.Context, batch []string) 
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
+	if !c.token.IsEmpty() {
+		req.Header.Set("Authorization", "Bearer "+c.token.Expose())
 	}
-	tenantID := strings.TrimSpace(CorrelationFromContext(ctx).TenantID)
-	if tenantID == "" {
-		tenantID = c.defaultTenantID
+	tenantID, terr := ValidateTenantID(CorrelationFromContext(ctx).TenantID)
+	if terr != nil {
+		e := &EmbeddingError{Message: "missing or invalid tenant_id in embedding request context", Err: terr}
+		span.SetError(e)
+		return nil, e
 	}
-	if tenantID != "" {
-		req.Header.Set(DefaultTenantHeader, tenantID)
-	}
+	req.Header.Set(DefaultTenantHeader, tenantID)
 	InjectTraceContext(spanCtx, req.Header)
 
 	resp, err := c.httpClient.Do(req) // #nosec G704 -- operator-configured egress endpoint

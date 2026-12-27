@@ -358,20 +358,19 @@ func (c *LLMGatewayConfig) appendSystemTargets() error {
 // a name declared twice is ambiguous. Targets are a list, so their keys repeat.
 func rejectDuplicateKeys(raw []byte) error {
 	var top map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &top); err != nil {
-		// The typed decoder reports the malformed JSON with its own message.
-		return nil
-	}
-	if err := checkDuplicateKeys(raw, ""); err != nil {
-		return err
-	}
-	for _, section := range []string{"backends", "aliases"} {
-		body, ok := top[section]
-		if !ok || bytes.Equal(bytes.TrimSpace(body), []byte("null")) {
-			continue
-		}
-		if err := checkDuplicateKeys(body, section); err != nil {
+	// The typed decoder reports malformed JSON with its own message.
+	if json.Unmarshal(raw, &top) == nil {
+		if err := checkDuplicateKeys(raw, ""); err != nil {
 			return err
+		}
+		for _, section := range []string{"backends", "aliases"} {
+			body, ok := top[section]
+			if !ok || bytes.Equal(bytes.TrimSpace(body), []byte("null")) {
+				continue
+			}
+			if err := checkDuplicateKeys(body, section); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -379,27 +378,27 @@ func rejectDuplicateKeys(raw []byte) error {
 
 func checkDuplicateKeys(body []byte, section string) error {
 	dec := json.NewDecoder(bytes.NewReader(body))
-	tok, err := dec.Token()
-	if err != nil || tok != json.Delim('{') {
-		return nil
+	var dupErr error
+	if tok, err := dec.Token(); err == nil && tok == json.Delim('{') {
+		seen := map[string]bool{}
+		for dec.More() {
+			keyTok, keyErr := dec.Token()
+			if keyErr != nil {
+				break
+			}
+			key, _ := keyTok.(string)
+			if seen[key] {
+				dupErr = fmt.Errorf("llm gateway config: duplicate key %q in %s", key, orTop(section))
+				break
+			}
+			seen[key] = true
+			var skip json.RawMessage
+			if dec.Decode(&skip) != nil {
+				break
+			}
+		}
 	}
-	seen := map[string]bool{}
-	for dec.More() {
-		keyTok, err := dec.Token()
-		if err != nil {
-			return nil
-		}
-		key, _ := keyTok.(string)
-		if seen[key] {
-			return fmt.Errorf("llm gateway config: duplicate key %q in %s", key, orTop(section))
-		}
-		seen[key] = true
-		var skip json.RawMessage
-		if err := dec.Decode(&skip); err != nil {
-			return nil
-		}
-	}
-	return nil
+	return dupErr
 }
 
 func orTop(section string) string {

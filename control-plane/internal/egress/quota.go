@@ -216,16 +216,18 @@ type quotaStore struct {
 	log            *slog.Logger
 	nowFn          func() time.Time
 
-	mu              sync.Mutex
-	jobs            map[string]*SubjectUsage
-	workstreams     map[string]*SubjectUsage
-	principals      map[string]*SubjectUsage
-	sessions        map[string]*SubjectUsage
-	overrides       []OverrideRecord
-	runaway         map[string]*runawayState
-	billingModes    map[GatewayBillingMode]*BillingModeUsageSummary
-	billingModeJobs map[GatewayBillingMode]map[string]struct{}
-	estimator       *SubscriptionQuotaEstimator
+	mu                    sync.Mutex
+	jobs                  map[string]*SubjectUsage
+	workstreams           map[string]*SubjectUsage
+	principals            map[string]*SubjectUsage
+	sessions              map[string]*SubjectUsage
+	overrides             []OverrideRecord
+	runaway               map[string]*runawayState
+	billingModes          map[GatewayBillingMode]*BillingModeUsageSummary
+	billingModeJobs       map[GatewayBillingMode]map[string]struct{}
+	tenantBillingModes    map[string]map[GatewayBillingMode]*BillingModeUsageSummary
+	tenantBillingModeJobs map[string]map[GatewayBillingMode]map[string]struct{}
+	estimator             *SubscriptionQuotaEstimator
 }
 
 func newQuotaStore(limits QuotaLimits, stateFile, pricingVersion string, nowFn func() time.Time, log *slog.Logger) (*quotaStore, error) {
@@ -246,19 +248,21 @@ func newQuotaStore(limits QuotaLimits, stateFile, pricingVersion string, nowFn f
 		return nil, err
 	}
 	s := &quotaStore{
-		limits:          limits,
-		stateFile:       stateFile,
-		pricingVersion:  pricingVersion,
-		log:             log,
-		nowFn:           nowFn,
-		jobs:            map[string]*SubjectUsage{},
-		workstreams:     map[string]*SubjectUsage{},
-		principals:      map[string]*SubjectUsage{},
-		sessions:        map[string]*SubjectUsage{},
-		runaway:         map[string]*runawayState{},
-		billingModes:    map[GatewayBillingMode]*BillingModeUsageSummary{},
-		billingModeJobs: map[GatewayBillingMode]map[string]struct{}{},
-		estimator:       est,
+		limits:                limits,
+		stateFile:             stateFile,
+		pricingVersion:        pricingVersion,
+		log:                   log,
+		nowFn:                 nowFn,
+		jobs:                  map[string]*SubjectUsage{},
+		workstreams:           map[string]*SubjectUsage{},
+		principals:            map[string]*SubjectUsage{},
+		sessions:              map[string]*SubjectUsage{},
+		runaway:               map[string]*runawayState{},
+		billingModes:          map[GatewayBillingMode]*BillingModeUsageSummary{},
+		billingModeJobs:       map[GatewayBillingMode]map[string]struct{}{},
+		tenantBillingModes:    map[string]map[GatewayBillingMode]*BillingModeUsageSummary{},
+		tenantBillingModeJobs: map[string]map[GatewayBillingMode]map[string]struct{}{},
+		estimator:             est,
 	}
 	if stateFile != "" {
 		if err := s.load(); err != nil {
@@ -393,7 +397,7 @@ func (s *quotaStore) load() error {
 			if u.BillingMode == "" {
 				mode = BillingAPI
 			}
-			s.accumulateBillingModeLocked(mode, id, UsageTokens{
+			s.accumulateBillingModeLocked(u.TenantID, mode, id, UsageTokens{
 				InputTokens:      u.InputTokens,
 				OutputTokens:     u.OutputTokens,
 				CacheReadTokens:  u.CacheReadTokens,
@@ -404,7 +408,7 @@ func (s *quotaStore) load() error {
 	return nil
 }
 
-func (s *quotaStore) accumulateBillingModeLocked(mode GatewayBillingMode, jobID string, usage UsageTokens, requests int64, costUSD *float64) {
+func (s *quotaStore) accumulateBillingModeLocked(tenantID string, mode GatewayBillingMode, jobID string, usage UsageTokens, requests int64, costUSD *float64) {
 	mode = mode.Normalize()
 	bm, ok := s.billingModes[mode]
 	if !ok {
@@ -431,6 +435,41 @@ func (s *quotaStore) accumulateBillingModeLocked(mode GatewayBillingMode, jobID 
 		}
 		s.billingModeJobs[mode][jobID] = struct{}{}
 		bm.JobCount = len(s.billingModeJobs[mode])
+	}
+	tid := strings.TrimSpace(tenantID)
+	if tid != "" {
+		if s.tenantBillingModes[tid] == nil {
+			s.tenantBillingModes[tid] = map[GatewayBillingMode]*BillingModeUsageSummary{}
+		}
+		tbm, ok := s.tenantBillingModes[tid][mode]
+		if !ok {
+			tbm = &BillingModeUsageSummary{BillingMode: mode}
+			s.tenantBillingModes[tid][mode] = tbm
+		}
+		tbm.InputTokens += usage.InputTokens
+		tbm.OutputTokens += usage.OutputTokens
+		tbm.CacheReadTokens += usage.CacheReadTokens
+		tbm.CacheWriteTokens += usage.CacheWriteTokens
+		tbm.TotalTokens += usage.Total()
+		tbm.Requests += requests
+		if mode == BillingAPI && costUSD != nil {
+			var cur float64
+			if tbm.CostUSD != nil {
+				cur = *tbm.CostUSD
+			}
+			next := cur + *costUSD
+			tbm.CostUSD = &next
+		}
+		if jobID != "" {
+			if s.tenantBillingModeJobs[tid] == nil {
+				s.tenantBillingModeJobs[tid] = map[GatewayBillingMode]map[string]struct{}{}
+			}
+			if s.tenantBillingModeJobs[tid][mode] == nil {
+				s.tenantBillingModeJobs[tid][mode] = map[string]struct{}{}
+			}
+			s.tenantBillingModeJobs[tid][mode][jobID] = struct{}{}
+			tbm.JobCount = len(s.tenantBillingModeJobs[tid][mode])
+		}
 	}
 }
 
@@ -954,7 +993,7 @@ func (s *quotaStore) recordResponse(rec responseRecord) *SubscriptionQuotaStatus
 	if p != nil {
 		apply(p)
 	}
-	s.accumulateBillingModeLocked(billingMode, tenantScopeKey(tenantID, jobID), rec.Usage, 1, rec.CostUSD)
+	s.accumulateBillingModeLocked(tenantID, billingMode, tenantScopeKey(tenantID, jobID), rec.Usage, 1, rec.CostUSD)
 
 	var quotaSnap *SubscriptionQuotaStatus
 	if billingMode == BillingSubscription {
@@ -1020,12 +1059,6 @@ func (s *quotaStore) recordQuotaTrip(
 // snapshot returns a consistent copy of usage, optionally filtered by job or workstream.
 func (s *quotaStore) snapshot(jobFilter, wsFilter string) UsageSnapshot {
 	return s.snapshotForTenant("", jobFilter, wsFilter, "", "")
-}
-
-// snapshotFiltered returns a consistent copy of usage filtered by job,
-// workstream, principal, or session_id.
-func (s *quotaStore) snapshotFiltered(jobFilter, wsFilter, principalFilter, sessionFilter string) UsageSnapshot {
-	return s.snapshotForTenant("", jobFilter, wsFilter, principalFilter, sessionFilter)
 }
 
 // snapshotForTenant returns a consistent copy of usage filtered by tenant,
@@ -1151,6 +1184,14 @@ func (s *quotaStore) snapshotForTenant(tenantFilter, jobFilter, wsFilter, princi
 		for mode, bm := range s.billingModes {
 			cp := bm.Clone()
 			if jobs := s.billingModeJobs[mode]; len(jobs) > 0 {
+				cp.JobCount = len(jobs)
+			}
+			out.BillingModes[string(mode)] = cp
+		}
+	} else if tenantFilter != "" && jobFilter == "" && wsFilter == "" && principalFilter == "" && sessionFilter == "" && len(s.tenantBillingModes[tenantFilter]) > 0 {
+		for mode, bm := range s.tenantBillingModes[tenantFilter] {
+			cp := bm.Clone()
+			if jobs := s.tenantBillingModeJobs[tenantFilter][mode]; len(jobs) > 0 {
 				cp.JobCount = len(jobs)
 			}
 			out.BillingModes[string(mode)] = cp

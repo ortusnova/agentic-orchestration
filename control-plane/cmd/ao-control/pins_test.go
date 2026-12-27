@@ -207,10 +207,13 @@ func TestLeanDockerfilesContracts(t *testing.T) {
 		}
 	}
 
-	// 4. org-context.Dockerfile: standalone static pure-Go binary, zero Python/uv, zero coupling to pkg/ or control-plane/.
+	// 4. org-context.Dockerfile: standalone static pure-Go binary, zero Python/uv,
+	// zero coupling to control-plane/ or pkg/{workclass,openspec} (only shared stdlib pkg/{httpx,secret}).
 	orgCtxDF := readDF("org-context.Dockerfile")
 	orgCtxBody := stripComments(orgCtxDF)
 	for _, want := range []string{
+		"COPY pkg/httpx/ pkg/httpx/",
+		"COPY pkg/secret/ pkg/secret/",
 		"./cmd/org-context",
 		"ca-certificates git",
 		"USER 10001:10001",
@@ -220,7 +223,7 @@ func TestLeanDockerfilesContracts(t *testing.T) {
 			t.Errorf("org-context.Dockerfile missing %q", want)
 		}
 	}
-	for _, forbidden := range []string{"python3", "uv ", "cp-probe", "COPY pkg/", "COPY control-plane/"} {
+	for _, forbidden := range []string{"python3", "uv ", "cp-probe", "COPY pkg/ ", "COPY pkg/workclass", "COPY pkg/openspec", "COPY control-plane/"} {
 		if strings.Contains(orgCtxBody, forbidden) {
 			t.Errorf("org-context.Dockerfile must not contain %q", forbidden)
 		}

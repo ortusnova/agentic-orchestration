@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
@@ -38,7 +39,7 @@ type AttemptTokenRequest struct {
 
 // AttemptToken is an opaque attempt credential returned by control-plane.
 type AttemptToken struct {
-	Token     string
+	Token     secret.Secret
 	ExpiresAt time.Time
 }
 
@@ -70,7 +71,8 @@ type RunnerConfig struct {
 	// Labels returns this worker's live capability, pack, baseline, and PSI
 	// pressure labels for defense-in-depth capability verification.
 	Labels func() hatchet.WorkerLabels
-	// Backend provisions isolated CoW smolvm sandboxes (required unless HostCommand is set).
+	// Backend provisions isolated CoW smolvm sandboxes (required unless
+	// HostCommand is set).
 	Backend machine.Backend
 	// HostCommand optionally delegates rehearsal execution to a deployment-provided
 	// host script (e.g. a CoW smolvm warm-vm rehearsal wrapper) invoked with
@@ -145,7 +147,7 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 		return nil, fmt.Errorf("%w: deploy_env is required", ErrInvalidInput)
 	}
 	if cfg.Backend == nil && len(cfg.HostCommand) == 0 {
-		return nil, fmt.Errorf("%w: machine backend is required", ErrInvalidInput)
+		return nil, fmt.Errorf("%w: machine backend or host_command is required", ErrInvalidInput)
 	}
 	if len(cfg.HostCommand) > 0 && !filepath.IsAbs(strings.TrimSpace(cfg.HostCommand[0])) {
 		return nil, fmt.Errorf("%w: host_command[0] must be an absolute path", ErrInvalidInput)
@@ -311,7 +313,7 @@ func (r *Runner) Execute(ctx context.Context, in RehearsalInput) (out RehearsalR
 		return RehearsalResult{}, fmt.Errorf("%w: %w: %q", hatchet.ErrNonRetryable, ErrMissingPack, in.Pack)
 	}
 
-	attemptToken := strings.TrimSpace(in.AttemptToken)
+	attemptToken := strings.TrimSpace(in.AttemptToken.Expose())
 	if attemptToken == "" && r.cfg.Tokens != nil {
 		tok, terr := r.cfg.Tokens.AcquireAttemptToken(ctx, AttemptTokenRequest{
 			WorkstreamID: in.WorkstreamID,
@@ -323,7 +325,7 @@ func (r *Runner) Execute(ctx context.Context, in RehearsalInput) (out RehearsalR
 		if terr != nil {
 			return RehearsalResult{}, fmt.Errorf("cirehearsal: acquire attempt token: %w", terr)
 		}
-		attemptToken = strings.TrimSpace(tok.Token)
+		attemptToken = strings.TrimSpace(tok.Token.Expose())
 		if attemptToken == "" {
 			return RehearsalResult{}, errors.New("cirehearsal: attempt token acquirer returned empty token")
 		}
@@ -493,7 +495,7 @@ func (r *Runner) executeHostCommand(ctx context.Context, start time.Time, in Reh
 		var streamer *liveLogStreamer
 		if r.cfg.LogSink != nil && strings.TrimSpace(in.TaskRunExternalID) != "" {
 			streamer = newLiveLogStreamer(runCtx, in.TaskRunExternalID, r.cfg.LogSink)
-			defer streamer.Close()
+			defer streamer.Close(runCtx)
 		}
 		stdoutStr, stderrStr, exitCode, execErr = runHostExec(runCtx, argv, envSlice, streamer)
 	}
@@ -669,7 +671,7 @@ func (s *liveLogStreamer) drainCompleteLinesLocked() string {
 	return out
 }
 
-func (s *liveLogStreamer) Close() {
+func (s *liveLogStreamer) Close(ctx context.Context) {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
@@ -680,7 +682,9 @@ func (s *liveLogStreamer) Close() {
 	s.buf.Reset()
 	s.mu.Unlock()
 	if rem != "" {
-		s.sink(context.WithoutCancel(s.ctx), s.taskID, rem)
+		flushCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		s.sink(flushCtx, s.taskID, rem)
 	}
 }
 

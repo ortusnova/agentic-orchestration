@@ -64,17 +64,126 @@ func (r *TenantRepo) UpsertTenant(ctx context.Context, t domain.Tenant) (domain.
 	}
 
 	query := rebind(r.dialect, `
-		INSERT INTO tenants (id, slug, name, status, created_at)
-		VALUES (?, ?, ?, ?, ?)
+		INSERT INTO tenants (id, slug, name, status, is_platform_admin, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)
 		ON CONFLICT (id) DO UPDATE SET
 			slug = EXCLUDED.slug,
 			name = EXCLUDED.name,
 			status = EXCLUDED.status
 	`)
-	if _, err := r.db.ExecContext(ctx, query, string(id), slug, name, string(status), timeToEpoch(createdAt)); err != nil {
+	if _, err := r.db.ExecContext(ctx, query, string(id), slug, name, string(status), boolParam(r.dialect, t.IsPlatformAdmin), timeToEpoch(createdAt)); err != nil {
 		return domain.Tenant{}, fmt.Errorf("upsert tenant %q: %w", id, err)
 	}
 	return r.GetTenant(ctx, id)
+}
+
+// GetPlatformAdminTenant returns the sole immutable is_platform_admin=true
+// superadmin platform tenant, or domain.ErrCodeNotFound if not yet installed.
+func (r *TenantRepo) GetPlatformAdminTenant(ctx context.Context) (domain.Tenant, error) {
+	if err := r.checkDB(); err != nil {
+		return domain.Tenant{}, err
+	}
+	var (
+		idStr           string
+		slug            string
+		name            string
+		statusStr       string
+		isPlatformAdmin bool
+		createdEpoch    float64
+	)
+	query := `SELECT id, slug, name, status, is_platform_admin, created_at FROM tenants WHERE is_platform_admin = 1 LIMIT 1`
+	if r.dialect == DialectPostgres {
+		query = `SELECT id, slug, name, status, is_platform_admin, created_at FROM tenants WHERE is_platform_admin = TRUE LIMIT 1`
+	}
+	err := r.db.QueryRowContext(ctx, query).Scan(&idStr, &slug, &name, &statusStr, &isPlatformAdmin, &createdEpoch)
+	if errors.Is(err, sql.ErrNoRows) {
+		return domain.Tenant{}, domain.NewError(domain.ErrCodeNotFound, "superadmin platform tenant not installed")
+	}
+	if err != nil {
+		return domain.Tenant{}, fmt.Errorf("get platform admin tenant: %w", err)
+	}
+	return domain.Tenant{
+		ID:              domain.TenantID(idStr),
+		Slug:            slug,
+		Name:            name,
+		Status:          domain.TenantStatus(statusStr),
+		IsPlatformAdmin: isPlatformAdmin,
+		CreatedAt:       epochToTime(createdEpoch),
+	}, nil
+}
+
+// ProvisionPlatformAdminTenant atomically creates the sole immutable
+// is_platform_admin=true superadmin platform tenant and an optional initial
+// admin membership. Returns domain.ErrCodeConflict if a platform admin tenant
+// already exists.
+func (r *TenantRepo) ProvisionPlatformAdminTenant(ctx context.Context, t domain.Tenant, initialAdmin *domain.TenantMembership) (domain.Tenant, error) {
+	if err := r.checkDB(); err != nil {
+		return domain.Tenant{}, err
+	}
+	if existing, err := r.GetPlatformAdminTenant(ctx); err == nil {
+		return domain.Tenant{}, domain.NewError(
+			domain.ErrCodeConflict,
+			fmt.Sprintf("superadmin platform tenant %q is already installed", existing.ID),
+		)
+	} else if !domain.IsCode(err, domain.ErrCodeNotFound) {
+		return domain.Tenant{}, err
+	}
+
+	id := t.ID.Normalized()
+	if err := id.Validate(); err != nil {
+		return domain.Tenant{}, err
+	}
+	slug := strings.TrimSpace(t.Slug)
+	if slug == "" {
+		slug = string(id)
+	}
+	name := strings.TrimSpace(t.Name)
+	if name == "" {
+		name = slug
+	}
+	createdAt := r.now()
+	if !t.CreatedAt.IsZero() {
+		createdAt = t.CreatedAt.UTC()
+	}
+
+	insertQuery := rebind(r.dialect, `
+		INSERT INTO tenants (id, slug, name, status, is_platform_admin, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+	`)
+	if _, err := r.db.ExecContext(
+		ctx,
+		insertQuery,
+		string(id),
+		slug,
+		name,
+		string(domain.TenantStatusActive),
+		boolParam(r.dialect, true),
+		timeToEpoch(createdAt),
+	); err != nil {
+		return domain.Tenant{}, fmt.Errorf("provision platform admin tenant %q: %w", id, err)
+	}
+
+	if initialAdmin != nil {
+		m := *initialAdmin
+		m.TenantID = id
+		if len(m.Roles) == 0 {
+			m.Roles = []domain.Role{domain.RoleOperator, domain.RolePlanner, domain.RoleApprover}
+		}
+		if _, err := r.UpsertMembership(ctx, m); err != nil {
+			return domain.Tenant{}, fmt.Errorf("provision initial platform admin membership: %w", err)
+		}
+	}
+	return r.GetTenant(ctx, id)
+}
+
+func boolParam(dialect Dialect, v bool) any {
+	if dialect == DialectPostgres {
+		return v
+	}
+	if v {
+		return 1
+	}
+	return 0
 }
 
 // GetTenant retrieves a tenant by ID, returning domain.ErrCodeNotFound if missing.
@@ -88,17 +197,18 @@ func (r *TenantRepo) GetTenant(ctx context.Context, id domain.TenantID) (domain.
 	}
 
 	var (
-		idStr        string
-		slug         string
-		name         string
-		statusStr    string
-		createdEpoch float64
+		idStr           string
+		slug            string
+		name            string
+		statusStr       string
+		isPlatformAdmin bool
+		createdEpoch    float64
 	)
 	err := r.db.QueryRowContext(
 		ctx,
-		rebind(r.dialect, `SELECT id, slug, name, status, created_at FROM tenants WHERE id = ?`),
+		rebind(r.dialect, `SELECT id, slug, name, status, is_platform_admin, created_at FROM tenants WHERE id = ?`),
 		string(cleanID),
-	).Scan(&idStr, &slug, &name, &statusStr, &createdEpoch)
+	).Scan(&idStr, &slug, &name, &statusStr, &isPlatformAdmin, &createdEpoch)
 	if errors.Is(err, sql.ErrNoRows) {
 		return domain.Tenant{}, domain.NewError(domain.ErrCodeNotFound, fmt.Sprintf("tenant %q not found", cleanID))
 	}
@@ -106,11 +216,12 @@ func (r *TenantRepo) GetTenant(ctx context.Context, id domain.TenantID) (domain.
 		return domain.Tenant{}, fmt.Errorf("get tenant %q: %w", cleanID, err)
 	}
 	return domain.Tenant{
-		ID:        domain.TenantID(idStr),
-		Slug:      slug,
-		Name:      name,
-		Status:    domain.TenantStatus(statusStr),
-		CreatedAt: epochToTime(createdEpoch),
+		ID:              domain.TenantID(idStr),
+		Slug:            slug,
+		Name:            name,
+		Status:          domain.TenantStatus(statusStr),
+		IsPlatformAdmin: isPlatformAdmin,
+		CreatedAt:       epochToTime(createdEpoch),
 	}, nil
 }
 
@@ -119,7 +230,7 @@ func (r *TenantRepo) ListTenants(ctx context.Context) ([]domain.Tenant, error) {
 	if err := r.checkDB(); err != nil {
 		return nil, err
 	}
-	rows, err := r.db.QueryContext(ctx, `SELECT id, slug, name, status, created_at FROM tenants ORDER BY id ASC`)
+	rows, err := r.db.QueryContext(ctx, `SELECT id, slug, name, status, is_platform_admin, created_at FROM tenants ORDER BY id ASC`)
 	if err != nil {
 		return nil, fmt.Errorf("list tenants: %w", err)
 	}
@@ -128,21 +239,23 @@ func (r *TenantRepo) ListTenants(ctx context.Context) ([]domain.Tenant, error) {
 	out := []domain.Tenant{}
 	for rows.Next() {
 		var (
-			idStr        string
-			slug         string
-			name         string
-			statusStr    string
-			createdEpoch float64
+			idStr           string
+			slug            string
+			name            string
+			statusStr       string
+			isPlatformAdmin bool
+			createdEpoch    float64
 		)
-		if err := rows.Scan(&idStr, &slug, &name, &statusStr, &createdEpoch); err != nil {
+		if err := rows.Scan(&idStr, &slug, &name, &statusStr, &isPlatformAdmin, &createdEpoch); err != nil {
 			return nil, fmt.Errorf("scan tenant: %w", err)
 		}
 		out = append(out, domain.Tenant{
-			ID:        domain.TenantID(idStr),
-			Slug:      slug,
-			Name:      name,
-			Status:    domain.TenantStatus(statusStr),
-			CreatedAt: epochToTime(createdEpoch),
+			ID:              domain.TenantID(idStr),
+			Slug:            slug,
+			Name:            name,
+			Status:          domain.TenantStatus(statusStr),
+			IsPlatformAdmin: isPlatformAdmin,
+			CreatedAt:       epochToTime(createdEpoch),
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -177,6 +290,10 @@ func (r *TenantRepo) UpsertMembership(ctx context.Context, m domain.TenantMember
 		createdAt = m.CreatedAt.UTC()
 	}
 
+	rolesJSON, err := marshalJSONRoleSlice(roles)
+	if err != nil {
+		return domain.TenantMembership{}, err
+	}
 	query := rebind(r.dialect, `
 		INSERT INTO tenant_memberships (issuer, subject, tenant_id, roles_json, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?)
@@ -190,7 +307,7 @@ func (r *TenantRepo) UpsertMembership(ctx context.Context, m domain.TenantMember
 		issuer,
 		subject,
 		string(tenantID),
-		marshalJSONRoleSlice(roles),
+		rolesJSON,
 		timeToEpoch(createdAt),
 		timeToEpoch(now),
 	); err != nil {
@@ -244,11 +361,15 @@ func (r *TenantRepo) GetMembership(ctx context.Context, issuer, subject string, 
 	if err != nil {
 		return domain.TenantMembership{}, fmt.Errorf("get tenant membership (%q, %q, %q): %w", cleanIssuer, cleanSubject, cleanTenantID, err)
 	}
+	roles, err := unmarshalJSONRoleSlice(rolesRaw)
+	if err != nil {
+		return domain.TenantMembership{}, fmt.Errorf("decode tenant membership (%q, %q, %q) roles: %w", cleanIssuer, cleanSubject, cleanTenantID, err)
+	}
 	return domain.TenantMembership{
 		Issuer:    iss,
 		Subject:   sub,
 		TenantID:  domain.TenantID(tid),
-		Roles:     unmarshalJSONRoleSlice(rolesRaw),
+		Roles:     roles,
 		CreatedAt: epochToTime(createdEpoch),
 		UpdatedAt: epochToTime(updatedEpoch),
 	}, nil
@@ -358,11 +479,15 @@ func scanMemberships(rows *sql.Rows) ([]domain.TenantMembership, error) {
 		if err := rows.Scan(&iss, &sub, &tid, &rolesRaw, &createdEpoch, &updatedEpoch); err != nil {
 			return nil, fmt.Errorf("scan tenant membership: %w", err)
 		}
+		roles, err := unmarshalJSONRoleSlice(rolesRaw)
+		if err != nil {
+			return nil, fmt.Errorf("decode tenant membership roles: %w", err)
+		}
 		out = append(out, domain.TenantMembership{
 			Issuer:    iss,
 			Subject:   sub,
 			TenantID:  domain.TenantID(tid),
-			Roles:     unmarshalJSONRoleSlice(rolesRaw),
+			Roles:     roles,
 			CreatedAt: epochToTime(createdEpoch),
 			UpdatedAt: epochToTime(updatedEpoch),
 		})

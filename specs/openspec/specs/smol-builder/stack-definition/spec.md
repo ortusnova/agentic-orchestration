@@ -56,7 +56,7 @@ Every library layer SHALL fix its inputs:
 - its base image, by digest;
 - every downloaded artifact, by version and SHA-256, checked before use.
 
-A failed check SHALL fail the build. Each library layer SHALL install into its own prefix. It SHALL change the environment only by extending variables such as `PATH`, so that any set of library layers composes in sorted order. A layer SHALL record its name in the image's `SORTIE_STACK_LAYERS` variable.
+A failed check SHALL fail the build. Each library layer SHALL install into its own prefix. It SHALL change the environment only by extending variables such as `PATH`, so that any set of library layers composes in sorted order. A layer SHALL record its name in the image's `AO_STACK_LAYERS` variable.
 
 #### Scenario: Tampered download
 - **WHEN** a layer's download does not match its recorded SHA-256
@@ -65,7 +65,7 @@ A failed check SHALL fail the build. Each library layer SHALL install into its o
 #### Scenario: Composed toolchains
 - **WHEN** a pack is built from `layers = ["go", "node", "python", "rust"]`
 - **THEN** in a VM created from it, a Go, a Node, a Python, and a Rust program each compile or run without network access
-- **AND** `SORTIE_STACK_LAYERS` is `base+go+node+python+rust`
+- **AND** `AO_STACK_LAYERS` is `base+go+node+python+rust`
 
 ### Requirement: The project layer
 A project layer SHALL be a Dockerfile whose first instructions are `ARG BASE` and `FROM ${BASE}`. Its build context SHALL be the directory that holds it. A project layer whose first instructions differ SHALL be rejected.

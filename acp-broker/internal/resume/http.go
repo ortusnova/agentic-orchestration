@@ -14,7 +14,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/secrets"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // Defaults for the HTTP snapshot store.
@@ -56,9 +56,20 @@ func (e *ErrStatus) Error() string {
 // Every request carries Token as a bearer credential. Client may hold a
 // custom transport, such as one presenting an mTLS certificate.
 type HTTPSnapshotStore struct {
-	BaseURL string
-	Token   string
-	Client  *http.Client
+	BaseURL  string
+	Token    secret.Secret
+	Client   *http.Client
+	Redactor *secret.Redactor
+}
+
+func (h *HTTPSnapshotStore) scrub(s string) string {
+	if h != nil && h.Redactor != nil {
+		return h.Redactor.Scrub(s)
+	}
+	if h != nil && !h.Token.IsEmpty() {
+		return secret.Scrub(s, h.Token.Expose())
+	}
+	return secret.Scrub(s)
 }
 
 func (h *HTTPSnapshotStore) httpClient() *http.Client {
@@ -130,7 +141,7 @@ func (h *HTTPSnapshotStore) fetch(req *http.Request) (*http.Response, error) {
 		}
 		return nil
 	}
-	return client.Do(req) //nolint:gosec // the operator names the snapshot store's URL
+	return client.Do(req)
 }
 
 // Put uploads snap with its Git bundle and optional dirty diff patch, and
@@ -189,8 +200,8 @@ func (h *HTTPSnapshotStore) Put(ctx context.Context, snap Snapshot, bundleBytes,
 		return "", err
 	}
 	req.Header.Set("Content-Type", mw.FormDataContentType())
-	if h.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+h.Token)
+	if !h.Token.IsEmpty() {
+		req.Header.Set("Authorization", "Bearer "+h.Token.Expose())
 	}
 	resp, err := h.fetch(req)
 	if err != nil {
@@ -202,7 +213,7 @@ func (h *HTTPSnapshotStore) Put(ctx context.Context, snap Snapshot, bundleBytes,
 		return "", err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", &ErrStatus{Method: http.MethodPost, Ref: redactURL(endpoint), StatusCode: resp.StatusCode, Body: secrets.Mask(strings.TrimSpace(string(raw)))}
+		return "", &ErrStatus{Method: http.MethodPost, Ref: redactURL(endpoint), StatusCode: resp.StatusCode, Body: h.scrub(strings.TrimSpace(string(raw)))}
 	}
 	var created struct {
 		Ref string `json:"ref"`
@@ -237,8 +248,8 @@ func (h *HTTPSnapshotStore) Get(ctx context.Context, ref string) (Snapshot, []by
 	if err != nil {
 		return Snapshot{}, nil, nil, err
 	}
-	if h.Token != "" {
-		req.Header.Set("Authorization", "Bearer "+h.Token)
+	if !h.Token.IsEmpty() {
+		req.Header.Set("Authorization", "Bearer "+h.Token.Expose())
 	}
 	resp, err := h.fetch(req)
 	if err != nil {
@@ -251,7 +262,7 @@ func (h *HTTPSnapshotStore) Get(ctx context.Context, ref string) (Snapshot, []by
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxMetadataBytes))
-		return Snapshot{}, nil, nil, &ErrStatus{Method: http.MethodGet, Ref: ref, StatusCode: resp.StatusCode, Body: secrets.Mask(strings.TrimSpace(string(raw)))}
+		return Snapshot{}, nil, nil, &ErrStatus{Method: http.MethodGet, Ref: ref, StatusCode: resp.StatusCode, Body: h.scrub(strings.TrimSpace(string(raw)))}
 	}
 	return readSnapshotBody(resp, ref, parts, maxSnapshotBytes)
 }

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/pkg/openspec"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
@@ -303,9 +304,8 @@ type MergedGraph struct {
 type ProjectRegistryConfig struct {
 	Projects          []ProjectConfig
 	Store             ProjectGraphStore
+	PlanningService   *service.PlanningService
 	PlanSyncStore     store.TenantTxRunner
-	TenantID          domain.TenantID
-	MultiTenant       bool
 	Hatchet           HatchetReader
 	HeartbeatInterval time.Duration
 	Now               func() time.Time
@@ -328,14 +328,12 @@ type projectState struct {
 // ProjectRegistry manages declarative read-only projects, Go MergedGraph
 // computation, PlanSync retry triggers, and live SSE event fan-out.
 type ProjectRegistry struct {
-	store           ProjectGraphStore
-	planSyncStore   store.TenantTxRunner
-	hatchet         HatchetReader
-	defaultTenantID domain.TenantID
-	multiTenant     bool
-	heartbeat       time.Duration
-	nowFn           func() time.Time
-	log             *slog.Logger
+	planning      *service.PlanningService
+	planSyncStore store.TenantTxRunner
+	hatchet       HatchetReader
+	heartbeat     time.Duration
+	nowFn         func() time.Time
+	log           *slog.Logger
 
 	mu       sync.RWMutex
 	order    []string
@@ -356,22 +354,18 @@ func NewProjectRegistry(cfg ProjectRegistryConfig) (*ProjectRegistry, error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	defaultTenant := cfg.TenantID.Normalized()
-	if cfg.MultiTenant {
-		defaultTenant = ""
-	} else if defaultTenant.IsEmpty() {
-		defaultTenant = domain.DefaultTenantID
+	planningSvc := cfg.PlanningService
+	if planningSvc == nil && cfg.Store != nil {
+		planningSvc = service.NewPlanningService(cfg.Store)
 	}
 	reg := &ProjectRegistry{
-		store:           cfg.Store,
-		planSyncStore:   cfg.PlanSyncStore,
-		hatchet:         cfg.Hatchet,
-		defaultTenantID: defaultTenant,
-		multiTenant:     cfg.MultiTenant,
-		heartbeat:       hb,
-		nowFn:           nowFn,
-		log:             log,
-		projects:        make(map[string]*projectState, len(cfg.Projects)),
+		planning:      planningSvc,
+		planSyncStore: cfg.PlanSyncStore,
+		hatchet:       cfg.Hatchet,
+		heartbeat:     hb,
+		nowFn:         nowFn,
+		log:           log,
+		projects:      make(map[string]*projectState, len(cfg.Projects)),
 	}
 
 	now := nowFn().UTC()
@@ -390,29 +384,14 @@ func NewProjectRegistry(cfg ProjectRegistryConfig) (*ProjectRegistry, error) {
 			StorePath:  strings.TrimSpace(pc.StorePath),
 			Repository: strings.TrimSpace(pc.Repository),
 		}
-		var syncer *store.PlanSyncer
 		syncState := SyncStatus{State: "disabled"}
-		if cleanCfg.StorePath != "" && cfg.PlanSyncStore != nil && !defaultTenant.IsEmpty() {
-			var err error
-			syncer, err = store.NewPlanSyncer(cfg.PlanSyncStore, store.PlanSyncConfig{
-				TenantID:  defaultTenant,
-				Project:   slug,
-				StoreRoot: cleanCfg.StorePath,
-				Logger:    log,
-				Now:       nowFn,
-			})
-			if err != nil {
-				return nil, err
-			}
-			syncState = SyncStatus{State: "idle"}
-		} else if cleanCfg.StorePath != "" {
+		if cleanCfg.StorePath != "" {
 			syncState = SyncStatus{State: "idle"}
 		}
 
 		ps := &projectState{
 			id:         idx + 1,
 			cfg:        cleanCfg,
-			syncer:     syncer,
 			createdAt:  now,
 			syncStatus: syncState,
 			subs:       make(map[chan MergedGraph]domain.TenantID),
@@ -446,21 +425,11 @@ func (r *ProjectRegistry) GetConfig(slug string) (ProjectConfig, bool) {
 // mode before falling back to declarative store configs.
 func (r *ProjectRegistry) ResolveForTenant(ctx context.Context, tenantID domain.TenantID, slug string) (ProjectConfig, bool) {
 	trimmed := strings.TrimSpace(slug)
-	if r.multiTenant && r.store != nil {
-		var dbProjects []domain.ProjectRecord
-		var dbRepos []domain.RepositoryRecord
-		_ = r.store.Read(ctx, tenantID, func(repos store.Repos) error {
-			var err error
-			dbProjects, err = repos.Catalog.ListProjects(ctx, store.ProjectFilter{})
-			if err != nil {
-				return err
-			}
-			dbRepos, _ = repos.Catalog.ListRepositories(ctx, store.RepositoryFilter{})
-			return nil
-		})
+	if r.planning != nil {
+		dbProjects, dbRepos, _ := r.planning.ListTenantProjectsAndRepos(ctx, tenantID)
 		if len(dbProjects) > 0 {
 			for _, p := range dbProjects {
-				if trimmed == "" || p.Slug == trimmed || p.ID == trimmed {
+				if trimmed == "" || p.Slug == trimmed || p.ID.String() == trimmed {
 					cfg := ProjectConfig{
 						Slug: p.Slug,
 						Name: p.Name,
@@ -525,35 +494,21 @@ func (r *ProjectRegistry) buildMergedGraph(ctx context.Context, ps *projectState
 	var audits []domain.ApprovalRecord
 	var deps []domain.StoryDependency
 
-	if r.store != nil {
-		tenantID, err := tenantIDFromContext(ctx, r.defaultTenantID)
+	if r.planning != nil {
+		tenantID, err := tenantIDFromContext(ctx)
 		if err != nil {
 			return MergedGraph{}, err
 		}
-		if err := r.store.Read(ctx, tenantID, func(repos store.Repos) error {
-			var readErr error
-			if stories, readErr = repos.Work.ListStories(ctx, store.StoryFilter{Project: slug, Limit: 2000}); readErr != nil {
-				return readErr
-			}
-			if deliveries, readErr = repos.Execution.ListDeliveries(ctx, store.DeliveryFilter{Project: slug, Limit: 200}); readErr != nil {
-				return readErr
-			}
-			if workstreams, readErr = repos.Execution.ListWorkstreams(ctx, store.WorkstreamFilter{Project: slug}); readErr != nil {
-				return readErr
-			}
-			if attentionItems, readErr = repos.Execution.ListAttentionItems(ctx, store.AttentionFilter{Project: slug, IncludeResolved: false}); readErr != nil {
-				return readErr
-			}
-			if audits, readErr = repos.Approvals.ListApprovalAudit(ctx, store.ApprovalAuditFilter{Limit: 2000}); readErr != nil {
-				return readErr
-			}
-			if valRes == nil || valRes.Graph == nil {
-				deps, _ = repos.Work.ListStoryDependencies(ctx, "")
-			}
-			return nil
-		}); err != nil {
+		graphData, err := r.planning.LoadProjectGraphData(ctx, tenantID, slug, valRes == nil || valRes.Graph == nil)
+		if err != nil {
 			return MergedGraph{}, err
 		}
+		stories = graphData.Stories
+		deliveries = graphData.Deliveries
+		workstreams = graphData.Workstreams
+		attentionItems = graphData.AttentionItems
+		audits = graphData.Audits
+		deps = graphData.Dependencies
 	}
 
 	// Fetch live Hatchet workers & runs via HatchetReader (degrading gracefully on error).
@@ -585,7 +540,7 @@ func (r *ProjectRegistry) buildMergedGraph(ctx context.Context, ps *projectState
 	latestApprovalByStory := make(map[string]domain.ApprovalRecord)
 	for _, rec := range audits {
 		if rec.StoryID != "" && rec.Decision == domain.DecisionApprove {
-			latestApprovalByStory[rec.StoryID] = rec
+			latestApprovalByStory[rec.StoryID.String()] = rec
 		}
 	}
 	deliveriesByPlanKey := make(map[string][]domain.Delivery)
@@ -660,8 +615,8 @@ func (r *ProjectRegistry) buildMergedGraph(ctx context.Context, ps *projectState
 		}
 		for _, d := range deps {
 			graph.Blocks = append(graph.Blocks, openspec.BlockEdge{
-				Blocker: d.BlockerID,
-				Blocked: d.BlockedID,
+				Blocker: d.BlockerID.String(),
+				Blocked: d.BlockedID.String(),
 			})
 		}
 	}
@@ -790,7 +745,7 @@ func buildMergedNodeFromOpenSpec(
 	pk := strings.ToLower(n.PlanKey)
 	st, hasStory := storyByPlanKey[pk]
 	if hasStory {
-		node.ID = st.ID
+		node.ID = st.ID.String()
 		if st.Supersedes != "" {
 			sup := st.Supersedes
 			node.Supersedes = &sup
@@ -822,7 +777,7 @@ func buildMergedNodeFromStory(
 ) MergedGraphNode {
 	pk := st.PlanKey
 	if pk == "" {
-		pk = st.ID
+		pk = st.ID.String()
 	}
 	hasSpec := st.HasSpec
 	dk := st.DeliverableKind
@@ -838,7 +793,7 @@ func buildMergedNodeFromStory(
 		ac = []string{}
 	}
 	node := MergedGraphNode{
-		ID:                 st.ID,
+		ID:                 st.ID.String(),
 		PlanKey:            pk,
 		Kind:               "story",
 		Change:             st.ChangeName,
@@ -873,10 +828,11 @@ func enrichStoryNode(
 	switch st.Status {
 	case domain.StoryStatusApproved, domain.StoryStatusQueued, domain.StoryStatusRunning, domain.StoryStatusDelivered:
 		approval = "approved"
+	case domain.StoryStatusDraft, domain.StoryStatusRejected, domain.StoryStatusCanceled:
 	}
 	node.Approval = &approval
 
-	if rec, ok := latestApprovalByStory[st.ID]; ok {
+	if rec, ok := latestApprovalByStory[st.ID.String()]; ok {
 		node.ApprovedBy = &MergedGraphApprovedBy{
 			Name: firstNonEmptyString(rec.PrincipalName, rec.Principal),
 			ID:   firstNonEmptyString(rec.PrincipalKey, rec.Principal),
@@ -908,7 +864,7 @@ func enrichStoryNode(
 		node.Runtime = &MergedGraphRuntime{
 			Status:    "running",
 			Stage:     stringPtrIfNotEmpty(stage),
-			SessionID: stringPtrIfNotEmpty(ws.SessionID),
+			SessionID: stringPtrIfNotEmpty(ws.SessionID.String()),
 			Holder:    stringPtrIfNotEmpty(ws.WorkerHost),
 		}
 	}
@@ -995,8 +951,8 @@ func formatHomeDeliveries(dels []domain.Delivery, titleByKey map[string]string) 
 			Project:        d.Project,
 			PlanKey:        d.PlanKey,
 			Change:         d.ChangeName,
-			Story:          d.StoryID,
-			Label:          d.StoryID,
+			Story:          d.StoryID.String(),
+			Label:          d.StoryID.String(),
 			StoryTitle:     title,
 			ForgeKind:      string(d.ForgeKind),
 			Repository:     d.Repository,
@@ -1235,7 +1191,7 @@ func toAttentionItemDTO(it domain.AttentionItem, rank int, group string) Attenti
 		Status:           it.Status,
 		DecisionMode:     it.DecisionMode,
 		DecisionCommand:  it.DecisionCommand,
-		WorkstreamID:     it.WorkstreamID,
+		WorkstreamID:     it.WorkstreamID.String(),
 		GateID:           it.GateID,
 		Project:          it.Project,
 		Environment:      it.Environment,

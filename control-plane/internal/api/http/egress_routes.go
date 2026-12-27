@@ -107,12 +107,11 @@ func RegisterEgressRoutes(mux *http.ServeMux, auth *Authenticator, deps EgressRo
 
 	// Fail closed by default: budget overrides always require RoleApprover
 	// (and MFA step-up when deps.RequireMFA is enabled).
-	overrideRole := auth.RequireApprover(deps.RequireMFA)
-
-	mux.Handle("GET /api/egress/usage", auth.RequireOperator(http.HandlerFunc(h.handleGlobalUsage)))
-	mux.Handle("POST /api/egress/budget-override", auth.RequireOrigin(overrideRole(http.HandlerFunc(h.handleGlobalOverride))))
-	mux.Handle("GET /api/projects/{slug}/egress/usage", auth.RequireOperator(http.HandlerFunc(h.handleProjectUsage)))
-	mux.Handle("POST /api/projects/{slug}/egress/budget-override", auth.RequireOrigin(overrideRole(http.HandlerFunc(h.handleProjectOverride))))
+	tr := NewTypedRouter(mux, auth)
+	tr.HandleTenantFunc("GET /api/egress/usage", RouteSecurity{Role: domain.RoleOperator, AuditAction: "egress.usage.global"}, h.handleGlobalUsage)
+	tr.HandleTenantFunc("POST /api/egress/budget-override", RouteSecurity{Role: domain.RoleApprover, RequireMFA: deps.RequireMFA, AuditAction: "egress.budget_override.global"}, h.handleGlobalOverride)
+	tr.HandleTenantFunc("GET /api/projects/{slug}/egress/usage", RouteSecurity{Role: domain.RoleOperator, AuditAction: "egress.usage.project"}, h.handleProjectUsage)
+	tr.HandleTenantFunc("POST /api/projects/{slug}/egress/budget-override", RouteSecurity{Role: domain.RoleApprover, RequireMFA: deps.RequireMFA, AuditAction: "egress.budget_override.project"}, h.handleProjectOverride)
 }
 
 // ---------------------------------------------------------------------------
@@ -147,7 +146,7 @@ func NewHTTPEgressUsageClient(baseURL, bearerToken string, httpClient *http.Clie
 // Usage queries GET /v1/usage on the egress server.
 func (c *HTTPEgressUsageClient) Usage(ctx context.Context, job, workstreamID string) (map[string]any, error) {
 	q := url.Values{}
-	if tid, err := tenantIDFromContext(ctx, ""); err == nil && !tid.IsEmpty() {
+	if tid, err := tenantIDFromContext(ctx); err == nil && !tid.IsEmpty() {
 		q.Set("tenant_id", string(tid))
 	}
 	if j := strings.TrimSpace(job); j != "" {
@@ -166,7 +165,7 @@ func (c *HTTPEgressUsageClient) Usage(ctx context.Context, job, workstreamID str
 // BudgetOverride submits POST /v1/budget-override on the egress server.
 func (c *HTTPEgressUsageClient) BudgetOverride(ctx context.Context, req BudgetOverrideRequest) (map[string]any, error) {
 	if strings.TrimSpace(req.TenantID) == "" {
-		if tid, err := tenantIDFromContext(ctx, ""); err == nil && !tid.IsEmpty() {
+		if tid, err := tenantIDFromContext(ctx); err == nil && !tid.IsEmpty() {
 			req.TenantID = string(tid)
 		}
 	}
@@ -243,7 +242,7 @@ func doUpstreamJSON(
 	if bearerToken != "" {
 		req.Header.Set("Authorization", "Bearer "+bearerToken)
 	}
-	if tid, err := tenantIDFromContext(ctx, ""); err == nil && !tid.IsEmpty() {
+	if tid, err := tenantIDFromContext(ctx); err == nil && !tid.IsEmpty() {
 		req.Header.Set("X-Tenant-ID", string(tid))
 		req.Header.Set("X-Ortus-Tenant-ID", string(tid))
 	}
@@ -333,7 +332,7 @@ func (h *egressHandler) handleProjectUsage(w http.ResponseWriter, r *http.Reques
 	if h.checkProject != nil {
 		exists, _, err := h.checkProject(ctx, slug)
 		if err != nil {
-			writeRedactedDomainError(w, err, h.redactor)
+			writeDomainErrorWithRedactor(w, err, h.redactor)
 			return
 		}
 		if !exists {
@@ -368,7 +367,7 @@ func (h *egressHandler) handleProjectOverride(w http.ResponseWriter, r *http.Req
 	if h.checkProject != nil {
 		exists, readOnly, err := h.checkProject(ctx, slug)
 		if err != nil {
-			writeRedactedDomainError(w, err, h.redactor)
+			writeDomainErrorWithRedactor(w, err, h.redactor)
 			return
 		}
 		if !exists {
@@ -575,14 +574,16 @@ func (h *egressHandler) fetchUsage(ctx context.Context, job, workstreamID string
 
 func (h *egressHandler) writeUpstreamError(w http.ResponseWriter, err error) {
 	if ue, ok := errors.AsType[*UpstreamClientError](err); ok {
-		status := http.StatusBadGateway
 		if ue.Status >= 400 && ue.Status < 500 {
-			status = ue.Status
+			writeError(w, ue.Status, ue.Code, h.redactor.Scrub(ue.Message))
+			return
 		}
-		writeError(w, status, ue.Code, h.redactor.Scrub(ue.Message))
+		slog.Error("egress upstream error", slog.String("code", ue.Code), slog.String("error", h.redactor.Scrub(ue.Message)))
+		writeError(w, http.StatusBadGateway, ue.Code, "upstream service unavailable")
 		return
 	}
-	writeError(w, http.StatusBadGateway, "upstream_error", h.redactor.Scrub(err.Error()))
+	slog.Error("egress upstream request failed", slog.String("error", h.redactor.Scrub(err.Error())))
+	writeError(w, http.StatusBadGateway, "upstream_error", "upstream service unavailable")
 }
 
 // ---------------------------------------------------------------------------
@@ -882,16 +883,16 @@ func accumulateBillingMode(dst map[string]map[string]any, mode billing.Mode, ent
 		}
 		dst[key] = cur
 	}
-	cur["input_tokens"] = cur["input_tokens"].(int64) + max(int64(0), asNonNegInt64(entry["input_tokens"]))
-	cur["output_tokens"] = cur["output_tokens"].(int64) + max(int64(0), asNonNegInt64(entry["output_tokens"]))
-	cur["cache_read_tokens"] = cur["cache_read_tokens"].(int64) + max(int64(0), asNonNegInt64(entry["cache_read_tokens"]))
-	cur["cache_write_tokens"] = cur["cache_write_tokens"].(int64) + max(int64(0), asNonNegInt64(entry["cache_write_tokens"]))
-	cur["total_tokens"] = cur["total_tokens"].(int64) + max(int64(0), asNonNegInt64(entry["total_tokens"]))
-	cur["requests"] = cur["requests"].(int64) + max(int64(0), asNonNegInt64(entry["requests"]))
+	cur["input_tokens"] = asNonNegInt64(cur["input_tokens"]) + max(int64(0), asNonNegInt64(entry["input_tokens"]))
+	cur["output_tokens"] = asNonNegInt64(cur["output_tokens"]) + max(int64(0), asNonNegInt64(entry["output_tokens"]))
+	cur["cache_read_tokens"] = asNonNegInt64(cur["cache_read_tokens"]) + max(int64(0), asNonNegInt64(entry["cache_read_tokens"]))
+	cur["cache_write_tokens"] = asNonNegInt64(cur["cache_write_tokens"]) + max(int64(0), asNonNegInt64(entry["cache_write_tokens"]))
+	cur["total_tokens"] = asNonNegInt64(cur["total_tokens"]) + max(int64(0), asNonNegInt64(entry["total_tokens"]))
+	cur["requests"] = asNonNegInt64(cur["requests"]) + max(int64(0), asNonNegInt64(entry["requests"]))
 	if perJob {
-		cur["job_count"] = cur["job_count"].(int64) + 1
+		cur["job_count"] = asNonNegInt64(cur["job_count"]) + 1
 	} else {
-		cur["job_count"] = cur["job_count"].(int64) + max(int64(0), asNonNegInt64(entry["job_count"]))
+		cur["job_count"] = asNonNegInt64(cur["job_count"]) + max(int64(0), asNonNegInt64(entry["job_count"]))
 	}
 	if mode == billing.ModeAPI {
 		if cost, hasCost := asOptFloat64(entry["cost_usd"]); hasCost {

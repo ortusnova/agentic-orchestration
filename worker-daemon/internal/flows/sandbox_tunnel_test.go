@@ -23,9 +23,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/flows"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/secret"
 )
 
 func newTestMTLSPKI(t *testing.T, workerDNS string) (serverTLS, clientTLS *tls.Config) {
@@ -183,7 +183,7 @@ func TestDialSandboxTunnelMTLSAndHeaders(t *testing.T) {
 	srvTLS, cliTLS := newTestMTLSPKI(t, "worker-p1")
 
 	var mu sync.Mutex
-	var gotCertDNS, gotAuth, gotSortieDisp, gotOrtusDisp, gotJob, gotAttempt, gotSandboxTok, gotQuery string
+	var gotCertDNS, gotAuth, gotAODisp, gotOrtusDisp, gotJob, gotAttempt, gotSandboxTok, gotQuery string
 	var gotQueryHasToken bool
 	serverMuxCh := make(chan *flows.TunnelMux, 1)
 
@@ -203,7 +203,7 @@ func TestDialSandboxTunnelMTLSAndHeaders(t *testing.T) {
 		mu.Lock()
 		gotCertDNS = r.TLS.PeerCertificates[0].DNSNames[0]
 		gotAuth = r.Header.Get("Authorization")
-		gotSortieDisp = r.Header.Get(protocol.DispatchIDHeader)
+		gotAODisp = r.Header.Get(protocol.DispatchIDHeader)
 		gotOrtusDisp = r.Header.Get(protocol.OrtusDispatchIDHeader)
 		gotJob = r.Header.Get(protocol.OrtusJobIDHeader)
 		gotAttempt = r.Header.Get(protocol.OrtusAttemptHeader)
@@ -244,7 +244,7 @@ func TestDialSandboxTunnelMTLSAndHeaders(t *testing.T) {
 	const sandboxTok = "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567"
 	clientMux, err := fj.DialSandboxTunnel(ctx, flows.SandboxTunnelDialOptions{
 		DispatchID:   "disp-mtls-42",
-		SandboxToken: sandboxTok,
+		SandboxToken: secret.New(sandboxTok),
 		WorkerID:     "worker-p1",
 	})
 	if err != nil {
@@ -262,8 +262,8 @@ func TestDialSandboxTunnelMTLSAndHeaders(t *testing.T) {
 	if gotAuth != "Bearer job-sandbox-flow-token" {
 		t.Errorf("Authorization = %q, want Bearer job-sandbox-flow-token", gotAuth)
 	}
-	if gotSortieDisp != "disp-mtls-42" || gotOrtusDisp != "disp-mtls-42" {
-		t.Errorf("dispatch headers = (%q, %q), want disp-mtls-42", gotSortieDisp, gotOrtusDisp)
+	if gotAODisp != "disp-mtls-42" || gotOrtusDisp != "disp-mtls-42" {
+		t.Errorf("dispatch headers = (%q, %q), want disp-mtls-42", gotAODisp, gotOrtusDisp)
 	}
 	if gotJob != "ONS-99" || gotAttempt != "2" {
 		t.Errorf("job/attempt headers = (%q, %q), want (ONS-99, 2)", gotJob, gotAttempt)
@@ -360,7 +360,7 @@ func TestRegisterAndDeregisterSandboxHTTP(t *testing.T) {
 	if err := fj.RegisterSandboxHTTP(ctx, flows.SandboxHTTPRegisterOptions{
 		DispatchID:   "gdisp-1",
 		EndpointURL:  "http://10.244.0.9:43210/mcp",
-		SandboxToken: "gvisor-tok-1",
+		SandboxToken: secret.New("gvisor-tok-1"),
 		TTLSeconds:   1800,
 	}); err != nil {
 		t.Fatalf("RegisterSandboxHTTP: %v", err)
@@ -369,7 +369,7 @@ func TestRegisterAndDeregisterSandboxHTTP(t *testing.T) {
 	if err := fj.RegisterSandboxHTTP(ctx, flows.SandboxHTTPRegisterOptions{
 		DispatchID:   "gdisp-1",
 		EndpointURL:  "http://10.244.0.9:43210/mcp",
-		SandboxToken: "gvisor-tok-1",
+		SandboxToken: secret.New("gvisor-tok-1"),
 	}); err == nil {
 		t.Fatal("expected 409 on duplicate registration")
 	} else if se, ok := errors.AsType[*flows.StatusError](err); !ok || se.Status != http.StatusConflict {
@@ -437,7 +437,7 @@ func TestSandboxEgressFallbackTunnelAndRegister(t *testing.T) {
 	mux, err := fj.DialSandboxTunnel(ctx, flows.SandboxTunnelDialOptions{
 		AllowEgressFallback: true,
 		DispatchID:          "disp-egr-1",
-		SandboxToken:        "sb-tok-1",
+		SandboxToken:        secret.New("sb-tok-1"),
 	})
 	if err != nil {
 		t.Fatalf("DialSandboxTunnel egress fallback: %v", err)

@@ -4,38 +4,93 @@ linters:
   default: standard
   enable:
     - bodyclose
+    - contextcheck
     - copyloopvar
+    - depguard
     - errcheck
+    - errorlint
+    - exhaustive
+    - forbidigo
     - gosec
     - misspell
     - modernize
+    - nilerr
     - noctx
+    - nolintlint
+    - rowserrcheck
     - sloglint
+    - spancheck
+    - sqlclosecheck
     - unconvert
     - unparam
   settings:
+    depguard:
+      rules:
+        machine-no-workclass:
+          files:
+            - "**/internal/machine/*.go"
+            - "**/internal/machine/**/*.go"
+          deny:
+            - pkg: "github.com/ortusnova/agentic-orchestration/pkg/workclass"
+              desc: "Compute-fabric machine layer must stay decoupled from domain WorkClass policy (PRODUCT.md Invariant #5)."
+        hatchet-protocol-encapsulation:
+          files:
+            - "**/*.go"
+            - "!**/internal/hatchet/*.go"
+            - "!**/internal/hatchet/**/*.go"
+            - "!**/internal/hatchetprotocol/*.go"
+            - "!**/internal/hatchetprotocol/**/*.go"
+          deny:
+            - pkg: "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol"
+              desc: "Hatchet protobuf contracts must remain encapsulated inside worker-daemon/internal/hatchet (PRODUCT.md Invariant #2)."
+            - pkg: "google.golang.org/grpc"
+              desc: "Direct gRPC transport types must remain encapsulated inside worker-daemon/internal/hatchet (PRODUCT.md Invariant #2)."
+        hatchet-no-deliverable:
+          files:
+            - "**/internal/hatchet/*.go"
+            - "**/internal/hatchet/**/*.go"
+            - "!$test"
+          deny:
+            - pkg: "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
+              desc: "Hatchet orchestrator layer must never import domain deliverable packages (PRODUCT.md Invariant #2/#5)."
     errcheck:
-      exclude-functions:
-        # Diagnostics to stderr have nowhere to report their own failure.
-        - fmt.Fprintf
-        - fmt.Fprintln
+      check-type-assertions: true
+    exhaustive:
+      default-signifies-exhaustive: true
+    forbidigo:
+      analyze-types: true
+      forbid:
+        - pattern: '^http\.(Get|Post|PostForm|Head|ListenAndServe|ListenAndServeTLS)$'
+          msg: "Use explicit http.Client/http.Server with timeouts and context instead of net/http package globals."
+        - pattern: '^http\.(DefaultClient|DefaultTransport)$'
+          msg: "Use an explicitly configured http.Client/http.Transport instead of package-global defaults."
     govet:
       enable:
         - unusedwrite
-    sloglint:
-      attr-only: true
-      static-msg: true
-      key-naming-case: snake
     modernize:
       disable:
         # omitzero changes how struct-typed fields marshal to JSON.
         - omitzero
+    nolintlint:
+      require-specific: true
+      require-explanation: true
+      allow-unused: false
+    sloglint:
+      attr-only: true
+      static-msg: true
+      key-naming-case: snake
   exclusions:
     rules:
       - path: _test\.go
         linters:
+          - errorlint
+          - forbidigo
           - gosec
           - noctx
+      - path: _test\.go
+        linters:
+          - errcheck
+        text: '^Error return value is not checked$'
 
 formatters:
   enable:

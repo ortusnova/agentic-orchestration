@@ -14,6 +14,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 )
 
@@ -74,10 +75,10 @@ func TestHTTPCheckpointStore_CrossWorkerPutAndGet(t *testing.T) {
 
 	// Worker A uploads a checkpoint; Worker B downloads the exact bytes.
 	workerA := &HTTPCheckpointStore{
-		Client: &cp.BundleClient{BaseURL: srv.URL, HTTP: srv.Client(), BearerToken: "ckpt-token", WorkerID: "worker-a"},
+		Client: &cp.BundleClient{BaseURL: srv.URL, HTTP: srv.Client(), BearerToken: secret.New("ckpt-token"), WorkerID: "worker-a"},
 	}
 	workerB := &HTTPCheckpointStore{
-		Client: &cp.BundleClient{BaseURL: srv.URL, HTTP: srv.Client(), BearerToken: "ckpt-token", WorkerID: "worker-b"},
+		Client: &cp.BundleClient{BaseURL: srv.URL, HTTP: srv.Client(), BearerToken: secret.New("ckpt-token"), WorkerID: "worker-b"},
 	}
 
 	want := []byte("checkpoint-tarball-bytes")

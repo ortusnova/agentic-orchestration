@@ -85,25 +85,26 @@ func RegisterMCPRoutes(mux *http.ServeMux, auth *Authenticator, deps MCPRouteDep
 
 	workerHeader := strings.TrimSpace(deps.WorkerIdentityHeader)
 	if workerHeader == "" {
-		workerHeader = "X-Sortie-Worker-Identity"
+		workerHeader = "X-AO-Worker-Identity"
 	}
 
-	mux.Handle("POST /mcp/remote", auth.Authenticate(http.HandlerFunc(h.handleRemotePost)))
-	mux.Handle("GET /mcp/remote", auth.Authenticate(http.HandlerFunc(h.handleMethodNotAllowed)))
+	tr := NewTypedRouter(mux, auth)
+	tr.HandlePublic("POST /mcp/remote", "custom JSON-RPC principal and CSRF verification in handleRemotePost", auth.Authenticate(http.HandlerFunc(h.handleRemotePost)))
+	tr.HandlePublic("GET /mcp/remote", "405 method-not-allowed JSON-RPC stub for GET /mcp/remote", auth.Authenticate(http.HandlerFunc(h.handleMethodNotAllowed)))
 	wsPost := auth.Authenticate(http.HandlerFunc(h.handleWorkstreamPost))
 	if deps.WorkstreamWorkerHandler != nil {
 		wsHandler := deps.WorkstreamWorkerHandler
-		mux.Handle("POST /mcp/workstream", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tr.HandlePublicFunc("POST /mcp/workstream", "worker identity or JSON-RPC principal and CSRF verification in RegisterMCPRoutes", func(w http.ResponseWriter, r *http.Request) {
 			if strings.TrimSpace(r.Header.Get(workerHeader)) != "" {
 				wsHandler.ServeHTTP(w, r)
 				return
 			}
 			wsPost.ServeHTTP(w, r)
-		}))
+		})
 	} else {
-		mux.Handle("POST /mcp/workstream", wsPost)
+		tr.HandlePublic("POST /mcp/workstream", "JSON-RPC principal and CSRF verification in handleWorkstreamPost", wsPost)
 	}
-	mux.Handle("GET /mcp/workstream", auth.Authenticate(http.HandlerFunc(h.handleMethodNotAllowed)))
+	tr.HandlePublic("GET /mcp/workstream", "405 method-not-allowed JSON-RPC stub for GET /mcp/workstream", auth.Authenticate(http.HandlerFunc(h.handleMethodNotAllowed)))
 }
 
 type mcpHandler struct {
@@ -593,6 +594,27 @@ func (h *mcpHandler) rpcErrorFromErr(err error) (int, *mcpRPCError) {
 		if status < 400 || status > 599 {
 			status = http.StatusInternalServerError
 		}
+		if status >= http.StatusInternalServerError {
+			slog.Error("mcp remote task 5xx error",
+				slog.Int("status", status),
+				slog.String("code", rte.Code),
+				slog.String("error", h.redactor.Scrub(rte.Message)),
+			)
+			code := rte.Code
+			if code == "" {
+				code = "internal_error"
+			}
+			safeMsg := clientSafe5xxMessage(status)
+			return status, &mcpRPCError{
+				Code:    rpcCodeForHTTPStatus(status),
+				Message: safeMsg,
+				Data: map[string]any{
+					"code":        code,
+					"message":     safeMsg,
+					"http_status": status,
+				},
+			}
+		}
 		data := rte.AsMap(h.redactor)
 		data["http_status"] = status
 		return status, &mcpRPCError{
@@ -602,22 +624,26 @@ func (h *mcpHandler) rpcErrorFromErr(err error) (int, *mcpRPCError) {
 		}
 	}
 	if de, ok := errors.AsType[*domain.Error](err); ok {
-		status := http.StatusInternalServerError
-		switch de.Code {
-		case domain.ErrCodeValidation:
-			status = http.StatusBadRequest
-		case domain.ErrCodeUnauthorized:
-			status = http.StatusUnauthorized
-		case domain.ErrCodeForbidden:
-			status = http.StatusForbidden
-		case domain.ErrCodeNotFound:
-			status = http.StatusNotFound
-		case domain.ErrCodeConflict, domain.ErrCodeInvalidTransition:
-			status = http.StatusConflict
-		case domain.ErrCodeStoreClosed:
-			status = http.StatusServiceUnavailable
+		status := mapDomainErrorStatus(de.Code)
+		if status == http.StatusInternalServerError {
+			slog.Error("mcp internal domain error",
+				slog.String("code", string(de.Code)),
+				slog.String("error", h.redactor.Scrub(err.Error())),
+			)
+			return http.StatusInternalServerError, &mcpRPCError{
+				Code:    mcpRPCCodeBackendError,
+				Message: "internal server error",
+				Data: map[string]any{
+					"code":        "internal_error",
+					"message":     "internal server error",
+					"http_status": http.StatusInternalServerError,
+				},
+			}
 		}
 		msg := h.redactor.Scrub(de.Message)
+		if msg == "" {
+			msg = string(de.Code)
+		}
 		return status, &mcpRPCError{
 			Code:    rpcCodeForHTTPStatus(status),
 			Message: msg,
@@ -628,13 +654,15 @@ func (h *mcpHandler) rpcErrorFromErr(err error) (int, *mcpRPCError) {
 			},
 		}
 	}
-	msg := h.redactor.Scrub(err.Error())
+	slog.Error("mcp internal server error",
+		slog.String("error", h.redactor.Scrub(err.Error())),
+	)
 	return http.StatusInternalServerError, &mcpRPCError{
 		Code:    mcpRPCCodeBackendError,
-		Message: msg,
+		Message: "internal server error",
 		Data: map[string]any{
 			"code":        "internal_error",
-			"message":     msg,
+			"message":     "internal server error",
 			"http_status": http.StatusInternalServerError,
 		},
 	}

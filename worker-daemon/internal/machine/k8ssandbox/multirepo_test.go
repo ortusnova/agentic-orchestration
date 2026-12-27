@@ -129,7 +129,7 @@ func TestK8sSandboxRejectsTraversalRepoMountBeforeAPICall(t *testing.T) {
 		{GuestPath: "/etc/passwd", ReadOnly: true},
 		{GuestPath: "/workspace/.repos/../../escape", RelPath: ".repos/../../escape", ReadOnly: true},
 		{GuestPath: "/workspace/.git/hooks", RelPath: ".git/hooks", ReadOnly: true},
-		{GuestPath: "/workspace/.sortie/x", RelPath: ".sortie/x", ReadOnly: true},
+		{GuestPath: "/workspace/.ao/x", RelPath: ".ao/x", ReadOnly: true},
 	}
 	for _, rm := range cases {
 		_, err := b.Create(context.Background(), machine.Spec{

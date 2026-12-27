@@ -170,19 +170,19 @@ func TestRefusals(t *testing.T) {
 		{"two control hosts", "beta:  {runs: [worker]}", "beta:  {runs: [control]}", []string{"/hosts", "alpha", "beta"}},
 		{"no control host", "alpha: {runs: [control, egress, acp, worker]}", "alpha: {runs: [worker]}", []string{"/hosts", "control"}},
 		{"mixed all and control", "beta:  {runs: [worker]}", "beta:  {runs: [all]}", []string{"/hosts", "mix"}},
-		{"unknown runs value", "beta:  {runs: [worker]}", "beta:  {runs: [sortie]}", []string{"/hosts/beta/runs/0"}},
+		{"unknown runs value", "beta:  {runs: [worker]}", "beta:  {runs: [legacy]}", []string{"/hosts/beta/runs/0"}},
 		{"empty runs", "beta:  {runs: [worker]}", "beta:  {runs: []}", []string{"/hosts/beta/runs"}},
 		{"non DNS label host", "beta:  {runs: [worker]}", "Beta_1:  {runs: [worker]}", []string{"/hosts/Beta_1: "}},
 		{"missing nono port", "  nono: 9690\n", "", []string{"/ports/nono"}},
 		{"port out of range", "control: 9793", "control: 80", []string{"/ports/control"}},
 		{"port used twice", "acp: 9692", "acp: 9691", []string{"/ports/acp", "9691", "/ports/egress"}},
-		{"retired sortie port rejected", "  nono: 9690\n", "  nono: 9690\n  sortie: 7680\n", []string{"/ports/sortie"}},
+		{"unknown extra port rejected", "  nono: 9690\n", "  nono: 9690\n  legacy: 7680\n", []string{"/ports/legacy"}},
 		{"retired tracker rejected", "version: 2\n", "version: 2\ntracker: {}\n", []string{"/tracker"}},
 		{"retired plan rejected", "version: 2\n", "version: 2\nplan: {}\n", []string{"/plan"}},
 		{"old version 1 rejected", "version: 2\n", "version: 1\n", []string{"/version"}},
 		{"postgres missing url", "  url: postgres://ao_app@127.0.0.1:5432/ao_test?sslmode=disable\n", "", []string{"/database/url"}},
 		{"sqlite missing path", "  kind: postgres\n  url: postgres://ao_app@127.0.0.1:5432/ao_test?sslmode=disable", "  kind: sqlite", []string{"/database/sqlite_path"}},
-		{"non-hatchet orchestrator", "  kind: hatchet", "  kind: sortie", []string{"/orchestrator/kind"}},
+		{"non-hatchet orchestrator", "  kind: hatchet", "  kind: legacy", []string{"/orchestrator/kind"}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

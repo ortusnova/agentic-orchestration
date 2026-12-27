@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/tokens"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
@@ -90,7 +91,7 @@ type spyTokenMinter struct {
 func newSpyTokenMinter(t *testing.T) *spyTokenMinter {
 	t.Helper()
 	svc, err := tokens.NewService(tokens.Config{
-		ControlTokens: []string{"test-control-secret"},
+		ControlTokens: []secret.Secret{secret.New("test-control-secret")},
 	})
 	if err != nil {
 		t.Fatalf("tokens.NewService: %v", err)
@@ -182,6 +183,7 @@ func validApproval() *ApprovalAttestation {
 
 func validStory(id string) StoryRecord {
 	return StoryRecord{
+		TenantID:           "tenant-test",
 		StoryID:            id,
 		WorkstreamID:       "ws-" + id,
 		Title:              "Implement story " + id,

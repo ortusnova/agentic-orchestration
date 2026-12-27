@@ -3,7 +3,6 @@ package tenant
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -59,7 +58,7 @@ func (r *CatalogRepo) CreateFlow(ctx context.Context, flow domain.WorkstreamFlow
 	if err := flow.Validate(); err != nil {
 		return domain.WorkstreamFlow{}, err
 	}
-	id := strings.TrimSpace(flow.ID)
+	id := flow.ID.Normalized().String()
 	if id == "" {
 		id = "flow-" + randomHex(6)
 	}
@@ -78,6 +77,18 @@ func (r *CatalogRepo) CreateFlow(ctx context.Context, flow domain.WorkstreamFlow
 		return domain.WorkstreamFlow{}, fmt.Errorf("check flow conflict: %w", err)
 	}
 
+	stepsJSON, err := marshalJSONSlice(flow.Steps)
+	if err != nil {
+		return domain.WorkstreamFlow{}, err
+	}
+	gatesJSON, err := marshalJSONSlice(flow.Gates)
+	if err != nil {
+		return domain.WorkstreamFlow{}, err
+	}
+	metaJSON, err := marshalJSONObj(flow.Metadata)
+	if err != nil {
+		return domain.WorkstreamFlow{}, err
+	}
 	nowEpoch := timeToEpoch(r.now())
 	if _, err := r.dbtx.ExecContext(
 		ctx,
@@ -94,11 +105,11 @@ func (r *CatalogRepo) CreateFlow(ctx context.Context, flow domain.WorkstreamFlow
 		strings.TrimSpace(flow.Name),
 		strings.TrimSpace(flow.Description),
 		strings.TrimSpace(flow.WorkClass),
-		marshalJSONSlice(flow.Steps),
-		marshalJSONSlice(flow.Gates),
+		stepsJSON,
+		gatesJSON,
 		flow.DefaultBudgetUSD,
 		boolToInt(flow.Enabled),
-		marshalJSONObj(flow.Metadata),
+		metaJSON,
 		nowEpoch,
 		nowEpoch,
 	); err != nil {
@@ -198,7 +209,7 @@ func (r *CatalogRepo) UpdateFlow(ctx context.Context, flow domain.WorkstreamFlow
 	if err != nil {
 		return domain.WorkstreamFlow{}, err
 	}
-	id := strings.TrimSpace(flow.ID)
+	id := flow.ID.Normalized().String()
 	if id == "" {
 		return domain.WorkstreamFlow{}, domain.NewError(domain.ErrCodeValidation, "flow id is required")
 	}
@@ -222,6 +233,18 @@ func (r *CatalogRepo) UpdateFlow(ctx context.Context, flow domain.WorkstreamFlow
 		return domain.WorkstreamFlow{}, fmt.Errorf("check flow slug conflict: %w", err)
 	}
 
+	stepsJSON, err := marshalJSONSlice(flow.Steps)
+	if err != nil {
+		return domain.WorkstreamFlow{}, err
+	}
+	gatesJSON, err := marshalJSONSlice(flow.Gates)
+	if err != nil {
+		return domain.WorkstreamFlow{}, err
+	}
+	metaJSON, err := marshalJSONObj(flow.Metadata)
+	if err != nil {
+		return domain.WorkstreamFlow{}, err
+	}
 	nowEpoch := timeToEpoch(r.now())
 	if _, err := r.dbtx.ExecContext(
 		ctx,
@@ -236,11 +259,11 @@ func (r *CatalogRepo) UpdateFlow(ctx context.Context, flow domain.WorkstreamFlow
 		strings.TrimSpace(flow.Name),
 		strings.TrimSpace(flow.Description),
 		strings.TrimSpace(flow.WorkClass),
-		marshalJSONSlice(flow.Steps),
-		marshalJSONSlice(flow.Gates),
+		stepsJSON,
+		gatesJSON,
 		flow.DefaultBudgetUSD,
 		boolToInt(flow.Enabled),
-		marshalJSONObj(flow.Metadata),
+		metaJSON,
 		nowEpoch,
 		tid,
 		id,
@@ -277,7 +300,7 @@ func (r *CatalogRepo) CreateProject(ctx context.Context, proj domain.ProjectReco
 	if err := proj.Validate(); err != nil {
 		return domain.ProjectRecord{}, err
 	}
-	id := strings.TrimSpace(proj.ID)
+	id := proj.ID.Normalized().String()
 	if id == "" {
 		id = "proj-" + randomHex(6)
 	}
@@ -297,6 +320,10 @@ func (r *CatalogRepo) CreateProject(ctx context.Context, proj domain.ProjectReco
 	}
 
 	nowEpoch := timeToEpoch(r.now())
+	metaJSON, err := marshalJSONObj(proj.Metadata)
+	if err != nil {
+		return domain.ProjectRecord{}, err
+	}
 	if _, err := r.dbtx.ExecContext(
 		ctx,
 		r.rebind(`
@@ -312,7 +339,7 @@ func (r *CatalogRepo) CreateProject(ctx context.Context, proj domain.ProjectReco
 		strings.TrimSpace(proj.Description),
 		strings.TrimSpace(proj.DefaultBranch),
 		strings.TrimSpace(proj.SpecStorePath),
-		marshalJSONObj(proj.Metadata),
+		metaJSON,
 		nowEpoch,
 		nowEpoch,
 	); err != nil {
@@ -405,7 +432,7 @@ func (r *CatalogRepo) UpdateProject(ctx context.Context, proj domain.ProjectReco
 	if err != nil {
 		return domain.ProjectRecord{}, err
 	}
-	id := strings.TrimSpace(proj.ID)
+	id := proj.ID.Normalized().String()
 	if id == "" {
 		return domain.ProjectRecord{}, domain.NewError(domain.ErrCodeValidation, "project id is required")
 	}
@@ -428,6 +455,10 @@ func (r *CatalogRepo) UpdateProject(ctx context.Context, proj domain.ProjectReco
 	if !errors.Is(err, sql.ErrNoRows) {
 		return domain.ProjectRecord{}, fmt.Errorf("check project slug conflict: %w", err)
 	}
+	metaJSON, err := marshalJSONObj(proj.Metadata)
+	if err != nil {
+		return domain.ProjectRecord{}, err
+	}
 	nowEpoch := timeToEpoch(r.now())
 	if _, err := r.dbtx.ExecContext(
 		ctx,
@@ -439,7 +470,7 @@ func (r *CatalogRepo) UpdateProject(ctx context.Context, proj domain.ProjectReco
 		`),
 		slug, strings.TrimSpace(proj.Name), strings.TrimSpace(proj.Description),
 		strings.TrimSpace(proj.DefaultBranch), strings.TrimSpace(proj.SpecStorePath),
-		marshalJSONObj(proj.Metadata), nowEpoch, tid, id,
+		metaJSON, nowEpoch, tid, id,
 	); err != nil {
 		return domain.ProjectRecord{}, fmt.Errorf("update project %q: %w", id, err)
 	}
@@ -474,11 +505,11 @@ func (r *CatalogRepo) CreateRepository(ctx context.Context, repo domain.Reposito
 	if err := repo.Validate(); err != nil {
 		return domain.RepositoryRecord{}, err
 	}
-	projectID := strings.TrimSpace(repo.ProjectID)
+	projectID := repo.ProjectID.Normalized().String()
 	if _, err := r.GetProject(ctx, projectID); err != nil {
 		return domain.RepositoryRecord{}, err
 	}
-	id := strings.TrimSpace(repo.ID)
+	id := repo.ID.Normalized().String()
 	if id == "" {
 		id = "repo-" + randomHex(6)
 	}
@@ -498,6 +529,10 @@ func (r *CatalogRepo) CreateRepository(ctx context.Context, repo domain.Reposito
 		return domain.RepositoryRecord{}, fmt.Errorf("check repository conflict: %w", err)
 	}
 
+	metaJSON, err := marshalJSONObj(repo.Metadata)
+	if err != nil {
+		return domain.RepositoryRecord{}, err
+	}
 	nowEpoch := timeToEpoch(r.now())
 	if _, err := r.dbtx.ExecContext(
 		ctx,
@@ -513,7 +548,7 @@ func (r *CatalogRepo) CreateRepository(ctx context.Context, repo domain.Reposito
 		string(fk),
 		slug,
 		strings.TrimSpace(repo.DefaultBranch),
-		marshalJSONObj(repo.Metadata),
+		metaJSON,
 		nowEpoch,
 		nowEpoch,
 	); err != nil {
@@ -592,7 +627,7 @@ func (r *CatalogRepo) UpdateRepository(ctx context.Context, repo domain.Reposito
 	if err != nil {
 		return domain.RepositoryRecord{}, err
 	}
-	id := strings.TrimSpace(repo.ID)
+	id := repo.ID.Normalized().String()
 	if id == "" {
 		return domain.RepositoryRecord{}, domain.NewError(domain.ErrCodeValidation, "repository id is required")
 	}
@@ -602,7 +637,7 @@ func (r *CatalogRepo) UpdateRepository(ctx context.Context, repo domain.Reposito
 	if _, err := r.GetRepository(ctx, id); err != nil {
 		return domain.RepositoryRecord{}, err
 	}
-	projectID := strings.TrimSpace(repo.ProjectID)
+	projectID := repo.ProjectID.Normalized().String()
 	if _, err := r.GetProject(ctx, projectID); err != nil {
 		return domain.RepositoryRecord{}, err
 	}
@@ -620,6 +655,10 @@ func (r *CatalogRepo) UpdateRepository(ctx context.Context, repo domain.Reposito
 	if !errors.Is(err, sql.ErrNoRows) {
 		return domain.RepositoryRecord{}, fmt.Errorf("check repository conflict: %w", err)
 	}
+	metaJSON, err := marshalJSONObj(repo.Metadata)
+	if err != nil {
+		return domain.RepositoryRecord{}, err
+	}
 	nowEpoch := timeToEpoch(r.now())
 	if _, err := r.dbtx.ExecContext(
 		ctx,
@@ -630,7 +669,7 @@ func (r *CatalogRepo) UpdateRepository(ctx context.Context, repo domain.Reposito
 			WHERE tenant_id = ? AND id = ?
 		`),
 		projectID, string(fk), slug, strings.TrimSpace(repo.DefaultBranch),
-		marshalJSONObj(repo.Metadata), nowEpoch, tid, id,
+		metaJSON, nowEpoch, tid, id,
 	); err != nil {
 		return domain.RepositoryRecord{}, fmt.Errorf("update repository %q: %w", id, err)
 	}
@@ -862,7 +901,7 @@ func (r *CatalogRepo) CreateProviderRoute(ctx context.Context, route domain.Prov
 	if err := route.Validate(); err != nil {
 		return domain.ProviderRoute{}, err
 	}
-	id := strings.TrimSpace(route.ID)
+	id := route.ID.Normalized().String()
 	if id == "" {
 		id = "pr-" + randomHex(6)
 	}
@@ -885,6 +924,10 @@ func (r *CatalogRepo) CreateProviderRoute(ctx context.Context, route domain.Prov
 	if !errors.Is(err, sql.ErrNoRows) {
 		return domain.ProviderRoute{}, fmt.Errorf("check provider route conflict: %w", err)
 	}
+	metaJSON, err := marshalJSONObj(route.Metadata)
+	if err != nil {
+		return domain.ProviderRoute{}, err
+	}
 	nowEpoch := timeToEpoch(r.now())
 	if _, err := r.dbtx.ExecContext(
 		ctx,
@@ -895,7 +938,7 @@ func (r *CatalogRepo) CreateProviderRoute(ctx context.Context, route domain.Prov
 			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		`),
 		tid, id, alias, provider, model, bm, route.Priority, boolToInt(route.Enabled),
-		strings.TrimSpace(route.FallbackAlias), marshalJSONObj(route.Metadata), nowEpoch, nowEpoch,
+		strings.TrimSpace(route.FallbackAlias), metaJSON, nowEpoch, nowEpoch,
 	); err != nil {
 		return domain.ProviderRoute{}, fmt.Errorf("insert provider_route %q: %w", id, err)
 	}
@@ -997,8 +1040,12 @@ func scanProviderRoute(sc scanner) (domain.ProviderRoute, error) {
 	); err != nil {
 		return domain.ProviderRoute{}, err
 	}
+	meta, err := unmarshalJSONObj(metaRaw)
+	if err != nil {
+		return domain.ProviderRoute{}, fmt.Errorf("decode provider_route metadata: %w", err)
+	}
 	rec.Enabled = enabled != 0
-	rec.Metadata = unmarshalJSONObj(metaRaw)
+	rec.Metadata = meta
 	rec.CreatedAt = epochToTime(createdEpoch)
 	rec.UpdatedAt = epochToTime(updatedEpoch)
 	return rec, nil
@@ -1023,35 +1070,25 @@ func scanWorkstreamFlow(sc scanner) (domain.WorkstreamFlow, error) {
 	); err != nil {
 		return domain.WorkstreamFlow{}, err
 	}
-	f.Steps = unmarshalFlowSteps(stepsRaw)
-	f.Gates = unmarshalFlowGates(gatesRaw)
+	steps, err := unmarshalJSONSlice[domain.FlowStep](stepsRaw)
+	if err != nil {
+		return domain.WorkstreamFlow{}, fmt.Errorf("decode workstream_flow steps: %w", err)
+	}
+	gates, err := unmarshalJSONSlice[domain.FlowGate](gatesRaw)
+	if err != nil {
+		return domain.WorkstreamFlow{}, fmt.Errorf("decode workstream_flow gates: %w", err)
+	}
+	meta, err := unmarshalJSONObj(metaRaw)
+	if err != nil {
+		return domain.WorkstreamFlow{}, fmt.Errorf("decode workstream_flow metadata: %w", err)
+	}
+	f.Steps = steps
+	f.Gates = gates
 	f.Enabled = enabled != 0
-	f.Metadata = unmarshalJSONObj(metaRaw)
+	f.Metadata = meta
 	f.CreatedAt = epochToTime(createdEpoch)
 	f.UpdatedAt = epochToTime(updatedEpoch)
 	return f, nil
-}
-
-func unmarshalFlowSteps(raw string) []domain.FlowStep {
-	var out []domain.FlowStep
-	if strings.TrimSpace(raw) == "" {
-		return []domain.FlowStep{}
-	}
-	if err := json.Unmarshal([]byte(raw), &out); err != nil || out == nil {
-		return []domain.FlowStep{}
-	}
-	return out
-}
-
-func unmarshalFlowGates(raw string) []domain.FlowGate {
-	var out []domain.FlowGate
-	if strings.TrimSpace(raw) == "" {
-		return []domain.FlowGate{}
-	}
-	if err := json.Unmarshal([]byte(raw), &out); err != nil || out == nil {
-		return []domain.FlowGate{}
-	}
-	return out
 }
 
 func scanProjectRecord(sc scanner) (domain.ProjectRecord, error) {
@@ -1064,7 +1101,11 @@ func scanProjectRecord(sc scanner) (domain.ProjectRecord, error) {
 	); err != nil {
 		return domain.ProjectRecord{}, err
 	}
-	p.Metadata = unmarshalJSONObj(metaRaw)
+	meta, err := unmarshalJSONObj(metaRaw)
+	if err != nil {
+		return domain.ProjectRecord{}, fmt.Errorf("decode project metadata: %w", err)
+	}
+	p.Metadata = meta
 	p.CreatedAt = epochToTime(createdEpoch)
 	p.UpdatedAt = epochToTime(updatedEpoch)
 	return p, nil
@@ -1080,8 +1121,12 @@ func scanRepositoryRecord(sc scanner) (domain.RepositoryRecord, error) {
 	); err != nil {
 		return domain.RepositoryRecord{}, err
 	}
+	meta, err := unmarshalJSONObj(metaRaw)
+	if err != nil {
+		return domain.RepositoryRecord{}, fmt.Errorf("decode repository metadata: %w", err)
+	}
 	rec.ForgeKind = domain.ForgeKind(forgeKind)
-	rec.Metadata = unmarshalJSONObj(metaRaw)
+	rec.Metadata = meta
 	rec.CreatedAt = epochToTime(createdEpoch)
 	rec.UpdatedAt = epochToTime(updatedEpoch)
 	return rec, nil

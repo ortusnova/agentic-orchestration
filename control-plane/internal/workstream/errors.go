@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
@@ -125,29 +126,29 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	_ = json.NewEncoder(w).Encode(v)
 }
 
-// secretRedactor scrubs configured control-plane secret strings before any
-// error message or structured response leaves the control plane.
+// secretRedactor scrubs configured control-plane secret strings and canonical
+// credential patterns via pkg/secret.Redactor before any error message or
+// structured response leaves the control plane.
 type secretRedactor struct {
-	secrets []string
+	inner secret.Redactor
 }
 
 func newSecretRedactor(secrets ...string) *secretRedactor {
-	var clean []string
+	r := &secretRedactor{}
 	for _, s := range secrets {
 		if trimmed := strings.TrimSpace(s); trimmed != "" {
-			clean = append(clean, trimmed)
+			r.inner.Add(trimmed)
 		}
 	}
-	return &secretRedactor{secrets: clean}
+	return r
 }
 
 func (r *secretRedactor) scrub(s string) string {
-	if r == nil || s == "" || len(r.secrets) == 0 {
+	if s == "" {
 		return s
 	}
-	out := s
-	for _, sec := range r.secrets {
-		out = strings.ReplaceAll(out, sec, "[REDACTED]")
+	if r == nil {
+		return secret.Scrub(s)
 	}
-	return out
+	return r.inner.Scrub(s)
 }

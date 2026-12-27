@@ -25,10 +25,7 @@ const (
 	// MCPProtocolVersion matches the control-plane MCP Streamable HTTP revision.
 	MCPProtocolVersion = "2025-06-18"
 	// DefaultIdentityHeader is Pomerium's worker identity header.
-	DefaultIdentityHeader = "X-Sortie-Worker-Identity"
-	// DefaultTenantID is the fallback tenant identifier used in single-tenant
-	// compatibility mode (MultiTenant == false).
-	DefaultTenantID = "default"
+	DefaultIdentityHeader = "X-AO-Worker-Identity"
 
 	defaultMCPMaxRequestBytes int64 = 1 << 20 // 1 MiB
 	defaultMCPRequestTimeout        = 15 * time.Second
@@ -65,21 +62,11 @@ func TenantIDFromContext(ctx context.Context) string {
 	return ""
 }
 
-func effectiveDefaultTenantID(defaultTenantID string) string {
-	if clean := strings.TrimSpace(defaultTenantID); clean != "" {
-		return clean
-	}
-	return DefaultTenantID
-}
-
-func resolveTenantID(candidate string, multiTenant bool, defaultTenantID string) (string, bool) {
+func resolveTenantID(candidate string) (string, bool) {
 	if clean := strings.TrimSpace(candidate); clean != "" {
 		return clean, true
 	}
-	if multiTenant {
-		return "", false
-	}
-	return effectiveDefaultTenantID(defaultTenantID), true
+	return "", false
 }
 
 // TokenGrant is the introspection record returned by control-plane for a live token.
@@ -107,11 +94,9 @@ type Authenticator interface {
 // IntrospectAuthenticator verifies Pomerium's worker identity header and a live
 // control-plane job token with an allowed flow and optional per-server MCP scope.
 type IntrospectAuthenticator struct {
-	IdentityHeader  string
-	AllowedFlows    []string
-	Introspect      IntrospectFunc
-	MultiTenant     bool
-	DefaultTenantID string
+	IdentityHeader string
+	AllowedFlows   []string
+	Introspect     IntrospectFunc
 }
 
 // Authenticate validates the incoming HTTP request fail-closed.
@@ -148,7 +133,7 @@ func (a *IntrospectAuthenticator) Authenticate(ctx context.Context, serverName s
 	if len(grant.AllowedMCP) > 0 && !slices.Contains(grant.AllowedMCP, serverName) && !slices.Contains(grant.AllowedMCP, ToolSpawnWorkstream) {
 		return CallerIdentity{}, newTypedError(http.StatusForbidden, ErrCodeForbiddenMCPScope, fmt.Sprintf("job token is not scoped for MCP server %q", serverName))
 	}
-	tenantID, ok := resolveTenantID(grant.TenantID, a.MultiTenant, a.DefaultTenantID)
+	tenantID, ok := resolveTenantID(grant.TenantID)
 	if !ok {
 		return CallerIdentity{}, newTypedError(http.StatusForbidden, ErrCodeUnauthorizedCaller, "job token lacks required tenant_id")
 	}
@@ -171,8 +156,6 @@ type MCPConfig struct {
 	AllowedFlows    []string
 	MaxRequestBytes int64
 	RequestTimeout  time.Duration
-	MultiTenant     bool
-	DefaultTenantID string
 	Authenticator   Authenticator
 	Spawner         *Spawner
 	// SpawnerConfig is used to construct Spawner automatically when Spawner is nil.
@@ -186,8 +169,6 @@ type MCPServer struct {
 	routePath       string
 	maxRequestBytes int64
 	requestTimeout  time.Duration
-	multiTenant     bool
-	defaultTenantID string
 	auth            Authenticator
 	spawner         *Spawner
 	log             *slog.Logger
@@ -220,20 +201,12 @@ func NewMCPServer(cfg MCPConfig) (*MCPServer, error) {
 		if sc.Logger == nil {
 			sc.Logger = log
 		}
-		if !sc.MultiTenant && cfg.MultiTenant {
-			sc.MultiTenant = true
-		}
-		if strings.TrimSpace(sc.DefaultTenantID) == "" {
-			sc.DefaultTenantID = cfg.DefaultTenantID
-		}
 		spawner = NewSpawner(sc)
 	}
 	return &MCPServer{
 		routePath:       routePath,
 		maxRequestBytes: maxReq,
 		requestTimeout:  timeout,
-		multiTenant:     cfg.MultiTenant,
-		defaultTenantID: strings.TrimSpace(cfg.DefaultTenantID),
 		auth:            cfg.Authenticator,
 		spawner:         spawner,
 		log:             log,
@@ -313,7 +286,7 @@ func (s *MCPServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if candidateTenant == "" {
 		candidateTenant = TenantIDFromContext(r.Context())
 	}
-	resolvedTenant, ok := resolveTenantID(candidateTenant, s.multiTenant, s.defaultTenantID)
+	resolvedTenant, ok := resolveTenantID(candidateTenant)
 	if !ok {
 		te := newTypedError(http.StatusForbidden, ErrCodeUnauthorizedCaller, "caller identity lacks required tenant_id")
 		s.log.Info("workstream mcp auth refused: missing tenant_id",

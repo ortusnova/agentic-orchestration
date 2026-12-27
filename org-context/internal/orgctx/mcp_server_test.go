@@ -8,20 +8,23 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestMCPServerAuthToolsAndSecurityBoundaries(t *testing.T) {
 	ctx := context.Background()
-	store, err := NewSQLiteStore(":memory:", 3)
+	store, err := NewSQLiteStore(ctx, ":memory:", 3)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer func() { _ = store.Close() }()
 	_, _ = store.Migrate(ctx)
 
-	_ = store.UpsertSource(ctx, ContextSource{TenantID: DefaultTenantID, ID: "demo", Name: "Demo", SourceType: "git", ACLScope: "public", Namespace: "default"})
+	const testTenant = "tenant-demo"
+	_ = store.UpsertSource(ctx, ContextSource{TenantID: testTenant, ID: "demo", Name: "Demo", SourceType: "git", ACLScope: "public", Namespace: "default"})
 	_ = store.UpsertDocumentWithChunks(ctx, ContextDocument{
-		TenantID: DefaultTenantID, ID: "demo:README.md", SourceID: "demo", ExternalID: "README.md", Title: "Demo README", ACLScope: "public", Namespace: "default",
+		TenantID: testTenant, ID: "demo:README.md", SourceID: "demo", ExternalID: "README.md", Title: "Demo README", ACLScope: "public", Namespace: "default",
 	}, []ContextChunk{{
 		ID: "demo:README.md::chunk-0", ChunkIndex: 0, Content: "Sample application README for org-context testing", Embedding: []float64{1, 0, 0},
 	}})
@@ -38,6 +41,7 @@ func TestMCPServerAuthToolsAndSecurityBoundaries(t *testing.T) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
+			"tenant_id":     testTenant,
 			"flow":          "mcp",
 			"workstream_id": "ws-1",
 			"allowed_mcp":   []string{"org-context"},
@@ -46,10 +50,10 @@ func TestMCPServerAuthToolsAndSecurityBoundaries(t *testing.T) {
 	defer introspectSrv.Close()
 
 	auth := NewAuthenticator(AuthConfig{
-		SortieURL:          introspectSrv.URL,
-		SortieControlToken: "ctrl-secret",
-		OperatorTokens:     []string{"op-secret-token"},
-		HTTPClient:         introspectSrv.Client(),
+		ControlPlaneURL:   introspectSrv.URL,
+		ControlPlaneToken: secret.New("ctrl-secret"),
+		OperatorTokens:    []secret.Secret{secret.New(testTenant + ":op-secret-token")},
+		HTTPClient:        introspectSrv.Client(),
 	})
 	srv := NewMCPServer(ServerConfig{
 		Store:         store,

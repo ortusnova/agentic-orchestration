@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/fabric"
 )
 
@@ -348,26 +349,21 @@ func (c *LocalFSCache) evictLRU(keepRel string) {
 	var entries []blobEntry
 	var total int64
 	_ = filepath.WalkDir(c.root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || !strings.HasSuffix(d.Name(), ".blob") {
-			return nil
+		if err == nil && !d.IsDir() && strings.HasSuffix(d.Name(), ".blob") {
+			if info, infoErr := d.Info(); infoErr == nil && info.Mode().IsRegular() {
+				if rel, relErr := filepath.Rel(c.root, p); relErr == nil {
+					norm := filepath.ToSlash(rel)
+					entries = append(entries, blobEntry{
+						rel:     norm,
+						abs:     p,
+						size:    info.Size(),
+						seq:     accessSnap[norm],
+						modTime: info.ModTime(),
+					})
+					total += info.Size()
+				}
+			}
 		}
-		info, infoErr := d.Info()
-		if infoErr != nil || !info.Mode().IsRegular() {
-			return nil
-		}
-		rel, relErr := filepath.Rel(c.root, p)
-		if relErr != nil {
-			return nil
-		}
-		norm := filepath.ToSlash(rel)
-		entries = append(entries, blobEntry{
-			rel:     norm,
-			abs:     p,
-			size:    info.Size(),
-			seq:     accessSnap[norm],
-			modTime: info.ModTime(),
-		})
-		total += info.Size()
 		return nil
 	})
 	if total <= limit {
@@ -415,7 +411,7 @@ type HTTPCacheConfig struct {
 	// Defaults to "http-cas".
 	Name string
 	// BearerToken optionally sets Authorization: Bearer <token> on requests.
-	BearerToken string
+	BearerToken secret.Secret
 	// TokenFunc optionally resolves a fresh bearer token per request (takes
 	// precedence over BearerToken).
 	TokenFunc func(ctx context.Context) (string, error)
@@ -432,7 +428,7 @@ type HTTPCacheConfig struct {
 type HTTPCache struct {
 	baseURL     string
 	name        string
-	bearerToken string
+	bearerToken secret.Secret
 	tokenFunc   func(ctx context.Context) (string, error)
 	maxBytes    int64
 	client      *http.Client
@@ -566,7 +562,7 @@ func (c *HTTPCache) applyAuth(ctx context.Context, req *http.Request) error {
 		}
 		return nil
 	}
-	if tok := strings.TrimSpace(c.bearerToken); tok != "" {
+	if tok := strings.TrimSpace(c.bearerToken.Expose()); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	return nil

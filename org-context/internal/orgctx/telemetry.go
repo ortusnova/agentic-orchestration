@@ -17,6 +17,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const TraceparentHeader = "Traceparent"
@@ -163,7 +166,7 @@ func (e *TelemetryConfigError) Error() string { return e.Message }
 // TelemetryConfig configures the lightweight OTLP/HTTP trace exporter.
 type TelemetryConfig struct {
 	Endpoint     string
-	BearerToken  string
+	BearerToken  secret.Secret
 	DeployEnv    string
 	ServiceName  string
 	CloseTimeout time.Duration
@@ -206,7 +209,7 @@ type exportedSpan struct {
 // traceparent contexts.
 type Tracer struct {
 	tracesURL    string
-	bearerToken  string
+	bearerToken  secret.Secret
 	deployEnv    string
 	serviceName  string
 	closeTimeout time.Duration
@@ -238,9 +241,9 @@ func NewTracer(cfg TelemetryConfig) *Tracer {
 	if red == nil {
 		red = NewSecretRedactor()
 	}
-	tok := strings.TrimSpace(cfg.BearerToken)
-	if tok != "" {
-		red.AddSecrets(tok)
+	tok := secret.New(strings.TrimSpace(cfg.BearerToken.Expose()))
+	if !tok.IsEmpty() {
+		red.AddSecretValues(tok)
 	}
 	if err := cfg.Validate(); err != nil {
 		log.Warn("org-context otlp: invalid endpoint configuration; disabling exporter", slog.String("error", red.ScrubText(err.Error())))
@@ -263,7 +266,19 @@ func NewTracer(cfg TelemetryConfig) *Tracer {
 	}
 	hc := cfg.HTTPClient
 	if hc == nil {
-		hc = &http.Client{Timeout: 5 * time.Second}
+		hc = httpx.NewOutboundClient(httpx.OutboundPolicy{
+			Timeout:              5 * time.Second,
+			AllowPrivateNetworks: true,
+			AllowLoopback:        isExplicitLoopbackURL(ep),
+			AllowedHosts:         pinnedOutboundHosts(ep),
+			RedirectMode:         httpx.RedirectReject,
+		})
+	} else {
+		cloned := *hc
+		if cloned.CheckRedirect == nil {
+			cloned.CheckRedirect = httpx.RejectRedirect
+		}
+		hc = &cloned
 	}
 	drainCtx, drainCancel := context.WithCancel(context.Background())
 	t := &Tracer{
@@ -284,11 +299,11 @@ func NewTracer(cfg TelemetryConfig) *Tracer {
 }
 
 // Secrets returns configured telemetry secrets for SecretRedactor registration.
-func (t *Tracer) Secrets() []string {
-	if t == nil || t.bearerToken == "" {
+func (t *Tracer) Secrets() []secret.Secret {
+	if t == nil || t.bearerToken.IsEmpty() {
 		return nil
 	}
-	return []string{t.bearerToken}
+	return []secret.Secret{t.bearerToken}
 }
 
 // Span represents an active in-flight trace span.
@@ -525,8 +540,8 @@ func (t *Tracer) sendSpan(ev exportedSpan) {
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if t.bearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+t.bearerToken)
+	if !t.bearerToken.IsEmpty() {
+		req.Header.Set("Authorization", "Bearer "+t.bearerToken.Expose())
 	}
 	resp, err := t.client.Do(req) // #nosec G704 -- operator-configured OTLP endpoint
 	if err != nil {

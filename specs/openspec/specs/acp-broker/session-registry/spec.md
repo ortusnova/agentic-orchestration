@@ -1,7 +1,7 @@
 # acp-broker/session-registry Specification
 
 ## Purpose
-Lets human clients find the live session for an issue without knowing broker process IDs. An issue gets a new session for every Sortie dispatch, and clients follow it from one session to the next.
+Lets human clients find the live session for an issue without knowing broker process IDs. An issue gets a new session for every `ao-control` dispatch, and clients follow it from one session to the next.
 
 ## Requirements
 
@@ -25,17 +25,17 @@ The broker SHALL update the record when the session ID or the agent becomes know
 - **THEN** the exiting broker removes its own record and socket only
 
 ### Requirement: The key is the issue
-The registry key SHALL be `SORTIE_ISSUE_IDENTIFIER` when set, sanitized to a safe file name. Otherwise it SHALL be the base name of the working directory.
+The registry key SHALL be `AO_SESSION_ID` when set, sanitized to a safe file name. Otherwise it SHALL be the base name of the working directory.
 
-#### Scenario: Under Sortie
-- **WHEN** `SORTIE_ISSUE_IDENTIFIER` is `PROJ-12`
+#### Scenario: Under ao-control
+- **WHEN** `AO_SESSION_ID` is `PROJ-12`
 - **THEN** the broker's key is `PROJ-12`
 
 ### Requirement: Credential checks are not listed
-A broker whose `SORTIE_SESSION_PURPOSE` is `credential-check` SHALL relay normally, SHALL NOT register, and SHALL NOT serve viewers.
+A broker whose `AO_SESSION_PURPOSE` is `credential-check` SHALL relay normally, SHALL NOT register, and SHALL NOT serve viewers.
 
 #### Scenario: Credential check
-- **WHEN** Sortie runs a credential check through the broker
+- **WHEN** `worker-daemon` runs a credential check through the broker
 - **THEN** no registry record and no socket appear for that process
 
 ### Requirement: Clients can list and follow sessions
@@ -50,14 +50,14 @@ The broker command SHALL list live sessions: records whose process is alive and 
 - **WHEN** a record names a process that no longer exists
 - **THEN** listing does not show it and removes it
 
-### Requirement: Report the HTTP listener to Sortie
-A broker that serves HTTP viewers and runs under Sortie, with `SORTIE_API_URL`, `SORTIE_ISSUE_IDENTIFIER`, and `SORTIE_SESSION_TOKEN` set, SHALL report its HTTP URL and its viewer token to Sortie (`sortie/worker-discovery`) after its listener accepts connections. It SHALL retry a failed report with backoff while the session lives. A failed report SHALL NOT stop the session or the relay. A broker without an HTTP listener, or without those variables, SHALL NOT report. A credential-check broker SHALL NOT report.
+### Requirement: Report the HTTP listener to ao-control
+A broker that serves HTTP viewers and runs under `ao-control`, with `AO_CONTROL_URL`, `AO_SESSION_ID`, and `AO_SESSION_TOKEN` set, SHALL report its HTTP URL and its viewer token to `ao-control` after its listener accepts connections. It SHALL retry a failed report with backoff while the session lives. A failed report SHALL NOT stop the session or the relay. A broker without an HTTP listener, or without those variables, SHALL NOT report. A credential-check broker SHALL NOT report.
 
-#### Scenario: A broker under Sortie
-- **WHEN** a broker for `LIVE-1` starts with `-http 127.0.0.1:0` under Sortie
-- **THEN** after its listener is up, Sortie's state shows its URL for `LIVE-1`
+#### Scenario: A broker under ao-control
+- **WHEN** a broker for `LIVE-1` starts with `-http 127.0.0.1:0` under `ao-control`
+- **THEN** after its listener is up, `ao-control`'s state shows its URL for `LIVE-1`
 
-#### Scenario: Sortie unreachable
-- **WHEN** the broker cannot reach Sortie
+#### Scenario: ao-control unreachable
+- **WHEN** the broker cannot reach `ao-control`
 - **THEN** the session runs and viewers on the unix socket are served
 - **AND** the broker retries the report

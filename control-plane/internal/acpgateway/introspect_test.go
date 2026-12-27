@@ -5,6 +5,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestControlPlaneURLIntrospectionFullClaims(t *testing.T) {
@@ -18,6 +20,7 @@ func TestControlPlaneURLIntrospectionFullClaims(t *testing.T) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(TokenGrant{
+			TenantID:     "tenant-test",
 			Job:          "ONS-99",
 			Attempt:      3,
 			Flow:         "acp",
@@ -32,7 +35,7 @@ func TestControlPlaneURLIntrospectionFullClaims(t *testing.T) {
 	}))
 	t.Cleanup(cp.Close)
 
-	introspector, err := NewTokenIntrospector(cp.URL, "cp-secret", nil, cp.Client())
+	introspector, err := NewTokenIntrospector(cp.URL, secret.New("cp-secret"), nil, cp.Client())
 	if err != nil {
 		t.Fatal(err)
 	}

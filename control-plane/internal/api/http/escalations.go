@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 )
 
@@ -136,7 +137,7 @@ func FormatEscalationMessage(esc domain.Escalation) string {
 	if src := strings.TrimSpace(esc.Source); src != "" {
 		details = append(details, "source="+src)
 	}
-	if ws := strings.TrimSpace(esc.WorkstreamID); ws != "" {
+	if ws := esc.WorkstreamID.Normalized().String(); ws != "" {
 		details = append(details, "workstream="+ws)
 	}
 	if gid := strings.TrimSpace(esc.GateID); gid != "" {
@@ -203,7 +204,7 @@ func (b *WebhookEscalationBackend) Prepare(esc domain.Escalation, dedupKey strin
 		"severity":      string(domain.NormalizeSeverity(string(esc.Severity))),
 		"title":         esc.Title,
 		"summary":       esc.Summary,
-		"workstream_id": esc.WorkstreamID,
+		"workstream_id": esc.WorkstreamID.String(),
 		"gate_id":       esc.GateID,
 		"project":       esc.Project,
 		"url":           esc.URL,
@@ -351,16 +352,17 @@ func (b *PushoverEscalationBackend) Prepare(esc domain.Escalation, dedupKey stri
 
 // EscalationEmitterConfig configures EscalationEmitter.
 type EscalationEmitterConfig struct {
-	Backend     EscalationBackend
-	Store       EscalationDedupStore
-	HTTPClient  *http.Client
-	MaxRetries  int
-	BackoffBase time.Duration
-	BackoffMax  time.Duration
-	DedupTTL    time.Duration
-	Now         func() time.Time
-	Sleep       func(ctx context.Context, d time.Duration) error
-	Logger      *slog.Logger
+	Backend           EscalationBackend
+	Store             EscalationDedupStore
+	GovernanceService *service.GovernanceService
+	HTTPClient        *http.Client
+	MaxRetries        int
+	BackoffBase       time.Duration
+	BackoffMax        time.Duration
+	DedupTTL          time.Duration
+	Now               func() time.Time
+	Sleep             func(ctx context.Context, d time.Duration) error
+	Logger            *slog.Logger
 }
 
 // EscalationEmitter sends push notifications for newly created human-attention
@@ -368,7 +370,7 @@ type EscalationEmitterConfig struct {
 // store-backed deduplication.
 type EscalationEmitter struct {
 	backend     EscalationBackend
-	store       EscalationDedupStore
+	govSvc      *service.GovernanceService
 	client      *http.Client
 	maxRetries  int
 	backoffBase time.Duration
@@ -380,6 +382,7 @@ type EscalationEmitter struct {
 
 	mu        sync.Mutex
 	delivered map[string]time.Time
+	inFlight  map[string]chan struct{}
 }
 
 // NewEscalationEmitter validates cfg and constructs an EscalationEmitter.
@@ -411,7 +414,9 @@ func NewEscalationEmitter(cfg EscalationEmitterConfig) (*EscalationEmitter, erro
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: defaultEscalationTimeout}
+		client = newSSRFGuardedHTTPClient(defaultEscalationTimeout, false)
+	} else {
+		client = hardenInjectedHTTPClient(client)
 	}
 	nowFn := cfg.Now
 	if nowFn == nil {
@@ -425,9 +430,13 @@ func NewEscalationEmitter(cfg EscalationEmitterConfig) (*EscalationEmitter, erro
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
+	govSvc := cfg.GovernanceService
+	if govSvc == nil && cfg.Store != nil {
+		govSvc = service.NewGovernanceService(cfg.Store)
+	}
 	return &EscalationEmitter{
 		backend:     cfg.Backend,
-		store:       cfg.Store,
+		govSvc:      govSvc,
 		client:      client,
 		maxRetries:  maxRetries,
 		backoffBase: backoffBase,
@@ -437,6 +446,7 @@ func NewEscalationEmitter(cfg EscalationEmitterConfig) (*EscalationEmitter, erro
 		sleepFn:     sleepFn,
 		log:         log,
 		delivered:   make(map[string]time.Time),
+		inFlight:    make(map[string]chan struct{}),
 	}, nil
 }
 
@@ -449,34 +459,67 @@ func (e *EscalationEmitter) Emit(ctx context.Context, esc domain.Escalation, eve
 		return EmitResult{Sent: false, Deduplicated: false, Attempts: 0, Reason: reason}
 	}
 	key := esc.EffectiveDedupKey()
-	tenantID, tidErr := tenantIDFromContext(ctx, domain.DefaultTenantID)
-	memKey := key
-	if tidErr == nil {
-		memKey = string(tenantID) + ":" + key
+	tenantID, tidErr := tenantIDFromContext(ctx)
+	if tidErr != nil {
+		return EmitResult{Sent: false, Reason: "tenant_required", DedupKey: key, Error: tidErr.Error()}
 	}
+	memKey := string(tenantID) + ":" + key
 
-	e.mu.Lock()
-	defer e.mu.Unlock()
-
-	now := e.nowFn().UTC()
-	e.pruneLocked(now)
-
-	if prev, exists := e.delivered[memKey]; exists && e.dedupTTL > 0 && now.Sub(prev) < e.dedupTTL {
-		return EmitResult{
-			Sent:         false,
-			Deduplicated: true,
-			Attempts:     0,
-			Reason:       "deduplicated",
-			DedupKey:     key,
+	var (
+		now      time.Time
+		myFlight chan struct{}
+	)
+	for {
+		e.mu.Lock()
+		now = e.nowFn().UTC()
+		e.pruneLocked(now)
+		if prev, exists := e.delivered[memKey]; exists && e.dedupTTL > 0 && now.Sub(prev) < e.dedupTTL {
+			e.mu.Unlock()
+			return EmitResult{
+				Sent:         false,
+				Deduplicated: true,
+				Attempts:     0,
+				Reason:       "deduplicated",
+				DedupKey:     key,
+			}
 		}
+		if e.inFlight == nil {
+			e.inFlight = make(map[string]chan struct{})
+		}
+		if existingCh, busy := e.inFlight[memKey]; busy {
+			e.mu.Unlock()
+			select {
+			case <-existingCh:
+				continue
+			case <-ctx.Done():
+				return EmitResult{
+					Sent:     false,
+					Reason:   "canceled",
+					DedupKey: key,
+					Error:    ctx.Err().Error(),
+				}
+			}
+		}
+		myFlight = make(chan struct{})
+		e.inFlight[memKey] = myFlight
+		e.mu.Unlock()
+		break
 	}
+	defer func() {
+		e.mu.Lock()
+		delete(e.inFlight, memKey)
+		close(myFlight)
+		e.mu.Unlock()
+	}()
 
-	// Cross-restart deduplication backed by api_store attention_items: if a
-	// distinct earlier attention item carrying the same dedup_key was created
-	// within DedupTTL, suppress duplicate outbound notification.
-	if e.store != nil && e.dedupTTL > 0 && tidErr == nil {
-		if dup := e.hasStoreDuplicate(ctx, tenantID, esc, key, now); dup {
+	// Cross-restart deduplication backed by GovernanceService attention_items:
+	// perform DB read WITHOUT holding e.mu so one tenant's slow store/webhook
+	// never stalls other tenants.
+	if e.govSvc != nil && e.dedupTTL > 0 && tidErr == nil {
+		if dup := e.govSvc.HasRecentEscalationDuplicate(ctx, tenantID, esc, key, now, e.dedupTTL); dup {
+			e.mu.Lock()
 			e.delivered[memKey] = now
+			e.mu.Unlock()
 			return EmitResult{
 				Sent:         false,
 				Deduplicated: true,
@@ -536,7 +579,9 @@ func (e *EscalationEmitter) Emit(ctx context.Context, esc domain.Escalation, eve
 		sc := statusCode
 		lastStatus = &sc
 		if statusCode >= 200 && statusCode < 300 {
+			e.mu.Lock()
 			e.delivered[memKey] = e.nowFn().UTC()
+			e.mu.Unlock()
 			e.log.Info("escalation delivered",
 				slog.String("backend", e.backend.Kind()),
 				slog.String("dedup_key", key),
@@ -591,36 +636,6 @@ func (e *EscalationEmitter) Emit(ctx context.Context, esc domain.Escalation, eve
 		DedupKey:   key,
 		Error:      lastErr,
 	}
-}
-
-func (e *EscalationEmitter) hasStoreDuplicate(ctx context.Context, tenantID domain.TenantID, esc domain.Escalation, key string, now time.Time) bool {
-	var items []domain.AttentionItem
-	err := e.store.Read(ctx, tenantID, func(repos store.Repos) error {
-		var listErr error
-		items, listErr = repos.Execution.ListAttentionItems(ctx, store.AttentionFilter{
-			Kind:            esc.Kind,
-			Category:        domain.AttentionCategoryRuntime,
-			IncludeResolved: true,
-		})
-		return listErr
-	})
-	if err != nil {
-		return false
-	}
-	cutoff := now.Add(-e.dedupTTL)
-	for _, it := range items {
-		if it.ID == esc.ID {
-			continue
-		}
-		itKey := strings.TrimSpace(it.DedupKey)
-		if itKey == "" {
-			itKey = domain.Escalation{ID: it.ID, Kind: it.Kind, GateID: it.GateID, WorkstreamID: it.WorkstreamID, Title: it.Title}.EffectiveDedupKey()
-		}
-		if itKey == key && it.CreatedAt.After(cutoff) {
-			return true
-		}
-	}
-	return false
 }
 
 func (e *EscalationEmitter) doPost(ctx context.Context, post PreparedEscalationPost) (int, error) {

@@ -22,6 +22,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const oidcClockLeeway = 60.0
@@ -58,7 +60,7 @@ type DeviceAuthResponse struct {
 type LoginOptions struct {
 	Issuer            string
 	ClientID          string
-	ClientSecret      string
+	ClientSecret      secret.Secret
 	Scopes            string
 	RolesClaim        string
 	OrgIDClaim        string
@@ -174,8 +176,8 @@ func RunOIDCDeviceLogin(ctx context.Context, opts LoginOptions) (Credentials, er
 		"client_id": {opts.ClientID},
 		"scope":     {scopes},
 	}
-	if opts.ClientSecret != "" {
-		form.Set("client_secret", opts.ClientSecret)
+	if cs := opts.ClientSecret.Expose(); cs != "" {
+		form.Set("client_secret", cs)
 	}
 	devReq, err := http.NewRequestWithContext(ctx, http.MethodPost, doc.DeviceAuthorizationEndpoint, strings.NewReader(form.Encode()))
 	if err != nil {
@@ -225,7 +227,7 @@ func RunOIDCDeviceLogin(ctx context.Context, opts LoginOptions) (Credentials, er
 
 	var tokBody map[string]any
 	for {
-		status, body, pollErr := pollDeviceToken(ctx, hc, doc.TokenEndpoint, opts.ClientID, opts.ClientSecret, dev.DeviceCode)
+		status, body, pollErr := pollDeviceToken(ctx, hc, doc.TokenEndpoint, opts.ClientID, opts.ClientSecret.Expose(), dev.DeviceCode)
 		if pollErr != nil {
 			return Credentials{}, pollErr
 		}
@@ -365,11 +367,11 @@ func RunOIDCPKCELogin(ctx context.Context, opts LoginOptions) (Credentials, erro
 		go func() {
 			_ = srv.Serve(ln)
 		}()
-		defer func() {
-			shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer func(parentCtx context.Context) {
+			shutCtx, cancel := context.WithTimeout(context.WithoutCancel(parentCtx), 2*time.Second)
 			defer cancel()
 			_ = srv.Shutdown(shutCtx)
-		}()
+		}(ctx)
 	} else if redirectURI == "" {
 		redirectURI = "http://127.0.0.1:8799/callback"
 	}
@@ -430,8 +432,8 @@ func RunOIDCPKCELogin(ctx context.Context, opts LoginOptions) (Credentials, erro
 		"client_id":     {opts.ClientID},
 		"code_verifier": {verifier},
 	}
-	if opts.ClientSecret != "" {
-		form.Set("client_secret", opts.ClientSecret)
+	if cs := opts.ClientSecret.Expose(); cs != "" {
+		form.Set("client_secret", cs)
 	}
 	tokReq, err := http.NewRequestWithContext(ctx, http.MethodPost, doc.TokenEndpoint, strings.NewReader(form.Encode()))
 	if err != nil {
@@ -538,9 +540,6 @@ func finalizeLoginTokens(
 // provider's token_endpoint, verifies any returned ID token fail-closed via
 // JWKS, and atomically persists the updated credentials to credsPath.
 func RefreshStoredCredentials(ctx context.Context, hc *http.Client, credsPath string, creds Credentials, nowFn func() time.Time) (Credentials, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	if hc == nil {
 		hc = &http.Client{Timeout: DefaultTimeout}
 	}

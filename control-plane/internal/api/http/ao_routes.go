@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 )
 
@@ -34,6 +35,7 @@ type WorkstreamRelay interface {
 // AORouteDeps groups dependencies for RegisterAORoutes.
 type AORouteDeps struct {
 	Store                  AOStore
+	GoalGateService        *service.GoalGateService
 	Relay                  WorkstreamRelay
 	RemoteTasks            *RemoteTaskService
 	RequireMFAForApprovals bool
@@ -59,8 +61,12 @@ func RegisterAORoutes(mux *http.ServeMux, auth *Authenticator, deps AORouteDeps)
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
+	svc := deps.GoalGateService
+	if svc == nil && deps.Store != nil {
+		svc = service.NewGoalGateService(deps.Store)
+	}
 	h := &aoHandler{
-		store:                 deps.Store,
+		svc:                   svc,
 		relay:                 deps.Relay,
 		remoteTasks:           deps.RemoteTasks,
 		requireMFA:            deps.RequireMFAForApprovals,
@@ -71,19 +77,20 @@ func RegisterAORoutes(mux *http.ServeMux, auth *Authenticator, deps AORouteDeps)
 		log:                   log,
 	}
 
-	mux.Handle("GET /api/ao/goals", auth.RequireOperator(http.HandlerFunc(h.handleListGoals)))
-	mux.Handle("POST /api/ao/goals", auth.RequireOrigin(auth.RequirePlanner(http.HandlerFunc(h.handleCreateGoal))))
-	mux.Handle("GET /api/ao/goals/{id}", auth.RequireOperator(http.HandlerFunc(h.handleGetGoal)))
-	mux.Handle("POST /api/ao/goals/{id}/pause", auth.RequireOrigin(auth.RequireOperator(http.HandlerFunc(h.handlePauseGoal))))
-	mux.Handle("POST /api/ao/goals/{id}/resume", auth.RequireOrigin(auth.RequireOperator(http.HandlerFunc(h.handleResumeGoal))))
-	mux.Handle("POST /api/ao/goals/{id}/reprioritize", auth.RequireOrigin(auth.RequireOperator(http.HandlerFunc(h.handleReprioritizeGoal))))
-	mux.Handle("POST /api/ao/gates/{id}/decision", auth.RequireOrigin(auth.RequireApprover(deps.RequireMFAForApprovals)(http.HandlerFunc(h.handleGateDecision))))
-	mux.Handle("GET /api/ao/workstreams/{id}/events", auth.RequireOperator(http.HandlerFunc(h.handleWorkstreamEvents)))
-	mux.Handle("POST /api/ao/workstreams/{id}/commands", auth.RequireOrigin(auth.RequireOperator(http.HandlerFunc(h.handleWorkstreamCommand))))
+	tr := NewTypedRouter(mux, auth)
+	tr.HandleTenantFunc("GET /api/ao/goals", RouteSecurity{Role: domain.RoleOperator, AuditAction: "ao.goal.list"}, h.handleListGoals)
+	tr.HandleTenantFunc("POST /api/ao/goals", RouteSecurity{Role: domain.RolePlanner, AuditAction: "ao.goal.create"}, h.handleCreateGoal)
+	tr.HandleTenantFunc("GET /api/ao/goals/{id}", RouteSecurity{Role: domain.RoleOperator, AuditAction: "ao.goal.get"}, h.handleGetGoal)
+	tr.HandleTenantFunc("POST /api/ao/goals/{id}/pause", RouteSecurity{Role: domain.RoleOperator, AuditAction: "ao.goal.pause"}, h.handlePauseGoal)
+	tr.HandleTenantFunc("POST /api/ao/goals/{id}/resume", RouteSecurity{Role: domain.RoleOperator, AuditAction: "ao.goal.resume"}, h.handleResumeGoal)
+	tr.HandleTenantFunc("POST /api/ao/goals/{id}/reprioritize", RouteSecurity{Role: domain.RoleOperator, AuditAction: "ao.goal.reprioritize"}, h.handleReprioritizeGoal)
+	tr.HandleTenantFunc("POST /api/ao/gates/{id}/decision", RouteSecurity{Role: domain.RoleApprover, RequireMFA: deps.RequireMFAForApprovals, AuditAction: "ao.gate.decision"}, h.handleGateDecision)
+	tr.HandleTenantFunc("GET /api/ao/workstreams/{id}/events", RouteSecurity{Role: domain.RoleOperator, AuditAction: "ao.workstream.events"}, h.handleWorkstreamEvents)
+	tr.HandleTenantFunc("POST /api/ao/workstreams/{id}/commands", RouteSecurity{Role: domain.RoleOperator, AuditAction: "ao.workstream.command"}, h.handleWorkstreamCommand)
 }
 
 type aoHandler struct {
-	store                 AOStore
+	svc                   *service.GoalGateService
 	relay                 WorkstreamRelay
 	remoteTasks           *RemoteTaskService
 	requireMFA            bool
@@ -188,7 +195,7 @@ func toAOAttentionItemDTO(it domain.AttentionItem) attentionItemDTO {
 		Status:           it.Status,
 		DecisionMode:     it.DecisionMode,
 		DecisionCommand:  it.DecisionCommand,
-		WorkstreamID:     it.WorkstreamID,
+		WorkstreamID:     it.WorkstreamID.String(),
 		GateID:           it.GateID,
 		Project:          it.Project,
 		Environment:      it.Environment,
@@ -216,7 +223,7 @@ func timeToEpochFloat(t time.Time) float64 {
 // ---------------------------------------------------------------------------
 
 func (h *aoHandler) handleListGoals(w http.ResponseWriter, r *http.Request) {
-	if h.store == nil {
+	if h.svc == nil {
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "execution store is not configured")
 		return
 	}
@@ -233,17 +240,12 @@ func (h *aoHandler) handleListGoals(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	var goals []domain.Goal
-	err := h.store.Read(r.Context(), tenantID, func(repos store.Repos) error {
-		var listErr error
-		goals, listErr = repos.Execution.ListGoals(r.Context(), store.GoalFilter{
-			Status:  statusFilter,
-			Project: strings.TrimSpace(q.Get("project")),
-		})
-		return listErr
+	goals, err := h.svc.ListGoals(r.Context(), tenantID, store.GoalFilter{
+		Status:  statusFilter,
+		Project: strings.TrimSpace(q.Get("project")),
 	})
 	if err != nil {
-		writeRedactedDomainError(w, err, h.redactor)
+		writeDomainErrorWithRedactor(w, err, h.redactor)
 		return
 	}
 	dtos := make([]goalDTO, len(goals))
@@ -257,7 +259,7 @@ func (h *aoHandler) handleListGoals(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *aoHandler) handleGetGoal(w http.ResponseWriter, r *http.Request) {
-	if h.store == nil {
+	if h.svc == nil {
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "execution store is not configured")
 		return
 	}
@@ -270,21 +272,16 @@ func (h *aoHandler) handleGetGoal(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "validation_error", "goal id is required")
 		return
 	}
-	var goal domain.Goal
-	err := h.store.Read(r.Context(), tenantID, func(repos store.Repos) error {
-		var getErr error
-		goal, getErr = repos.Execution.GetGoal(r.Context(), id)
-		return getErr
-	})
+	goal, err := h.svc.GetGoal(r.Context(), tenantID, id)
 	if err != nil {
-		writeRedactedDomainError(w, err, h.redactor)
+		writeDomainErrorWithRedactor(w, err, h.redactor)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"goal": toAOGoalDTO(goal)})
 }
 
 func (h *aoHandler) handleCreateGoal(w http.ResponseWriter, r *http.Request) {
-	if h.store == nil {
+	if h.svc == nil {
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "execution store is not configured")
 		return
 	}
@@ -313,27 +310,16 @@ func (h *aoHandler) handleCreateGoal(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON payload")
 		return
 	}
-	priority := 50
-	if req.Priority != nil {
-		priority = *req.Priority
-	}
-	actor := firstNonEmpty(principal.DisplayName(), principal.Email, principal.Key())
-	var goal domain.Goal
-	err = h.store.WithTx(r.Context(), tenantID, func(repos store.Repos) error {
-		var txErr error
-		goal, txErr = repos.Execution.CreateGoal(r.Context(), domain.Goal{
-			ID:          strings.TrimSpace(req.ID),
-			Title:       req.Title,
-			Description: req.Description,
-			Priority:    priority,
-			Project:     req.Project,
-			Tags:        req.Tags,
-			CreatedBy:   actor,
-		})
-		return txErr
+	goal, err := h.svc.CreateGoal(r.Context(), tenantID, principal, service.CreateGoalInput{
+		ID:          req.ID,
+		Title:       req.Title,
+		Description: req.Description,
+		Priority:    req.Priority,
+		Project:     req.Project,
+		Tags:        req.Tags,
 	})
 	if err != nil {
-		writeRedactedDomainError(w, err, h.redactor)
+		writeDomainErrorWithRedactor(w, err, h.redactor)
 		return
 	}
 	h.log.Info("ao goal created",
@@ -352,7 +338,7 @@ func (h *aoHandler) handleResumeGoal(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *aoHandler) handleGoalStatusChange(w http.ResponseWriter, r *http.Request, target domain.GoalStatus) {
-	if h.store == nil {
+	if h.svc == nil {
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "execution store is not configured")
 		return
 	}
@@ -385,14 +371,9 @@ func (h *aoHandler) handleGoalStatusChange(w http.ResponseWriter, r *http.Reques
 		}
 		reason = body.Reason
 	}
-	var goal domain.Goal
-	err = h.store.WithTx(r.Context(), tenantID, func(repos store.Repos) error {
-		var txErr error
-		goal, txErr = repos.Execution.UpdateGoalStatus(r.Context(), id, target, reason)
-		return txErr
-	})
+	goal, err := h.svc.UpdateGoalStatus(r.Context(), tenantID, id, target, reason)
 	if err != nil {
-		writeRedactedDomainError(w, err, h.redactor)
+		writeDomainErrorWithRedactor(w, err, h.redactor)
 		return
 	}
 	h.log.Info("ao goal status updated",
@@ -403,7 +384,7 @@ func (h *aoHandler) handleGoalStatusChange(w http.ResponseWriter, r *http.Reques
 }
 
 func (h *aoHandler) handleReprioritizeGoal(w http.ResponseWriter, r *http.Request) {
-	if h.store == nil {
+	if h.svc == nil {
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "execution store is not configured")
 		return
 	}
@@ -437,14 +418,9 @@ func (h *aoHandler) handleReprioritizeGoal(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "validation_error", "priority is required")
 		return
 	}
-	var goal domain.Goal
-	err = h.store.WithTx(r.Context(), tenantID, func(repos store.Repos) error {
-		var txErr error
-		goal, txErr = repos.Execution.ReprioritizeGoal(r.Context(), id, *body.Priority, body.Reason)
-		return txErr
-	})
+	goal, err := h.svc.ReprioritizeGoal(r.Context(), tenantID, id, *body.Priority, body.Reason)
 	if err != nil {
-		writeRedactedDomainError(w, err, h.redactor)
+		writeDomainErrorWithRedactor(w, err, h.redactor)
 		return
 	}
 	h.log.Info("ao goal reprioritized",
@@ -459,7 +435,7 @@ func (h *aoHandler) handleReprioritizeGoal(w http.ResponseWriter, r *http.Reques
 // ---------------------------------------------------------------------------
 
 func (h *aoHandler) handleGateDecision(w http.ResponseWriter, r *http.Request) {
-	if h.store == nil {
+	if h.svc == nil {
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "execution store is not configured")
 		return
 	}
@@ -496,42 +472,22 @@ func (h *aoHandler) handleGateDecision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var (
-		res          store.GateResolution
-		directHITL   bool
-		hitlApproval domain.HITLApproval
-		hitlRec      domain.ApprovalRecord
-	)
-	policy := store.ApprovalPolicy{
+	decisionRes, err := h.svc.DecideGate(r.Context(), tenantID, principal, service.GateDecisionInput{
+		GateID:                gateID,
+		Decision:              action,
+		Reason:                body.Reason,
+		Comment:               body.Comment,
 		RequireMFA:            h.requireMFA,
 		RequireReasonOnReject: h.requireReasonOnReject,
-	}
-	err = h.store.WithTx(r.Context(), tenantID, func(repos store.Repos) error {
-		var txErr error
-		res, txErr = repos.Approvals.ResolveGate(r.Context(), gateID, principal, action, body.Reason, body.Comment, policy)
-		if txErr == nil {
-			return nil
-		}
-		if domain.IsCode(txErr, domain.ErrCodeNotFound) {
-			hItem, rec, hitlErr := repos.Approvals.ResolveHITLApproval(r.Context(), gateID, principal, action, body.Reason, policy)
-			if hitlErr == nil {
-				directHITL = true
-				hitlApproval = hItem
-				hitlRec = rec
-				return nil
-			}
-			if !domain.IsCode(hitlErr, domain.ErrCodeNotFound) {
-				return hitlErr
-			}
-		}
-		return txErr
 	})
 	if err != nil {
-		writeRedactedDomainError(w, err, h.redactor)
+		writeDomainErrorWithRedactor(w, err, h.redactor)
 		return
 	}
 
-	if directHITL {
+	if decisionRes.DirectHITL {
+		hitlApproval := decisionRes.HITLApproval
+		hitlRec := decisionRes.HITLRecord
 		if h.onGateResolved != nil {
 			h.onGateResolved(ContextWithTenantID(r.Context(), tenantID), store.GateResolution{
 				ApprovalAuditID: hitlRec.ID,
@@ -570,6 +526,7 @@ func (h *aoHandler) handleGateDecision(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	res := decisionRes.Resolution
 	hitlSettled := res.HITLSettled
 	if h.onGateResolved != nil {
 		h.onGateResolved(ContextWithTenantID(r.Context(), tenantID), res)
@@ -612,7 +569,7 @@ func (h *aoHandler) handleGateDecision(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------------------
 
 func (h *aoHandler) handleWorkstreamEvents(w http.ResponseWriter, r *http.Request) {
-	if h.store == nil {
+	if h.svc == nil {
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "execution store is not configured")
 		return
 	}
@@ -625,14 +582,9 @@ func (h *aoHandler) handleWorkstreamEvents(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "validation_error", "workstream id is required")
 		return
 	}
-	var ws domain.Workstream
-	err := h.store.Read(r.Context(), tenantID, func(repos store.Repos) error {
-		var getErr error
-		ws, getErr = repos.Execution.GetWorkstream(r.Context(), wsID)
-		return getErr
-	})
+	ws, err := h.svc.GetWorkstream(r.Context(), tenantID, wsID)
 	if err != nil {
-		writeRedactedDomainError(w, err, h.redactor)
+		writeDomainErrorWithRedactor(w, err, h.redactor)
 		return
 	}
 
@@ -707,7 +659,7 @@ func (h *aoHandler) handleWorkstreamEvents(w http.ResponseWriter, r *http.Reques
 	var subCh chan TaskEvent
 	var unsub func()
 	if follow && h.remoteTasks != nil && !domain.IsTerminalWorkstreamStatus(ws.Status) {
-		subCh, unsub = h.remoteTasks.subscribe(tenantID, ws.ID)
+		subCh, unsub = h.remoteTasks.subscribe(tenantID, ws.ID.String())
 		defer unsub()
 	}
 
@@ -767,7 +719,7 @@ func (h *aoHandler) handleWorkstreamEvents(w http.ResponseWriter, r *http.Reques
 }
 
 func (h *aoHandler) handleWorkstreamCommand(w http.ResponseWriter, r *http.Request) {
-	if h.store == nil {
+	if h.svc == nil {
 		writeError(w, http.StatusServiceUnavailable, "store_unavailable", "execution store is not configured")
 		return
 	}
@@ -784,14 +736,9 @@ func (h *aoHandler) handleWorkstreamCommand(w http.ResponseWriter, r *http.Reque
 		writeError(w, http.StatusBadRequest, "validation_error", "workstream id is required")
 		return
 	}
-	var ws domain.Workstream
-	err := h.store.Read(r.Context(), tenantID, func(repos store.Repos) error {
-		var getErr error
-		ws, getErr = repos.Execution.GetWorkstream(r.Context(), wsID)
-		return getErr
-	})
+	ws, err := h.svc.GetWorkstream(r.Context(), tenantID, wsID)
 	if err != nil {
-		writeRedactedDomainError(w, err, h.redactor)
+		writeDomainErrorWithRedactor(w, err, h.redactor)
 		return
 	}
 	raw, err := readLimitedBody(w, r, maxJSONBodyBytes)
@@ -815,7 +762,8 @@ func (h *aoHandler) handleWorkstreamCommand(w http.ResponseWriter, r *http.Reque
 	}
 	statusCode, respBody, err := h.relay.SendCommand(r.Context(), ws, cmd, principal)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "relay_error", h.redactor.Scrub(err.Error()))
+		slog.Error("workstream command relay failed", slog.String("error", h.redactor.Scrub(err.Error())))
+		writeError(w, http.StatusBadGateway, "relay_error", "failed to relay workstream command")
 		return
 	}
 	if statusCode < 100 || statusCode > 599 {
@@ -825,7 +773,7 @@ func (h *aoHandler) handleWorkstreamCommand(w http.ResponseWriter, r *http.Reque
 		respBody = map[string]any{"ok": true}
 	}
 	h.log.Info("ao workstream command sent",
-		slog.String("workstream_id", ws.ID),
+		slog.String("workstream_id", ws.ID.String()),
 		slog.String("op", op),
 		slog.String("actor", principal.Key()))
 	writeJSON(w, statusCode, h.redactor.ScrubValue(respBody))

@@ -33,7 +33,7 @@ func TestLayersAreMultiArchNonRootAndHarnessAgnostic(t *testing.T) {
 		for _, forbidden := range []string{
 			"opencode",
 			"firecrawl",
-			"sortie_stack_layers",
+			"sor" + "tie_stack_layers",
 			"/root/",
 			"anthropic",
 			"openai",

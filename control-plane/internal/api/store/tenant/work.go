@@ -46,7 +46,7 @@ func (r *WorkRepo) UpsertEpic(ctx context.Context, epic domain.Epic) (domain.Epi
 		return domain.Epic{}, domain.NewError(domain.ErrCodeValidation, "epic change_name is required")
 	}
 	project := strings.TrimSpace(epic.Project)
-	id := strings.TrimSpace(epic.ID)
+	id := epic.ID.Normalized().String()
 	if id == "" {
 		if project != "" {
 			id = project + ":" + changeName
@@ -77,6 +77,10 @@ func (r *WorkRepo) UpsertEpic(ctx context.Context, epic domain.Epic) (domain.Epi
 	).Scan(&existingID, &createdEpoch)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
+		metaJSON, mErr := marshalJSONObj(epic.Metadata)
+		if mErr != nil {
+			return domain.Epic{}, mErr
+		}
 		_, execErr := r.dbtx.ExecContext(
 			ctx,
 			r.rebind(`
@@ -86,7 +90,7 @@ func (r *WorkRepo) UpsertEpic(ctx context.Context, epic domain.Epic) (domain.Epi
 			`),
 			tid, id, project, changeName, title, epic.Body, string(src),
 			boolToInt(epic.HasSpec), epic.Depth, strings.TrimSpace(epic.SourceDigest),
-			marshalJSONObj(epic.Metadata), nowEpoch, nowEpoch,
+			metaJSON, nowEpoch, nowEpoch,
 		)
 		if execErr != nil {
 			return domain.Epic{}, fmt.Errorf("insert epic %q: %w", id, execErr)
@@ -95,6 +99,10 @@ func (r *WorkRepo) UpsertEpic(ctx context.Context, epic domain.Epic) (domain.Epi
 	case err != nil:
 		return domain.Epic{}, fmt.Errorf("lookup epic %q: %w", id, err)
 	default:
+		metaJSON, mErr := marshalJSONObj(epic.Metadata)
+		if mErr != nil {
+			return domain.Epic{}, mErr
+		}
 		_, execErr := r.dbtx.ExecContext(
 			ctx,
 			r.rebind(`
@@ -103,7 +111,7 @@ func (r *WorkRepo) UpsertEpic(ctx context.Context, epic domain.Epic) (domain.Epi
 				WHERE tenant_id = ? AND id = ?
 			`),
 			title, epic.Body, string(src), boolToInt(epic.HasSpec), epic.Depth,
-			strings.TrimSpace(epic.SourceDigest), marshalJSONObj(epic.Metadata), nowEpoch, tid, existingID,
+			strings.TrimSpace(epic.SourceDigest), metaJSON, nowEpoch, tid, existingID,
 		)
 		if execErr != nil {
 			return domain.Epic{}, fmt.Errorf("update epic %q: %w", existingID, execErr)
@@ -196,7 +204,7 @@ func (r *WorkRepo) CreateStory(ctx context.Context, story domain.Story) (domain.
 		return domain.Story{}, domain.NewError(domain.ErrCodeValidation, fmt.Sprintf("invalid story status %q", status))
 	}
 
-	id := strings.TrimSpace(story.ID)
+	id := story.ID.Normalized().String()
 	if id == "" {
 		id = "story-" + randomHex(6)
 	}
@@ -218,6 +226,22 @@ func (r *WorkRepo) CreateStory(ctx context.Context, story domain.Story) (domain.
 		return domain.Story{}, fmt.Errorf("check story %q: %w", id, err)
 	}
 
+	coversJSON, err := marshalJSONSlice(story.Covers)
+	if err != nil {
+		return domain.Story{}, err
+	}
+	acJSON, err := marshalJSONSlice(story.AcceptanceCriteria)
+	if err != nil {
+		return domain.Story{}, err
+	}
+	delivJSON, err := marshalJSONSlice(story.DeliveredBy)
+	if err != nil {
+		return domain.Story{}, err
+	}
+	metaJSON, err := marshalJSONObj(story.Metadata)
+	if err != nil {
+		return domain.Story{}, err
+	}
 	nowEpoch := timeToEpoch(r.now())
 	_, err = r.dbtx.ExecContext(
 		ctx,
@@ -233,7 +257,7 @@ func (r *WorkRepo) CreateStory(ctx context.Context, story domain.Story) (domain.
 		tid,
 		id,
 		strings.TrimSpace(story.PlanKey),
-		strings.TrimSpace(story.EpicID),
+		story.EpicID.Normalized().String(),
 		strings.TrimSpace(story.Project),
 		strings.TrimSpace(story.ChangeName),
 		strings.TrimSpace(story.StoryKey),
@@ -246,14 +270,14 @@ func (r *WorkRepo) CreateStory(ctx context.Context, story domain.Story) (domain.
 		reviewMode,
 		story.Depth,
 		boolToInt(story.HasSpec),
-		marshalJSONSlice(story.Covers),
-		marshalJSONSlice(story.AcceptanceCriteria),
+		coversJSON,
+		acJSON,
 		strings.TrimSpace(story.StoryDigest),
 		strings.TrimSpace(story.ApprovedDigest),
 		boolToInt(story.NeedsReapproval),
 		strings.TrimSpace(story.Supersedes),
-		marshalJSONSlice(story.DeliveredBy),
-		marshalJSONObj(story.Metadata),
+		delivJSON,
+		metaJSON,
 		strings.TrimSpace(story.CreatedBy),
 		nowEpoch,
 		nowEpoch,
@@ -406,7 +430,7 @@ func (r *WorkRepo) UpdateStoryStatus(ctx context.Context, id string, next domain
 	); err != nil {
 		return domain.Story{}, fmt.Errorf("update story status %q: %w", cur.ID, err)
 	}
-	return getStoryByID(ctx, r.repoBase, tid, cur.ID)
+	return getStoryByID(ctx, r.repoBase, tid, cur.ID.String())
 }
 
 // ReplaceStoryDependencies replaces all outgoing blocker edges for blockedID
@@ -425,7 +449,7 @@ func (r *WorkRepo) ReplaceStoryDependencies(ctx context.Context, blockedID strin
 	}
 	nowEpoch := timeToEpoch(r.now())
 	for _, dep := range deps {
-		blocker := strings.TrimSpace(dep.BlockerID)
+		blocker := dep.BlockerID.Normalized().String()
 		if blocker == "" {
 			return domain.NewError(domain.ErrCodeValidation, "blocker_id is required")
 		}
@@ -526,6 +550,18 @@ func (r *WorkRepo) upsertOpenSpecStory(ctx context.Context, in openSpecStoryInpu
 		if len(in.DeliveredBy) > 0 {
 			initialStatus = domain.StoryStatusDelivered
 		}
+		coversJSON, mErr := marshalJSONSlice(in.Covers)
+		if mErr != nil {
+			return openSpecStorySyncOutcome{}, mErr
+		}
+		acJSON, mErr := marshalJSONSlice(in.AcceptanceCriteria)
+		if mErr != nil {
+			return openSpecStorySyncOutcome{}, mErr
+		}
+		delivJSON, mErr := marshalJSONSlice(in.DeliveredBy)
+		if mErr != nil {
+			return openSpecStorySyncOutcome{}, mErr
+		}
 		if _, execErr := r.dbtx.ExecContext(
 			ctx,
 			r.rebind(`
@@ -540,8 +576,8 @@ func (r *WorkRepo) upsertOpenSpecStory(ctx context.Context, in openSpecStoryInpu
 			tid, in.ID, in.PlanKey, in.EpicID, in.Project, in.ChangeName, in.StoryKey,
 			collapseWhitespace(in.Title), in.Body, in.DeliverableKind, string(initialStatus),
 			in.Repository, in.ReviewMode, in.Depth, boolToInt(in.HasSpec),
-			marshalJSONSlice(in.Covers), marshalJSONSlice(in.AcceptanceCriteria),
-			strings.TrimSpace(in.Digest), in.Supersedes, marshalJSONSlice(in.DeliveredBy),
+			coversJSON, acJSON,
+			strings.TrimSpace(in.Digest), in.Supersedes, delivJSON,
 			nowEpoch, nowEpoch,
 		); execErr != nil {
 			return openSpecStorySyncOutcome{}, fmt.Errorf("insert openspec story %q: %w", in.PlanKey, execErr)
@@ -553,7 +589,7 @@ func (r *WorkRepo) upsertOpenSpecStory(ctx context.Context, in openSpecStoryInpu
 		nextStatus := existing.Status
 		nextNeedsReapproval := existing.NeedsReapproval
 		newDigest := strings.TrimSpace(in.Digest)
-		outcome := openSpecStorySyncOutcome{StoryID: existing.ID}
+		outcome := openSpecStorySyncOutcome{StoryID: existing.ID.String()}
 
 		if existing.StoryDigest == newDigest {
 			outcome.Preserved = true
@@ -574,6 +610,18 @@ func (r *WorkRepo) upsertOpenSpecStory(ctx context.Context, in openSpecStoryInpu
 			}
 		}
 
+		coversJSON, mErr := marshalJSONSlice(in.Covers)
+		if mErr != nil {
+			return openSpecStorySyncOutcome{}, mErr
+		}
+		acJSON, mErr := marshalJSONSlice(in.AcceptanceCriteria)
+		if mErr != nil {
+			return openSpecStorySyncOutcome{}, mErr
+		}
+		delivJSON, mErr := marshalJSONSlice(in.DeliveredBy)
+		if mErr != nil {
+			return openSpecStorySyncOutcome{}, mErr
+		}
 		if _, execErr := r.dbtx.ExecContext(
 			ctx,
 			r.rebind(`
@@ -587,9 +635,9 @@ func (r *WorkRepo) upsertOpenSpecStory(ctx context.Context, in openSpecStoryInpu
 			`),
 			in.EpicID, in.ChangeName, in.StoryKey, collapseWhitespace(in.Title), in.Body,
 			in.DeliverableKind, string(nextStatus), in.Repository, in.ReviewMode,
-			in.Depth, boolToInt(in.HasSpec), marshalJSONSlice(in.Covers),
-			marshalJSONSlice(in.AcceptanceCriteria), newDigest,
-			boolToInt(nextNeedsReapproval), in.Supersedes, marshalJSONSlice(in.DeliveredBy),
+			in.Depth, boolToInt(in.HasSpec), coversJSON,
+			acJSON, newDigest,
+			boolToInt(nextNeedsReapproval), in.Supersedes, delivJSON,
 			nowEpoch, tid, existing.ID,
 		); execErr != nil {
 			return openSpecStorySyncOutcome{}, fmt.Errorf("update openspec story %q: %w", existing.ID, execErr)
@@ -662,9 +710,13 @@ func scanEpic(sc scanner) (domain.Epic, error) {
 	if err != nil {
 		return domain.Epic{}, err
 	}
+	meta, err := unmarshalJSONObj(metaRaw)
+	if err != nil {
+		return domain.Epic{}, fmt.Errorf("decode epic metadata: %w", err)
+	}
 	ep.Source = domain.StorySource(src)
 	ep.HasSpec = hasSpec != 0
-	ep.Metadata = unmarshalJSONObj(metaRaw)
+	ep.Metadata = meta
 	ep.CreatedAt = epochToTime(createdEpoch)
 	ep.UpdatedAt = epochToTime(updatedEpoch)
 	return ep, nil
@@ -686,14 +738,30 @@ func scanStory(sc scanner) (domain.Story, error) {
 	if err != nil {
 		return domain.Story{}, err
 	}
+	covers, err := unmarshalJSONStringSlice(coversRaw)
+	if err != nil {
+		return domain.Story{}, fmt.Errorf("decode story covers: %w", err)
+	}
+	ac, err := unmarshalJSONStringSlice(acRaw)
+	if err != nil {
+		return domain.Story{}, fmt.Errorf("decode story acceptance_criteria: %w", err)
+	}
+	deliv, err := unmarshalJSONStringSlice(delivRaw)
+	if err != nil {
+		return domain.Story{}, fmt.Errorf("decode story delivered_by: %w", err)
+	}
+	meta, err := unmarshalJSONObj(metaRaw)
+	if err != nil {
+		return domain.Story{}, fmt.Errorf("decode story metadata: %w", err)
+	}
 	st.Source = domain.StorySource(src)
 	st.Status = domain.StoryStatus(status)
 	st.HasSpec = hasSpec != 0
 	st.NeedsReapproval = needsReapproval != 0
-	st.Covers = unmarshalJSONStringSlice(coversRaw)
-	st.AcceptanceCriteria = unmarshalJSONStringSlice(acRaw)
-	st.DeliveredBy = unmarshalJSONStringSlice(delivRaw)
-	st.Metadata = unmarshalJSONObj(metaRaw)
+	st.Covers = covers
+	st.AcceptanceCriteria = ac
+	st.DeliveredBy = deliv
+	st.Metadata = meta
 	st.CreatedAt = epochToTime(createdEpoch)
 	st.UpdatedAt = epochToTime(updatedEpoch)
 	return st, nil

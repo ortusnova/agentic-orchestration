@@ -212,7 +212,7 @@ func TestPlanSyncerImportPreserveStaleAndTenantIsolation(t *testing.T) {
 		t.Fatalf("GetStoryByPlanKey approve-buttons: %v", err)
 	}
 
-	uiDeps, err := repoA.Work.ListStoryDependencies(ctx, sUI.ID)
+	uiDeps, err := repoA.Work.ListStoryDependencies(ctx, sUI.ID.String())
 	if err != nil || len(uiDeps) != 1 || uiDeps[0].BlockerID != sAPI.ID || uiDeps[0].Kind != domain.DependencyBlocks {
 		t.Fatalf("unexpected ui story deps: %+v err=%v", uiDeps, err)
 	}
@@ -267,11 +267,11 @@ deliverables:
 	if err != nil || sum3.StoriesStaled != 1 || sum3.StoriesPreserved != 2 {
 		t.Fatalf("SyncOnce #3: %+v err=%v", sum3, err)
 	}
-	sSchema3, _ := repoA.Work.GetStory(ctx, sSchema.ID)
+	sSchema3, _ := repoA.Work.GetStory(ctx, sSchema.ID.String())
 	if sSchema3.Status != domain.StoryStatusDraft || !sSchema3.NeedsReapproval {
 		t.Fatalf("expected modified approved story to reset to draft with needs_reapproval=true, got %+v", sSchema3)
 	}
-	stillNative, err := repoA.Work.GetStory(ctx, nativeStory.ID)
+	stillNative, err := repoA.Work.GetStory(ctx, nativeStory.ID.String())
 	if err != nil || stillNative.Title != "Native operational story" {
 		t.Fatalf("native story altered: %+v err=%v", stillNative, err)
 	}

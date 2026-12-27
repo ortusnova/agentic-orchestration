@@ -23,7 +23,6 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	dispatcher "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/dispatcher/contracts"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
 )
@@ -71,8 +70,6 @@ type Options struct {
 	Config config.Config
 	// Registry maps action names to the steps this worker runs.
 	Registry *Registry
-	// Deliverables holds the adapter registry the steps run against.
-	Deliverables *deliverable.Registry
 	// Probe reads the host, for the labels a registration advertises.
 	Probe hostinfo.Probe
 	// Log receives the worker's diagnostics.
@@ -80,7 +77,10 @@ type Options struct {
 	// TLS is the Pomerium client certificate and trust store; nil builds it
 	// from the configuration's control plane TLS.
 	TLS *tls.Config
-	// DialOptions replace the defaults, for an in-process test.
+	// Transport replaces the default gRPC dial options with an opaque
+	// DialConfig (for in-process tests outside package hatchet).
+	Transport *DialConfig
+	// DialOptions replace the defaults, for an in-process test inside package hatchet.
 	DialOptions []grpc.DialOption
 	// Dial opens a connection; nil is grpc.NewClient.
 	Dial func(target string, opts ...grpc.DialOption) (*grpc.ClientConn, error)
@@ -141,6 +141,12 @@ type Worker struct {
 // labels it advertises and refuses a configuration without Hatchet, without
 // deploy_env, and without steps.
 func NewWorker(opt Options) (*Worker, error) {
+	return NewWorkerWithContext(context.Background(), opt)
+}
+
+// NewWorkerWithContext builds the worker for opt.Config, propagating ctx to
+// any initial host/running-job probes.
+func NewWorkerWithContext(ctx context.Context, opt Options) (*Worker, error) {
 	cfg := opt.Config
 	if cfg.Hatchet == nil {
 		return nil, errors.New("hatchet: worker needs config.hatchet")
@@ -186,7 +192,7 @@ func NewWorker(opt Options) (*Worker, error) {
 	capLabels := BuildCapabilityLabels(cfg, snap)
 	var running []hostinfo.Job
 	if opt.RunningJobs != nil {
-		running = opt.RunningJobs(context.Background())
+		running = opt.RunningJobs(ctx)
 	}
 	initLabels, _ := ApplyHeadroomWithRunning(cloneLabels(capLabels), cfg, snap, running, pg, nowFn())
 	return &Worker{
@@ -352,7 +358,7 @@ func (w *Worker) SetBaselineState(ctx context.Context, name, state string) error
 // applies active runtime baseline state overrides, and immediately pushes the
 // updated labels via UpsertWorkerLabels when connected to Hatchet.
 func (w *Worker) RefreshAndUpsertLabels(ctx context.Context) (WorkerLabels, error) {
-	labels, err := w.RefreshLabels()
+	labels, _, err := w.RefreshLabelsWithPressure(ctx)
 	if err != nil {
 		return labels, err
 	}
@@ -388,6 +394,10 @@ func (w *Worker) Heartbeats() int64 { return w.heartbeats.Load() }
 
 // Steps counts the step runs received.
 func (w *Worker) Steps() int64 { return w.steps.Load() }
+
+// Connected reports whether the worker currently holds an active transport
+// connection to Hatchet.
+func (w *Worker) Connected() bool { return w.Conn() != nil }
 
 // Conn returns the gRPC connection, for the services this worker does not
 // itself call: WorkflowService, EventsService, and v1.V1Dispatcher.
@@ -431,6 +441,9 @@ func (w *Worker) Connect(context.Context) error {
 		}
 	}
 	opts := w.opts.DialOptions
+	if w.opts.Transport != nil && len(w.opts.Transport.opts) > 0 {
+		opts = w.opts.Transport.opts
+	}
 	if opts == nil {
 		var err error
 		if opts, err = dialOptions(w.opts.Config, w.opts.TLS); err != nil {
@@ -507,7 +520,7 @@ func (w *Worker) Run(ctx context.Context) error {
 	stopListen()
 	<-listenDone
 	w.running.Wait()
-	w.deregister(client)
+	w.deregister(ctx, client)
 	<-heartbeatDone
 	w.log.Info("deregistered from hatchet")
 	return nil
@@ -543,8 +556,9 @@ func retryable(code codes.Code) bool {
 	case codes.OK, codes.Unavailable, codes.DeadlineExceeded, codes.ResourceExhausted,
 		codes.Aborted, codes.Internal, codes.Unknown:
 		return true
+	default:
+		return false
 	}
-	return false
 }
 
 // register one time: advertises actions, slots, capability and sticky

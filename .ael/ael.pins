@@ -5,7 +5,7 @@
         "pkg::workclass::overlay_tenant_and_lifecycle_test::TestOpsRepairPresetSingleSourceOfTruthAndRepoToolAgnosticism": {
           "file": "pkg/workclass/overlay_tenant_and_lifecycle_test.go",
           "signature_hash": "3218b1155c08832bca781cff00fc68abee27bf500fac559ef94a041b7af314cf",
-          "body_hash": "bbfe60d65240dafb50f30e6031be5709222c4f2118826aa086b042c560e7420d"
+          "body_hash": "5ac4a8356f18dda5f7ba1782e8629078fe51be0241c93ea97dcf817832aeb74d"
         }
       }
     },
@@ -15,6 +15,35 @@
           "file": "pkg/workclass/presets_test.go",
           "signature_hash": "ec15b32e1feecc86f91ad90d99affa0e03fa16798444f5f79733ae2e41ae2df1",
           "body_hash": "0ce517a894e1c9d734829e20b53db5764c97625cd89cacb898e3b68e0a15ff18"
+        }
+      }
+    },
+    "invariant.always_multitenant_single_config_plane": {
+      "verifier_files": {
+        "control-plane/features/ao_config.feature": {
+          "content_hash": "efc1b8df42870d2e6fdef7050f41bdfaa3607b9cdcc9f53ff82a8cd28fe25301"
+        }
+      },
+      "verifier_symbols": {
+        "control-plane::cmd::ao-control::multi_tenant_test::TestMultiTenantCLIFlagsAndValidation": {
+          "file": "control-plane/cmd/ao-control/multi_tenant_test.go",
+          "signature_hash": "4b561f263022524656c4c0fe6751c0802d67e3341bb3f864356e94edb275fb0d",
+          "body_hash": "d217ce5552b7a9775cc0f9a0f2cac1f7911579fa0ad312c4a31b46819c33044f"
+        },
+        "control-plane::features::godog_test::TestControlPlaneBehavioralFeatures": {
+          "file": "control-plane/features/godog_test.go",
+          "signature_hash": "1517ae6f00e9619f2859851d014f0b86cf2965331afbac5c316233a730b6d2a6",
+          "body_hash": "1bd32867d8d31c4c397378fb4d8053ca87e5639c39d7e66716f0bf467c066028"
+        },
+        "control-plane::internal::aocli::config_test::TestLoadClientConfig_XDGAndPrecedence": {
+          "file": "control-plane/internal/aocli/config_test.go",
+          "signature_hash": "825719f5605d0338e29ec9b6c10cef8c7b5b80fb0a4b13905efe8bf6b6c1dc15",
+          "body_hash": "0f2ab2625f48205f8c673febc54544d4629fc9653fe2828261e2c4ec480da335"
+        },
+        "control-plane::internal::archtest::arch_test::TestArch_PersistenceAndTransportBoundaries": {
+          "file": "control-plane/internal/archtest/arch_test.go",
+          "signature_hash": "b802645e164c490a71d60d2ed0d0cef7266b042f41bc75e43b629b4af41c2491",
+          "body_hash": "388c263aa23b3170eef6a14fd7454ff3ca69640b3b038fbaec4ad09613c83b96"
         }
       }
     },
@@ -42,7 +71,31 @@
         "control-plane::internal::egress::egress_test::TestHostNotAllowed": {
           "file": "control-plane/internal/egress/egress_test.go",
           "signature_hash": "fed5c482b4a9fc1347c07081a8d938d16b222c9169e6a4d8fe5945c902f1ee6f",
-          "body_hash": "a276b84fba19aecd601302a82bfa22f851002d7b8dbaf9cabc1b0ce8f43824dc"
+          "body_hash": "7c06ca3fda590aa418c73a8ac2313c2ae20d18fc4a0c2009527d0226ec3d3174"
+        }
+      }
+    },
+    "invariant.injectable_core_services": {
+      "verifier_files": {
+        "control-plane/features/install_and_admin.feature": {
+          "content_hash": "d0cc9b9d9b3d636563cbc81c57964d1a8b5b32bbac967d777776d8b8ede218d9"
+        }
+      },
+      "verifier_symbols": {
+        "control-plane::cmd::ao-control::main_test::TestControlRoleStartupFailsClosedWhenUnbootstrapped": {
+          "file": "control-plane/cmd/ao-control/main_test.go",
+          "signature_hash": "799f68d6a5273ace8ecf07b984c30a852bd49b359bb3eb359f9fe625148ce060",
+          "body_hash": "36ace8238b1010e80ff43973679628396414877de0b180fa8f882a3495582243"
+        },
+        "control-plane::internal::admin::install_test::TestRunInstall_PreHTTPPlatformAdminAndFailClosedVerify": {
+          "file": "control-plane/internal/admin/install_test.go",
+          "signature_hash": "33848e8716afaf32fe1651f95c46e87d78293f0d615b5d9a3f8693b21809a236",
+          "body_hash": "8cce2aeaebc38cbde4614b4a6af4fb3b3c9365b84cadfd3bc954a03e42753089"
+        },
+        "control-plane::internal::archtest::arch_test::TestArch_PersistenceAndTransportBoundaries": {
+          "file": "control-plane/internal/archtest/arch_test.go",
+          "signature_hash": "b802645e164c490a71d60d2ed0d0cef7266b042f41bc75e43b629b4af41c2491",
+          "body_hash": "388c263aa23b3170eef6a14fd7454ff3ca69640b3b038fbaec4ad09613c83b96"
         }
       }
     },
@@ -51,17 +104,22 @@
         "control-plane::internal::api::http::ao_routes_test::TestAOGateDecisionRBACDualAuditAndHITLSettle": {
           "file": "control-plane/internal/api/http/ao_routes_test.go",
           "signature_hash": "845a24d919e636825b3ff60a0700e11e59d0ff76089ebe89944759114e756c3d",
-          "body_hash": "731bb5fc6f16c13d6ac080dad2dc50e7e0a1c9c0e64321d0745dff2a6d4b6865"
+          "body_hash": "b926dfe432f000f81a762213c48371ef58b22214c019a5506f574b6d24373c7c"
         },
         "control-plane::internal::api::http::auth_test::TestAuthentikForwardAuthAndUntrustedPeerSpoofing": {
           "file": "control-plane/internal/api/http/auth_test.go",
           "signature_hash": "55100c3fb6e7de695ae14446cbeb2fc4d1f4f2a88a5b3749607db23fae695e73",
-          "body_hash": "d90c595ff71256cd8c7ab68d2a93bba85db66c6239aa8f71ddd521a56e9d20e5"
+          "body_hash": "c129928232aa69a0ecefa44ceb30d51e9e6674956a6b486ebd5feba0ec78c5ee"
         },
         "control-plane::internal::api::http::stories_test::TestStories_CRUDAndRBACApprovalAudit": {
           "file": "control-plane/internal/api/http/stories_test.go",
           "signature_hash": "76123e350ebdd90042fcf6060f6625e3cfa39764f2ee10cdd8d5a01313ea2a93",
-          "body_hash": "c83cfe6a5407f20114dceaf0b6ade19250333ca03b07201b571d8188b7ccfcd4"
+          "body_hash": "8f8ec843b0dccfc73ec95b91bf19d18a21c8b037d1d932f1e192d679aef2d9d8"
+        },
+        "control-plane::internal::archtest::arch_test::TestArch_HTTPRoutesAuthCoverage": {
+          "file": "control-plane/internal/archtest/arch_test.go",
+          "signature_hash": "059b0ce14c5b07638cb9c4b49a9ea65975105394451c853601ce0f77ad053ce3",
+          "body_hash": "e0f9821448610a942608fd5914e83c6682d47c405a8692e3bbabdef9b9194bf4"
         }
       }
     },
@@ -70,12 +128,17 @@
         "control-plane::internal::api::store::postgres_rls_all_tables_test::TestPostgresRLSAll24TenantTablesAndImmutability": {
           "file": "control-plane/internal/api/store/postgres_rls_all_tables_test.go",
           "signature_hash": "e30066ebf5a1bf9f5b126afdb8295226440b5d714fb2a32c37649b8b3f036cb8",
-          "body_hash": "1ebcba85b57231b82f80fc0a6de525a317ad075bca99a327aa48044dbfcfce1d"
+          "body_hash": "cb00b812871a0218279cb6fad97098d3fcacbafc034a62786f84bb1a09bffe72"
         },
         "control-plane::internal::api::store::store_test::TestCrossTenantIsolation": {
           "file": "control-plane/internal/api/store/store_test.go",
           "signature_hash": "b26ac0f263471e37dc21741566ab30f18318a669c8784d88e12224cc4bdabba3",
-          "body_hash": "f274543783de2fd00f267a03463b2a868d505d46974e67d3a7e3b038caef87a6"
+          "body_hash": "2503a7895788b763ccc79bed4048151aa2e3fa431da235690941f3d70959262c"
+        },
+        "control-plane::internal::archtest::arch_test::TestArch_PersistenceAndTransportBoundaries": {
+          "file": "control-plane/internal/archtest/arch_test.go",
+          "signature_hash": "b802645e164c490a71d60d2ed0d0cef7266b042f41bc75e43b629b4af41c2491",
+          "body_hash": "388c263aa23b3170eef6a14fd7454ff3ca69640b3b038fbaec4ad09613c83b96"
         }
       }
     },
@@ -84,12 +147,17 @@
         "control-plane::internal::acpgateway::multitenant_isolation_test::TestACPSubPoolAndScopedBreakerAndSandboxKeyTenantIsolation": {
           "file": "control-plane/internal/acpgateway/multitenant_isolation_test.go",
           "signature_hash": "d4661adc4f12239bdae60f520d49ae7eaaedb719baa9aefeb4ca3345f3d13b62",
-          "body_hash": "02350114761e59a0869ab27c0274c23ba05373096963eb21186722d353463f65"
+          "body_hash": "b4163bdb6bdfb4cffc2b9b7010159a2aa622338ae8893e073ba40b0b60778421"
         },
         "control-plane::internal::acpgateway::multitenant_isolation_test::TestOpenBaoMultiTenantPathIsolationAndFailClosed": {
           "file": "control-plane/internal/acpgateway/multitenant_isolation_test.go",
           "signature_hash": "56bf9477843a4d269a542916a3469f0110d11f3f03ad5b8072251eaec092e6e3",
-          "body_hash": "52418e02baa1d6ee25517af80bb7cac8eae82d14fae641f4d185d5dbf237d1bf"
+          "body_hash": "7b993b439367f232d4eedb8adab8e72c8a0e1ce9e26b736d8b5062d76777daac"
+        },
+        "control-plane::internal::egress::security_multitenant_test::TestEgressTenantScopedProviderRoutesAndBreakerIsolation": {
+          "file": "control-plane/internal/egress/security_multitenant_test.go",
+          "signature_hash": "61f0ffe4a9d83288d2e91d823f2500b50984874f412e9e4b2b7928ac6d05d498",
+          "body_hash": "80075b0d3148985c6d07c4b5ee8927fd73e7d6ac33624c827e1a8fb9517da4f5"
         }
       }
     },
@@ -122,11 +190,32 @@
       }
     },
     "invariant.write_to_effect_control_plane_wiring": {
+      "verifier_files": {
+        "control-plane/features/steps_harness_test.go": {
+          "content_hash": "3ddf79e6ebb61829c2b65df1135b6040711fa50e6c7f3ac721cef665307d1f8a"
+        },
+        "control-plane/features/write_to_effect_catalog.feature": {
+          "content_hash": "680de8ba1cdf30ed54063ee31f8903215d3c9ee3ffb59feef1559aeb505682f0"
+        },
+        "control-plane/features/write_to_effect_dataplane_and_governance.feature": {
+          "content_hash": "b4430b56d2004c7ade8c053b920eb726befa6a8eb0bc28335449eb1417f31cc7"
+        }
+      },
       "verifier_symbols": {
         "control-plane::cmd::ao-control::main_test::TestWorkClassConfigFlagInvalidOverlayFailsClosed": {
           "file": "control-plane/cmd/ao-control/main_test.go",
           "signature_hash": "37c3a296a8e51f6ed537ac485ad9446f97c129a63be132b2aa2987437fec80a4",
           "body_hash": "18b81c365b5b1d80dc1f2943728023628b12654d47abd206fb668bd3043670bd"
+        },
+        "control-plane::features::godog_test::TestControlPlaneBehavioralFeatures": {
+          "file": "control-plane/features/godog_test.go",
+          "signature_hash": "1517ae6f00e9619f2859851d014f0b86cf2965331afbac5c316233a730b6d2a6",
+          "body_hash": "1bd32867d8d31c4c397378fb4d8053ca87e5639c39d7e66716f0bf467c066028"
+        },
+        "control-plane::internal::archtest::arch_test::TestArch_WriteToEffectNoDeadEndCatalogResources": {
+          "file": "control-plane/internal/archtest/arch_test.go",
+          "signature_hash": "e7139386c90ab5897add57596a35a5a45ab0281fe62f978e32ea12873238b2b5",
+          "body_hash": "bdbf65888f64cafba06d8d2e8b458f6aba47497226542422b6d30ccd21c40f61"
         }
       }
     },
@@ -135,6 +224,54 @@
         "control-plane::internal::acpgateway::gateway::Gateway::ServeHTTP": {
           "file": "control-plane/internal/acpgateway/gateway.go",
           "signature_hash": "39e01dd62af9ea9ee497b63f647563427e9fd3d114013c982fe87f881a4df407"
+        }
+      }
+    },
+    "component.ao_admin": {
+      "signatures": {
+        "control-plane::internal::admin::install::RunInstall": {
+          "file": "control-plane/internal/admin/install.go",
+          "signature_hash": "2a719b14b2fb97aa5f73009527789c1fb3d7764e000d67b176c9e1e7940b67e1"
+        },
+        "control-plane::internal::admin::install::VerifyBootstrapped": {
+          "file": "control-plane/internal/admin/install.go",
+          "signature_hash": "3fa68e4a2c22794f0b5f485117836dedba2afec0bb2bf4e3743a41d3bd42c568"
+        }
+      }
+    },
+    "component.api_service": {
+      "signatures": {
+        "control-plane::internal::api::service::catalog_service::NewCatalogService": {
+          "file": "control-plane/internal/api/service/catalog_service.go",
+          "signature_hash": "71c979ed1a82bfdfdedd93693122d1d671379681775ed9cea14a39b6be51f012"
+        },
+        "control-plane::internal::api::service::onboarding_service::NewOnboardingService": {
+          "file": "control-plane/internal/api/service/onboarding_service.go",
+          "signature_hash": "770f13f33593f88f3d8b475e66397526dbb783a57128fb6ed11e216dbcdc0736"
+        },
+        "control-plane::internal::api::service::tenant_service::NewTenantService": {
+          "file": "control-plane/internal/api/service/tenant_service.go",
+          "signature_hash": "1c68f5109a123ebbd1d2ae0485c7a211775c42db6a0cbddaa1159ea37a7b5545"
+        }
+      }
+    },
+    "component.api_store_system": {
+      "signatures": {
+        "control-plane::internal::api::store::store::Store::WithTx": {
+          "file": "control-plane/internal/api/store/store.go",
+          "signature_hash": "41bb2ee86e4bd24da731b3cf9fbe1c99247d14a213f80785a1a0ad81db86e3e0"
+        },
+        "control-plane::internal::api::store::system::repos::DBTX": {
+          "file": "control-plane/internal/api/store/system/repos.go",
+          "signature_hash": "512a5c085052d04ce921183dc592424eb0bf768d7ddcc3dc4971e0b228a932c4"
+        }
+      }
+    },
+    "component.api_store_tenant": {
+      "signatures": {
+        "control-plane::internal::api::store::tenant::repos::DBTX": {
+          "file": "control-plane/internal/api/store/tenant/repos.go",
+          "signature_hash": "512a5c085052d04ce921183dc592424eb0bf768d7ddcc3dc4971e0b228a932c4"
         }
       }
     },
@@ -211,7 +348,7 @@
         "control-plane::internal::api::http::auth_test::TestAuthentikForwardAuthAndUntrustedPeerSpoofing": {
           "file": "control-plane/internal/api/http/auth_test.go",
           "signature_hash": "55100c3fb6e7de695ae14446cbeb2fc4d1f4f2a88a5b3749607db23fae695e73",
-          "body_hash": "d90c595ff71256cd8c7ab68d2a93bba85db66c6239aa8f71ddd521a56e9d20e5"
+          "body_hash": "c129928232aa69a0ecefa44ceb30d51e9e6674956a6b486ebd5feba0ec78c5ee"
         }
       }
     },
@@ -249,7 +386,7 @@
         "control-plane::internal::api::http::ao_routes_test::TestAOGateDecisionRBACDualAuditAndHITLSettle": {
           "file": "control-plane/internal/api/http/ao_routes_test.go",
           "signature_hash": "845a24d919e636825b3ff60a0700e11e59d0ff76089ebe89944759114e756c3d",
-          "body_hash": "731bb5fc6f16c13d6ac080dad2dc50e7e0a1c9c0e64321d0745dff2a6d4b6865"
+          "body_hash": "b926dfe432f000f81a762213c48371ef58b22214c019a5506f574b6d24373c7c"
         }
       }
     },
@@ -264,12 +401,12 @@
         "control-plane::internal::api::http::stories_test::TestStories_ApproverMFARequiredAndCSRFEnforced": {
           "file": "control-plane/internal/api/http/stories_test.go",
           "signature_hash": "8545d3d0b497f88951cd43663a73ec193d8698bf61bd498e189ffb750d8e48b8",
-          "body_hash": "8fcdf5aa78f732fee86e24aaa2f24074af5986f982e244674957c5b35de7b7f1"
+          "body_hash": "7c85b4a78be2dc2225d94e22ce7c455e8867ed39ea0ba1170748b027594c93a0"
         },
         "control-plane::internal::api::http::stories_test::TestStories_CRUDAndRBACApprovalAudit": {
           "file": "control-plane/internal/api/http/stories_test.go",
           "signature_hash": "76123e350ebdd90042fcf6060f6625e3cfa39764f2ee10cdd8d5a01313ea2a93",
-          "body_hash": "c83cfe6a5407f20114dceaf0b6ade19250333ca03b07201b571d8188b7ccfcd4"
+          "body_hash": "8f8ec843b0dccfc73ec95b91bf19d18a21c8b037d1d932f1e192d679aef2d9d8"
         }
       }
     },
@@ -284,7 +421,7 @@
         "control-plane::internal::egress::egress_test::TestWorkClassPolicyWiring": {
           "file": "control-plane/internal/egress/egress_test.go",
           "signature_hash": "ead1fa4e764ee5736de4a7987521af8895a24ba8bd2641db704cf9774932116b",
-          "body_hash": "06d3d2bb212d6fbd122ff663ea816bf09c2dd193843476108863a6281c3e2be3"
+          "body_hash": "5fd626808403d4a1166436a636a5fb9e63adc5bee53862ac6622e32448540fc8"
         }
       }
     },
@@ -299,12 +436,12 @@
         "control-plane::internal::egress::egress_test::TestHostNotAllowed": {
           "file": "control-plane/internal/egress/egress_test.go",
           "signature_hash": "fed5c482b4a9fc1347c07081a8d938d16b222c9169e6a4d8fe5945c902f1ee6f",
-          "body_hash": "a276b84fba19aecd601302a82bfa22f851002d7b8dbaf9cabc1b0ce8f43824dc"
+          "body_hash": "7c06ca3fda590aa418c73a8ac2313c2ae20d18fc4a0c2009527d0226ec3d3174"
         },
         "control-plane::internal::egress::egress_test::TestModelRequestThroughNono": {
           "file": "control-plane/internal/egress/egress_test.go",
           "signature_hash": "80598147ab15a8c088dd59f4fed4046356c27fae3af8b023ab67f0d02ab8bdb1",
-          "body_hash": "54e0b4d24c63b6cc3b5f19e051d830b100f9bfa577de1ad92b9450cf3c1d2c88"
+          "body_hash": "0b1fba838aef5312f8a7baf755771f226b212553f8735e53ca3a87c507e0572c"
         }
       }
     },

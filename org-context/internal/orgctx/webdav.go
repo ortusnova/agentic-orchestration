@@ -15,6 +15,16 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
+)
+
+const (
+	// DefaultWebDAVMaxDepth caps recursive PROPFIND directory traversal depth.
+	DefaultWebDAVMaxDepth = 16
+	// DefaultWebDAVMaxCollections caps total WebDAV collections visited in a single space crawl.
+	DefaultWebDAVMaxCollections = 500
 )
 
 // WebDAVSpaceConfig configures one OpenCloud/WebDAV space for ACL-filtered indexing.
@@ -36,6 +46,8 @@ type WebDAVSpaceConfig struct {
 	ChunkOverlapLines int      `json:"chunk_overlap_lines,omitempty"`
 	TokenEnv          string   `json:"token_env,omitempty"`
 	TokenFile         string   `json:"token_file,omitempty"`
+	MaxDepth          int      `json:"max_depth,omitempty"`
+	MaxCollections    int      `json:"max_collections,omitempty"`
 }
 
 // LoadWebDAVSpacesConfig parses a JSON array or {"spaces": [...]} / {"webdav_spaces": [...]}.
@@ -73,7 +85,7 @@ func LoadWebDAVSpacesConfig(cfgPath string) ([]WebDAVSpaceConfig, error) {
 }
 
 func normalizeWebDAVSpace(sp *WebDAVSpaceConfig) error {
-	tid, err := ValidateTenantID(defaultStr(sp.TenantID, DefaultTenantID))
+	tid, err := ValidateTenantID(sp.TenantID)
 	if err != nil {
 		return &IndexerConfigError{Message: fmt.Sprintf("space %q: %v", sp.SpaceID, err)}
 	}
@@ -165,7 +177,18 @@ type WebDAVSpaceIndexer struct {
 // NewWebDAVSpaceIndexer creates a WebDAVSpaceIndexer.
 func NewWebDAVSpaceIndexer(store ContextStore, embedder Embedder, env map[string]string, redactor *SecretRedactor, httpClient *http.Client, logger *slog.Logger) *WebDAVSpaceIndexer {
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: 30 * time.Second}
+		httpClient = httpx.NewOutboundClient(httpx.OutboundPolicy{
+			Timeout:              30 * time.Second,
+			AllowPrivateNetworks: true,
+			AllowLoopback:        false,
+			RedirectMode:         httpx.RedirectSameOrigin,
+		})
+	} else {
+		cloned := *httpClient
+		if cloned.CheckRedirect == nil {
+			cloned.CheckRedirect = httpx.SameOriginCheckRedirect(httpx.DefaultMaxRedirects)
+		}
+		httpClient = &cloned
 	}
 	if redactor == nil {
 		redactor = NewSecretRedactor()
@@ -235,15 +258,15 @@ func (w *WebDAVSpaceIndexer) IndexSpace(ctx context.Context, sp WebDAVSpaceConfi
 	}
 
 	token := w.resolveToken(sp)
-	if token != "" {
-		w.redactor.AddSecrets(token)
+	if !token.IsEmpty() {
+		w.redactor.AddSecretValues(token)
 	}
 
 	rootURL := sp.WebDAVURL
 	if sp.Subpath != "" {
 		rootURL = rootURL + "/" + sp.Subpath
 	}
-	entries, err := w.walkWebDAV(ctx, rootURL, token)
+	entries, err := w.walkWebDAV(ctx, rootURL, token, sp.MaxDepth, sp.MaxCollections)
 	if err != nil {
 		return rep, err
 	}
@@ -447,26 +470,26 @@ func (w *WebDAVSpaceIndexer) collectReusableEmbeddings(ctx context.Context, tena
 	}
 }
 
-func (w *WebDAVSpaceIndexer) resolveToken(sp WebDAVSpaceConfig) string {
+func (w *WebDAVSpaceIndexer) resolveToken(sp WebDAVSpaceConfig) secret.Secret {
 	if sp.TokenFile != "" {
-		if tok, err := ReadTokenFromEnvOrFile("", sp.TokenFile); err == nil && tok != "" {
+		if tok, err := ReadTokenFromEnvOrFile("", sp.TokenFile); err == nil && !tok.IsEmpty() {
 			return tok
 		}
 	}
 	if sp.TokenEnv != "" {
 		if tok := strings.TrimSpace(w.env[sp.TokenEnv]); tok != "" {
-			return tok
+			return secret.New(tok)
 		}
 	}
 	if tok := strings.TrimSpace(w.env["ORG_CONTEXT_WEBDAV_TOKEN"]); tok != "" {
-		return tok
+		return secret.New(tok)
 	}
 	if f := strings.TrimSpace(w.env["ORG_CONTEXT_WEBDAV_TOKEN_FILE"]); f != "" {
-		if tok, err := ReadTokenFromEnvOrFile("", f); err == nil && tok != "" {
+		if tok, err := ReadTokenFromEnvOrFile("", f); err == nil && !tok.IsEmpty() {
 			return tok
 		}
 	}
-	return ""
+	return secret.Secret{}
 }
 
 const propfindBody = `<?xml version="1.0" encoding="utf-8"?>
@@ -500,28 +523,40 @@ type davProp struct {
 	ContentLength int64  `xml:"getcontentlength"`
 }
 
-func (w *WebDAVSpaceIndexer) walkWebDAV(ctx context.Context, rootURL, token string) ([]davEntry, error) {
+type davQueueItem struct {
+	url   string
+	depth int
+}
+
+func (w *WebDAVSpaceIndexer) walkWebDAV(ctx context.Context, rootURL string, token secret.Secret, maxDepth, maxCollections int) ([]davEntry, error) {
+	if maxDepth <= 0 {
+		maxDepth = DefaultWebDAVMaxDepth
+	}
+	if maxCollections <= 0 {
+		maxCollections = DefaultWebDAVMaxCollections
+	}
 	baseURL, err := url.Parse(rootURL)
 	if err != nil {
 		return nil, &IndexerError{Message: "parse webdav root URL", Err: err}
 	}
 	rootPath := strings.TrimRight(baseURL.Path, "/")
-	queue := []string{rootURL}
+	queue := []davQueueItem{{url: rootURL, depth: 0}}
 	visited := map[string]struct{}{rootPath: {}}
+	collectionsVisited := 1
 	var files []davEntry
 
 	for len(queue) > 0 {
-		curURL := queue[0]
+		cur := queue[0]
 		queue = queue[1:]
 
-		req, err := http.NewRequestWithContext(ctx, "PROPFIND", curURL, strings.NewReader(propfindBody))
+		req, err := http.NewRequestWithContext(ctx, "PROPFIND", cur.url, strings.NewReader(propfindBody))
 		if err != nil {
 			return nil, &IndexerError{Message: "build PROPFIND request", Err: err}
 		}
 		req.Header.Set("Depth", "1")
 		req.Header.Set("Content-Type", "application/xml; charset=utf-8")
-		if token != "" {
-			req.Header.Set("Authorization", "Bearer "+token)
+		if !token.IsEmpty() {
+			req.Header.Set("Authorization", "Bearer "+token.Expose())
 		}
 		resp, err := w.httpClient.Do(req) // #nosec G704 -- operator-configured WebDAV endpoint
 		if err != nil {
@@ -540,7 +575,7 @@ func (w *WebDAVSpaceIndexer) walkWebDAV(ctx context.Context, rootURL, token stri
 		if err := xml.Unmarshal(raw, &ms); err != nil {
 			return nil, &IndexerError{Message: "parse PROPFIND XML", Err: err}
 		}
-		curParsed, _ := url.Parse(curURL)
+		curParsed, _ := url.Parse(cur.url)
 		curPath := strings.TrimRight(curParsed.Path, "/")
 
 		for _, item := range ms.Responses {
@@ -568,8 +603,16 @@ func (w *WebDAVSpaceIndexer) walkWebDAV(ctx context.Context, rootURL, token stri
 			}
 			if isCol {
 				if _, seen := visited[itemPath]; !seen {
+					nextDepth := cur.depth + 1
+					if nextDepth > maxDepth {
+						return nil, &IndexerError{Message: fmt.Sprintf("webdav crawl exceeded maximum depth (%d)", maxDepth)}
+					}
+					collectionsVisited++
+					if collectionsVisited > maxCollections {
+						return nil, &IndexerError{Message: fmt.Sprintf("webdav crawl exceeded maximum collections (%d)", maxCollections)}
+					}
 					visited[itemPath] = struct{}{}
-					queue = append(queue, confined.String())
+					queue = append(queue, davQueueItem{url: confined.String(), depth: nextDepth})
 				}
 				continue
 			}
@@ -616,13 +659,13 @@ func confineWebDAVHref(baseURL *url.URL, rootPath, rawHref string) (*url.URL, st
 	return resolved, rel, true
 }
 
-func (w *WebDAVSpaceIndexer) fetchFile(ctx context.Context, fileURL, token string, maxBytes int) ([]byte, error) {
+func (w *WebDAVSpaceIndexer) fetchFile(ctx context.Context, fileURL string, token secret.Secret, maxBytes int) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fileURL, http.NoBody)
 	if err != nil {
 		return nil, err
 	}
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
+	if !token.IsEmpty() {
+		req.Header.Set("Authorization", "Bearer "+token.Expose())
 	}
 	resp, err := w.httpClient.Do(req) // #nosec G704 -- confined to operator-configured WebDAV base URL
 	if err != nil {

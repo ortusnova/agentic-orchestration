@@ -16,6 +16,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/telemetry"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/telemetry/otlp"
 	"github.com/ortusnova/agentic-orchestration/acp-broker/internal/transport"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestHumanFirstInteractiveModeDirectPromptAndOTLP(t *testing.T) {
@@ -165,7 +166,7 @@ func TestHumanFirstInteractiveModeDirectPromptAndOTLP(t *testing.T) {
 	}
 
 	// Serve HTTP /events and /commands and verify direct prompt without prior interrupt.
-	httpTransport, err := transport.NewHTTP(b, transport.HTTPConfig{Token: "viewer-secret"})
+	httpTransport, err := transport.NewHTTP(b, transport.HTTPConfig{Token: secret.New("viewer-secret")})
 	if err != nil {
 		t.Fatalf("NewHTTP: %v", err)
 	}

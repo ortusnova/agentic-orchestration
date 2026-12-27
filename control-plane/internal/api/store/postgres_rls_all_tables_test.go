@@ -8,6 +8,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -15,6 +17,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/tenant"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
 )
 
 var all24TenantTables = []string{
@@ -52,6 +55,30 @@ var all5AppendOnlyTables = []string{
 	"usage_records",
 }
 
+var explicitPublicSystemTables = map[string]bool{
+	"schema_migrations":  true,
+	"tenants":            true,
+	"tenant_memberships": true,
+	"control_tokens":     true,
+}
+
+func requirePostgresTestsEnabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("AO_REQUIRE_POSTGRES_TESTS"))) {
+	case "1", "true":
+		return true
+	default:
+		return false
+	}
+}
+
+func skipOrFatalPostgresUnavailable(t *testing.T, format string, args ...any) {
+	t.Helper()
+	if requirePostgresTestsEnabled() {
+		t.Fatalf("AO_REQUIRE_POSTGRES_TESTS is enabled: "+format, args...)
+	}
+	t.Skipf(format, args...)
+}
+
 // startTestPostgres returns (adminURL, runtimeURL) against either
 // AO_TEST_POSTGRES_ADMIN_URL (preferred when AO_TEST_POSTGRES_URL points to a
 // strict NOSUPERUSER NOBYPASSRLS runtime role), AO_TEST_POSTGRES_URL, or an
@@ -68,11 +95,11 @@ func startTestPostgres(t *testing.T) (adminURL, runtimeURL string) {
 
 	initdbBin, err := exec.LookPath("initdb")
 	if err != nil {
-		t.Skipf("AO_TEST_POSTGRES_URL not set and initdb not on PATH: %v", err)
+		skipOrFatalPostgresUnavailable(t, "AO_TEST_POSTGRES_URL not set and initdb not on PATH: %v", err)
 	}
 	pgCtlBin, err := exec.LookPath("pg_ctl")
 	if err != nil {
-		t.Skipf("AO_TEST_POSTGRES_URL not set and pg_ctl not on PATH: %v", err)
+		skipOrFatalPostgresUnavailable(t, "AO_TEST_POSTGRES_URL not set and pg_ctl not on PATH: %v", err)
 	}
 
 	// Use a short directory under /tmp so Unix socket sun_path stays well under 107 bytes.
@@ -218,28 +245,97 @@ func TestPostgresRLSAll24TenantTablesAndImmutability(t *testing.T) {
 		t.Fatalf("expected NOSUPERUSER NOBYPASSRLS role, got super=%v bypassrls=%v", isSuper, canBypass)
 	}
 
-	// 2. Confirm all 7 migrations applied.
+	// 2. Confirm all 9 migrations applied.
 	applied, err := st.AppliedMigrations(ctx)
 	if err != nil {
 		t.Fatalf("AppliedMigrations: %v", err)
 	}
-	if len(applied) < 7 || applied[len(applied)-1].Version != 7 {
-		t.Fatalf("expected migrations 1..7 applied, got %+v", applied)
+	if len(applied) < 9 || applied[len(applied)-1].Version != 9 {
+		t.Fatalf("expected migrations 1..9 applied, got %+v", applied)
 	}
 
-	// 3. Confirm EVERY SINGLE ONE of the 24 tenant tables has ENABLE + FORCE ROW LEVEL SECURITY.
-	for _, tbl := range all24TenantTables {
-		var rlsEnabled, rlsForced bool
-		if err := st.db.QueryRowContext(
-			ctx,
-			"SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = $1 AND relnamespace = 'public'::regnamespace",
-			tbl,
-		).Scan(&rlsEnabled, &rlsForced); err != nil {
-			t.Fatalf("check pg_class RLS for %s: %v", tbl, err)
+	// 3. Dynamically inspect EVERY table in schema 'public' via pg_tables/pg_class/
+	// pg_attribute/pg_policies so any newly added table lacking tenant_id NOT NULL,
+	// ENABLE/FORCE RLS, or an active RLS policy fails closed immediately.
+	rows, err := st.db.QueryContext(ctx, `
+		SELECT
+			t.tablename,
+			c.relrowsecurity,
+			c.relforcerowsecurity,
+			EXISTS (
+				SELECT 1
+				FROM pg_attribute a
+				WHERE a.attrelid = c.oid
+				  AND a.attname = 'tenant_id'
+				  AND a.attnum > 0
+				  AND NOT a.attisdropped
+				  AND a.attnotnull
+			) AS has_not_null_tenant_id,
+			(
+				SELECT COUNT(*)
+				FROM pg_policies p
+				WHERE p.schemaname = t.schemaname
+				  AND p.tablename = t.tablename
+			) AS policy_count
+		FROM pg_tables t
+		JOIN pg_namespace n ON n.nspname = t.schemaname
+		JOIN pg_class c ON c.relnamespace = n.oid AND c.relname = t.tablename
+		WHERE t.schemaname = 'public'
+		ORDER BY t.tablename
+	`)
+	if err != nil {
+		t.Fatalf("query public tables for dynamic RLS audit: %v", err)
+	}
+	defer func() { _ = rows.Close() }()
+
+	seenSystem := make(map[string]bool, len(explicitPublicSystemTables))
+	var dynamicTenantTables []string
+	var rlsViolations []string
+	for rows.Next() {
+		var (
+			tbl                string
+			rlsEnabled         bool
+			rlsForced          bool
+			hasNotNullTenantID bool
+			policyCount        int
+		)
+		if err := rows.Scan(&tbl, &rlsEnabled, &rlsForced, &hasNotNullTenantID, &policyCount); err != nil {
+			t.Fatalf("scan public table RLS metadata: %v", err)
+		}
+		if explicitPublicSystemTables[tbl] {
+			seenSystem[tbl] = true
+			continue
+		}
+		dynamicTenantTables = append(dynamicTenantTables, tbl)
+		if !hasNotNullTenantID {
+			rlsViolations = append(rlsViolations, fmt.Sprintf("table %s missing NOT NULL tenant_id column", tbl))
 		}
 		if !rlsEnabled || !rlsForced {
-			t.Fatalf("table %s missing ENABLE/FORCE RLS: enabled=%v forced=%v", tbl, rlsEnabled, rlsForced)
+			rlsViolations = append(rlsViolations, fmt.Sprintf("table %s missing ENABLE/FORCE RLS: enabled=%v forced=%v", tbl, rlsEnabled, rlsForced))
 		}
+		if policyCount < 1 {
+			rlsViolations = append(rlsViolations, fmt.Sprintf("table %s has 0 active RLS policies in pg_policies", tbl))
+		}
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("iterate public table RLS metadata: %v", err)
+	}
+	for sysTbl := range explicitPublicSystemTables {
+		if !seenSystem[sysTbl] {
+			rlsViolations = append(rlsViolations, fmt.Sprintf("allowlisted system table %s not found in schema public", sysTbl))
+		}
+	}
+	if len(rlsViolations) > 0 {
+		t.Fatalf("dynamic PostgreSQL RLS schema audit failed:\n- %s", strings.Join(rlsViolations, "\n- "))
+	}
+
+	// Ensure the explicit seed/test list all24TenantTables stays strictly in sync
+	// with the dynamically discovered tenant tables so nothing can drift silently.
+	expectedTenantTables := slices.Clone(all24TenantTables)
+	sort.Strings(expectedTenantTables)
+	sort.Strings(dynamicTenantTables)
+	if !slices.Equal(dynamicTenantTables, expectedTenantTables) {
+		t.Fatalf("all24TenantTables drifted from dynamic public tenant tables:\n  dynamic = %v\n  listed  = %v", dynamicTenantTables, expectedTenantTables)
 	}
 
 	// 4. Seed two tenants via Store.System.
@@ -372,11 +468,11 @@ func TestSQLiteParityImmutabilityConstraintsAndReentrancy(t *testing.T) {
 
 func seedAll24TablesForTenant(t *testing.T, ctx context.Context, st *Store, tid domain.TenantID, now time.Time) {
 	t.Helper()
-	approver := domain.Principal{
+	approver := authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
 		Issuer: "oidc", Subject: "approver@example.test", Name: "Approver",
 		TenantID: tid, Roles: []domain.Role{domain.RoleOperator, domain.RolePlanner, domain.RoleApprover},
 		AuthMethod: domain.AuthMethodOIDC, AMR: []string{"mfa"},
-	}
+	})
 
 	if err := st.WithTx(ctx, tid, func(r tenant.Repos) error {
 		// 1. deliveries
@@ -441,7 +537,7 @@ func seedAll24TablesForTenant(t *testing.T, ctx context.Context, st *Store, tid 
 		}); err != nil {
 			return fmt.Errorf("interactive_session_grants: %w", err)
 		}
-		if _, err := r.Sessions.AppendSessionEvent(ctx, sess.ID, "started", map[string]any{"k": "v"}); err != nil {
+		if _, err := r.Sessions.AppendSessionEvent(ctx, sess.ID.String(), "started", map[string]any{"k": "v"}); err != nil {
 			return fmt.Errorf("interactive_session_events: %w", err)
 		}
 		// 11. user_provider_connections
@@ -737,19 +833,54 @@ func verifyCompositeTenantConstraints(t *testing.T, ctx context.Context, st *Sto
 		t.Fatalf("(%s) expected composite tenant FK/trigger to block story referencing tenantA epic", st.Dialect())
 	}
 
-	// 2. story_dependencies referencing a cross-tenant or missing story MUST FAIL.
+	// 2. story_dependencies:
+	//    (a) blocked_id pointing to another tenant's story OR a nonexistent story
+	//        MUST FAIL identically (no cross-tenant attachment and no oracle).
+	//    (b) blocker_id pointing to another tenant's story vs a nonexistent story
+	//        MUST behave identically (zero cross-tenant existence oracle: Tenant B
+	//        cannot distinguish whether an arbitrary ID belongs to Tenant A vs
+	//        does not exist, and Tenant B still cannot read Tenant A's story).
+	errBlockedCross := st.WithTx(ctx, tenantB, func(r tenant.Repos) error {
+		return r.Work.ReplaceStoryDependencies(ctx, "s-rls-1", []domain.StoryDependency{
+			{BlockerID: "s-beta-0", BlockedID: "s-rls-1", Kind: domain.DependencyBlocks},
+		})
+	})
+	errBlockedMissing := st.WithTx(ctx, tenantB, func(r tenant.Repos) error {
+		return r.Work.ReplaceStoryDependencies(ctx, "s-nonexistent-999", []domain.StoryDependency{
+			{BlockerID: "s-beta-0", BlockedID: "s-nonexistent-999", Kind: domain.DependencyBlocks},
+		})
+	})
+	if errBlockedCross == nil || errBlockedMissing == nil {
+		t.Fatalf("(%s) expected blocked_id FK violation for both cross-tenant and missing story: cross=%v missing=%v", st.Dialect(), errBlockedCross, errBlockedMissing)
+	}
+
 	err = st.WithTx(ctx, tenantB, func(r tenant.Repos) error {
 		if _, err := r.Work.CreateStory(ctx, domain.Story{
 			ID: "s-beta-1", Project: "proj-b", Title: "Beta story", Source: domain.StorySourceNative,
 		}); err != nil {
 			return err
 		}
-		return r.Work.ReplaceStoryDependencies(ctx, "s-beta-1", []domain.StoryDependency{
+		// Probing tenantA's story ID ("s-rls-1") vs a nonexistent ID MUST produce
+		// the exact same result (both allowed as unresolved forward refs in tenantB)
+		// without leaking any cross-tenant existence signal.
+		if err := r.Work.ReplaceStoryDependencies(ctx, "s-beta-1", []domain.StoryDependency{
 			{BlockerID: "s-rls-1", BlockedID: "s-beta-1", Kind: domain.DependencyBlocks},
-		})
+		}); err != nil {
+			return fmt.Errorf("probing tenantA story id behaved differently from nonexistent id: %w", err)
+		}
+		if err := r.Work.ReplaceStoryDependencies(ctx, "s-beta-1", []domain.StoryDependency{
+			{BlockerID: "s-nonexistent-999", BlockedID: "s-beta-1", Kind: domain.DependencyBlocks},
+		}); err != nil {
+			return fmt.Errorf("nonexistent forward ref failed: %w", err)
+		}
+		// Tenant B still cannot read Tenant A's story.
+		if _, err := r.Work.GetStory(ctx, "s-rls-1"); !domain.IsCode(err, domain.ErrCodeNotFound) {
+			return fmt.Errorf("tenantB read tenantA story: err=%v, want ErrCodeNotFound", err)
+		}
+		return nil
 	})
-	if err == nil {
-		t.Fatalf("(%s) expected composite tenant FK/trigger to block cross-tenant story dependency", st.Dialect())
+	if err != nil {
+		t.Fatalf("(%s) story_dependencies oracle isolation check failed: %v", st.Dialect(), err)
 	}
 
 	// 3. hitl_approvals referencing a non-existent or cross-tenant approval_audit_id MUST FAIL.
@@ -779,6 +910,25 @@ func verifyCompositeTenantConstraints(t *testing.T, ctx context.Context, st *Sto
 
 func verifyReentrancyGuard(t *testing.T, ctx context.Context, st *Store, tid domain.TenantID) {
 	t.Helper()
+	if st.Dialect() != DialectSQLite {
+		// On PostgreSQL, the runtime.Stack() goroutine-ID re-entrancy guard is
+		// intentionally disabled to avoid per-transaction stack-capture overhead.
+		// Verify zero activeTxCount tracking and clean transaction execution.
+		if err := st.WithTx(ctx, tid, func(tenant.Repos) error {
+			if st.activeTxCount.Load() != 0 || st.isSameGoroutineActiveTx() {
+				t.Fatalf("(postgres) expected zero activeTx tracking inside WithTx")
+			}
+			return st.Read(ctx, tid, func(tenant.Repos) error {
+				if st.activeTxCount.Load() != 0 || st.isSameGoroutineActiveTx() {
+					t.Fatalf("(postgres) expected zero activeTx tracking inside Read")
+				}
+				return nil
+			})
+		}); err != nil {
+			t.Fatalf("(%s) postgres tx with zero stack tracking failed: %v", st.Dialect(), err)
+		}
+		return
+	}
 	if err := st.WithTx(ctx, tid, func(tenant.Repos) error {
 		return st.Read(ctx, tid, func(tenant.Repos) error { return nil })
 	}); !domain.IsCode(err, domain.ErrCodeValidation) {
@@ -794,10 +944,174 @@ func verifyReentrancyGuard(t *testing.T, ctx context.Context, st *Store, tid dom
 	}); !domain.IsCode(err, domain.ErrCodeValidation) {
 		t.Fatalf("(%s) nested Read inside System = %v, want ErrCodeValidation", st.Dialect(), err)
 	}
-	// Context-propagated guard blocks even across goroutines.
-	activeCtx := WithActiveTxContext(ctx)
-	if err := st.Read(activeCtx, tid, func(tenant.Repos) error { return nil }); !domain.IsCode(err, domain.ErrCodeValidation) {
-		t.Fatalf("(%s) Read with WithActiveTxContext = %v, want ErrCodeValidation", st.Dialect(), err)
+	if err := st.System(ctx, func(system.Repos) error {
+		return st.System(ctx, func(system.Repos) error { return nil })
+	}); !domain.IsCode(err, domain.ErrCodeValidation) {
+		t.Fatalf("(%s) nested System inside System = %v, want ErrCodeValidation", st.Dialect(), err)
+	}
+}
+
+func TestPostgresMigration009SecurityAndImmutability(t *testing.T) {
+	ctx := context.Background()
+	adminURL, runtimeURL := startTestPostgres(t)
+
+	now := time.Date(2026, 4, 20, 12, 0, 0, 0, time.UTC)
+	st, err := Open(ctx, Config{
+		DatabaseURL: runtimeURL,
+		Now:         func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("Open runtime NOBYPASSRLS store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	tenantA := domain.TenantID("tenant-m009-a")
+	tenantB := domain.TenantID("tenant-m009-b")
+	if err := st.System(ctx, func(sys system.Repos) error {
+		if _, err := sys.Tenants.UpsertTenant(ctx, domain.Tenant{ID: tenantA, Slug: "m009-a", Name: "M009 A", Status: domain.TenantStatusActive}); err != nil {
+			return err
+		}
+		if _, err := sys.Tenants.UpsertTenant(ctx, domain.Tenant{ID: tenantB, Slug: "m009-b", Name: "M009 B", Status: domain.TenantStatusActive}); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed tenants: %v", err)
+	}
+
+	seedAll24TablesForTenant(t, ctx, st, tenantA, now)
+	verifyPostgresTruncateGuardsAndNoSecurityDefinerOracle(t, ctx, adminURL, st.db)
+	verifyCompositeTenantConstraints(t, ctx, st, tenantA, tenantB)
+}
+
+func TestPostgresPoolLimitsAndConcurrentHAMigrateAdvisoryLock(t *testing.T) {
+	ctx := context.Background()
+	adminURL, _ := startTestPostgres(t)
+
+	// Verify MaxOpenConns=1 does not deadlock Store.Migrate because migration
+	// queries and transactions execute directly on the advisory lock connection.
+	stSingle, err := Open(ctx, Config{
+		DatabaseURL:  adminURL,
+		MaxOpenConns: 1,
+		MaxIdleConns: 1,
+	})
+	if err != nil {
+		t.Fatalf("Open postgres store with MaxOpenConns=1: %v", err)
+	}
+	if err := stSingle.Migrate(ctx); err != nil {
+		_ = stSingle.Close()
+		t.Fatalf("Migrate with MaxOpenConns=1 deadlocked/failed: %v", err)
+	}
+	if got := stSingle.db.Stats().MaxOpenConnections; got != 1 {
+		_ = stSingle.Close()
+		t.Fatalf("MaxOpenConnections = %d, want 1", got)
+	}
+	_ = stSingle.Close()
+
+	// Open with custom pool bounds and verify db.Stats().MaxOpenConnections reflects config.
+	st, err := Open(ctx, Config{
+		DatabaseURL:     adminURL,
+		MaxOpenConns:    12,
+		MaxIdleConns:    4,
+		ConnMaxLifetime: 10 * time.Minute,
+		ConnMaxIdleTime: 2 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("Open postgres store with pool limits: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	if got := st.db.Stats().MaxOpenConnections; got != 12 {
+		t.Fatalf("MaxOpenConnections = %d, want 12", got)
+	}
+
+	// Verify default pool limits when unset.
+	stDefault, err := Open(ctx, Config{DatabaseURL: adminURL})
+	if err != nil {
+		t.Fatalf("Open postgres store with default pool limits: %v", err)
+	}
+	defer func() { _ = stDefault.Close() }()
+	if got := stDefault.db.Stats().MaxOpenConnections; got != defaultPostgresMaxOpenConns {
+		t.Fatalf("default MaxOpenConnections = %d, want %d", got, defaultPostgresMaxOpenConns)
+	}
+
+	// Verify concurrent Store.Migrate calls serialize cleanly via pg_advisory_lock.
+	errCh := make(chan error, 4)
+	for range 4 {
+		go func() {
+			errCh <- st.Migrate(ctx)
+		}()
+	}
+	for range 4 {
+		if mErr := <-errCh; mErr != nil {
+			t.Fatalf("concurrent Migrate failed: %v", mErr)
+		}
+	}
+}
+
+func verifyPostgresTruncateGuardsAndNoSecurityDefinerOracle(t *testing.T, ctx context.Context, adminURL string, runtimeDB *sql.DB) {
+	t.Helper()
+
+	// 1. Dynamically verify story_dependencies_tenant_fk_check is SECURITY INVOKER (prosecdef = false).
+	var isSecDef bool
+	if err := runtimeDB.QueryRowContext(ctx, `
+		SELECT p.prosecdef
+		FROM pg_proc p
+		JOIN pg_namespace n ON n.oid = p.pronamespace
+		WHERE n.nspname = 'public' AND p.proname = 'story_dependencies_tenant_fk_check'
+	`).Scan(&isSecDef); err != nil {
+		t.Fatalf("query pg_proc for story_dependencies_tenant_fk_check: %v", err)
+	}
+	if isSecDef {
+		t.Fatal("story_dependencies_tenant_fk_check MUST be SECURITY INVOKER (prosecdef=false), got SECURITY DEFINER")
+	}
+
+	// 2. Dynamically verify BEFORE TRUNCATE statement triggers exist in pg_trigger
+	//    on ALL 5 append-only tables AND tenants.
+	protectedTables := append(slices.Clone(all5AppendOnlyTables), "tenants")
+	for _, tbl := range protectedTables {
+		var trigCount int
+		// tgtype bitmask in PostgreSQL: BEFORE=2, TRUNCATE=32 (row=1 unset for statement-level).
+		if err := runtimeDB.QueryRowContext(ctx, `
+			SELECT COUNT(*)
+			FROM pg_trigger tg
+			JOIN pg_class c ON c.oid = tg.tgrelid
+			JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname = 'public'
+			  AND c.relname = $1
+			  AND NOT tg.tgisinternal
+			  AND (tg.tgtype & 2) <> 0
+			  AND (tg.tgtype & 32) <> 0
+		`, tbl).Scan(&trigCount); err != nil {
+			t.Fatalf("query pg_trigger for BEFORE TRUNCATE on %s: %v", tbl, err)
+		}
+		if trigCount < 1 {
+			t.Fatalf("table %s missing BEFORE TRUNCATE trigger in pg_trigger", tbl)
+		}
+	}
+
+	// 3. Execute live TRUNCATE against BOTH admin (table owner/superuser, proving
+	//    the trigger itself rejects TRUNCATE rather than permission denied) AND
+	//    the runtime NOBYPASSRLS role on all 5 append-only tables + tenants.
+	adminDB, err := sql.Open("pgx", adminURL)
+	if err != nil {
+		t.Fatalf("open admin DB for live TRUNCATE test: %v", err)
+	}
+	defer func() { _ = adminDB.Close() }()
+
+	for _, tbl := range protectedTables {
+		t.Run("TruncateBlocked_"+tbl, func(t *testing.T) {
+			if _, err := adminDB.ExecContext(ctx, fmt.Sprintf("TRUNCATE TABLE %s CASCADE", tbl)); err == nil {
+				t.Fatalf("TRUNCATE TABLE %s CASCADE SUCCEEDED as admin — BEFORE TRUNCATE trigger missing or broken!", tbl)
+			} else {
+				msg := strings.ToLower(err.Error())
+				if !strings.Contains(msg, "append-only") && !strings.Contains(msg, "cannot be truncated") {
+					t.Fatalf("expected BEFORE TRUNCATE trigger exception on %s, got: %v", tbl, err)
+				}
+			}
+			if _, err := runtimeDB.ExecContext(ctx, fmt.Sprintf("TRUNCATE TABLE %s", tbl)); err == nil {
+				t.Fatalf("TRUNCATE TABLE %s SUCCEEDED as runtime role!", tbl)
+			}
+		})
 	}
 }
 

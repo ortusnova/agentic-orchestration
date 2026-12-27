@@ -13,13 +13,13 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/daemon"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/engineering"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/interactive"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine/fakemachine"
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/workspace"
 )
 
@@ -58,8 +58,7 @@ func baseDoc(stateDir string, extra map[string]any) map[string]any {
 }
 
 // TestRuntimeWithoutHatchetIsNil checks that a configuration with no
-// Hatchet block builds no runtime and no worker, so Sortie polling is all
-// the daemon runs.
+// Hatchet block builds no runtime and no worker.
 func TestRuntimeWithoutHatchetIsNil(t *testing.T) {
 	t.Parallel()
 	cfg := parse(t, baseDoc(t.TempDir(), nil))
@@ -115,9 +114,9 @@ func TestRuntimeWiresEngineeringSteps(t *testing.T) {
 	}
 }
 
-// TestHatchetConfiguredFollowsTheHostsToken checks that a host prepared a
-// Hatchet token enables the worker, and one that is not leaves Sortie
-// polling alone with the configuration untouched.
+// TestHatchetConfiguredFollowsTheHostsToken checks that a host prepared with a
+// Hatchet token enables the worker, and one that is not leaves the
+// configuration untouched.
 func TestHatchetConfiguredFollowsTheHostsToken(t *testing.T) {
 	t.Parallel()
 	cfg := parse(t, baseDoc(t.TempDir(), map[string]any{"deploy_env": "prod"}))

@@ -454,7 +454,7 @@ The API MUST return JSON.
 
 func TestSchemasDefaultPlanGraphVersion(t *testing.T) {
 	var nilSchemas *Schemas
-	if got := nilSchemas.Version("plan-graph"); got != SupportedVersions["plan-graph"] || got != 3 {
+	if got := nilSchemas.Version("plan-graph"); got != SupportedVersions()["plan-graph"] || got != 3 {
 		t.Fatalf("nilSchemas.Version(plan-graph) = %d, want 3", got)
 	}
 	empty := &Schemas{versions: map[string]int{}}

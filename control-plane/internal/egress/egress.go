@@ -31,6 +31,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
@@ -47,12 +48,12 @@ const (
 	SessionFlow = "session"
 
 	// DefaultIdentityHeader is the default worker identity header set by Pomerium.
-	DefaultIdentityHeader = "X-Sortie-Worker-Identity"
+	DefaultIdentityHeader = "X-AO-Worker-Identity"
 
 	// JobHeader is the job a worker's egress forwarder names on each
 	// CONNECT. It is a claim, logged beside a refusal only: the gate
 	// admits by the job token.
-	JobHeader = "X-Sortie-Job"
+	JobHeader = "X-AO-Job"
 
 	// DefaultForgeHydrateTTL bounds how long a replica caches on-demand
 	// hydrated ForgeTokens before re-checking control-plane for refresh or
@@ -74,15 +75,11 @@ var errForgeTokenRevoked = errors.New("forge token revoked or expired")
 type Config struct {
 	// ControlPlane is the base URL of the control-plane token service on the
 	// internal network (for /api/v1/tokens/introspect and on-demand
-	// /api/v1/tokens/forge-token hydration). Takes precedence over deprecated
-	// Sortie when set.
+	// /api/v1/tokens/forge-token hydration).
 	ControlPlane string
-	// Sortie is a deprecated alias for ControlPlane retained while AEL-pinned
-	// verifier TestWorkClassPolicyWiring still references it.
-	Sortie string
 	// ControlToken optionally supplies the control bearer secret in memory
 	// (used in --role=all or tests). Takes precedence over ControlTokenFile.
-	ControlToken string
+	ControlToken secret.Secret
 	// ControlTokenFile holds the control token authenticating introspection
 	// and on-demand forge token hydration.
 	ControlTokenFile string
@@ -96,7 +93,7 @@ type Config struct {
 	Nono string
 	// NonoPass optionally supplies nono's proxy password in memory. Takes
 	// precedence over NonoPassFile.
-	NonoPass string
+	NonoPass secret.Secret
 	// NonoPassFile holds the credential nono's proxy takes.
 	NonoPassFile string
 	// LiveProof, when set, is the egress of live-proof jobs: the jobs
@@ -118,12 +115,12 @@ type Config struct {
 	WorkClasses *workclass.Catalog
 	// GatewayInternalTokenFile optionally points to a bearer token secret file
 	// authenticating cluster-internal control-plane services (such as org-context)
-	// on /v1/llm/* routes without X-Sortie-Worker-Identity. AO_CONTROL_TOKEN
+	// on /v1/llm/* routes without X-AO-Worker-Identity. AO_CONTROL_TOKEN
 	// (ControlTokenFile) is always accepted for internal /v1/llm/* callers.
 	GatewayInternalTokenFile string
 	// GatewayInternalTokens optionally supplies in-memory internal gateway bearer
 	// tokens (used by tests or callers that already loaded the secret).
-	GatewayInternalTokens []string
+	GatewayInternalTokens []secret.Secret
 	// AllowSessionTokens permits verified interactive session tokens (flow
 	// "session" with verified principal and session_id) on /v1/llm/* routes
 	// without Pomerium's worker identity header.
@@ -140,13 +137,11 @@ type Config struct {
 	// ao-control --role=all to avoid loopback HTTP hops). When nil, HTTP
 	// hydration against ControlPlane is used.
 	ForgeTokenFunc func(ctx context.Context, rawToken string) (reg *ForgeRegistration, expiresAt time.Time, found bool, err error)
-	// MultiTenant enforces fail-closed multi-tenant isolation: every admitted
-	// grant, forge registration, usage snapshot, and budget override MUST carry
-	// a non-empty TenantID.
-	MultiTenant bool
-	// DefaultTenantID optionally assigns a default tenant to grants and
-	// requests that omit tenant_id when MultiTenant is false.
-	DefaultTenantID string
+	// ProviderRouteLookupFunc optionally resolves enabled tenant-scoped model
+	// alias routes from the Control Plane catalog (`provider_routes`) in-process
+	// (used by ao-control --role=all or tests). When nil and ControlPlane is set,
+	// split --role=egress queries GET /api/v1/internal/provider-routes over HTTP.
+	ProviderRouteLookupFunc func(ctx context.Context, tenantID, alias string) ([]TenantProviderRoute, error)
 	// AllowedConnectHosts optionally enforces a defense-in-depth CONNECT target
 	// host allowlist (exact host, host:port, or *.domain wildcard) before
 	// dialing or tunneling to nono. Empty leaves host allowlisting to nono.
@@ -225,21 +220,26 @@ func (gr Grant) EffectiveSessionMode() string {
 	return ""
 }
 
+type hydrateLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // Gate serves the egress route.
 type Gate struct {
 	cfg                   Config
 	controlPlane          *url.URL
 	sessionIntrospect     *url.URL
-	controlToken          string
-	gatewayInternalTokens []string
-	nonoAuth              string
+	controlToken          secret.Secret
+	gatewayInternalTokens []secret.Secret
+	nonoAuth              secret.Secret
 	identityHeader        string
 	forgeHydrateTTL       time.Duration
 	client                *http.Client
 	log                   *slog.Logger
 	forge                 *forge
 	hydrateMu             sync.Mutex
-	hydrateLocks          map[string]*sync.Mutex
+	hydrateLocks          map[string]*hydrateLockEntry
 	meter                 *llmMeter
 	// breakers are the gateway's per-target circuit breakers.
 	breakers        *gatewayBreakers
@@ -254,11 +254,13 @@ type Gate struct {
 
 // New reads the secret files and builds the gate.
 func New(cfg Config, log *slog.Logger) (*Gate, error) {
+	return NewContext(context.Background(), cfg, log)
+}
+
+// NewContext reads the secret files and builds the gate bound to ctx.
+func NewContext(ctx context.Context, cfg Config, log *slog.Logger) (*Gate, error) {
 	var u *url.URL
 	rawCP := strings.TrimSpace(cfg.ControlPlane)
-	if rawCP == "" {
-		rawCP = strings.TrimSpace(cfg.Sortie)
-	}
 	if rawCP != "" {
 		parsed, err := url.Parse(rawCP)
 		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
@@ -287,7 +289,7 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 			return nil, errors.New("live proof: the jobs file is missing")
 		}
 	}
-	control := strings.TrimSpace(cfg.ControlToken)
+	control := strings.TrimSpace(cfg.ControlToken.Expose())
 	if control == "" {
 		var err error
 		control, err = ReadSecret(cfg.ControlTokenFile)
@@ -295,10 +297,10 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 			return nil, fmt.Errorf("control token: %w", err)
 		}
 	}
-	var internalGatewayTokens []string
+	var internalGatewayTokens []secret.Secret
 	for _, tok := range cfg.GatewayInternalTokens {
-		if trimmed := strings.TrimSpace(tok); trimmed != "" {
-			internalGatewayTokens = append(internalGatewayTokens, trimmed)
+		if trimmed := strings.TrimSpace(tok.Expose()); trimmed != "" {
+			internalGatewayTokens = append(internalGatewayTokens, secret.New(trimmed))
 		}
 	}
 	if strings.TrimSpace(cfg.GatewayInternalTokenFile) != "" {
@@ -306,9 +308,9 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 		if err != nil {
 			return nil, fmt.Errorf("gateway internal token: %w", err)
 		}
-		internalGatewayTokens = append(internalGatewayTokens, tok)
+		internalGatewayTokens = append(internalGatewayTokens, secret.New(tok))
 	}
-	pass := strings.TrimSpace(cfg.NonoPass)
+	pass := strings.TrimSpace(cfg.NonoPass.Expose())
 	if pass == "" {
 		var err error
 		pass, err = ReadSecret(cfg.NonoPassFile)
@@ -327,14 +329,14 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 		cfg:                   cfg,
 		controlPlane:          u,
 		sessionIntrospect:     sessionIntrospectURL,
-		controlToken:          control,
+		controlToken:          secret.New(control),
 		gatewayInternalTokens: internalGatewayTokens,
-		nonoAuth:              "Basic " + base64.StdEncoding.EncodeToString([]byte("nono:"+pass)),
+		nonoAuth:              secret.New("Basic " + base64.StdEncoding.EncodeToString([]byte("nono:"+pass))),
 		identityHeader:        cfg.IdentityHeader,
 		forgeHydrateTTL:       hydrateTTL,
 		client:                &http.Client{Timeout: 10 * time.Second},
 		log:                   log,
-		hydrateLocks:          map[string]*sync.Mutex{},
+		hydrateLocks:          map[string]*hydrateLockEntry{},
 		breakers:              newGatewayBreakers(nil),
 		introspectFn:          cfg.IntrospectFunc,
 		forgeTokenFn:          cfg.ForgeTokenFunc,
@@ -354,7 +356,7 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 		if cfg.LLMMetering.Gateway == nil {
 			cfg.LLMMetering.Gateway = cfg.LLMGateway
 		}
-		m, err := newLLMMeter(*cfg.LLMMetering, log)
+		m, err := newLLMMeter(ctx, *cfg.LLMMetering, log)
 		if err != nil {
 			if g.forge != nil {
 				g.forge.close()
@@ -428,11 +430,8 @@ func (g *Gate) ApplyBudgetOverride(req BudgetOverrideRequest) (SubjectUsage, Ove
 	if g == nil || g.meter == nil || g.meter.store == nil {
 		return SubjectUsage{}, OverrideRecord{}, errors.New("LLM metering is not enabled")
 	}
-	if g.cfg.MultiTenant && strings.TrimSpace(req.TenantID) == "" {
-		return SubjectUsage{}, OverrideRecord{}, errors.New("tenant_id is required in multi-tenant mode")
-	}
-	if !g.cfg.MultiTenant && strings.TrimSpace(req.TenantID) == "" && strings.TrimSpace(g.cfg.DefaultTenantID) != "" {
-		req.TenantID = strings.TrimSpace(g.cfg.DefaultTenantID)
+	if strings.TrimSpace(req.TenantID) == "" {
+		return SubjectUsage{}, OverrideRecord{}, errors.New("tenant_id is required")
 	}
 	return g.meter.store.applyOverride(req)
 }
@@ -532,26 +531,20 @@ func (g *Gate) normalizeGrantTenant(grant *Grant) bool {
 		return false
 	}
 	grant.TenantID = strings.TrimSpace(grant.TenantID)
-	if g.cfg.MultiTenant {
-		return grant.TenantID != ""
-	}
-	if grant.TenantID == "" && strings.TrimSpace(g.cfg.DefaultTenantID) != "" {
-		grant.TenantID = strings.TrimSpace(g.cfg.DefaultTenantID)
-	}
-	return true
+	return grant.TenantID != ""
 }
 
 // ControlToken returns the configured control bearer secret.
-func (g *Gate) ControlToken() string {
+func (g *Gate) ControlToken() secret.Secret {
 	if g == nil {
-		return ""
+		return secret.Secret{}
 	}
 	return g.controlToken
 }
 
 // GatewayInternalTokens returns a copy of configured cluster-internal bearer
 // tokens accepted on /v1/llm/*.
-func (g *Gate) GatewayInternalTokens() []string {
+func (g *Gate) GatewayInternalTokens() []secret.Secret {
 	if g == nil {
 		return nil
 	}
@@ -685,33 +678,31 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !ok {
 		g.log.Info("egress refused", slog.String("worker", worker), slog.String("job", r.Header.Get(JobHeader)), slog.String("host", host), slog.String("reason", "no live egress token"))
-		w.Header().Set("Proxy-Authenticate", `Bearer realm="sortie-job"`)
+		w.Header().Set("Proxy-Authenticate", `Bearer realm="ao-job"`)
 		http.Error(w, "the job token does not admit the egress flow", http.StatusProxyAuthRequired)
 		return
 	}
 	attrs := []any{slog.String("worker", worker), slog.String("job", grant.Job), slog.Uint64("attempt", grant.Attempt), slog.String("host", host)}
-	if grant.TenantID != "" {
-		attrs = append(attrs, slog.String("tenant_id", grant.TenantID))
-	}
+	tenantAttr := slog.String("tenant_id", grant.TenantID)
 	if !g.isConnectHostAllowed(host) {
-		g.log.Info("egress refused", append(attrs, slog.String("reason", "host not in connect allowlist"))...)
+		g.log.Info("egress refused", append(attrs, slog.String("reason", "host not in connect allowlist"), tenantAttr)...)
 		http.Error(w, "the target host is not allowed by egress policy", http.StatusForbidden)
 		return
 	}
 	if breach := g.checkWorkClassAdmission(grant); breach != nil {
-		g.log.Warn("egress workclass blocked", append(attrs, slog.String("workclass", grant.WorkClass), slog.String("reason", breach.Message))...)
+		g.log.Warn("egress workclass blocked", append(attrs, slog.String("workclass", grant.WorkClass), slog.String("reason", breach.Message), tenantAttr)...)
 		writeBreachResponse(w, breach)
 		return
 	}
 	if g.forge != nil && g.forge.isForgeHost(host) {
 		if err := g.ensureForgeHydrated(r.Context(), rawToken, grant); err != nil {
 			if errors.Is(err, errForgeTokenRevoked) {
-				g.log.Info("egress refused", append(attrs, slog.String("reason", "attempt token revoked during forge hydration"))...)
-				w.Header().Set("Proxy-Authenticate", `Bearer realm="sortie-job"`)
+				g.log.Info("egress refused", append(attrs, slog.String("reason", "attempt token revoked during forge hydration"), tenantAttr)...)
+				w.Header().Set("Proxy-Authenticate", `Bearer realm="ao-job"`)
 				http.Error(w, "the job token does not admit the egress flow", http.StatusProxyAuthRequired)
 				return
 			}
-			g.log.Warn("forge token hydration failed", append(attrs, slog.String("error", err.Error()))...)
+			g.log.Warn("forge token hydration failed", append(attrs, slog.String("error", err.Error()), tenantAttr)...)
 			unavailable(w)
 			return
 		}
@@ -735,7 +726,7 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = upstream.SetDeadline(time.Now().Add(30 * time.Second))
-	_, err = fmt.Fprintf(upstream, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: %s\r\n\r\n", host, host, g.nonoAuth)
+	_, err = fmt.Fprintf(upstream, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: %s\r\n\r\n", host, host, g.nonoAuth.Expose())
 	var resp *http.Response
 	br := bufio.NewReader(upstream)
 	if err == nil {
@@ -750,7 +741,7 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
 		_ = upstream.Close()
-		g.log.Info("egress refused", append(attrs, slog.Int("status", resp.StatusCode), slog.String("reason", "nono refused"))...)
+		g.log.Info("egress refused", append(attrs, slog.Int("status", resp.StatusCode), slog.String("reason", "nono refused"), tenantAttr)...)
 		if ct := resp.Header.Get("Content-Type"); ct != "" {
 			w.Header().Set("Content-Type", ct)
 		}
@@ -766,7 +757,7 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "the connection cannot be tunnelled", http.StatusInternalServerError)
 		return
 	}
-	g.log.Info("egress tunnel", attrs...)
+	g.log.Info("egress tunnel", append(attrs, tenantAttr)...)
 	if _, err := client.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n")); err != nil {
 		_ = client.Close()
 		_ = upstream.Close()
@@ -911,15 +902,26 @@ func (g *Gate) introspect(ctx context.Context, token string) (*Grant, error) {
 	return g.introspectAt(ctx, g.controlPlane.JoinPath(introspectPath).String(), token)
 }
 
-func (g *Gate) hydrateLockFor(key string) *sync.Mutex {
+func (g *Gate) lockHydrateKey(key string) func() {
 	g.hydrateMu.Lock()
-	defer g.hydrateMu.Unlock()
-	m, ok := g.hydrateLocks[key]
+	entry, ok := g.hydrateLocks[key]
 	if !ok {
-		m = &sync.Mutex{}
-		g.hydrateLocks[key] = m
+		entry = &hydrateLockEntry{}
+		g.hydrateLocks[key] = entry
 	}
-	return m
+	entry.refs++
+	g.hydrateMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		g.hydrateMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && g.hydrateLocks[key] == entry {
+			delete(g.hydrateLocks, key)
+		}
+		g.hydrateMu.Unlock()
+	}
 }
 
 // ensureForgeHydrated hydrates or refreshes per-attempt scoped ForgeTokens on
@@ -941,9 +943,8 @@ func (g *Gate) ensureForgeHydrated(ctx context.Context, rawToken string, grant G
 	}
 
 	key := attemptKey(grant.TenantID, grant.Job, grant.Attempt)
-	mu := g.hydrateLockFor(key)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := g.lockHydrateKey(key)
+	defer unlock()
 
 	now = g.forge.now().UTC()
 	exists, hydrated, fresh = g.forge.hydrationState(grant.TenantID, grant.Job, grant.Attempt, now)
@@ -1007,7 +1008,7 @@ func (g *Gate) fetchForgeTokens(ctx context.Context, rawToken string) (reg *Forg
 	if err != nil {
 		return nil, time.Time{}, false, err
 	}
-	req.Header.Set("Authorization", "Bearer "+g.controlToken)
+	req.Header.Set("Authorization", "Bearer "+g.controlToken.Expose())
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := g.client.Do(req) // #nosec G704 -- operator-configured control-plane URL
 	if err != nil {
@@ -1060,7 +1061,7 @@ func (g *Gate) introspectAt(ctx context.Context, endpoint, token string) (*Grant
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+g.controlToken)
+	req.Header.Set("Authorization", "Bearer "+g.controlToken.Expose())
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := g.client.Do(req)
 	if err != nil {
@@ -1112,9 +1113,23 @@ func proxyToken(r *http.Request) string {
 func pipe(client net.Conn, fromClient io.Reader, upstream net.Conn, fromUpstream io.Reader) {
 	var once sync.Once
 	done := func() { once.Do(func() { _ = client.Close(); _ = upstream.Close() }) }
-	go func() { _, _ = io.Copy(upstream, fromClient); done() }()
-	_, _ = io.Copy(client, fromUpstream)
-	done()
+	defer done()
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		defer func() {
+			_ = recover()
+			done()
+		}()
+		_, _ = io.Copy(upstream, fromClient)
+	})
+	func() {
+		defer func() {
+			_ = recover()
+			done()
+		}()
+		_, _ = io.Copy(client, fromUpstream)
+	}()
+	wg.Wait()
 }
 
 // bufConn reads what the CONNECT's reader already buffered first.

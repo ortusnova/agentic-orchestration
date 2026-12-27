@@ -50,6 +50,7 @@ func openTestForgeStore(t *testing.T) *store.Store {
 		t.Fatalf("open store: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
+	seedTenants(t, st, testTenantID)
 	return st
 }
 
@@ -60,6 +61,7 @@ func TestForgeSync_WebhookVerificationAndDedup(t *testing.T) {
 
 	svc, err := NewForgeSyncService(ForgeSyncConfig{
 		Store:         st,
+		TenantID:      testTenantID,
 		WebhookSecret: secret,
 		ProjectForPlanKey: func(planKey, _ string) string {
 			return "demo"
@@ -86,7 +88,7 @@ func TestForgeSync_WebhookVerificationAndDedup(t *testing.T) {
 			"updated_at": "2026-06-01T11:00:05Z",
 			"html_url": "https://github.com/ortusnova/factory/pull/42",
 			"merge_commit_sha": "abc123def",
-			"head": {"ref": "sortie/work-ledger--stories-api"},
+			"head": {"ref": "ao/work-ledger--stories-api"},
 			"body": "Implements story API."
 		}
 	}`)
@@ -205,7 +207,7 @@ func TestForgeSync_WebhookNeverAdvancesPollCursor(t *testing.T) {
 					Merged:     true,
 					MergedAt:   "2026-06-01T10:00:00Z",
 					UpdatedAt:  "2026-06-01T10:00:00Z",
-					HeadBranch: "sortie/alpha--s1",
+					HeadBranch: "ao/alpha--s1",
 				},
 				{
 					Number:     105,
@@ -213,7 +215,7 @@ func TestForgeSync_WebhookNeverAdvancesPollCursor(t *testing.T) {
 					Merged:     true,
 					MergedAt:   "2026-06-01T11:00:00Z",
 					UpdatedAt:  "2026-06-01T11:00:00Z",
-					HeadBranch: "sortie/alpha--s2",
+					HeadBranch: "ao/alpha--s2",
 				},
 			},
 		},
@@ -221,6 +223,7 @@ func TestForgeSync_WebhookNeverAdvancesPollCursor(t *testing.T) {
 
 	svc, err := NewForgeSyncService(ForgeSyncConfig{
 		Store:         st,
+		TenantID:      testTenantID,
 		Client:        fake,
 		ForgeKind:     domain.ForgeKindGitHub,
 		WebhookSecret: secret,
@@ -240,7 +243,7 @@ func TestForgeSync_WebhookNeverAdvancesPollCursor(t *testing.T) {
 			"merged": true,
 			"merged_at": "2026-06-01T11:00:00Z",
 			"updated_at": "2026-06-01T11:00:00Z",
-			"head": {"ref": "sortie/alpha--s2"}
+			"head": {"ref": "ao/alpha--s2"}
 		}
 	}`)
 	hdr := http.Header{
@@ -255,7 +258,7 @@ func TestForgeSync_WebhookNeverAdvancesPollCursor(t *testing.T) {
 
 	// Verify cursor_updated_at and last_pr_number stayed empty/zero after webhook!
 	var stateAfterWH domain.ForgeSyncState
-	err = st.Read(context.Background(), domain.DefaultTenantID, func(repos store.Repos) error {
+	err = st.Read(context.Background(), testTenantID, func(repos store.Repos) error {
 		var getErr error
 		stateAfterWH, getErr = repos.Forge.GetForgeSyncState(context.Background(), domain.ForgeKindGitHub, repo)
 		return getErr
@@ -281,7 +284,7 @@ func TestForgeSync_WebhookNeverAdvancesPollCursor(t *testing.T) {
 		t.Fatalf("poll #1 created_count = %d, want 1 (missed PR #102)", pollRes.CreatedCount)
 	}
 	var stateAfterPoll domain.ForgeSyncState
-	err = st.Read(context.Background(), domain.DefaultTenantID, func(repos store.Repos) error {
+	err = st.Read(context.Background(), testTenantID, func(repos store.Repos) error {
 		var getErr error
 		stateAfterPoll, getErr = repos.Forge.GetForgeSyncState(context.Background(), domain.ForgeKindGitHub, repo)
 		return getErr
@@ -304,7 +307,7 @@ func TestForgeSync_WebhookNeverAdvancesPollCursor(t *testing.T) {
 			"merged": true,
 			"merged_at": "2026-06-01T13:00:00Z",
 			"updated_at": "2026-06-01T13:00:00Z",
-			"head": {"ref": "sortie/alpha--s4"}
+			"head": {"ref": "ao/alpha--s4"}
 		}
 	}`)
 	hdr2 := http.Header{
@@ -316,7 +319,7 @@ func TestForgeSync_WebhookNeverAdvancesPollCursor(t *testing.T) {
 		t.Fatalf("HandleWebhook #120: %v", err)
 	}
 	var stateAfterWH2 domain.ForgeSyncState
-	err = st.Read(context.Background(), domain.DefaultTenantID, func(repos store.Repos) error {
+	err = st.Read(context.Background(), testTenantID, func(repos store.Repos) error {
 		var getErr error
 		stateAfterWH2, getErr = repos.Forge.GetForgeSyncState(context.Background(), domain.ForgeKindGitHub, repo)
 		return getErr
@@ -331,8 +334,8 @@ func TestForgeSync_WebhookNeverAdvancesPollCursor(t *testing.T) {
 
 	// Step D: Poll #2 recovers missed PR #115 at 12:00 and advances cursor to (13:00, 120).
 	fake.pulls[repo] = append(fake.pulls[repo],
-		ForgePR{Number: 115, Merged: true, MergedAt: "2026-06-01T12:00:00Z", UpdatedAt: "2026-06-01T12:00:00Z", HeadBranch: "sortie/alpha--s3"},
-		ForgePR{Number: 120, Merged: true, MergedAt: "2026-06-01T13:00:00Z", UpdatedAt: "2026-06-01T13:00:00Z", HeadBranch: "sortie/alpha--s4"},
+		ForgePR{Number: 115, Merged: true, MergedAt: "2026-06-01T12:00:00Z", UpdatedAt: "2026-06-01T12:00:00Z", HeadBranch: "ao/alpha--s3"},
+		ForgePR{Number: 120, Merged: true, MergedAt: "2026-06-01T13:00:00Z", UpdatedAt: "2026-06-01T13:00:00Z", HeadBranch: "ao/alpha--s4"},
 	)
 	pollRes2, err := svc.PollRepository(context.Background(), repo, false)
 	if err != nil {
@@ -342,7 +345,7 @@ func TestForgeSync_WebhookNeverAdvancesPollCursor(t *testing.T) {
 		t.Fatalf("poll #2 created_count = %d, want 1 (missed PR #115)", pollRes2.CreatedCount)
 	}
 	var delivered map[string]struct{}
-	err = st.Read(context.Background(), domain.DefaultTenantID, func(repos store.Repos) error {
+	err = st.Read(context.Background(), testTenantID, func(repos store.Repos) error {
 		var getErr error
 		delivered, getErr = repos.Execution.DeliveredPlanKeys(context.Background(), "")
 		return getErr
@@ -390,6 +393,7 @@ func TestForgeSync_HTTPClientsAndSyncRoute(t *testing.T) {
 	st := openTestForgeStore(t)
 	svc, err := NewForgeSyncService(ForgeSyncConfig{
 		Store:        st,
+		TenantID:     testTenantID,
 		Client:       ghClient,
 		Repositories: []string{"ortusnova/core"},
 	})
@@ -399,7 +403,7 @@ func TestForgeSync_HTTPClientsAndSyncRoute(t *testing.T) {
 
 	auth, err := NewAuthenticator(AuthConfig{
 		BearerTokens: []BearerTokenConfig{
-			{Token: "op-token", Subject: "op1", Username: "op", Roles: []domain.Role{domain.RoleOperator}},
+			{Token: "op-token", Subject: "op1", Username: "op", TenantID: testTenantID, Roles: []domain.Role{domain.RoleOperator}},
 		},
 	})
 	if err != nil {

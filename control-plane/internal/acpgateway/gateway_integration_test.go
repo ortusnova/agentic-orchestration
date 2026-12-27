@@ -26,6 +26,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const fakeGatewayAgyEnv = "ACPGATEWAY_FAKE_AGY_MODE"
@@ -459,6 +461,7 @@ func runSimpleSessionTurn(t *testing.T, gwURL, controlToken, dispatchID, jobID s
 
 	hdr := http.Header{
 		"Authorization":    {"Bearer " + controlToken},
+		HeaderTenantID:     {"tenant-test"},
 		HeaderWorkstreamID: {"ws-alpha"},
 	}
 	u := fmt.Sprintf("%s%s?dispatch_id=%s&job_id=%s&attempt=%d", gwURL, PathACPSession, dispatchID, jobID, attempt)
@@ -579,8 +582,8 @@ func TestGatewayReverseTunnelEndToEndAndLiveModelReload(t *testing.T) {
 	)
 
 	introspect := startMockTokenIntrospect(t, controlToken, map[string]TokenGrant{
-		jobToken1: {Job: "ONS-42", Attempt: 1, Flow: "sandbox", WorkstreamID: "ws-alpha"},
-		jobToken2: {Job: "ONS-42", Attempt: 2, Flow: "sandbox", WorkstreamID: "ws-alpha"},
+		jobToken1: {TenantID: "tenant-test", Job: "ONS-42", Attempt: 1, Flow: "sandbox", WorkstreamID: "ws-alpha"},
+		jobToken2: {TenantID: "tenant-test", Job: "ONS-42", Attempt: 2, Flow: "sandbox", WorkstreamID: "ws-alpha"},
 	})
 	defer introspect.Close()
 
@@ -611,7 +614,7 @@ func TestGatewayReverseTunnelEndToEndAndLiveModelReload(t *testing.T) {
 	gw, err := New(Config{
 		ConfigFile:      cfgFile,
 		ControlPlaneURL: introspect.URL,
-		ControlToken:    controlToken,
+		ControlToken:    secret.New(controlToken),
 		OTLPEndpoint:    otlpSrv.URL,
 		DeployEnv:       "prod",
 		ProxyDial: func(ctx context.Context, network, _ string) (net.Conn, error) {
@@ -621,6 +624,7 @@ func TestGatewayReverseTunnelEndToEndAndLiveModelReload(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	gw.sandboxes.SetExternalMCPPolicy([]string{"127.0.0.1"}, true)
 	gwSrv := httptest.NewServer(gw)
 	defer func() {
 		gwSrv.Close()
@@ -835,7 +839,7 @@ func TestGatewayGVisorHTTPRegistrationAndDelete(t *testing.T) {
 	gw, err := New(Config{
 		ConfigFile:              cfgFile,
 		ControlPlaneURL:         introspect.URL,
-		ControlToken:            controlToken,
+		ControlToken:            secret.New(controlToken),
 		AllowLoopbackSandboxURL: true,
 		ProxyDial: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, network, allowedAddr)
@@ -844,6 +848,7 @@ func TestGatewayGVisorHTTPRegistrationAndDelete(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	gw.sandboxes.SetExternalMCPPolicy([]string{"127.0.0.1"}, true)
 	gwSrv := httptest.NewServer(gw)
 	defer func() {
 		gwSrv.Close()
@@ -864,6 +869,7 @@ func TestGatewayGVisorHTTPRegistrationAndDelete(t *testing.T) {
 	postReg := func(body string) *http.Response {
 		req, _ := http.NewRequest(http.MethodPost, gwSrv.URL+PathSandboxRegister, strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer "+controlToken)
+		req.Header.Set(HeaderTenantID, "tenant-test")
 		req.Header.Set("Content-Type", "application/json")
 		r, rerr := http.DefaultClient.Do(req)
 		if rerr != nil {
@@ -908,6 +914,7 @@ func TestGatewayGVisorHTTPRegistrationAndDelete(t *testing.T) {
 	}
 	delReq, _ := http.NewRequest(http.MethodDelete, gwSrv.URL+PathSandboxRegister+"?dispatch_id=gdisp-del&job_id=ONS-51&attempt=1", nil)
 	delReq.Header.Set("Authorization", "Bearer "+controlToken)
+	delReq.Header.Set(HeaderTenantID, "tenant-test")
 	delResp, err := http.DefaultClient.Do(delReq)
 	if err != nil {
 		t.Fatal(err)
@@ -916,7 +923,7 @@ func TestGatewayGVisorHTTPRegistrationAndDelete(t *testing.T) {
 	if delResp.StatusCode != http.StatusOK {
 		t.Fatalf("DELETE status = %d, want 200", delResp.StatusCode)
 	}
-	if gw.sandboxes.HasActive(SandboxKey{DispatchID: "gdisp-del", JobID: "ONS-51", Attempt: 1}) {
+	if gw.sandboxes.HasActive(SandboxKey{TenantID: "tenant-test", DispatchID: "gdisp-del", JobID: "ONS-51", Attempt: 1}) {
 		t.Fatal("registration remained active after DELETE")
 	}
 }
@@ -954,7 +961,7 @@ func TestGatewayCentralQuotaBreakerProcessGroupTeardownAndReset(t *testing.T) {
 	gw, err := New(Config{
 		ConfigFile:              cfgFile,
 		ControlPlaneURL:         introspect.URL,
-		ControlToken:            controlToken,
+		ControlToken:            secret.New(controlToken),
 		AllowLoopbackSandboxURL: true,
 		OTLPEndpoint:            otlpSrv.URL,
 		DeployEnv:               "prod",
@@ -963,6 +970,7 @@ func TestGatewayCentralQuotaBreakerProcessGroupTeardownAndReset(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	gw.sandboxes.SetExternalMCPPolicy([]string{"127.0.0.1"}, true)
 	gwSrv := httptest.NewServer(gw)
 	defer func() {
 		gwSrv.Close()
@@ -976,6 +984,7 @@ func TestGatewayCentralQuotaBreakerProcessGroupTeardownAndReset(t *testing.T) {
 		body := fmt.Sprintf(`{"dispatch_id":%q,"job_id":%q,"attempt":%d,"endpoint_url":"%s/mcp","sandbox_token":%q}`, dispatchID, jobID, attempt, mcpSrv.URL, sandboxTok)
 		req, _ := http.NewRequest(http.MethodPost, gwSrv.URL+PathSandboxRegister, strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer "+controlToken)
+		req.Header.Set(HeaderTenantID, "tenant-test")
 		req.Header.Set("Content-Type", "application/json")
 		r, rerr := http.DefaultClient.Do(req)
 		if rerr != nil {
@@ -993,6 +1002,7 @@ func TestGatewayCentralQuotaBreakerProcessGroupTeardownAndReset(t *testing.T) {
 	defer cancel()
 	sc, err := DialSession(ctx, gwSrv.URL+PathACPSession+"?dispatch_id=q-disp-1&job_id=ONS-77&attempt=1", http.Header{
 		"Authorization":    {"Bearer " + controlToken},
+		HeaderTenantID:     {"tenant-test"},
 		HeaderWorkstreamID: {"ws-quota"},
 	}, nil)
 	if err != nil {
@@ -1048,14 +1058,15 @@ func TestGatewayCentralQuotaBreakerProcessGroupTeardownAndReset(t *testing.T) {
 		}
 	}
 
-	// Check /healthz and /v1/acp/status reflect open breaker.
+	// Check unauthenticated /healthz remains 200 OK without leaking tenant-specific
+	// breaker state, while tenant-scoped /v1/acp/status reflects the open breaker.
 	hzResp, err := http.Get(gwSrv.URL + PathHealthz)
 	if err != nil {
 		t.Fatal(err)
 	}
 	hzBody, _ := io.ReadAll(hzResp.Body)
 	_ = hzResp.Body.Close()
-	if hzResp.StatusCode != http.StatusOK || !strings.Contains(string(hzBody), `"open"`) {
+	if hzResp.StatusCode != http.StatusOK || !strings.Contains(string(hzBody), `"ok"`) {
 		t.Fatalf("/healthz = %d %s", hzResp.StatusCode, hzBody)
 	}
 
@@ -1064,6 +1075,7 @@ func TestGatewayCentralQuotaBreakerProcessGroupTeardownAndReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	stReq.Header.Set("Authorization", "Bearer "+controlToken)
+	stReq.Header.Set(HeaderTenantID, "tenant-test")
 	stResp, err := http.DefaultClient.Do(stReq)
 	if err != nil {
 		t.Fatal(err)
@@ -1084,6 +1096,7 @@ func TestGatewayCentralQuotaBreakerProcessGroupTeardownAndReset(t *testing.T) {
 	registerHTTP("q-disp-2", "ONS-88", 1)
 	_, err = DialSession(ctx, gwSrv.URL+PathACPSession+"?dispatch_id=q-disp-2&job_id=ONS-88&attempt=1", http.Header{
 		"Authorization":    {"Bearer " + controlToken},
+		HeaderTenantID:     {"tenant-test"},
 		HeaderWorkstreamID: {"ws-other"},
 	}, nil)
 	ref, ok := errors.AsType[*SessionRefusedError](err)
@@ -1107,6 +1120,7 @@ func TestGatewayCentralQuotaBreakerProcessGroupTeardownAndReset(t *testing.T) {
 	// Authenticated breaker reset succeeds and closes the breaker.
 	resetReq, _ := http.NewRequest(http.MethodPost, gwSrv.URL+PathACPBreakerReset, nil)
 	resetReq.Header.Set("Authorization", "Bearer "+controlToken)
+	resetReq.Header.Set(HeaderTenantID, "tenant-test")
 	resetResp, err := http.DefaultClient.Do(resetReq)
 	if err != nil {
 		t.Fatal(err)
@@ -1138,6 +1152,7 @@ func TestGatewayCentralQuotaBreakerProcessGroupTeardownAndReset(t *testing.T) {
 	registerHTTP("q-disp-auth", "ONS-89", 1)
 	scAuth, err := DialSession(ctx, gwSrv.URL+PathACPSession+"?dispatch_id=q-disp-auth&job_id=ONS-89&attempt=1", http.Header{
 		"Authorization":    {"Bearer " + controlToken},
+		HeaderTenantID:     {"tenant-test"},
 		HeaderWorkstreamID: {"ws-auth"},
 	}, nil)
 	if err != nil {
@@ -1167,8 +1182,16 @@ func TestGatewayCentralQuotaBreakerProcessGroupTeardownAndReset(t *testing.T) {
 	if !sawAuthFallback {
 		t.Fatal("expected auth_required fallback signaling on 401")
 	}
-	if st := gw.breaker.Status(); st.State != BreakerStateOpen || st.StopCause != StopAuthRequired {
-		t.Fatalf("after 401, breaker = %+v, want open/auth_required", st)
+	scopedAuth := gw.scopedBreakers.StatusForTenant("tenant-test")
+	var authTripped bool
+	for _, st := range scopedAuth {
+		if st.State == BreakerStateOpen && st.StopCause == StopAuthRequired {
+			authTripped = true
+			break
+		}
+	}
+	if !authTripped {
+		t.Fatalf("after 401, scoped breakers = %+v, want open/auth_required", scopedAuth)
 	}
 
 	gw.Close()
@@ -1199,9 +1222,9 @@ func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.
 	var failIntrospect bool
 	var introspectMu sync.Mutex
 	grants := map[string]TokenGrant{
-		goodSandbox: {Job: "ONS-101", Attempt: 2, Flow: "sandbox", WorkstreamID: "ws-flow"},
-		goodEgress:  {Job: "ONS-102", Attempt: 1, Flow: "egress", WorkstreamID: "ws-flow"},
-		badFlow:     {Job: "ONS-101", Attempt: 2, Flow: "bundles", WorkstreamID: "ws-flow"},
+		goodSandbox: {TenantID: "tenant-test", Job: "ONS-101", Attempt: 2, Flow: "sandbox", WorkstreamID: "ws-flow"},
+		goodEgress:  {TenantID: "tenant-test", Job: "ONS-102", Attempt: 1, Flow: "egress", WorkstreamID: "ws-flow"},
+		badFlow:     {TenantID: "tenant-test", Job: "ONS-101", Attempt: 2, Flow: "bundles", WorkstreamID: "ws-flow"},
 	}
 	introspect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v1/tokens/introspect" || r.Method != http.MethodPost {
@@ -1242,19 +1265,20 @@ func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.
 	gw, err := New(Config{
 		ConfigFile:              cfgFile,
 		ControlPlaneURL:         introspect.URL,
-		ControlToken:            controlToken,
+		ControlToken:            secret.New(controlToken),
 		AllowLoopbackSandboxURL: true,
 	}, nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	gw.sandboxes.SetExternalMCPPolicy([]string{"127.0.0.1"}, true)
 	gwSrv := httptest.NewServer(gw)
 	defer func() {
 		gwSrv.Close()
 		gw.Close()
 	}()
 
-	// Mock sandbox endpoint serving BOTH /mcp and /sortie-mcp/mcp while enforcing
+	// Mock sandbox endpoint serving BOTH /mcp and /ao-mcp/mcp while enforcing
 	// single-use sandbox_token authorization.
 	startCombinedSandbox := func(t *testing.T, wantTok string) (*httptest.Server, func() []string) {
 		t.Helper()
@@ -1273,8 +1297,8 @@ func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.
 			switch {
 			case r.URL.Path == "/mcp":
 				payload = "COMBINED_SANDBOX_MCP"
-			case strings.HasPrefix(r.URL.Path, "/sortie-mcp"):
-				payload = "GUEST_SORTIE_TOOLS_FORWARD_OK:" + r.URL.RequestURI()
+			case strings.HasPrefix(r.URL.Path, "/ao-mcp"):
+				payload = "GUEST_AO_TOOLS_FORWARD_OK:" + r.URL.RequestURI()
 			default:
 				http.NotFound(w, r)
 				return
@@ -1362,10 +1386,10 @@ func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.
 
 	// Conflicting header/body job_id -> 400.
 	if st := doReq(http.MethodPost, gwSrv.URL+PathSandboxRegister, map[string]string{
-		"Authorization":        "Bearer " + goodSandbox,
-		"Content-Type":         "application/json",
-		HeaderJobID:            "ONS-WRONG",
-		HeaderSortieDispatchID: "d1",
+		"Authorization":  "Bearer " + goodSandbox,
+		"Content-Type":   "application/json",
+		HeaderJobID:      "ONS-WRONG",
+		HeaderDispatchID: "d1",
 	}, fmt.Sprintf(`{"dispatch_id":"d1","job_id":"ONS-101","attempt":2,"endpoint_url":"%s/mcp","sandbox_token":%q}`, httpMCP.URL, sandboxTok)); st != http.StatusBadRequest {
 		t.Fatalf("conflicting header POST = %d, want 400", st)
 	}
@@ -1373,12 +1397,11 @@ func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.
 	// Valid worker flow token POST -> 201 Created, DELETE by other job token -> 403,
 	// DELETE by matching flow token -> 200 OK.
 	if st := doReq(http.MethodPost, gwSrv.URL+PathSandboxRegister, map[string]string{
-		"Authorization":        "Bearer " + goodSandbox,
-		"Content-Type":         "application/json",
-		HeaderSortieDispatchID: "d-flow-1",
-		HeaderDispatchID:       "d-flow-1",
-		HeaderJobID:            "ONS-101",
-		HeaderAttempt:          "2",
+		"Authorization":  "Bearer " + goodSandbox,
+		"Content-Type":   "application/json",
+		HeaderDispatchID: "d-flow-1",
+		HeaderJobID:      "ONS-101",
+		HeaderAttempt:    "2",
 	}, fmt.Sprintf(`{"dispatch_id":"d-flow-1","job_id":"ONS-101","attempt":2,"endpoint_url":"%s/mcp","sandbox_token":%q}`, httpMCP.URL, sandboxTok)); st != http.StatusCreated {
 		t.Fatalf("valid flow token POST = %d, want 201", st)
 	}
@@ -1392,12 +1415,12 @@ func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.
 	}, ""); st != http.StatusOK {
 		t.Fatalf("matching flow DELETE = %d, want 200", st)
 	}
-	if gw.sandboxes.HasActive(SandboxKey{DispatchID: "d-flow-1", JobID: "ONS-101", Attempt: 2}) {
+	if gw.sandboxes.HasActive(SandboxKey{TenantID: "tenant-test", DispatchID: "d-flow-1", JobID: "ONS-101", Attempt: 2}) {
 		t.Fatal("registration still active after flow-token DELETE")
 	}
 
 	// Re-register with matching egress flow token AND verify session/new guest-loopback
-	// http://127.0.0.1:47800/mcp forwards cleanly to /sortie-mcp/mcp over HTTP sandbox!
+	// http://127.0.0.1:47800/mcp forwards cleanly to /ao-mcp/mcp over HTTP sandbox!
 	if st := doReq(http.MethodPost, gwSrv.URL+PathSandboxRegister, map[string]string{
 		"Authorization": "Bearer " + goodEgress,
 		"Content-Type":  "application/json",
@@ -1410,6 +1433,7 @@ func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.
 		defer cancel()
 		sc, derr := DialSession(ctx, fmt.Sprintf("%s%s?dispatch_id=%s&job_id=%s&attempt=%d", gwSrv.URL, PathACPSession, dispatchID, jobID, attempt), http.Header{
 			"Authorization": {"Bearer " + controlToken},
+			HeaderTenantID:  {"tenant-test"},
 		}, nil)
 		if derr != nil {
 			t.Fatalf("DialSession: %v", derr)
@@ -1473,20 +1497,20 @@ func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.
 	}
 
 	httpReport := runGuestMCPSession("d-flow-2", "ONS-102", 1, "http://127.0.0.1:47800/mcp?from=guest")
-	if !strings.Contains(httpReport, "GUEST_SORTIE_TOOLS_FORWARD_OK:/sortie-mcp/mcp?from=guest") {
-		t.Fatalf("HTTP sandbox did not forward guest 47800 URL through /sortie-mcp: %s", httpReport)
+	if !strings.Contains(httpReport, "GUEST_AO_TOOLS_FORWARD_OK:/ao-mcp/mcp?from=guest") {
+		t.Fatalf("HTTP sandbox did not forward guest 47800 URL through /ao-mcp: %s", httpReport)
 	}
-	if paths := getHTTPPaths(); !slices.Contains(paths, "/mcp") || !slices.Contains(paths, "/sortie-mcp/mcp?from=guest") {
-		t.Fatalf("httpPaths = %v, want /mcp and /sortie-mcp/mcp?from=guest", paths)
+	if paths := getHTTPPaths(); !slices.Contains(paths, "/mcp") || !slices.Contains(paths, "/ao-mcp/mcp?from=guest") {
+		t.Fatalf("httpPaths = %v, want /mcp and /ao-mcp/mcp?from=guest", paths)
 	}
 	if strings.Contains(httpReport, sandboxTok) {
 		t.Fatal("sandbox_token leaked into agy on forwarded control-tools")
 	}
 
-	// Verify reverse tunnel ALSO forwards http://127.0.0.1:47802/mcp cleanly via /sortie-mcp/mcp!
+	// Verify reverse tunnel ALSO forwards http://127.0.0.1:47802/mcp cleanly via /ao-mcp/mcp!
 	tunnelMCP, getTunPaths := startCombinedSandbox(t, tunnelTok)
 	tunnelAddr := strings.TrimPrefix(tunnelMCP.URL, "http://")
-	grants["tunnel-egress"] = TokenGrant{Job: "ONS-103", Attempt: 1, Flow: "egress", WorkstreamID: "ws-flow"}
+	grants["tunnel-egress"] = TokenGrant{TenantID: "tenant-test", Job: "ONS-103", Attempt: 1, Flow: "egress", WorkstreamID: "ws-flow"}
 	mux, err := DialTunnel(context.Background(), gwSrv.URL+PathSandboxTunnel+"?dispatch_id=d-tun-fwd&job_id=ONS-103&attempt=1", http.Header{
 		DefaultIdentityHeader: {"p1"},
 		"Authorization":       {"Bearer tunnel-egress"},
@@ -1514,11 +1538,11 @@ func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.
 		}
 	}()
 	tunReport := runGuestMCPSession("d-tun-fwd", "ONS-103", 1, "http://127.0.0.1:47802/mcp")
-	if !strings.Contains(tunReport, "GUEST_SORTIE_TOOLS_FORWARD_OK:/sortie-mcp/mcp") {
-		t.Fatalf("reverse tunnel did not forward guest 47802 URL through /sortie-mcp: %s", tunReport)
+	if !strings.Contains(tunReport, "GUEST_AO_TOOLS_FORWARD_OK:/ao-mcp/mcp") {
+		t.Fatalf("reverse tunnel did not forward guest 47802 URL through /ao-mcp: %s", tunReport)
 	}
-	if paths := getTunPaths(); !slices.Contains(paths, "/mcp") || !slices.Contains(paths, "/sortie-mcp/mcp") {
-		t.Fatalf("tunPaths = %v, want /mcp and /sortie-mcp/mcp", paths)
+	if paths := getTunPaths(); !slices.Contains(paths, "/mcp") || !slices.Contains(paths, "/ao-mcp/mcp") {
+		t.Fatalf("tunPaths = %v, want /mcp and /ao-mcp/mcp", paths)
 	}
 	if strings.Contains(tunReport, tunnelTok) {
 		t.Fatal("tunnel sandbox_token leaked into agy")
@@ -1541,11 +1565,12 @@ func TestGatewayTunnelDialImmediateSessionNo404(t *testing.T) {
 	gw, err := New(Config{
 		ConfigFile:      cfgFile,
 		ControlPlaneURL: introspect.URL,
-		ControlToken:    controlToken,
+		ControlToken:    secret.New(controlToken),
 	}, nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	gw.sandboxes.SetExternalMCPPolicy([]string{"127.0.0.1"}, true)
 	gwSrv := httptest.NewServer(gw)
 	defer func() {
 		gwSrv.Close()
@@ -1557,6 +1582,7 @@ func TestGatewayTunnelDialImmediateSessionNo404(t *testing.T) {
 	dupMux, err := DialTunnel(context.Background(), dupURL, http.Header{
 		DefaultIdentityHeader: {"p1"},
 		"Authorization":       {"Bearer " + controlToken},
+		HeaderTenantID:        {"tenant-test"},
 		HeaderSandboxToken:    {"dup-sandbox-tok"},
 	}, nil)
 	if err != nil {
@@ -1565,6 +1591,7 @@ func TestGatewayTunnelDialImmediateSessionNo404(t *testing.T) {
 	_, dupErr := DialTunnel(context.Background(), dupURL, http.Header{
 		DefaultIdentityHeader: {"p1"},
 		"Authorization":       {"Bearer " + controlToken},
+		HeaderTenantID:        {"tenant-test"},
 		HeaderSandboxToken:    {"dup-sandbox-tok-2"},
 	}, nil)
 	_ = dupMux.Close()
@@ -1590,6 +1617,7 @@ func TestGatewayTunnelDialImmediateSessionNo404(t *testing.T) {
 				mux, derr := DialTunnel(context.Background(), tunURL, http.Header{
 					DefaultIdentityHeader: {"p1"},
 					"Authorization":       {"Bearer " + controlToken},
+					HeaderTenantID:        {"tenant-test"},
 					HeaderSandboxToken:    {fmt.Sprintf("sb-tok-%d-%d", workerIdx, iter)},
 				}, nil)
 				if derr != nil {
@@ -1601,6 +1629,7 @@ func TestGatewayTunnelDialImmediateSessionNo404(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				sc, serr := DialSession(ctx, sessURL, http.Header{
 					"Authorization":    {"Bearer " + controlToken},
+					HeaderTenantID:     {"tenant-test"},
 					HeaderWorkstreamID: {"ws-imm"},
 				}, nil)
 				cancel()

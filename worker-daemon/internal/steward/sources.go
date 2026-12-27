@@ -19,7 +19,9 @@ import (
 	"sync"
 	"time"
 
-	events "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/events/contracts"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 )
 
 // ChangeSnapshot describes an active or archived OpenSpec change in a
@@ -99,7 +101,7 @@ type SCMPRCreator interface {
 // with zero public internet egress and zero GitHub tokens.
 type HTTPPlanningStore struct {
 	BaseURL   string
-	Token     string
+	Token     secret.Secret
 	TokenFile string
 	HTTP      *http.Client
 	Timeout   time.Duration
@@ -131,12 +133,15 @@ func (s *HTTPPlanningStore) fetchSnapshot(ctx context.Context) (httpPlanningStor
 		return httpPlanningStoreSnapshot{}, err
 	}
 	req.Header.Set("Accept", "application/json")
-	tok, err := resolveBearerToken(s.Token, s.TokenFile)
+	tok, err := resolveBearerToken(s.Token.Expose(), s.TokenFile)
 	if err != nil {
 		return httpPlanningStoreSnapshot{}, fmt.Errorf("steward: read planning_store token_file: %w", err)
 	}
 	if tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	if tid := strings.TrimSpace(cp.TenantIDFromContext(ctx)); tid != "" {
+		req.Header.Set(cp.HeaderTenantID, tid)
 	}
 	client := s.HTTP
 	if client == nil {
@@ -243,95 +248,22 @@ func isReadOnlyMCPEndpoint(rawURL string) bool {
 	return strings.Contains(strings.TrimSpace(rawURL), "/mcp/ro/")
 }
 
-const defaultWorkerIdentityHeader = "X-Sortie-Worker-Identity"
-
 func callJSONRPCMCPTool(ctx context.Context, client *http.Client, endpoint, token, identityHeader, workerID, tool string, args any) (json.RawMessage, error) {
-	body, err := json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"id":      1,
-		"method":  "tools/call",
-		"params": map[string]any{
-			"name":      tool,
-			"arguments": args,
-		},
-	})
+	mc := &cp.MCPClient{
+		Endpoint:       endpoint,
+		BearerToken:    secret.New(token),
+		IdentityHeader: identityHeader,
+		WorkerID:       workerID,
+		HTTP:           client,
+	}
+	raw, err := mc.CallToolRaw(ctx, tool, args)
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(endpoint, "/"), bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json, text/event-stream")
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	if wid := strings.TrimSpace(workerID); wid != "" {
-		idHdr := strings.TrimSpace(identityHeader)
-		if idHdr == "" {
-			idHdr = defaultWorkerIdentityHeader
-		}
-		req.Header.Set(idHdr, wid)
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
-	}
-	return unwrapMCPJSONRPCResult(respBody)
-}
-
-func unwrapMCPJSONRPCResult(respBody []byte) (json.RawMessage, error) {
-	var rpc struct {
-		Result json.RawMessage `json:"result"`
-		Error  *struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	if err := json.Unmarshal(respBody, &rpc); err != nil {
-		return json.RawMessage(respBody), nil
-	}
-	if rpc.Error != nil {
-		return nil, fmt.Errorf("mcp error %d: %s", rpc.Error.Code, rpc.Error.Message)
-	}
-	if len(bytes.TrimSpace(rpc.Result)) == 0 {
+	if len(bytes.TrimSpace(raw)) == 0 {
 		return json.RawMessage("{}"), nil
 	}
-	var toolRes struct {
-		IsError           bool            `json:"isError,omitempty"`
-		StructuredContent json.RawMessage `json:"structuredContent,omitempty"`
-		Content           []struct {
-			Type string `json:"type"`
-			Text string `json:"text,omitempty"`
-		} `json:"content,omitempty"`
-	}
-	if err := json.Unmarshal(rpc.Result, &toolRes); err == nil {
-		if toolRes.IsError {
-			msg := "tool reported error"
-			if len(toolRes.Content) > 0 && strings.TrimSpace(toolRes.Content[0].Text) != "" {
-				msg = strings.TrimSpace(toolRes.Content[0].Text)
-			}
-			return nil, errors.New(msg)
-		}
-		if len(bytes.TrimSpace(toolRes.StructuredContent)) > 0 {
-			return toolRes.StructuredContent, nil
-		}
-		for _, block := range toolRes.Content {
-			if txt := strings.TrimSpace(block.Text); txt != "" && json.Valid([]byte(txt)) {
-				return json.RawMessage(txt), nil
-			}
-		}
-	}
-	return rpc.Result, nil
+	return raw, nil
 }
 
 // GitPlanningStore implements PlanningStore and PlanningStoreWriter over any
@@ -931,7 +863,7 @@ type FactoryStateReader interface {
 // read-only MCP (/mcp/ro/factory-state) endpoint.
 type HTTPFactoryStateClient struct {
 	BaseURL        string
-	Token          string
+	Token          secret.Secret
 	TokenFile      string
 	IdentityHeader string
 	WorkerID       string
@@ -955,7 +887,7 @@ func (c *HTTPFactoryStateClient) ReadFactoryState(ctx context.Context) (FactoryS
 	if client == nil {
 		client = &http.Client{Timeout: timeout}
 	}
-	tok, err := resolveBearerToken(c.Token, c.TokenFile)
+	tok, err := resolveBearerToken(c.Token.Expose(), c.TokenFile)
 	if err != nil {
 		return FactoryState{}, fmt.Errorf("steward: read factory-state token_file: %w", err)
 	}
@@ -969,6 +901,9 @@ func (c *HTTPFactoryStateClient) ReadFactoryState(ctx context.Context) (FactoryS
 	req.Header.Set("Accept", "application/json")
 	if tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	if tid := strings.TrimSpace(cp.TenantIDFromContext(ctx)); tid != "" {
+		req.Header.Set(cp.HeaderTenantID, tid)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -1086,12 +1021,12 @@ type HTTPOpenObserveClient struct {
 	BaseURL        string
 	Org            string // default: "default"
 	Stream         string // default: "default"
-	Token          string
+	Token          secret.Secret
 	TokenFile      string
 	IdentityHeader string
 	WorkerID       string
 	Username       string
-	Password       string
+	Password       secret.Secret
 	HTTP           *http.Client
 	Timeout        time.Duration
 	Now            func() time.Time
@@ -1133,7 +1068,7 @@ func (c *HTTPOpenObserveClient) QueryTelemetry(ctx context.Context, window time.
 	if client == nil {
 		client = &http.Client{Timeout: timeout}
 	}
-	tok, err := resolveBearerToken(c.Token, c.TokenFile)
+	tok, err := resolveBearerToken(c.Token.Expose(), c.TokenFile)
 	if err != nil {
 		return ObservabilitySnapshot{}, fmt.Errorf("steward: read openobserve-ro token_file: %w", err)
 	}
@@ -1175,8 +1110,11 @@ func (c *HTTPOpenObserveClient) QueryTelemetry(ctx context.Context, window time.
 	req.Header.Set("Accept", "application/json")
 	if tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	if tid := strings.TrimSpace(cp.TenantIDFromContext(ctx)); tid != "" {
+		req.Header.Set(cp.HeaderTenantID, tid)
 	} else if c.Username != "" {
-		creds := base64.StdEncoding.EncodeToString([]byte(c.Username + ":" + c.Password))
+		creds := base64.StdEncoding.EncodeToString([]byte(c.Username + ":" + c.Password.Expose()))
 		req.Header.Set("Authorization", "Basic "+creds)
 	}
 
@@ -1348,11 +1286,9 @@ func (m *MemoryOperatorInbox) SubmitProposalBatch(_ context.Context, batch Inbox
 	}, nil
 }
 
-// EventPusher is the subset of *hatchet.Services needed to publish Hatchet
-// events.
-type EventPusher interface {
-	PushEvent(ctx context.Context, key string, payload any) (*events.Event, error)
-}
+// EventPusher is the protobuf-free subset of *hatchet.Services needed to
+// publish Hatchet events.
+type EventPusher = hatchet.EventEmitter
 
 // EventOperatorInbox publishes arch-boundary proposal batches to Hatchet's
 // EventsService under EventKey (default: "operator.inbox.proposal_batch").
@@ -1370,7 +1306,7 @@ func (e *EventOperatorInbox) SubmitProposalBatch(ctx context.Context, batch Inbo
 	if key == "" {
 		key = "operator.inbox.proposal_batch"
 	}
-	if _, err := e.Events.PushEvent(ctx, key, batch); err != nil {
+	if _, err := e.Events.EmitEvent(ctx, key, batch); err != nil {
 		return InboxBatchReceipt{}, err
 	}
 	return InboxBatchReceipt{

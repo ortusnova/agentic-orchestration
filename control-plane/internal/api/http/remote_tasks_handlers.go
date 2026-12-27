@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -21,11 +22,12 @@ const (
 // endpoints on mux with authentication, RBAC, and CSRF/Origin protection.
 func RegisterRemoteTaskRoutes(mux *http.ServeMux, auth *Authenticator, svc *RemoteTaskService) {
 	h := &remoteTaskHandler{svc: svc}
-	mux.Handle("POST /api/v1/remote-tasks", auth.RequireOrigin(auth.RequireOperator(http.HandlerFunc(h.handleDispatch))))
-	mux.Handle("GET /api/v1/remote-tasks", auth.RequireOperator(http.HandlerFunc(h.handleList)))
-	mux.Handle("GET /api/v1/remote-tasks/{task_id}", auth.RequireOperator(http.HandlerFunc(h.handleGet)))
-	mux.Handle("GET /api/v1/remote-tasks/{task_id}/events", auth.RequireOperator(http.HandlerFunc(h.handleEvents)))
-	mux.Handle("POST /api/v1/remote-tasks/{task_id}/cancel", auth.RequireOrigin(auth.RequireOperator(http.HandlerFunc(h.handleCancel))))
+	tr := NewTypedRouter(mux, auth)
+	tr.HandleTenantFunc("POST /api/v1/remote-tasks", RouteSecurity{Role: domain.RoleOperator, AuditAction: "remote_task.dispatch"}, h.handleDispatch)
+	tr.HandleTenantFunc("GET /api/v1/remote-tasks", RouteSecurity{Role: domain.RoleOperator, AuditAction: "remote_task.list"}, h.handleList)
+	tr.HandleTenantFunc("GET /api/v1/remote-tasks/{task_id}", RouteSecurity{Role: domain.RoleOperator, AuditAction: "remote_task.get"}, h.handleGet)
+	tr.HandleTenantFunc("GET /api/v1/remote-tasks/{task_id}/events", RouteSecurity{Role: domain.RoleOperator, AuditAction: "remote_task.events"}, h.handleEvents)
+	tr.HandleTenantFunc("POST /api/v1/remote-tasks/{task_id}/cancel", RouteSecurity{Role: domain.RoleOperator, AuditAction: "remote_task.cancel"}, h.handleCancel)
 }
 
 type remoteTaskHandler struct {
@@ -248,7 +250,7 @@ func (h *remoteTaskHandler) handleEvents(w http.ResponseWriter, r *http.Request)
 			lastID = strconv.FormatInt(*sinceSeq, 10)
 		}
 		emitted := false
-		err := h.svc.events.StreamEvents(r.Context(), taskID, ws.SessionID, brokerURL, lastID, trace, func(ev TaskEvent) error {
+		err := h.svc.events.StreamEvents(r.Context(), taskID, ws.SessionID.String(), brokerURL, lastID, trace, func(ev TaskEvent) error {
 			emitted = true
 			return writeSSE(ev)
 		})
@@ -387,12 +389,25 @@ func (h *remoteTaskHandler) writeTaskError(w http.ResponseWriter, err error) {
 		if status < 400 || status > 599 {
 			status = http.StatusInternalServerError
 		}
+		if status >= http.StatusInternalServerError {
+			slog.Error("api_http remote task 5xx error",
+				slog.Int("status", status),
+				slog.String("code", rte.Code),
+				slog.String("error", h.svc.redactor.Scrub(rte.Message)),
+			)
+			code := rte.Code
+			if code == "" {
+				code = "internal_error"
+			}
+			writeError(w, status, code, clientSafe5xxMessage(status))
+			return
+		}
 		writeJSON(w, status, map[string]any{
 			"error": rte.AsMap(h.svc.redactor),
 		})
 		return
 	}
-	writeRedactedDomainError(w, err, h.svc.redactor)
+	writeDomainErrorWithRedactor(w, err, h.svc.redactor)
 }
 
 // ---------------------------------------------------------------------------

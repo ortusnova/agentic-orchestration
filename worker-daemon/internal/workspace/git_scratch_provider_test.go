@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/secret"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestParseScratchURIAndRoundTrip(t *testing.T) {

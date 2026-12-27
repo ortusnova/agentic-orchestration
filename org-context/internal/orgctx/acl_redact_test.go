@@ -2,8 +2,12 @@ package orgctx
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestACLValidationAndCallerAccess(t *testing.T) {
@@ -23,29 +27,38 @@ func TestACLValidationAndCallerAccess(t *testing.T) {
 		t.Fatalf("expected space without owner or groups to fail closed")
 	}
 
+	const testTenant = "tenant-a"
 	wsACL, err := CallerACLForWorkstream("ws-1", true, "alice", []string{"eng"})
 	if err != nil {
 		t.Fatalf("CallerACLForWorkstream: %v", err)
 	}
-	if !wsACL.AllowsRow(DefaultTenantID, "public", "default", "", "", nil) {
+	// Unbound CallerACL must fail closed until bound to an explicit TenantID.
+	if wsACL.AllowsRow(testTenant, "public", "default", "", "", nil) {
+		t.Fatalf("expected unbound CallerACL to fail closed")
+	}
+	wsACL, err = wsACL.WithTenant(testTenant)
+	if err != nil {
+		t.Fatalf("WithTenant: %v", err)
+	}
+	if !wsACL.AllowsRow(testTenant, "public", "default", "", "", nil) {
 		t.Fatalf("expected public row allowed")
 	}
-	if !wsACL.AllowsRow(DefaultTenantID, "workstream:ws-1", "default", "", "", nil) {
+	if !wsACL.AllowsRow(testTenant, "workstream:ws-1", "default", "", "", nil) {
 		t.Fatalf("expected matching workstream row allowed")
 	}
-	if wsACL.AllowsRow(DefaultTenantID, "workstream:ws-2", "default", "", "", nil) {
+	if wsACL.AllowsRow(testTenant, "workstream:ws-2", "default", "", "", nil) {
 		t.Fatalf("expected cross-workstream row denied")
 	}
-	if wsACL.AllowsRow(DefaultTenantID, "operator-private", "default", "", "", nil) {
+	if wsACL.AllowsRow(testTenant, "operator-private", "default", "", "", nil) {
 		t.Fatalf("expected operator-private denied to worker")
 	}
-	if !wsACL.AllowsRow(DefaultTenantID, "space:alpha", "files", "alpha", "user:alice", nil) {
+	if !wsACL.AllowsRow(testTenant, "space:alpha", "files", "alpha", "user:alice", nil) {
 		t.Fatalf("expected owner principal allowed on space")
 	}
-	if !wsACL.AllowsRow(DefaultTenantID, "space:beta", "files", "beta", "user:bob", []string{"eng"}) {
+	if !wsACL.AllowsRow(testTenant, "space:beta", "files", "beta", "user:bob", []string{"eng"}) {
 		t.Fatalf("expected group member allowed on space")
 	}
-	if wsACL.AllowsRow(DefaultTenantID, "space:gamma", "files", "gamma", "user:bob", []string{"finance"}) {
+	if wsACL.AllowsRow(testTenant, "space:gamma", "files", "gamma", "user:bob", []string{"finance"}) {
 		t.Fatalf("expected unrelated space denied")
 	}
 	if wsACL.AllowsRow("tenant-b", "public", "default", "", "", nil) {
@@ -58,9 +71,25 @@ func TestACLValidationAndCallerAccess(t *testing.T) {
 
 func TestSecretRedactorAndBoundedJSON(t *testing.T) {
 	red := NewSecretRedactor("super-secret-token-value")
-	raw := "Authorization: Bearer super-secret-token-value gh_tok=ghp_123456789012345678901234567890123456 dsn=postgres://user:pass123@db:5432/ctx"
+	raw := "Authorization: Bearer super-secret-token-value Forgejo: token deadbeef12345678 " +
+		"gh_tok=ghp_123456789012345678901234567890123456 gl=glpat-abcdefghijklmnop12 " +
+		"hf=hf_AbCdEfGhIjKlMnOpQr gsk=gsk_AbCdEfGhIjKlMnOpQr slack=xoxb-12345678-abcd " +
+		"jwt=eyJ12345678.abcdefgh.12345678 private_key=raw-priv-material authorization=raw-auth-val " +
+		"dsn=postgres://user:pass123@db:5432/ctx"
 	scrubbed := red.ScrubText(raw)
-	for _, leaked := range []string{"super-secret-token-value", "ghp_123456789012345678901234567890123456", "pass123"} {
+	for _, leaked := range []string{
+		"super-secret-token-value",
+		"deadbeef12345678",
+		"ghp_123456789012345678901234567890123456",
+		"glpat-abcdefghijklmnop12",
+		"hf_AbCdEfGhIjKlMnOpQr",
+		"gsk_AbCdEfGhIjKlMnOpQr",
+		"xoxb-12345678-abcd",
+		"eyJ12345678.abcdefgh.12345678",
+		"raw-priv-material",
+		"raw-auth-val",
+		"pass123",
+	} {
 		if strings.Contains(scrubbed, leaked) {
 			t.Fatalf("redactor leaked %q in %q", leaked, scrubbed)
 		}
@@ -87,4 +116,49 @@ func TestSecretRedactorAndBoundedJSON(t *testing.T) {
 	if decoded["token_count"] != float64(42) || decoded["truncated"] != true {
 		t.Fatalf("unexpected bounded JSON payload: %+v", decoded)
 	}
+}
+
+func TestConfigSecretsSelfRedactOnFormat(t *testing.T) {
+	authCfg := AuthConfig{
+		ControlPlaneToken:    secret.New("cp-super-secret-value"),
+		OperatorTokens:       []secret.Secret{secret.New("tenant-a:op-super-secret-value")},
+		OperatorTokenTenants: map[secret.Secret]string{secret.New("map-super-secret-value"): "tenant-b"},
+		OperatorProxySecret:  secret.New("proxy-super-secret-value"),
+	}
+	embCfg := EmbeddingConfig{Token: secret.New("embed-super-secret-value")}
+	telCfg := TelemetryConfig{BearerToken: secret.New("otlp-super-secret-value")}
+
+	formatted := fmt.Sprintf("%+v %#v %+v %+v", authCfg, authCfg, embCfg, telCfg)
+	for _, raw := range []string{
+		"cp-super-secret-value",
+		"op-super-secret-value",
+		"map-super-secret-value",
+		"proxy-super-secret-value",
+		"embed-super-secret-value",
+		"otlp-super-secret-value",
+	} {
+		if strings.Contains(formatted, raw) {
+			t.Fatalf("formatted config leaked raw secret %q: %s", raw, formatted)
+		}
+	}
+}
+
+func TestSecretRedactorZeroValueConcurrentSafe(t *testing.T) {
+	r := &SecretRedactor{}
+	var wg sync.WaitGroup
+	for i := range 16 {
+		wg.Add(2)
+		go func(id int) {
+			defer wg.Done()
+			r.AddSecrets(fmt.Sprintf("concurrent-zero-secret-%02d", id))
+		}(i)
+		go func(id int) {
+			defer wg.Done()
+			got := r.ScrubText(fmt.Sprintf("Authorization: token deadbeef%02d999999", id))
+			if strings.Contains(got, fmt.Sprintf("deadbeef%02d999999", id)) {
+				t.Errorf("concurrent zero-value ScrubText leaked token: %q", got)
+			}
+		}(i)
+	}
+	wg.Wait()
 }

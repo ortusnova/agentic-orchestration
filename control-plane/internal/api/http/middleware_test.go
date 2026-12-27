@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/ports"
 )
 
@@ -35,7 +36,6 @@ func (s *spyObservability) Close() error { return nil }
 func TestMiddlewareChainAndProtectPipeline(t *testing.T) {
 	obs := &spyObservability{}
 	auth, err := NewAuthenticator(AuthConfig{
-		MultiTenant: true,
 		BearerTokens: []BearerTokenConfig{
 			{
 				Token:    "tok-op",
@@ -66,7 +66,7 @@ func TestMiddlewareChainAndProtectPipeline(t *testing.T) {
 						}
 						return ports.IdentityResult{
 							Matched: true,
-							Principal: domain.Principal{
+							Principal: authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
 								Subject:    hdr,
 								Username:   hdr,
 								Issuer:     "pomerium",
@@ -74,7 +74,7 @@ func TestMiddlewareChainAndProtectPipeline(t *testing.T) {
 								AuthMethod: domain.AuthMethodAuthentikProxy,
 								Roles:      []domain.Role{domain.RoleApprover},
 								AMR:        []string{"hwk", "mfa"},
-							},
+							}),
 						}
 					}
 					return ports.IdentityResult{}
@@ -88,7 +88,7 @@ func TestMiddlewareChainAndProtectPipeline(t *testing.T) {
 
 	var gotTenant domain.TenantID
 	handler := auth.Protect(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		tid, err := tenantIDFromContext(r.Context(), "")
+		tid, err := tenantIDFromContext(r.Context())
 		if err != nil {
 			t.Errorf("tenantIDFromContext: %v", err)
 		}

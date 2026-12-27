@@ -43,7 +43,7 @@ func TestSpecPRs_ListAndRetiredApproveRoute(t *testing.T) {
 	}
 	auth, err := NewAuthenticator(AuthConfig{
 		BearerTokens: []BearerTokenConfig{
-			{Token: "op-token", Subject: "op", Username: "op", Roles: []domain.Role{domain.RoleOperator}},
+			{Token: "op-token", Subject: "op", Username: "op", TenantID: testTenantID, Roles: []domain.Role{domain.RoleOperator}},
 		},
 	})
 	if err != nil {

@@ -138,14 +138,13 @@ spec:
             - |
               set -eu
               mkdir -p /var/lib/ao-control/spec-store /var/lib/ao-control/bundles
+              /usr/local/bin/ao-control install -if-not-exists -tenant-id=tenant-a -tenant-name="Tenant A"
               exec /usr/local/bin/ao-control "$@"
             - ao-control
           args:
             - --role=control
             - -control-listen=:8793
             - -deploy-env=dev
-            - -multi-tenant=true
-            - -default-tenant-id=tenant-a
             - -control-token-file=/run/secrets/ao/control-token
             - -worker-token-file=/run/secrets/ao/worker-token
             - -operator-token-file=/run/secrets/ao/worker-operator-token
@@ -354,9 +353,9 @@ spec:
       nodePort: 30793
       protocol: TCP
 ---
-# Per-tenant Kubernetes namespace & repository allowlists for /mcp/ro/* in
-# -multi-tenant=true mode. Tenant B is intentionally omitted so both cluster-ro
-# and factory-state repo access remain fail-closed for unconfigured tenants.
+# Per-tenant Kubernetes namespace & repository allowlists for /mcp/ro/*
+# (ao-control is always multi-tenant). Tenant B is intentionally omitted so both
+# cluster-ro and factory-state repo access remain fail-closed for unconfigured tenants.
 apiVersion: v1
 kind: ConfigMap
 metadata:

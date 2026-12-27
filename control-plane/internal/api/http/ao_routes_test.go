@@ -39,7 +39,7 @@ func (r *stubWorkstreamRelay) SendCommand(_ context.Context, ws domain.Workstrea
 	r.mu.Unlock()
 	return http.StatusOK, map[string]any{
 		"ok":            true,
-		"workstream_id": ws.ID,
+		"workstream_id": ws.ID.String(),
 		"op":            cmd["op"],
 		"actor":         caller.Key(),
 	}, nil
@@ -148,7 +148,7 @@ func TestAOGateDecisionRBACDualAuditAndHITLSettle(t *testing.T) {
 
 	// Seed a pending attention item + paired pending HITL approval with same gate ID.
 	const gateID = "gate-hitl-42"
-	if err := st.WithTx(ctx, domain.DefaultTenantID, func(repos store.Repos) error {
+	if err := st.WithTx(ctx, testTenantID, func(repos store.Repos) error {
 		if _, _, err := repos.Execution.CreateAttentionItem(ctx, domain.AttentionItem{
 			ID:           "att-42",
 			Kind:         domain.AttentionKindHITLGate,
@@ -214,7 +214,7 @@ func TestAOGateDecisionRBACDualAuditAndHITLSettle(t *testing.T) {
 		hitl       domain.HITLApproval
 		approvals  []domain.ApprovalRecord
 	)
-	if err := st.Read(ctx, domain.DefaultTenantID, func(repos store.Repos) error {
+	if err := st.Read(ctx, testTenantID, func(repos store.Repos) error {
 		var readErr error
 		if gateAudits, readErr = repos.Approvals.ListGateAudits(ctx, gateID); readErr != nil {
 			return readErr
@@ -243,7 +243,7 @@ func TestAOWorkstreamEventsSSEAndCommands(t *testing.T) {
 	auth := newTestAuthenticator(t)
 	ctx := context.Background()
 
-	if err := st.WithTx(ctx, domain.DefaultTenantID, func(repos store.Repos) error {
+	if err := st.WithTx(ctx, testTenantID, func(repos store.Repos) error {
 		_, err := repos.Execution.UpsertWorkstream(ctx, domain.Workstream{
 			ID:     "ws-live-1",
 			Kind:   "engineering",

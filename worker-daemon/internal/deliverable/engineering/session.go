@@ -42,7 +42,7 @@ var ErrSandboxStopped = errors.New("engineering: the sandbox stopped before it p
 
 var quotaWord = regexp.MustCompile(`(?i)quota|runaway`)
 
-// RunSession commits the agent's work, reads its .sortie/status, exports
+// RunSession commits the agent's work, reads its .ao/status, exports
 // the branch when a store takes it, and returns the session's outcome.
 func (e *SandboxExecutor) RunSession(ctx context.Context, ws deliverable.WorkstreamContext, spec StorySpec, space deliverable.Workspace) (ExecutionOutput, error) {
 	if space.RootDir == "" {
@@ -127,44 +127,44 @@ func (e *SandboxExecutor) head(ctx context.Context, spec StorySpec, root string)
 	return strings.TrimSpace(out), nil
 }
 
-// status reads the agent's .sortie/status: checking the workspace's
+// status reads the agent's .ao/status: checking the workspace's
 // working tree first (through an open root so symlinks cannot escape to host
-// files) before falling back to HEAD:.sortie/status.
+// files) before falling back to HEAD:.ao/status.
 func (e *SandboxExecutor) status(ctx context.Context, root string) (string, error) {
-	dirInfo, err := os.Lstat(filepath.Join(root, ".sortie"))
+	dirInfo, err := os.Lstat(filepath.Join(root, ".ao"))
 	if err == nil {
 		if !dirInfo.IsDir() {
-			return "", errors.New("engineering: .sortie is not a directory")
+			return "", errors.New("engineering: .ao is not a directory")
 		}
 		r, oerr := os.OpenRoot(root)
 		if oerr != nil {
 			return "", fmt.Errorf("engineering: open workspace root: %w", oerr)
 		}
 		defer func() { _ = r.Close() }()
-		statusRel := filepath.Join(".sortie", "status")
+		statusRel := filepath.Join(".ao", "status")
 		info, serr := r.Lstat(statusRel)
 		if serr == nil {
 			if !info.Mode().IsRegular() {
-				return "", errors.New("engineering: .sortie/status is not a regular file")
+				return "", errors.New("engineering: .ao/status is not a regular file")
 			}
 			f, ferr := r.Open(statusRel)
 			if ferr != nil {
-				return "", fmt.Errorf("engineering: read .sortie/status: %w", ferr)
+				return "", fmt.Errorf("engineering: read .ao/status: %w", ferr)
 			}
 			b, rerr := io.ReadAll(io.LimitReader(f, 4096))
 			_ = f.Close()
 			if rerr != nil {
-				return "", fmt.Errorf("engineering: read .sortie/status: %w", rerr)
+				return "", fmt.Errorf("engineering: read .ao/status: %w", rerr)
 			}
 			return strings.TrimSpace(string(b)), nil
 		}
 		if !errors.Is(serr, os.ErrNotExist) {
-			return "", fmt.Errorf("engineering: stat .sortie/status: %w", serr)
+			return "", fmt.Errorf("engineering: stat .ao/status: %w", serr)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", fmt.Errorf("engineering: stat .sortie: %w", err)
+		return "", fmt.Errorf("engineering: stat .ao: %w", err)
 	}
-	if out, err := e.git(ctx, root, "show", "HEAD:.sortie/status"); err == nil {
+	if out, err := e.git(ctx, root, "show", "HEAD:.ao/status"); err == nil {
 		return strings.TrimSpace(out), nil
 	}
 	return "", nil

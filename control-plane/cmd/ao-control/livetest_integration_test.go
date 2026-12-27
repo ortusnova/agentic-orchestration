@@ -265,7 +265,7 @@ func TestAOControlLiveIntegrationSuite(t *testing.T) {
 					"updated_at": "2026-06-01T10:00:00Z",
 					"html_url": "https://github.com/example-org/demo/pull/10",
 					"merge_commit_sha": "sha10baseline",
-					"head": {"ref": "sortie/live-change--baseline-story"},
+					"head": {"ref": "ao/live-change--baseline-story"},
 					"body": "Baseline poll delivery."
 				}
 			]`))
@@ -279,7 +279,12 @@ func TestAOControlLiveIntegrationSuite(t *testing.T) {
 	}))
 	defer fakeForge.Close()
 
-	addrs := startRole(t, []string{
+	seedProxyMembershipsForTest(t, dbPath, testPlatformTenantID, map[string][]domain.Role{
+		"uid-dana":          {domain.RoleOperator, domain.RoleApprover},
+		"uid-live-approver": {domain.RoleApprover},
+	})
+
+	addrs := startRoleWithForgeClient(t, []string{
 		"-role=all",
 		"-control-listen=127.0.0.1:0",
 		"-egress-listen=127.0.0.1:0",
@@ -287,6 +292,7 @@ func TestAOControlLiveIntegrationSuite(t *testing.T) {
 		"-sqlite-path=" + dbPath,
 		"-control-token=" + controlSecret,
 		"-operator-token=" + operatorToken,
+		"-operator-token-tenant=" + string(testPlatformTenantID),
 		"-operator-token-roles=operator,planner",
 		"-trust-proxy-headers",
 		"-trusted-proxy-cidrs=127.0.0.1/32",
@@ -312,7 +318,7 @@ func TestAOControlLiveIntegrationSuite(t *testing.T) {
 		"-llm-hosts=api.anthropic.com",
 		"-llm-ca-cert=" + caCert,
 		"-llm-ca-key=" + caKey,
-	})
+	}, fakeForge.Client())
 
 	ctrlBase := "http://" + addrs.Control
 	egBase := "http://" + addrs.Egress
@@ -397,7 +403,7 @@ func TestAOControlLiveIntegrationSuite(t *testing.T) {
 		defer func() { _ = roStore.Close() }()
 
 		var audits []domain.ApprovalRecord
-		if err := roStore.Read(context.Background(), domain.DefaultTenantID, func(repos store.Repos) error {
+		if err := roStore.Read(context.Background(), testPlatformTenantID, func(repos store.Repos) error {
 			var listErr error
 			audits, listErr = repos.Approvals.ListApprovalAudit(context.Background(), store.ApprovalAuditFilter{
 				StoryID: "story-live-approval-1",
@@ -455,7 +461,7 @@ func TestAOControlLiveIntegrationSuite(t *testing.T) {
 		defer func() { _ = roStore.Close() }()
 
 		var before domain.ForgeSyncState
-		if err := roStore.Read(context.Background(), domain.DefaultTenantID, func(repos store.Repos) error {
+		if err := roStore.Read(context.Background(), testPlatformTenantID, func(repos store.Repos) error {
 			var getErr error
 			before, getErr = repos.Forge.GetForgeSyncState(context.Background(), domain.ForgeKindGitHub, "example-org/demo")
 			return getErr
@@ -478,7 +484,7 @@ func TestAOControlLiveIntegrationSuite(t *testing.T) {
 				"updated_at": "2026-06-01T15:30:00Z",
 				"html_url": "https://github.com/example-org/demo/pull/42",
 				"merge_commit_sha": "sha42webhook",
-				"head": {"ref": "sortie/live-change--webhook-story"},
+				"head": {"ref": "ao/live-change--webhook-story"},
 				"body": "Delivered via signed webhook."
 			}
 		}`)
@@ -525,7 +531,7 @@ func TestAOControlLiveIntegrationSuite(t *testing.T) {
 
 		// Cursor invariant: webhook MUST NOT advance cursor_updated_at or last_pr_number!
 		var after domain.ForgeSyncState
-		if err := roStore.Read(context.Background(), domain.DefaultTenantID, func(repos store.Repos) error {
+		if err := roStore.Read(context.Background(), testPlatformTenantID, func(repos store.Repos) error {
 			var getErr error
 			after, getErr = repos.Forge.GetForgeSyncState(context.Background(), domain.ForgeKindGitHub, "example-org/demo")
 			return getErr
@@ -641,16 +647,28 @@ func TestAOControlLiveIntegrationSuite(t *testing.T) {
 			t.Fatalf("merged usage missing acp_breaker field: %s", string(raw))
 		}
 
-		// Egress and ACP internal endpoints enforce control bearer token fail-closed.
-		for name, target := range map[string]string{
-			"egress /v1/usage":   egBase + egress.UsagePath,
-			"acp /v1/acp/status": acpBase + "/v1/acp/status",
+		// Egress and ACP internal endpoints enforce control bearer token + tenant context fail-closed.
+		for name, tc := range map[string]struct {
+			url  string
+			hdrs map[string]string
+		}{
+			"egress /v1/usage": {
+				url:  egBase + egress.UsagePath + "?tenant_id=default",
+				hdrs: ctrlAuth,
+			},
+			"acp /v1/acp/status": {
+				url: acpBase + "/v1/acp/status",
+				hdrs: map[string]string{
+					"Authorization":     "Bearer " + controlSecret,
+					"X-Ortus-Tenant-ID": "default",
+				},
+			},
 		} {
-			s, _ := httpDoJSON(t, http.MethodGet, target, nil, nil)
+			s, _ := httpDoJSON(t, http.MethodGet, tc.url, nil, nil)
 			if s != http.StatusUnauthorized {
 				t.Fatalf("unauthenticated GET %s = %d, want 401", name, s)
 			}
-			s, _ = httpDoJSON(t, http.MethodGet, target, ctrlAuth, nil)
+			s, _ = httpDoJSON(t, http.MethodGet, tc.url, tc.hdrs, nil)
 			if s != http.StatusOK {
 				t.Fatalf("authenticated GET %s = %d, want 200", name, s)
 			}
@@ -939,6 +957,7 @@ deliverables:
 		"-control-token-file=" + ctrlTokFile,
 		"-session-secret=split-session-secret-0123456789abcdef",
 		"-operator-token=" + opToken,
+		"-operator-token-tenant=" + string(testPlatformTenantID),
 		"-operator-token-roles=operator,planner,approver",
 		"-egress-url=http://" + egAddrs.Egress,
 		"-acp-url=http://" + acpAddrs.ACP,
@@ -999,7 +1018,7 @@ deliverables:
 		t.Fatalf("open split store: %v", err)
 	}
 	defer func() { _ = st.Close() }()
-	if err := st.WithTx(context.Background(), domain.DefaultTenantID, func(repos store.Repos) error {
+	if err := st.WithTx(context.Background(), testPlatformTenantID, func(repos store.Repos) error {
 		if _, upErr := repos.Execution.UpsertWorkstream(context.Background(), domain.Workstream{
 			ID:       "ws-live-broker",
 			Project:  "default",
@@ -1041,10 +1060,30 @@ deliverables:
 		t.Fatalf("GET workstream events = %d %s, want 200 with live-from-broker", status, string(raw))
 	}
 
-	// Assert split-role romcp factory-state get_egress_spend calls --role=egress over HTTP.
-	mcpAuth := map[string]string{
+	// Assert split-role romcp factory-state get_egress_spend calls --role=egress over HTTP
+	// using a minted tenant-scoped MCP attempt token.
+	status, mintRaw := httpDoJSON(t, http.MethodPost, ctrlBase+"/api/v1/tokens/mint", map[string]string{
 		"Authorization": "Bearer " + ctrlToken,
-		"Content-Type":  "application/json",
+	}, map[string]any{
+		"tenant_id":   string(testPlatformTenantID),
+		"job":         "job-split-romcp",
+		"attempt":     1,
+		"flow":        "mcp",
+		"allowed_mcp": []string{"factory-state"},
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("mint split-role romcp token = %d %s, want 201", status, string(mintRaw))
+	}
+	var minted struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(mintRaw, &minted); err != nil || minted.Token == "" {
+		t.Fatalf("decode minted romcp token: %v %s", err, string(mintRaw))
+	}
+	mcpAuth := map[string]string{
+		"Authorization":              "Bearer " + minted.Token,
+		egress.DefaultIdentityHeader: "worker-split",
+		"Content-Type":               "application/json",
 	}
 	status, raw = httpDoJSON(t, http.MethodPost, ctrlBase+"/mcp/ro/factory-state", mcpAuth, map[string]any{
 		"jsonrpc": "2.0",
@@ -1057,5 +1096,44 @@ deliverables:
 	})
 	if status != http.StatusOK || strings.Contains(string(raw), "not configured") || strings.Contains(string(raw), `"error"`) || !strings.Contains(string(raw), "jobs") {
 		t.Fatalf("romcp factory-state get_egress_spend = %d %s, want configured split-role response with jobs", status, string(raw))
+	}
+}
+
+func startRoleWithForgeClient(t *testing.T, args []string, forgeClient *http.Client) readyAddrs {
+	t.Helper()
+	ensureBootstrappedSQLiteForTest(t, args)
+	ctx, cancel := context.WithCancel(context.Background())
+	readyCh := make(chan readyAddrs, 1)
+	errCh := make(chan error, 1)
+	var logBuf bytes.Buffer
+
+	go func() {
+		errCh <- runWithForgeClient(ctx, args, &logBuf, nil, func(a readyAddrs) {
+			readyCh <- a
+		}, forgeClient)
+	}()
+
+	select {
+	case addrs := <-readyCh:
+		t.Cleanup(func() {
+			cancel()
+			select {
+			case err := <-errCh:
+				if err != nil {
+					t.Errorf("ao-control shutdown error: %v\nlogs:\n%s", err, logBuf.String())
+				}
+			case <-time.After(10 * time.Second):
+				t.Errorf("timed out waiting for ao-control graceful shutdown")
+			}
+		})
+		return addrs
+	case err := <-errCh:
+		cancel()
+		t.Fatalf("ao-control exited before ready: %v\nlogs:\n%s", err, logBuf.String())
+		return readyAddrs{}
+	case <-time.After(10 * time.Second):
+		cancel()
+		t.Fatalf("timed out waiting for ao-control ready\nlogs:\n%s", logBuf.String())
+		return readyAddrs{}
 	}
 }

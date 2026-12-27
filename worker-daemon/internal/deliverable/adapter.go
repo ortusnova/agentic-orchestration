@@ -21,15 +21,23 @@ const (
 	StepShipDeliverable  = "ship_deliverable"
 )
 
+type classifiedSentinel struct {
+	msg  string
+	kind string
+}
+
+func (e *classifiedSentinel) Error() string            { return e.msg }
+func (e *classifiedSentinel) HatchetErrorKind() string { return e.kind }
+
 // Standard sentinel errors returned by Deliverable Adapters so Hatchet's
 // universal durable wrapper can distinguish human-wait pauses, non-transient
 // stops (e.g. quota_exceeded/runaway_loop), and authorization refusals.
 var (
-	ErrUnknownAdapter = errors.New("deliverable: unknown adapter")
-	ErrNotAuthorized  = errors.New("deliverable: workstream not authorized")
-	ErrGateFailed     = errors.New("deliverable: verification gate failed")
-	ErrHumanWait      = errors.New("deliverable: waiting for human approval")
-	ErrQuotaStopped   = errors.New("deliverable: stopped by egress quota or runaway breaker")
+	ErrUnknownAdapter error = &classifiedSentinel{msg: "deliverable: unknown adapter", kind: "fail"}
+	ErrNotAuthorized  error = &classifiedSentinel{msg: "deliverable: workstream not authorized", kind: "not_authorized"}
+	ErrGateFailed     error = &classifiedSentinel{msg: "deliverable: verification gate failed", kind: "fail"}
+	ErrHumanWait      error = &classifiedSentinel{msg: "deliverable: waiting for human approval", kind: "human_wait"}
+	ErrQuotaStopped   error = &classifiedSentinel{msg: "deliverable: stopped by egress quota or runaway breaker", kind: "quota_stopped"}
 )
 
 // RetryAfterError asks Hatchet to wait before another attempt. A step
@@ -44,6 +52,9 @@ func (e *RetryAfterError) Error() string { return e.Err.Error() }
 
 // Unwrap returns the cause.
 func (e *RetryAfterError) Unwrap() error { return e.Err }
+
+// RetryAfterDuration reports the requested retry delay for orchestrators.
+func (e *RetryAfterError) RetryAfterDuration() time.Duration { return e.After }
 
 // WorkstreamContext carries immutable universal Hatchet metadata through every
 // stage of a deliverable lifecycle.

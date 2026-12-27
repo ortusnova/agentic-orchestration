@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -19,6 +20,18 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 )
+
+// DialConfig holds opaque gRPC transport options constructed inside package
+// hatchet or hatchettest so callers outside internal/hatchet never import
+// google.golang.org/grpc.
+type DialConfig struct {
+	opts []grpc.DialOption
+}
+
+// NewDialConfig wraps gRPC dial options into an opaque DialConfig.
+func NewDialConfig(opts ...grpc.DialOption) *DialConfig {
+	return &DialConfig{opts: slices.Clone(opts)}
+}
 
 // BearerCredentials puts this worker's Hatchet tenant token on every RPC as
 // Authorization: Bearer <token> alongside worker identity and deploy_env

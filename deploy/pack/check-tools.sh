@@ -54,7 +54,7 @@ check_on_path() { # CMD
   fi
 }
 
-stack_layers=${AO_STACK_LAYERS:-${SORTIE_STACK_LAYERS:-}}
+stack_layers=${AO_STACK_LAYERS:-}
 check AO_STACK_LAYERS "base+go+node+python" "$stack_layers"
 
 if command -v golangci-lint > /dev/null 2>&1; then
@@ -82,6 +82,6 @@ check_on_path opencode
 check_on_path claude-agent-acp
 check_prefix agent-acp "" agent-acp --which
 check_on_path agent-usage
-check_on_path git-credential-sortie-github
+check_on_path git-credential-ao-github
 
 exit "$fail"

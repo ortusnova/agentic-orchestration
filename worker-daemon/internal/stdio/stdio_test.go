@@ -55,7 +55,7 @@ func TestExitStatus(t *testing.T) {
 
 func TestDialAndAccept(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer tok" || r.Header.Get("X-Sortie-Worker-Protocol") != "1" {
+		if r.Header.Get("Authorization") != "Bearer tok" || r.Header.Get("X-AO-Worker-Protocol") != "1" {
 			http.Error(w, "no token", http.StatusUnauthorized)
 			return
 		}
@@ -80,7 +80,7 @@ func TestDialAndAccept(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	h := http.Header{"Authorization": {"Bearer tok"}, "X-Sortie-Worker-Protocol": {"1"}}
+	h := http.Header{"Authorization": {"Bearer tok"}, "X-AO-Worker-Protocol": {"1"}}
 	c, err := stdio.Dial(context.Background(), srv.URL+"/jobs/ONS-7/attempts/1", h, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -140,9 +140,9 @@ func TestAcceptNeedsTheUpgrade(t *testing.T) {
 	}
 }
 
-// The worker asks for sortie-stdio/3 first (which carries S/F .sortie files
+// The worker asks for ao-stdio/3 first (which carries S/F .ao files
 // and W/P workspace state probes between turns), and falls back cleanly on
-// HTTP 426 to sortie-stdio/2 and then sortie-stdio/1.
+// HTTP 426 to ao-stdio/2 and then ao-stdio/1.
 func TestDialPrefersProtocol3AndFallsBackTo2And1(t *testing.T) {
 	acceptOnly := func(t *testing.T, allowed ...string) (*httptest.Server, *[]string) {
 		t.Helper()
@@ -174,7 +174,7 @@ func TestDialPrefersProtocol3AndFallsBackTo2And1(t *testing.T) {
 		return srv, &asked
 	}
 
-	t.Run("fallback to sortie-stdio/1", func(t *testing.T) {
+	t.Run("fallback to ao-stdio/1", func(t *testing.T) {
 		srv, asked := acceptOnly(t, stdio.Protocol)
 		c, err := stdio.Dial(context.Background(), srv.URL+"/jobs/ONS-7/attempts/1", nil, nil)
 		if err != nil {
@@ -190,7 +190,7 @@ func TestDialPrefersProtocol3AndFallsBackTo2And1(t *testing.T) {
 		}
 	})
 
-	t.Run("fallback to sortie-stdio/2", func(t *testing.T) {
+	t.Run("fallback to ao-stdio/2", func(t *testing.T) {
 		srv, asked := acceptOnly(t, stdio.ProtocolFiles, stdio.Protocol)
 		c, err := stdio.Dial(context.Background(), srv.URL+"/jobs/ONS-7/attempts/1", nil, nil)
 		if err != nil {
@@ -206,7 +206,7 @@ func TestDialPrefersProtocol3AndFallsBackTo2And1(t *testing.T) {
 		}
 	})
 
-	t.Run("negotiates sortie-stdio/3", func(t *testing.T) {
+	t.Run("negotiates ao-stdio/3", func(t *testing.T) {
 		var asked []string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			asked = append(asked, r.Header.Get("Upgrade"))
@@ -232,13 +232,13 @@ func TestDialPrefersProtocol3AndFallsBackTo2And1(t *testing.T) {
 		}
 	})
 
-	t.Run("falls back on HTTP 403 from proxy allow_upgrades to sortie-stdio/2", func(t *testing.T) {
+	t.Run("falls back on HTTP 403 from proxy allow_upgrades to ao-stdio/2", func(t *testing.T) {
 		var asked []string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			up := r.Header.Get("Upgrade")
 			asked = append(asked, up)
-			// Simulate Pomerium/Envoy rejecting sortie-stdio/3 with HTTP 403
-			// because its route only lists sortie-stdio/2 and sortie-stdio/1.
+			// Simulate Pomerium/Envoy rejecting ao-stdio/3 with HTTP 403
+			// because its route only lists ao-stdio/2 and ao-stdio/1.
 			if up == stdio.ProtocolWorkspace {
 				http.Error(w, "upgrade disallowed", http.StatusForbidden)
 				return
@@ -263,7 +263,7 @@ func TestDialPrefersProtocol3AndFallsBackTo2And1(t *testing.T) {
 		}
 	})
 
-	t.Run("falls back on HTTP 403 then HTTP 426 to sortie-stdio/1", func(t *testing.T) {
+	t.Run("falls back on HTTP 403 then HTTP 426 to ao-stdio/1", func(t *testing.T) {
 		var asked []string
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			up := r.Header.Get("Upgrade")
@@ -360,7 +360,7 @@ func TestWorkspaceProbeFrames(t *testing.T) {
 	}
 	defer func() { _ = c.Close() }()
 	if !c.WorkspaceProbe() {
-		t.Fatal("expected sortie-stdio/3 WorkspaceProbe capability")
+		t.Fatal("expected ao-stdio/3 WorkspaceProbe capability")
 	}
 	typ, payload, err := c.ReadFrame()
 	if err != nil || typ != stdio.WorkspaceProbeRequest || len(payload) != 0 {

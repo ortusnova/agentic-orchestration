@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/fabric"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
 )
@@ -241,7 +242,7 @@ func TestHTTPCachePutGetAuthBoundsAndVerification(t *testing.T) {
 
 	hc, err := machine.NewHTTPCache(machine.HTTPCacheConfig{
 		BaseURL:     ts.URL + "/cas",
-		BearerToken: "secret-cas-token",
+		BearerToken: secret.New("secret-cas-token"),
 		MaxBytes:    64,
 	})
 	if err != nil {
@@ -280,7 +281,7 @@ func TestHTTPCachePutGetAuthBoundsAndVerification(t *testing.T) {
 	// Wrong bearer token fails closed (non-miss).
 	badAuth, err := machine.NewHTTPCache(machine.HTTPCacheConfig{
 		BaseURL:     ts.URL + "/cas",
-		BearerToken: "wrong-token",
+		BearerToken: secret.New("wrong-token"),
 	})
 	if err != nil {
 		t.Fatalf("NewHTTPCache(badAuth) = %v", err)
@@ -345,7 +346,7 @@ func TestTieredCacheEndToEndWithLocalFSAndHTTP(t *testing.T) {
 	}
 	l2, err := machine.NewHTTPCache(machine.HTTPCacheConfig{
 		BaseURL:     ts.URL + "/cas",
-		BearerToken: "tier-token",
+		BearerToken: secret.New("tier-token"),
 	})
 	if err != nil {
 		t.Fatalf("NewHTTPCache() = %v", err)

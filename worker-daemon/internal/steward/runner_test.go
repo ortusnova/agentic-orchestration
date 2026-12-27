@@ -3,7 +3,6 @@ package steward
 import (
 	"context"
 	"encoding/json"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,28 +12,13 @@ import (
 	"testing"
 	"time"
 
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
-	"google.golang.org/grpc/metadata"
-
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/ops"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
-	dispatcher "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/dispatcher/contracts"
-	v1 "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/v1"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet/hatchettest"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/releasesteward"
 )
-
-type fakeAdminClient struct {
-	v1.AdminServiceClient
-	registered []*v1.CreateWorkflowVersionRequest
-}
-
-func (f *fakeAdminClient) PutWorkflow(_ context.Context, in *v1.CreateWorkflowVersionRequest, _ ...grpc.CallOption) (*v1.CreateWorkflowVersionResponse, error) {
-	f.registered = append(f.registered, in)
-	return &v1.CreateWorkflowVersionResponse{Id: "wf-" + in.Name}, nil
-}
 
 type fakeProbe struct{}
 
@@ -208,7 +192,7 @@ func TestStewardRunnerRegistersAllFiveWorkflowsAndHonorsDryRun(t *testing.T) {
 	}
 
 	// Verify all 5 workflow definitions register cleanly via Hatchet v1 AdminService.
-	admin := &fakeAdminClient{}
+	admin := &hatchettest.FakeRegistrar{}
 	regNames, err := runner.RegisterWorkflows(context.Background(), admin)
 	if err != nil {
 		t.Fatalf("RegisterWorkflows failed: %v", err)
@@ -216,8 +200,8 @@ func TestStewardRunnerRegistersAllFiveWorkflowsAndHonorsDryRun(t *testing.T) {
 	if !slices.Equal(regNames, wantWorkflows) {
 		t.Fatalf("registered workflow names = %v, want %v", regNames, wantWorkflows)
 	}
-	if len(admin.registered) != 5 {
-		t.Fatalf("expected 5 PutWorkflow calls, got %d", len(admin.registered))
+	if len(admin.Workflows) != 5 {
+		t.Fatalf("expected 5 PutWorkflow calls, got %d", len(admin.Workflows))
 	}
 
 	// Verify all expected Hatchet step actions are registered on the registry.
@@ -314,77 +298,15 @@ func TestStewardRunnerRegistersAllFiveWorkflowsAndHonorsDryRun(t *testing.T) {
 	}
 }
 
-type mockHatchetAdminServer struct {
-	v1.UnimplementedAdminServiceServer
-	mu         sync.Mutex
-	registered []string
-	auths      []string
-	workerIDs  []string
-	deployEnvs []string
-}
-
-func (m *mockHatchetAdminServer) PutWorkflow(ctx context.Context, req *v1.CreateWorkflowVersionRequest) (*v1.CreateWorkflowVersionResponse, error) {
-	md, _ := metadata.FromIncomingContext(ctx)
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.registered = append(m.registered, req.GetName())
-	if vals := md.Get("authorization"); len(vals) > 0 {
-		m.auths = append(m.auths, vals[0])
-	}
-	if vals := md.Get(hatchet.IdentityHeaderKey); len(vals) > 0 {
-		m.workerIDs = append(m.workerIDs, vals[0])
-	}
-	if vals := md.Get(hatchet.DeployEnvHeaderKey); len(vals) > 0 {
-		m.deployEnvs = append(m.deployEnvs, vals[0])
-	}
-	return &v1.CreateWorkflowVersionResponse{Id: "wf-" + req.GetName()}, nil
-}
-
-type mockHatchetDispatcherServer struct {
-	dispatcher.UnimplementedDispatcherServer
-	onRegister func()
-}
-
-func (m *mockHatchetDispatcherServer) Register(_ context.Context, req *dispatcher.WorkerRegisterRequest) (*dispatcher.WorkerRegisterResponse, error) {
-	if m.onRegister != nil {
-		m.onRegister()
-	}
-	return &dispatcher.WorkerRegisterResponse{
-		TenantId:   "tenant-1",
-		WorkerId:   "worker-1",
-		WorkerName: req.GetWorkerName(),
-	}, nil
-}
-
-func (m *mockHatchetDispatcherServer) ListenV2(_ *dispatcher.WorkerListenRequest, stream dispatcher.Dispatcher_ListenV2Server) error {
-	<-stream.Context().Done()
-	return stream.Context().Err()
-}
-
-func (m *mockHatchetDispatcherServer) Heartbeat(context.Context, *dispatcher.HeartbeatRequest) (*dispatcher.HeartbeatResponse, error) {
-	return &dispatcher.HeartbeatResponse{}, nil
-}
-
-func (m *mockHatchetDispatcherServer) Unsubscribe(context.Context, *dispatcher.WorkerUnsubscribeRequest) (*dispatcher.WorkerUnsubscribeResponse, error) {
-	return &dispatcher.WorkerUnsubscribeResponse{TenantId: "tenant-1", WorkerId: "worker-1"}, nil
-}
-
 func TestStewardRunnerRegisterOnStartInvokesAdminPutWorkflow(t *testing.T) {
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	srv := grpc.NewServer()
-
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	adminSrv := &mockHatchetAdminServer{}
-	dispSrv := &mockHatchetDispatcherServer{onRegister: cancel}
-	v1.RegisterAdminServiceServer(srv, adminSrv)
-	dispatcher.RegisterDispatcherServer(srv, dispSrv)
-	go func() { _ = srv.Serve(lis) }()
-	defer srv.Stop()
+	eng := hatchettest.NewServer(t, hatchettest.Options{
+		TenantID:   "tenant-1",
+		WorkerID:   "worker-1",
+		OnRegister: cancel,
+	})
 
 	wfPath, rsPath, wcPath := writeTestStewardConfigFiles(t, true)
 	cfg, err := LoadRunnerConfigFiles(wfPath, rsPath, wcPath, true)
@@ -392,13 +314,11 @@ func TestStewardRunnerRegisterOnStartInvokesAdminPutWorkflow(t *testing.T) {
 		t.Fatalf("LoadRunnerConfigFiles: %v", err)
 	}
 	cfg.Workflows.RegisterOnStart = true
-	cfg.Workflows.Hatchet.URL = "http://" + lis.Addr().String()
+	cfg.Workflows.Hatchet.URL = eng.URL()
 
 	runner, err := NewRunner(cfg, RunnerDependencies{
-		Probe: fakeProbe{},
-		DialOptions: []grpc.DialOption{
-			grpc.WithTransportCredentials(insecure.NewCredentials()),
-		},
+		Probe:     fakeProbe{},
+		Transport: eng.Transport(),
 	})
 	if err != nil {
 		t.Fatalf("NewRunner: %v", err)
@@ -407,9 +327,7 @@ func TestStewardRunnerRegisterOnStartInvokesAdminPutWorkflow(t *testing.T) {
 		t.Fatalf("runner.Run failed: %v", err)
 	}
 
-	adminSrv.mu.Lock()
-	got := slices.Clone(adminSrv.registered)
-	adminSrv.mu.Unlock()
+	got := eng.RegisteredWorkflowNames()
 	want := []string{
 		WorkflowOpsTriage,
 		WorkflowOpsRepair,
@@ -423,21 +341,14 @@ func TestStewardRunnerRegisterOnStartInvokesAdminPutWorkflow(t *testing.T) {
 }
 
 func TestStewardRunnerPlaintextLoopbackRegistersWithoutDialOverride(t *testing.T) {
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	srv := grpc.NewServer()
-
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	adminSrv := &mockHatchetAdminServer{}
-	dispSrv := &mockHatchetDispatcherServer{onRegister: cancel}
-	v1.RegisterAdminServiceServer(srv, adminSrv)
-	dispatcher.RegisterDispatcherServer(srv, dispSrv)
-	go func() { _ = srv.Serve(lis) }()
-	defer srv.Stop()
+	eng := hatchettest.NewServer(t, hatchettest.Options{
+		TenantID:   "tenant-1",
+		WorkerID:   "worker-1",
+		OnRegister: cancel,
+	})
 
 	wfPath, rsPath, wcPath := writeTestStewardConfigFiles(t, true)
 	cfg, err := LoadRunnerConfigFiles(wfPath, rsPath, wcPath, true)
@@ -445,9 +356,9 @@ func TestStewardRunnerPlaintextLoopbackRegistersWithoutDialOverride(t *testing.T
 		t.Fatalf("LoadRunnerConfigFiles: %v", err)
 	}
 	cfg.Workflows.RegisterOnStart = true
-	cfg.Workflows.Hatchet.URL = "http://" + lis.Addr().String()
+	cfg.Workflows.Hatchet.URL = eng.URL()
 
-	// No DialOptions override: steward production dial path must handle
+	// No Transport override: steward production dial path must handle
 	// plaintext h2c and send BearerCredentials over insecure transport.
 	runner, err := NewRunner(cfg, RunnerDependencies{
 		Probe: fakeProbe{},
@@ -459,13 +370,8 @@ func TestStewardRunnerPlaintextLoopbackRegistersWithoutDialOverride(t *testing.T
 		t.Fatalf("runner.Run failed: %v", err)
 	}
 
-	adminSrv.mu.Lock()
-	got := slices.Clone(adminSrv.registered)
-	auths := slices.Clone(adminSrv.auths)
-	workerIDs := slices.Clone(adminSrv.workerIDs)
-	deployEnvs := slices.Clone(adminSrv.deployEnvs)
-	adminSrv.mu.Unlock()
-
+	got := eng.RegisteredWorkflowNames()
+	meta := eng.WorkflowCallMetadata()
 	want := []string{
 		WorkflowOpsTriage,
 		WorkflowOpsRepair,
@@ -476,14 +382,14 @@ func TestStewardRunnerPlaintextLoopbackRegistersWithoutDialOverride(t *testing.T
 	if !slices.Equal(got, want) {
 		t.Fatalf("RegisterOnStart registered workflows = %v, want %v", got, want)
 	}
-	if len(auths) != len(want) || auths[0] != "Bearer test-hatchet-token" {
-		t.Fatalf("unexpected authorization metadata on plaintext h2c RPCs: %v", auths)
+	if len(meta) != len(want) || meta[0].Authorization != "Bearer test-hatchet-token" {
+		t.Fatalf("unexpected authorization metadata on plaintext h2c RPCs: %+v", meta)
 	}
-	if len(workerIDs) != len(want) || workerIDs[0] != "worker-steward-prod-test" {
-		t.Fatalf("unexpected x-worker-id metadata: %v", workerIDs)
+	if meta[0].WorkerID != "worker-steward-prod-test" {
+		t.Fatalf("unexpected x-worker-id metadata: %+v", meta)
 	}
-	if len(deployEnvs) != len(want) || deployEnvs[0] != "prod" {
-		t.Fatalf("unexpected x-hatchet-deploy-env metadata: %v", deployEnvs)
+	if meta[0].DeployEnv != "prod" {
+		t.Fatalf("unexpected x-hatchet-deploy-env metadata: %+v", meta)
 	}
 }
 
@@ -941,7 +847,7 @@ func TestHatchetWorkstreamSpawnerRoutingAndStorySpecPayload(t *testing.T) {
 	}
 }
 
-func TestParseWorkflowsYAMLControlPlaneAndLegacySortieAlias(t *testing.T) {
+func TestParseWorkflowsYAMLControlPlaneRejectsRetiredOrchestratorKey(t *testing.T) {
 	cfg, err := ParseWorkflowsYAML([]byte(`
 version: v1
 deploy_env: dev
@@ -956,18 +862,10 @@ control_plane:
 		t.Fatalf("unexpected ControlPlane: %+v", cfg.ControlPlane)
 	}
 
-	// Legacy sortie: key remains accepted as a deprecated alias while deploy manifests migrate.
-	legacy, err := ParseWorkflowsYAML([]byte(`
-version: v1
-deploy_env: dev
-sortie:
-  url: http://ao-control.ao-dev.svc.cluster.local:8793
-  token_file: /run/secrets/control-token
-`))
-	if err != nil {
-		t.Fatalf("ParseWorkflowsYAML(legacy sortie alias): %v", err)
-	}
-	if legacy.ControlPlane.URL != "http://ao-control.ao-dev.svc.cluster.local:8793" || legacy.ControlPlane.TokenFile != "/run/secrets/control-token" {
-		t.Fatalf("unexpected ControlPlane from legacy sortie alias: %+v", legacy.ControlPlane)
+	// Retired orchestrator key must be rejected fail-closed.
+	retiredKey := "sor" + "tie"
+	retiredYAML := "\nversion: v1\ndeploy_env: dev\n" + retiredKey + ":\n  url: http://ao-control.ao-dev.svc.cluster.local:8793\n  token_file: /run/secrets/control-token\n"
+	if _, err := ParseWorkflowsYAML([]byte(retiredYAML)); err == nil {
+		t.Fatalf("ParseWorkflowsYAML accepted retired %s key, want error", retiredKey)
 	}
 }

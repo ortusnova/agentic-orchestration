@@ -9,7 +9,9 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/tokens"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestSQLTokenStoreLifecycleAndSharedHAReplicas(t *testing.T) {
@@ -24,6 +26,12 @@ func TestSQLTokenStoreLifecycleAndSharedHAReplicas(t *testing.T) {
 		t.Fatalf("open replica A store: %v", err)
 	}
 	defer func() { _ = stA.Close() }()
+	if err := stA.System(ctx, func(sys system.Repos) error {
+		_, err := sys.Tenants.UpsertTenant(ctx, domain.Tenant{ID: testPlatformTenantID, Slug: "default", Name: "Default", Status: domain.TenantStatusActive})
+		return err
+	}); err != nil {
+		t.Fatalf("provision default tenant: %v", err)
+	}
 
 	stB, err := store.Open(ctx, store.Config{SQLitePath: dbPath, Now: func() time.Time { return now }})
 	if err != nil {
@@ -33,7 +41,7 @@ func TestSQLTokenStoreLifecycleAndSharedHAReplicas(t *testing.T) {
 
 	sqlA := tokens.NewSQLStore(stA)
 	sqlB := tokens.NewSQLStore(stB)
-	const defaultTenant = string(domain.DefaultTenantID)
+	const defaultTenant = string(testPlatformTenantID)
 
 	h1 := sha256.Sum256([]byte("tok-job-1"))
 	h2 := sha256.Sum256([]byte("tok-job-2"))
@@ -139,14 +147,14 @@ func TestSQLTokenStoreLifecycleAndSharedHAReplicas(t *testing.T) {
 
 	// Full tokens.Service cross-replica mint -> introspect -> revoke check.
 	replicaA, err := tokens.NewService(tokens.Config{
-		ControlTokens: []string{"ctrl-secret"},
+		ControlTokens: []secret.Secret{secret.New("ctrl-secret")},
 		Store:         sqlA,
 	})
 	if err != nil {
 		t.Fatalf("replica A tokens.NewService: %v", err)
 	}
 	replicaB, err := tokens.NewService(tokens.Config{
-		ControlTokens: []string{"ctrl-secret"},
+		ControlTokens: []secret.Secret{secret.New("ctrl-secret")},
 		Store:         sqlB,
 	})
 	if err != nil {
@@ -154,6 +162,7 @@ func TestSQLTokenStoreLifecycleAndSharedHAReplicas(t *testing.T) {
 	}
 
 	minted, err := replicaA.Mint(ctx, tokens.MintRequest{
+		TenantID:    defaultTenant,
 		Flow:        "session",
 		Principal:   "user:alice",
 		SessionID:   "isess-ha-1",
@@ -170,7 +179,7 @@ func TestSQLTokenStoreLifecycleAndSharedHAReplicas(t *testing.T) {
 	if grant == nil || grant.Flow != "session" || grant.Principal != "user:alice" || grant.SessionID != "isess-ha-1" {
 		t.Fatalf("replica B Introspect grant = %+v, want session grant for user:alice/isess-ha-1", grant)
 	}
-	revResp, err := replicaB.Revoke(ctx, tokens.RevokeRequest{Token: minted.Token})
+	revResp, err := replicaB.Revoke(ctx, tokens.RevokeRequest{TenantID: defaultTenant, Token: minted.Token})
 	if err != nil || revResp.Revoked != 1 {
 		t.Fatalf("replica B Revoke = (%+v, %v), want (Revoked:1, nil)", revResp, err)
 	}

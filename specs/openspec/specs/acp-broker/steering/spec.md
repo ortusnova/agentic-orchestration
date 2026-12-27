@@ -56,7 +56,7 @@ When no turn is running, queued steers SHALL be delivered at once as a `session/
 
 ### Requirement: The driver gets control back only after its steers land
 When a driver turn ends while steers are queued or a native steer awaits its outcome, the broker SHALL withhold the agent's answer from the driver. It SHALL pass that answer to the driver, unchanged, only once every pending steer has landed: injected into a turn, or run as a steer turn that ended. While the driver's answer is withheld, or a steer turn runs with the floor at the driver, the following SHALL hold:
-- the broker SHALL ask Sortie to hold the run with reason `steer`;
+- the broker SHALL ask `ao-control` to hold the run with reason `steer`;
 - the broker SHALL queue any driver `session/prompt`;
 - the broker SHALL forward session updates to the driver.
 
@@ -65,7 +65,7 @@ When the last steer turn ends, the broker SHALL release the hold, pass the withh
 #### Scenario: Steer queued at the end of the driver's last turn
 - **WHEN** a steer is queued while driver prompt 7 runs on an agent without native steering
 - **AND** the agent answers prompt 7 with stop reason `end_turn`
-- **THEN** the driver does not yet receive the answer to prompt 7, and Sortie is asked to hold the run with reason `steer`
+- **THEN** the driver does not yet receive the answer to prompt 7, and `ao-control` is asked to hold the run with reason `steer`
 - **AND** the agent receives the steer as a `session/prompt`
 - **AND** when that prompt ends, the driver receives the agent's original answer to prompt 7 and the run is released
 

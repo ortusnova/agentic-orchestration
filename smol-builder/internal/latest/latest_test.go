@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // fixtures serves canned bodies by request path and records each request's
@@ -99,7 +101,7 @@ func TestGitHubReleaseSkipsPrereleasesAndDrafts(t *testing.T) {
 		{"tag_name":"v2.0.10","prerelease":false,"draft":false},
 		{"tag_name":"v2.0.9","prerelease":false,"draft":false}
 	]`}})
-	c.GitHubToken = "secret"
+	c.GitHubToken = secret.New("secret")
 	v, err := c.GitHubRelease(context.Background(), "o/r")
 	mustVersion(t, v, err, "2.0.10")
 	if got := f.headers["/gh/repos/o/r/releases"].Get("Authorization"); got != "Bearer secret" {

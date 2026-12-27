@@ -103,14 +103,14 @@ func probeInteractiveACPSessionAndProxy(ctx context.Context, r *Runner, _ FlowSp
 	}
 
 	deleted := false
-	defer func() {
+	defer func(parentCtx context.Context) {
 		if !deleted {
-			_, _, _, _ = r.doJSON(context.Background(), http.MethodPost, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID)+"/stop", actor, nil, map[string]any{
+			r.cleanupJSON(parentCtx, http.MethodPost, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID)+"/stop", actor, map[string]any{
 				"reason": "e2e cleanup " + r.runID,
 			})
-			_, _, _, _ = r.doJSON(context.Background(), http.MethodDelete, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID), actor, nil, nil)
+			r.cleanupJSON(parentCtx, http.MethodDelete, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID), actor, nil)
 		}
-	}()
+	}(ctx)
 
 	// 3. Drive real streamed turn through `ao acp-proxy` over WS /api/v1/acp.
 	promptText := fmt.Sprintf("[%s] Write /workspace/e2e_turn.txt using workspace tools and reply with confirmation.", r.runID)
@@ -144,15 +144,15 @@ func probeInteractiveACPSessionAndProxy(ctx context.Context, r *Runner, _ FlowSp
 	// 5. Checkpoint, stop, and delete the interactive session.
 	ckSt, _, ckRaw, ckErr := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID)+"/checkpoint", actor, nil, map[string]any{"hibernate": false})
 	if ckErr != nil || (ckSt != http.StatusOK && ckSt != http.StatusCreated) {
-		return ProbeResult{}, fmt.Errorf("checkpoint session %s failed (HTTP %d): %v %s", sessionID, ckSt, ckErr, truncateStr(string(ckRaw), 200))
+		return ProbeResult{}, formatProbeHTTPError("checkpoint session "+sessionID+" failed", ckSt, ckErr, ckRaw)
 	}
 	stopSt, _, stopRaw, stopErr := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID)+"/stop", actor, nil, map[string]any{"reason": "e2e complete"})
 	if stopErr != nil || stopSt != http.StatusOK {
-		return ProbeResult{}, fmt.Errorf("stop session %s failed (HTTP %d): %v %s", sessionID, stopSt, stopErr, truncateStr(string(stopRaw), 200))
+		return ProbeResult{}, formatProbeHTTPError("stop session "+sessionID+" failed", stopSt, stopErr, stopRaw)
 	}
 	delSt, _, delRaw, delErr := r.doJSON(ctx, http.MethodDelete, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID), actor, nil, nil)
 	if delErr != nil || (delSt != http.StatusOK && delSt != http.StatusNoContent) {
-		return ProbeResult{}, fmt.Errorf("delete session %s failed (HTTP %d): %v %s", sessionID, delSt, delErr, truncateStr(string(delRaw), 200))
+		return ProbeResult{}, formatProbeHTTPError("delete session "+sessionID+" failed", delSt, delErr, delRaw)
 	}
 	deleted = true
 
@@ -344,12 +344,12 @@ func probeEgressProviderFailover429(ctx context.Context, r *Runner, _ FlowSpec) 
 	if sessionID == "" {
 		return ProbeResult{}, errors.New("failover session missing id")
 	}
-	defer func() {
-		_, _, _, _ = r.doJSON(context.Background(), http.MethodPost, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID)+"/stop", actor, nil, map[string]any{
+	defer func(parentCtx context.Context) {
+		r.cleanupJSON(parentCtx, http.MethodPost, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID)+"/stop", actor, map[string]any{
 			"reason": "e2e cleanup " + r.runID,
 		})
-		_, _, _, _ = r.doJSON(context.Background(), http.MethodDelete, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID), actor, nil, nil)
-	}()
+		r.cleanupJSON(parentCtx, http.MethodDelete, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID), actor, nil)
+	}(ctx)
 
 	// Turn 1: hits fault-primary -> deterministic 429/401 -> fallback provider succeeds.
 	reply1, _, err := r.runACPProxyTurn(ctx, actor, sessionID, fmt.Sprintf("[%s-failover] Trigger deterministic 429 fallback and write /workspace/failover_state.txt", r.runID))
@@ -372,7 +372,7 @@ func probeEgressProviderFailover429(ctx context.Context, r *Runner, _ FlowSpec) 
 	// Confirm egress/ACP status endpoint remains healthy and fake-llm saw the failover traffic.
 	uSt, _, uRaw, uErr := r.doJSON(ctx, http.MethodGet, r.cfg.ControlURL+"/api/egress/usage", actor, nil, nil)
 	if uErr != nil || uSt != http.StatusOK {
-		return ProbeResult{}, fmt.Errorf("GET /api/egress/usage after failover failed (HTTP %d): %v %s", uSt, uErr, truncateStr(string(uRaw), 200))
+		return ProbeResult{}, formatProbeHTTPError("GET /api/egress/usage after failover failed", uSt, uErr, uRaw)
 	}
 
 	llmDelta := 0

@@ -24,12 +24,26 @@ const (
 // ActiveChanges returns sorted active change directory names under
 // openspec/changes/, excluding "archive" and hidden dot-directories.
 func ActiveChanges(root string) ([]string, error) {
-	dir := filepath.Join(root, filepath.FromSlash(ChangesDir))
-	entries, err := os.ReadDir(dir)
+	storeRoot, err := openStoreRoot(root)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return []string{}, nil
 		}
+		return nil, err
+	}
+	defer func() { _ = storeRoot.Close() }()
+
+	dirFile, err := storeRoot.Open(filepath.FromSlash(ChangesDir))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []string{}, nil
+		}
+		return nil, err
+	}
+	defer func() { _ = dirFile.Close() }()
+
+	entries, err := dirFile.ReadDir(-1)
+	if err != nil {
 		return nil, err
 	}
 	out := make([]string, 0, len(entries))
@@ -73,8 +87,13 @@ func LoadStore(root string, schemas *Schemas) (*LoadedStore, error) {
 		Errors:     []PlanError{},
 	}
 
-	planPath := filepath.Join(root, filepath.FromSlash(PlanFile))
-	planRaw, err := os.ReadFile(planPath) // #nosec G304 -- operator-specified OpenSpec store path
+	storeRoot, err := openStoreRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = storeRoot.Close() }()
+
+	planRaw, err := readRootFileBounded(storeRoot, PlanFile, maxStoreFileBytes)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			store.Errors = append(store.Errors, newPlanError("missing_plan", "the store has no plan file", PlanFile, "", ""))
@@ -105,8 +124,7 @@ func LoadStore(root string, schemas *Schemas) (*LoadedStore, error) {
 
 	for _, change := range store.Changes {
 		rel := ChangesDir + "/" + change + "/" + BreakdownFile
-		path := filepath.Join(root, filepath.FromSlash(rel))
-		raw, err := os.ReadFile(path) // #nosec G304 -- active change path under store root
+		raw, err := readRootFileBounded(storeRoot, rel, maxStoreFileBytes)
 		if err != nil {
 			if errors.Is(err, os.ErrNotExist) {
 				continue
@@ -224,6 +242,9 @@ func checkDuplicateYAMLKeys(node *yaml.Node, path string) error {
 				return err
 			}
 		}
+	case yaml.ScalarNode, yaml.AliasNode, yaml.StreamNode:
+		// Scalars, aliases, and stream markers cannot carry duplicate mapping keys.
+	default:
 	}
 	return nil
 }

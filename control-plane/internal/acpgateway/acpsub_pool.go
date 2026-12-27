@@ -154,21 +154,41 @@ func (l *ACPSubLease) Release(ctx context.Context, fatal bool) {
 	})
 }
 
+const defaultRetireSyncTimeout = 5 * time.Second
+
+type keyLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
+type acpSubPoolCounters struct {
+	totalSpawned     atomic.Int64
+	idleReaped       atomic.Int64
+	recycledUptime   atomic.Int64
+	recycledSessions atomic.Int64
+	writeBacks       atomic.Int64
+}
+
 // ACPSubPool manages at most 1 active multiplexed acp-sub process per
 // (user, provider), with idle reaping, bounded uptime/session recycling, and
 // OpenBao-backed pod-local emptyDir credential hydration/write-back.
 type ACPSubPool struct {
-	baseCtx     context.Context
-	workBaseDir string
-	now         func() time.Time
-	openBao     func() *OpenBaoCredentialStore
-	log         *slog.Logger
+	baseCtx            context.Context
+	shutdownCtx        context.Context
+	shutdownCancel     context.CancelFunc
+	startAgent         func(ACPAgentDriver, DriverStartOptions) (ACPAgentSession, error)
+	retireWithShutdown func(*pooledACPSub, string)
+	workBaseDir        string
+	now                func() time.Time
+	openBao            func() *OpenBaoCredentialStore
+	log                *slog.Logger
 
-	mu       sync.Mutex
-	keyLocks map[acpSubPoolKey]*sync.Mutex
-	active   map[acpSubPoolKey]*pooledACPSub
-	draining map[*pooledACPSub]struct{}
-	closed   bool
+	mu          sync.Mutex
+	keyLocks    map[acpSubPoolKey]*keyLockEntry
+	active      map[acpSubPoolKey]*pooledACPSub
+	draining    map[*pooledACPSub]struct{}
+	tenantStats map[string]*acpSubPoolCounters
+	closed      bool
 
 	totalSpawned     atomic.Int64
 	idleReaped       atomic.Int64
@@ -179,9 +199,6 @@ type ACPSubPool struct {
 
 // NewACPSubPool constructs a multiplexed acp-sub process pool.
 func NewACPSubPool(baseCtx context.Context, workBaseDir string, openBaoFn func() *OpenBaoCredentialStore, now func() time.Time, log *slog.Logger) *ACPSubPool {
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
 	if now == nil {
 		now = time.Now
 	}
@@ -191,27 +208,71 @@ func NewACPSubPool(baseCtx context.Context, workBaseDir string, openBaoFn func()
 	if workBaseDir == "" {
 		workBaseDir = os.TempDir()
 	}
-	return &ACPSubPool{
-		baseCtx:     baseCtx,
+	shutdownCtx, shutdownCancel := context.WithCancel(baseCtx)
+	p := &ACPSubPool{
+		baseCtx:        baseCtx,
+		shutdownCtx:    shutdownCtx,
+		shutdownCancel: shutdownCancel,
+		startAgent: func(drv ACPAgentDriver, opts DriverStartOptions) (ACPAgentSession, error) {
+			return drv.Start(baseCtx, opts)
+		},
 		workBaseDir: workBaseDir,
 		now:         now,
 		openBao:     openBaoFn,
 		log:         log,
-		keyLocks:    make(map[acpSubPoolKey]*sync.Mutex),
+		keyLocks:    make(map[acpSubPoolKey]*keyLockEntry),
 		active:      make(map[acpSubPoolKey]*pooledACPSub),
 		draining:    make(map[*pooledACPSub]struct{}),
+		tenantStats: make(map[string]*acpSubPoolCounters),
 	}
+	p.retireWithShutdown = func(proc *pooledACPSub, reason string) {
+		retireCtx, cancelRetire := p.retireContext(shutdownCtx)
+		p.retireProcess(retireCtx, proc, reason)
+		cancelRetire()
+	}
+	return p
 }
 
-func (p *ACPSubPool) lockForKey(k acpSubPoolKey) *sync.Mutex {
+func (p *ACPSubPool) tenantCountersLocked(tenantID string) *acpSubPoolCounters {
+	t := strings.TrimSpace(tenantID)
+	c, ok := p.tenantStats[t]
+	if !ok {
+		c = &acpSubPoolCounters{}
+		p.tenantStats[t] = c
+	}
+	return c
+}
+
+func (p *ACPSubPool) tenantCounters(tenantID string) *acpSubPoolCounters {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	m, ok := p.keyLocks[k]
+	return p.tenantCountersLocked(tenantID)
+}
+
+func (p *ACPSubPool) retireContext(parent context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(parent, defaultRetireSyncTimeout)
+}
+
+func (p *ACPSubPool) lockKey(k acpSubPoolKey) func() {
+	p.mu.Lock()
+	entry, ok := p.keyLocks[k]
 	if !ok {
-		m = &sync.Mutex{}
-		p.keyLocks[k] = m
+		entry = &keyLockEntry{}
+		p.keyLocks[k] = entry
 	}
-	return m
+	entry.refs++
+	p.mu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		p.mu.Lock()
+		entry.refs--
+		if entry.refs == 0 && p.keyLocks[k] == entry {
+			delete(p.keyLocks, k)
+		}
+		p.mu.Unlock()
+	}
 }
 
 // Acquire returns a lease on the single active multiplexed acp-sub process for
@@ -236,9 +297,8 @@ func (p *ACPSubPool) AcquireForTenant(ctx context.Context, tenantID, uid string,
 	// Serialize spawn/reuse decisions per (user, provider) so concurrent
 	// sessions for the same user+provider share 1 subprocess instead of
 	// racing to spawn duplicates.
-	kmu := p.lockForKey(key)
-	kmu.Lock()
-	defer kmu.Unlock()
+	unlockKey := p.lockKey(key)
+	defer unlockKey()
 
 	now := p.now()
 	var retireIdle *pooledACPSub
@@ -265,6 +325,7 @@ func (p *ACPSubPool) AcquireForTenant(ctx context.Context, tenantID, uid string,
 				delete(p.active, key)
 				p.draining[existing] = struct{}{}
 				p.recycledSessions.Add(1)
+				p.tenantCountersLocked(key.TenantID).recycledSessions.Add(1)
 			}
 			existing.mu.Unlock()
 			p.mu.Unlock()
@@ -274,8 +335,10 @@ func (p *ACPSubPool) AcquireForTenant(ctx context.Context, tenantID, uid string,
 		// Recycle needed (uptime or session bound reached).
 		if expiredUptime {
 			p.recycledUptime.Add(1)
+			p.tenantCountersLocked(key.TenantID).recycledUptime.Add(1)
 		} else if expiredSessions {
 			p.recycledSessions.Add(1)
+			p.tenantCountersLocked(key.TenantID).recycledSessions.Add(1)
 		}
 		existing.draining = true
 		if existing.idleTimer != nil {
@@ -336,9 +399,17 @@ func (p *ACPSubPool) AcquireForTenant(ctx context.Context, tenantID, uid string,
 		startOpts.CredentialEnv = cred.Env
 	}
 
-	// Spawn against p.baseCtx so a single caller disconnect does not kill a
-	// warm multiplexed process serving sibling sessions for the same user.
-	agent, err := drv.Start(p.baseCtx, startOpts)
+	if err := ctx.Err(); err != nil {
+		_ = os.RemoveAll(workDir)
+		if cred != nil {
+			_ = cred.Cleanup()
+		}
+		return nil, err
+	}
+	// Spawn against p.baseCtx (captured in p.startAgent) so a single caller
+	// disconnect does not kill a warm multiplexed process serving sibling
+	// sessions for the same user.
+	agent, err := p.startAgent(drv, startOpts)
 	if err != nil {
 		_ = os.RemoveAll(workDir)
 		if cred != nil {
@@ -388,7 +459,9 @@ func (p *ACPSubPool) AcquireForTenant(ctx context.Context, tenantID, uid string,
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
-		p.retireProcess(context.Background(), proc, "shutdown")
+		retireCtx, cancelRetire := p.retireContext(context.WithoutCancel(ctx))
+		p.retireProcess(retireCtx, proc, "shutdown")
+		cancelRetire()
 		return nil, errors.New("acp-gateway pool: shutting down")
 	}
 	if maxSessions == 1 {
@@ -397,9 +470,11 @@ func (p *ACPSubPool) AcquireForTenant(ctx context.Context, tenantID, uid string,
 	} else {
 		p.active[key] = proc
 	}
+	tc := p.tenantCountersLocked(key.TenantID)
 	p.mu.Unlock()
 
 	p.totalSpawned.Add(1)
+	tc.totalSpawned.Add(1)
 	p.log.Info("acp-gateway pool: started multiplexed acp-sub process",
 		slog.String("uid", uid),
 		slog.String("provider", key.Provider),
@@ -410,18 +485,17 @@ func (p *ACPSubPool) AcquireForTenant(ctx context.Context, tenantID, uid string,
 }
 
 func (p *ACPSubPool) release(ctx context.Context, proc *pooledACPSub, fatal bool) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	// Best-effort versioned refresh write-back on every session completion so
 	// refreshed OAuth tokens persist to OpenBao promptly even while warm.
-	if err := proc.syncCredentials(ctx); err != nil {
+	syncCtx, cancelSync := p.retireContext(ctx)
+	if err := proc.syncCredentials(syncCtx); err != nil {
 		p.log.Warn("acp-gateway pool: openbao credential writeback failed",
 			slog.String("uid", proc.key.UID),
 			slog.String("provider", proc.key.Provider),
 			slog.String("error", err.Error()),
 		)
 	}
+	cancelSync()
 
 	now := p.now()
 	var retireNow bool
@@ -445,8 +519,10 @@ func (p *ACPSubPool) release(ctx context.Context, proc *pooledACPSub, fatal bool
 		if !proc.draining {
 			if expiredUptime {
 				p.recycledUptime.Add(1)
+				p.tenantCountersLocked(proc.key.TenantID).recycledUptime.Add(1)
 			} else {
 				p.recycledSessions.Add(1)
+				p.tenantCountersLocked(proc.key.TenantID).recycledSessions.Add(1)
 			}
 		}
 		proc.draining = true
@@ -501,17 +577,25 @@ func (p *ACPSubPool) reapIfIdle(proc *pooledACPSub) {
 	delete(p.draining, proc)
 	proc.draining = true
 	proc.idleTimer = nil
+	tc := p.tenantCountersLocked(proc.key.TenantID)
 	proc.mu.Unlock()
 	p.mu.Unlock()
 
 	p.idleReaped.Add(1)
-	p.retireProcess(context.Background(), proc, "idle_reaped")
+	tc.idleReaped.Add(1)
+	p.retireWithShutdown(proc, "idle_reaped")
 }
 
 // SweepIdle reaps any idle pooled process whose idle time or max uptime has
 // elapsed relative to now (useful for deterministic clock tests and periodic
 // gateway housekeeping).
 func (p *ACPSubPool) SweepIdle(now time.Time) {
+	p.SweepIdleContext(p.shutdownCtx, now)
+}
+
+// SweepIdleContext reaps any idle pooled process whose idle time or max uptime
+// has elapsed relative to now, bounding credential write-back against ctx.
+func (p *ACPSubPool) SweepIdleContext(ctx context.Context, now time.Time) {
 	var toRetire []*pooledACPSub
 	var reasons []string
 
@@ -531,9 +615,11 @@ func (p *ACPSubPool) SweepIdle(now time.Time) {
 				toRetire = append(toRetire, proc)
 				if idleExpired {
 					p.idleReaped.Add(1)
+					p.tenantCountersLocked(key.TenantID).idleReaped.Add(1)
 					reasons = append(reasons, "idle_reaped")
 				} else {
 					p.recycledUptime.Add(1)
+					p.tenantCountersLocked(key.TenantID).recycledUptime.Add(1)
 					reasons = append(reasons, "recycled_uptime")
 				}
 			}
@@ -543,7 +629,9 @@ func (p *ACPSubPool) SweepIdle(now time.Time) {
 	p.mu.Unlock()
 
 	for i, proc := range toRetire {
-		p.retireProcess(context.Background(), proc, reasons[i])
+		retireCtx, cancelRetire := p.retireContext(ctx)
+		p.retireProcess(retireCtx, proc, reasons[i])
+		cancelRetire()
 	}
 }
 
@@ -631,7 +719,7 @@ func (p *ACPSubPool) retireProcess(ctx context.Context, proc *pooledACPSub, reas
 		}
 		proc.mu.Unlock()
 
-		syncCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		syncCtx, cancel := context.WithTimeout(ctx, defaultRetireSyncTimeout)
 		_ = proc.syncCredentials(syncCtx)
 		cancel()
 
@@ -666,6 +754,7 @@ func (proc *pooledACPSub) syncCredentials(ctx context.Context) error {
 	}
 	if wrote {
 		proc.pool.writeBacks.Add(1)
+		proc.pool.tenantCounters(proc.key.TenantID).writeBacks.Add(1)
 	}
 	return nil
 }
@@ -673,6 +762,12 @@ func (proc *pooledACPSub) syncCredentials(ctx context.Context) error {
 // Close shuts down all active and draining pooled acp-sub processes, writing
 // back any refreshed credentials and cleaning up every pod-local emptyDir.
 func (p *ACPSubPool) Close() {
+	p.CloseContext(p.shutdownCtx)
+}
+
+// CloseContext shuts down all active and draining pooled acp-sub processes,
+// bounding credential write-back against ctx.
+func (p *ACPSubPool) CloseContext(ctx context.Context) {
 	var all []*pooledACPSub
 	p.mu.Lock()
 	p.closed = true
@@ -686,8 +781,13 @@ func (p *ACPSubPool) Close() {
 	}
 	p.mu.Unlock()
 
+	retireCtx, cancelRetire := p.retireContext(ctx)
+	defer func() {
+		cancelRetire()
+		p.shutdownCancel()
+	}()
 	for _, proc := range all {
-		p.retireProcess(context.Background(), proc, "shutdown")
+		p.retireProcess(retireCtx, proc, "shutdown")
 	}
 }
 
@@ -709,4 +809,44 @@ func (p *ACPSubPool) Stats() ACPSubPoolStats {
 		RecycledSessions: p.recycledSessions.Load(),
 		WriteBacks:       p.writeBacks.Load(),
 	}
+}
+
+// StatsForTenant returns non-secret pool metrics scoped strictly to tenantID
+// (or all tenants when tenantID is empty).
+func (p *ACPSubPool) StatsForTenant(tenantID string) ACPSubPoolStats {
+	if p == nil {
+		return ACPSubPoolStats{}
+	}
+	t := strings.TrimSpace(tenantID)
+	if t == "" {
+		return p.Stats()
+	}
+	p.mu.Lock()
+	active := 0
+	for k := range p.active {
+		if k.TenantID == t {
+			active++
+		}
+	}
+	draining := 0
+	for proc := range p.draining {
+		if proc.key.TenantID == t {
+			draining++
+		}
+	}
+	tc := p.tenantStats[t]
+	p.mu.Unlock()
+
+	out := ACPSubPoolStats{
+		ActiveProcesses: active,
+		DrainingCount:   draining,
+	}
+	if tc != nil {
+		out.TotalSpawned = tc.totalSpawned.Load()
+		out.IdleReaped = tc.idleReaped.Load()
+		out.RecycledUptime = tc.recycledUptime.Load()
+		out.RecycledSessions = tc.recycledSessions.Load()
+		out.WriteBacks = tc.writeBacks.Load()
+	}
+	return out
 }

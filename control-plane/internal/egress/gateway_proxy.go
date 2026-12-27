@@ -10,12 +10,16 @@ import (
 	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
 )
 
 // Gateway endpoint paths: protocol-native endpoints under the fixed internal
@@ -110,7 +114,33 @@ const gatewayBreakerCooldown = 30 * time.Second
 // on its way upstream, so cp-egress never holds, stores or logs the key.
 const PlaceholderCredential = "cp-egress-placeholder" // #nosec G101 -- a placeholder, not a credential
 
-// gatewayBreakers tracks each backend's circuit breaker.
+func gatewayBreakerKey(tenantID, backend string) string {
+	tid := strings.TrimSpace(tenantID)
+	if tid == "" {
+		return backend
+	}
+	return tid + "\x00" + backend
+}
+
+type gatewayTenantContextKey struct{}
+
+func withGatewayTenantID(ctx context.Context, tenantID string) context.Context {
+	tid := strings.TrimSpace(tenantID)
+	if tid == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, gatewayTenantContextKey{}, tid)
+}
+
+func gatewayTenantIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	tid, _ := ctx.Value(gatewayTenantContextKey{}).(string)
+	return strings.TrimSpace(tid)
+}
+
+// gatewayBreakers tracks each backend's circuit breaker isolated per tenant.
 type gatewayBreakers struct {
 	mu    sync.Mutex
 	state map[string]*gatewayBreaker
@@ -324,7 +354,7 @@ func (g *Gate) serveGateway(w http.ResponseWriter, r *http.Request, path, bedroc
 	if requested == "" {
 		requested, _ = fields["model"].(string)
 	}
-	alias, target, ok := g.gatewayRefusal(w, r, requested)
+	alias, target, ok := g.gatewayRefusalForTenant(w, r, grant.TenantID, requested)
 	if !ok {
 		return
 	}
@@ -623,7 +653,7 @@ func (g *Gate) tryGatewayTargetsWithTrace(w http.ResponseWriter, r *http.Request
 			writeGatewayError(w, &GatewayError{Status: http.StatusBadRequest, Type: "invalid_request_error", Message: err.Error()})
 			return nil
 		}
-		key := target.Backend
+		key := gatewayBreakerKey(grant.TenantID, target.Backend)
 		allowed, probing := g.breakers.acquire(key)
 		if !allowed {
 			if st := g.breakers.lastFailureStatus(key); st != 0 {
@@ -635,7 +665,8 @@ func (g *Gate) tryGatewayTargetsWithTrace(w http.ResponseWriter, r *http.Request
 		}
 		// Every path below closes resp's body: the failover paths reap it,
 		// the served path streams it to the worker.
-		resp, err := g.dialGatewayTarget(r.Context(), r, be, outURL, encoded, outboundTP) //nolint:bodyclose
+		dialCtx := withGatewayTenantID(r.Context(), grant.TenantID)
+		resp, err := g.dialGatewayTarget(dialCtx, r, be, outURL, encoded, outboundTP) //nolint:bodyclose // every branch below closes resp.Body (failover reaps it, served path streams and closes it)
 		if err != nil {
 			if errors.Is(err, errClientCanceled) || r.Context().Err() != nil {
 				if probing {
@@ -715,7 +746,7 @@ func (g *Gate) tryGatewayTargetsWithTrace(w http.ResponseWriter, r *http.Request
 		}
 		g.breakers.success(key)
 		retryAfter := resp.Header.Get("Retry-After")
-		out := g.commitGatewayResponse(w, resp, be, driver, candidate.needs, path, candidate.body)
+		out := g.commitGatewayResponse(r.Context(), w, resp, be, driver, candidate.needs, path, candidate.body)
 		out.retryAfter = retryAfter
 		out.backend = target.Backend
 		out.requested = target.Model
@@ -1028,18 +1059,112 @@ func connectionHeaderTokens(h http.Header) map[string]bool {
 }
 
 // gatewayRoundTrip returns the transport a backend's requests take: nono's
-// tunnel through unmodified nono, or cp-egress's own to a declared internal
-// endpoint.
+// tunnel through unmodified nono, or cp-egress's own per-backend-scoped direct
+// transport.
 func (g *Gate) gatewayRoundTrip(be GatewayBackend) http.RoundTripper {
 	if be.Auth() == GatewayTransportKindNono {
 		return g.llmTransportFor(g.cfg.Nono)
 	}
-	return g.directTransport()
+	return g.directTransportFor(be)
+}
+
+type directBackendScopeKey struct{}
+
+type directBackendScope struct {
+	loopbackHostPort string
+}
+
+type scopedDirectTransport struct {
+	base  *http.Transport
+	scope directBackendScope
+}
+
+func (s *scopedDirectTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	ctx := context.WithValue(req.Context(), directBackendScopeKey{}, s.scope)
+	return s.base.RoundTrip(req.Clone(ctx))
+}
+
+func directBackendScopeFromContext(ctx context.Context) (directBackendScope, bool) {
+	if ctx == nil {
+		return directBackendScope{}, false
+	}
+	sc, ok := ctx.Value(directBackendScopeKey{}).(directBackendScope)
+	return sc, ok
+}
+
+func isExplicitLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimRight(strings.TrimSpace(host), "."))
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		h = h[1 : len(h)-1]
+	}
+	if h == "localhost" {
+		return true
+	}
+	if ip, err := netip.ParseAddr(h); err == nil {
+		return ip.Zone() == "" && ip.Unmap().IsLoopback()
+	}
+	return false
+}
+
+func explicitLoopbackHostPort(rawURL string) (string, bool) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return "", false
+	}
+	host := strings.ToLower(strings.TrimRight(strings.TrimSpace(u.Hostname()), "."))
+	if !isExplicitLoopbackHost(host) {
+		return "", false
+	}
+	port := httpx.EffectivePort(u)
+	if port == "" {
+		return "", false
+	}
+	return net.JoinHostPort(host, port), true
+}
+
+func normalizeDialHostPort(addr string) (host, hostPort string, ok bool) {
+	h, p, err := net.SplitHostPort(addr)
+	if err != nil || strings.TrimSpace(h) == "" || strings.TrimSpace(p) == "" {
+		return "", "", false
+	}
+	nh := strings.ToLower(strings.TrimRight(strings.TrimSpace(h), "."))
+	return nh, net.JoinHostPort(nh, strings.TrimSpace(p)), true
+}
+
+func (g *Gate) declaredLoopbackHostPorts() map[string]struct{} {
+	if g == nil || g.cfg.LLMGateway == nil {
+		return nil
+	}
+	var out map[string]struct{}
+	for _, be := range g.cfg.LLMGateway.backends {
+		if hp, ok := explicitLoopbackHostPort(be.BaseURL); ok {
+			if out == nil {
+				out = make(map[string]struct{})
+			}
+			out[hp] = struct{}{}
+		}
+	}
+	return out
+}
+
+// directTransportFor returns a per-backend-scoped RoundTripper backed by
+// g.directTransport(). Only a backend whose own operator-configured BaseURL
+// explicitly targets a loopback host:port may dial that exact host:port;
+// custom Root CAs and other AllowHTTP backends never enable loopback globally.
+func (g *Gate) directTransportFor(be GatewayBackend) http.RoundTripper {
+	hp, _ := explicitLoopbackHostPort(be.BaseURL)
+	return &scopedDirectTransport{
+		base:  g.directTransport(),
+		scope: directBackendScope{loopbackHostPort: hp},
+	}
 }
 
 // directTransport reaches a backend by its own name and certificate; it keeps
-// its connections for the gate's lifetime and trusts both system CAs and any
-// CA configured on LLMMetering (for internal/test TLS endpoints).
+// its connections for the gate's lifetime, enforces post-DNS IP filtering
+// (always blocking link-local/cloud metadata, unspecified, broadcast, multicast,
+// and IPv6 transition ranges; blocking loopback unless the specific backend
+// explicitly declared that exact loopback host:port), and trusts both system
+// CAs and any CA configured on LLMMetering.
 func (g *Gate) directTransport() *http.Transport {
 	g.directMu.Lock()
 	defer g.directMu.Unlock()
@@ -1050,14 +1175,42 @@ func (g *Gate) directTransport() *http.Transport {
 	if g.meter != nil && g.meter.rootCAs != nil {
 		tlsCfg.RootCAs = g.meter.rootCAs
 	}
-	g.directTr = &http.Transport{
-		Proxy:               nil,
-		DisableCompression:  true,
-		TLSHandshakeTimeout: 10 * time.Second,
-		IdleConnTimeout:     60 * time.Second,
-		MaxIdleConnsPerHost: 16,
-		TLSClientConfig:     tlsCfg,
+	tr := httpx.NewOutboundTransport(httpx.OutboundPolicy{
+		AllowPrivateNetworks:  true,
+		AllowLoopback:         false,
+		DisableCompression:    true,
+		TLSHandshakeTimeout:   10 * time.Second,
+		IdleConnTimeout:       60 * time.Second,
+		ResponseHeaderTimeout: -1, // dialGatewayTarget enforces per-backend header timeout
+		MaxIdleConnsPerHost:   16,
+		TLSConfig:             tlsCfg,
+	})
+	strictDial := tr.DialContext
+	declaredLoopback := g.declaredLoopbackHostPorts()
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		host, normHP, ok := normalizeDialHostPort(addr)
+		if ok && isExplicitLoopbackHost(host) {
+			if scope, hasScope := directBackendScopeFromContext(ctx); hasScope {
+				if scope.loopbackHostPort != "" && scope.loopbackHostPort == normHP {
+					return httpx.SafeDialContext(httpx.OutboundPolicy{
+						AllowPrivateNetworks: false,
+						AllowLoopback:        true,
+						AllowedHosts:         []string{scope.loopbackHostPort},
+						RequireAllowedHosts:  true,
+					})(ctx, network, addr)
+				}
+			} else if _, allowed := declaredLoopback[normHP]; allowed {
+				return httpx.SafeDialContext(httpx.OutboundPolicy{
+					AllowPrivateNetworks: false,
+					AllowLoopback:        true,
+					AllowedHosts:         []string{normHP},
+					RequireAllowedHosts:  true,
+				})(ctx, network, addr)
+			}
+		}
+		return strictDial(ctx, network, addr)
 	}
+	g.directTr = tr
 	return g.directTr
 }
 
@@ -1089,7 +1242,7 @@ func reapGatewayResponse(resp *http.Response) string {
 // false) is metered by a conservative estimate over request and response bytes,
 // and a driver whose response or stream is not OpenAI's translates it into
 // canonical events first.
-func (g *Gate) commitGatewayResponse(w http.ResponseWriter, resp *http.Response, be GatewayBackend, driver OutwardDriver, needs RequestNeeds, gatewayPath string, reqBody []byte) *gatewayOutcome {
+func (g *Gate) commitGatewayResponse(ctx context.Context, w http.ResponseWriter, resp *http.Response, be GatewayBackend, driver OutwardDriver, needs RequestNeeds, gatewayPath string, reqBody []byte) *gatewayOutcome {
 	defer func() { _ = resp.Body.Close() }()
 	caps := be.DeclaredCapabilities.Normalize(driver.DefaultCapabilities())
 	flusher, canFlush := w.(http.Flusher)
@@ -1147,7 +1300,7 @@ func (g *Gate) commitGatewayResponse(w http.ResponseWriter, resp *http.Response,
 		if canFlush {
 			flusher.Flush()
 		}
-		usage, errSnippet, streamedBytes := streamParseUsage(w, resp)
+		usage, errSnippet, streamedBytes := streamParseUsage(ctx, w, resp, g.log)
 		out := &gatewayOutcome{usage: usage, errSnippet: errSnippet, status: resp.StatusCode}
 		if resp.StatusCode >= 400 {
 			out.failure = ClassifyStatus(resp.StatusCode)
@@ -1268,7 +1421,19 @@ func usageOfEvents(events []CanonicalStreamEvent) UsageTokens {
 
 // streamParseUsage streams resp's body to w unbuffered while a tee parses its
 // token usage, and returns the usage, error snippet, and total bytes streamed.
-func streamParseUsage(w http.ResponseWriter, resp *http.Response) (UsageTokens, string, int64) {
+// It stops draining upstream promptly if ctx is canceled or downstream writes
+// fail, and guards the parser goroutine against panics.
+func streamParseUsage(ctx context.Context, w http.ResponseWriter, resp *http.Response, log *slog.Logger) (UsageTokens, string, int64) {
+	return streamParseUsageWith(ctx, w, resp, log, parseResponseUsage)
+}
+
+func streamParseUsageWith(
+	ctx context.Context,
+	w http.ResponseWriter,
+	resp *http.Response,
+	log *slog.Logger,
+	parser func(io.Reader, string, string, int) (UsageTokens, string),
+) (UsageTokens, string, int64) {
 	flusher, canFlush := w.(http.Flusher)
 	pr, pw := io.Pipe()
 	type parseResult struct {
@@ -1277,18 +1442,30 @@ func streamParseUsage(w http.ResponseWriter, resp *http.Response) (UsageTokens, 
 	}
 	done := make(chan parseResult, 1)
 	go func() {
-		u, errSnippet := parseResponseUsage(pr, resp.Header.Get("Content-Type"), resp.Header.Get("Content-Encoding"), resp.StatusCode)
+		var res parseResult
+		defer func() {
+			if rec := recover(); rec != nil {
+				if log != nil {
+					log.Error("egress stream usage parser panicked", slog.Any("panic", rec))
+				}
+				_ = pr.Close()
+			}
+			done <- res
+		}()
+		u, errSnippet := parser(pr, resp.Header.Get("Content-Type"), resp.Header.Get("Content-Encoding"), resp.StatusCode)
 		_, _ = io.Copy(io.Discard, pr)
-		done <- parseResult{usage: u, errSnippet: errSnippet}
+		res = parseResult{usage: u, errSnippet: errSnippet}
 	}()
 
 	var streamedBytes int64
 	buf := make([]byte, 8<<10)
-	for {
+	for ctx.Err() == nil {
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
 			streamedBytes += int64(n)
-			_, _ = w.Write(buf[:n])
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				break
+			}
 			if canFlush {
 				flusher.Flush()
 			}
@@ -1340,66 +1517,62 @@ func truncateMatryoshkaEmbeddings(body []byte, dims int, allowed []int) ([]byte,
 		return body, nil
 	}
 	var root map[string]json.RawMessage
-	if err := json.Unmarshal(body, &root); err != nil {
-		return body, nil
-	}
-	rawData, ok := root["data"]
-	if !ok {
-		return body, nil
-	}
-	var items []map[string]json.RawMessage
-	if err := json.Unmarshal(rawData, &items); err != nil || len(items) == 0 {
-		return body, nil
-	}
-	modified := false
-	for i, item := range items {
-		rawVec, ok := item["embedding"]
+	if json.Unmarshal(body, &root) == nil {
+		rawData, ok := root["data"]
 		if !ok {
-			continue
-		}
-		var vec []float64
-		if err := json.Unmarshal(rawVec, &vec); err != nil || len(vec) <= dims {
-			continue
-		}
-		if !slices.Contains(allowed, dims) {
-			msg := fmt.Sprintf("requested dimensions=%d does not match upstream embedding dimension %d; backend does not allow Matryoshka truncation to %d", dims, len(vec), dims)
-			if len(allowed) > 0 {
-				msg = fmt.Sprintf("requested dimensions=%d is not in allowed matryoshka_dimensions %v (upstream returned %d)", dims, allowed, len(vec))
-			}
-			return nil, &GatewayError{
-				Status:  http.StatusBadRequest,
-				Type:    "invalid_request_error",
-				Message: msg,
-			}
-		}
-		truncated := vec[:dims]
-		var sumSq float64
-		for _, v := range truncated {
-			sumSq += v * v
-		}
-		if norm := math.Sqrt(sumSq); norm > 0 {
-			for j := range truncated {
-				truncated[j] /= norm
-			}
-		}
-		encoded, err := json.Marshal(truncated)
-		if err != nil {
 			return body, nil
 		}
-		items[i]["embedding"] = encoded
-		modified = true
+		var items []map[string]json.RawMessage
+		if json.Unmarshal(rawData, &items) == nil && len(items) > 0 {
+			modified := false
+			for i, item := range items {
+				rawVec, ok := item["embedding"]
+				if !ok {
+					continue
+				}
+				var vec []float64
+				if json.Unmarshal(rawVec, &vec) != nil || len(vec) <= dims {
+					continue
+				}
+				if !slices.Contains(allowed, dims) {
+					msg := fmt.Sprintf("requested dimensions=%d does not match upstream embedding dimension %d; backend does not allow Matryoshka truncation to %d", dims, len(vec), dims)
+					if len(allowed) > 0 {
+						msg = fmt.Sprintf("requested dimensions=%d is not in allowed matryoshka_dimensions %v (upstream returned %d)", dims, allowed, len(vec))
+					}
+					return nil, &GatewayError{
+						Status:  http.StatusBadRequest,
+						Type:    "invalid_request_error",
+						Message: msg,
+					}
+				}
+				truncated := vec[:dims]
+				var sumSq float64
+				for _, v := range truncated {
+					sumSq += v * v
+				}
+				if norm := math.Sqrt(sumSq); norm > 0 {
+					for j := range truncated {
+						truncated[j] /= norm
+					}
+				}
+				encoded, marshalErr := json.Marshal(truncated)
+				if marshalErr != nil {
+					// Best-effort fallback: leave the original response untouched if re-encoding fails.
+					modified = false
+					break
+				}
+				items[i]["embedding"] = encoded
+				modified = true
+			}
+			if modified {
+				if encodedData, marshalErr := json.Marshal(items); marshalErr == nil {
+					root["data"] = encodedData
+					if out, outErr := json.Marshal(root); outErr == nil {
+						return out, nil
+					}
+				}
+			}
+		}
 	}
-	if !modified {
-		return body, nil
-	}
-	encodedData, err := json.Marshal(items)
-	if err != nil {
-		return body, nil
-	}
-	root["data"] = encodedData
-	out, err := json.Marshal(root)
-	if err != nil {
-		return body, nil
-	}
-	return out, nil
+	return body, nil
 }

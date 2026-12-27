@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine/fakemachine"
 )
@@ -63,7 +64,7 @@ func newHarness(t *testing.T, opts Options) *harness {
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	opts.Machine = m
-	opts.Token = testToken
+	opts.Token = secret.New(testToken)
 	srv, err := Start(ctx, opts)
 	if err != nil {
 		t.Fatal(err)
@@ -748,7 +749,7 @@ func TestShutdownOnCancel(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	srv, err := Start(ctx, Options{Machine: m, Token: testToken})
+	srv, err := Start(ctx, Options{Machine: m, Token: secret.New(testToken)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -784,7 +785,7 @@ func TestShutdownEndsAnInFlightCommand(t *testing.T) {
 	}
 	m := b.Machine("wd-TS-3-1")
 	ctx, cancel := context.WithCancel(context.Background())
-	srv, err := Start(ctx, Options{Machine: m, Token: testToken, CommandTimeout: time.Minute})
+	srv, err := Start(ctx, Options{Machine: m, Token: secret.New(testToken), CommandTimeout: time.Minute})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -826,7 +827,7 @@ func TestCloseWithoutCancel(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, err := Start(context.Background(), Options{Machine: m, Token: testToken})
+	srv, err := Start(context.Background(), Options{Machine: m, Token: secret.New(testToken)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1037,14 +1038,14 @@ func TestNewAndPurgeTokenFailsClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv, err := New(Options{Machine: m, Token: testToken})
+	srv, err := New(Options{Machine: m, Token: secret.New(testToken)})
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
 	if srv.Addr() != "" {
 		t.Fatalf("New unexpectedly bound listener %q", srv.Addr())
 	}
-	if srv.opts.Token != "" {
+	if !srv.opts.Token.IsEmpty() {
 		t.Fatal("New retained plaintext token in opts")
 	}
 
@@ -1100,7 +1101,7 @@ func TestStartOnCustomListenerZeroPorts(t *testing.T) {
 		t.Fatal(err)
 	}
 	ln := &pipeListener{ch: make(chan net.Conn, 4), closed: make(chan struct{})}
-	srv, err := StartOn(t.Context(), ln, Options{Machine: m, Token: testToken})
+	srv, err := StartOn(t.Context(), ln, Options{Machine: m, Token: secret.New(testToken)})
 	if err != nil {
 		t.Fatalf("StartOn: %v", err)
 	}

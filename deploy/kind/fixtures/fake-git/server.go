@@ -1142,19 +1142,24 @@ func (s *Server) handleAdminReset(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			barePath := filepath.Join(ownerDir, repoEnt.Name())
-			out, err := s.runBareGit(r.Context(), barePath, "for-each-ref", "--format=%(refname:short)", "refs/heads")
+			ctx := r.Context()
+			out, err := s.runBareGit(ctx, barePath, "for-each-ref", "--format=%(refname:short)", "refs/heads")
 			if err != nil {
 				continue
 			}
+			var matchingBranches []string
 			for line := range strings.SplitSeq(string(out), "\n") {
 				branch := strings.TrimSpace(line)
 				if branch == "" || branch == defaultBranchName {
 					continue
 				}
 				if matchesPrefixBranch(branch, prefix) {
-					if _, derr := s.runBareGit(r.Context(), barePath, "update-ref", "-d", "refs/heads/"+branch); derr == nil {
-						removedBranches++
-					}
+					matchingBranches = append(matchingBranches, branch)
+				}
+			}
+			for _, branch := range matchingBranches {
+				if _, derr := s.runBareGit(ctx, barePath, "update-ref", "-d", "refs/heads/"+branch); derr == nil {
+					removedBranches++
 				}
 			}
 		}
@@ -1173,7 +1178,7 @@ func (s *Server) handleAdminReset(w http.ResponseWriter, r *http.Request) {
 func matchesPrefixBranch(branch, prefix string) bool {
 	return strings.HasPrefix(branch, prefix) ||
 		strings.HasPrefix(branch, "story/"+prefix) ||
-		strings.HasPrefix(branch, "sortie/"+prefix)
+		strings.HasPrefix(branch, "ao/"+prefix)
 }
 
 // --- Git & State Helpers -----------------------------------------------------

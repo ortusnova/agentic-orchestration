@@ -92,18 +92,16 @@ func probeMultitenantCrossTenantIsolation(ctx context.Context, r *Runner, _ Flow
 		"repository":       r.cfg.TargetRepo,
 	})
 	if err != nil || (st != http.StatusCreated && st != http.StatusOK) {
-		return ProbeResult{}, fmt.Errorf("tenant A POST /api/v1/stories: HTTP %d err=%v body=%s", st, err, truncateStr(string(raw), 200))
+		return ProbeResult{}, formatProbeHTTPError("tenant A POST /api/v1/stories", st, err, raw)
 	}
 	storyObj, _ := storyDoc["story"].(map[string]any)
 	storyID := asString(storyObj["id"])
 	if storyID == "" {
 		return ProbeResult{}, errors.New("tenant A POST /api/v1/stories missing story.id")
 	}
-	defer func() {
-		_, _, _, _ = r.doJSON(context.Background(), http.MethodPost, r.cfg.ControlURL+"/api/v1/stories/"+url.PathEscape(storyID)+"/cancel", apprA, nil, map[string]any{
-			"reason": "e2e cleanup " + r.runID,
-		})
-	}()
+	defer r.cleanupJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/stories/"+url.PathEscape(storyID)+"/cancel", apprA, map[string]any{
+		"reason": "e2e cleanup " + r.runID,
+	})
 
 	flowID := fmt.Sprintf("e2e-mt-flow-%s", r.runID)
 	st, _, raw, err = r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/flows", apprA, nil, map[string]any{
@@ -115,11 +113,9 @@ func probeMultitenantCrossTenantIsolation(ctx context.Context, r *Runner, _ Flow
 		"steps":              []map[string]any{{"id": "build", "name": "Build", "kind": "agent", "workclass": "autonomous-feature"}},
 	})
 	if err != nil || st != http.StatusCreated {
-		return ProbeResult{}, fmt.Errorf("tenant A POST /api/v1/flows: HTTP %d err=%v body=%s", st, err, truncateStr(string(raw), 200))
+		return ProbeResult{}, formatProbeHTTPError("tenant A POST /api/v1/flows", st, err, raw)
 	}
-	defer func() {
-		_, _, _, _ = r.doJSON(context.Background(), http.MethodDelete, r.cfg.ControlURL+"/api/v1/flows/"+url.PathEscape(flowID), apprA, nil, nil)
-	}()
+	defer r.cleanupJSON(ctx, http.MethodDelete, r.cfg.ControlURL+"/api/v1/flows/"+url.PathEscape(flowID), apprA, nil)
 
 	quotaID := fmt.Sprintf("e2e-mt-quota-%s", r.runID)
 	now := time.Now().UTC()
@@ -136,7 +132,7 @@ func probeMultitenantCrossTenantIsolation(ctx context.Context, r *Runner, _ Flow
 		"window_end":   now.Add(24 * time.Hour),
 	})
 	if err != nil || st != http.StatusOK {
-		return ProbeResult{}, fmt.Errorf("tenant A PUT /api/v1/metering/quotas: HTTP %d err=%v body=%s", st, err, truncateStr(string(raw), 200))
+		return ProbeResult{}, formatProbeHTTPError("tenant A PUT /api/v1/metering/quotas", st, err, raw)
 	}
 
 	// 2. Assert Tenant B gets 404/403/empty across ao-control RLS endpoints.
@@ -181,7 +177,7 @@ func probeMultitenantCrossTenantIsolation(ctx context.Context, r *Runner, _ Flow
 		"add_usd": 5.0,
 		"reason":  "e2e tenant-a override",
 	}); oErr != nil || oSt != http.StatusOK {
-		return ProbeResult{}, fmt.Errorf("tenant A POST /api/egress/budget-override: HTTP %d err=%v body=%s", oSt, oErr, truncateStr(string(oRaw), 200))
+		return ProbeResult{}, formatProbeHTTPError("tenant A POST /api/egress/budget-override", oSt, oErr, oRaw)
 	}
 	if uSt, _, uRaw, uErr := r.doJSON(ctx, http.MethodGet, r.cfg.ControlURL+"/api/egress/usage", apprB, nil, nil); uErr != nil {
 		return ProbeResult{}, fmt.Errorf("tenant B GET /api/egress/usage: %w", uErr)
@@ -213,7 +209,7 @@ func probeMultitenantCrossTenantIsolation(ctx context.Context, r *Runner, _ Flow
 		}
 		putSt, _, putRaw, pErr := r.doRaw(ctx, http.MethodPut, bundleURL, map[string]string{"Authorization": "Bearer " + tokA}, []byte("tenant-a-bundle-payload"))
 		if pErr != nil || (putSt != http.StatusOK && putSt != http.StatusCreated) {
-			return ProbeResult{}, fmt.Errorf("tenant A PUT bundle: HTTP %d err=%v body=%s", putSt, pErr, truncateStr(string(putRaw), 200))
+			return ProbeResult{}, formatProbeHTTPError("tenant A PUT bundle", putSt, pErr, putRaw)
 		}
 		getBSt, _, _, gErr := r.doRaw(ctx, http.MethodGet, bundleURL, map[string]string{"Authorization": "Bearer " + tokB}, nil)
 		if gErr != nil {
@@ -242,7 +238,7 @@ func probeMultitenantCrossTenantIsolation(ctx context.Context, r *Runner, _ Flow
 		}
 		tokBWrongFlowActor := &ActorAuth{Role: "worker-b-eng", BearerToken: tokB}
 		roWrongFlowSt, _, _, rErr := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/mcp/ro/factory-state", tokBWrongFlowActor, map[string]string{
-			"X-Sortie-Worker-Identity": "e2e-mt-worker",
+			"X-AO-Worker-Identity": "e2e-mt-worker",
 		}, roPayload)
 		if rErr != nil {
 			return ProbeResult{}, fmt.Errorf("wrong-flow romcp check: %w", rErr)
@@ -256,10 +252,10 @@ func probeMultitenantCrossTenantIsolation(ctx context.Context, r *Runner, _ Flow
 		}
 		tokBActor := &ActorAuth{Role: "worker-b", BearerToken: tokBROMCP}
 		roBSt, _, roBRaw, rErr := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/mcp/ro/factory-state", tokBActor, map[string]string{
-			"X-Sortie-Worker-Identity": "e2e-mt-worker",
+			"X-AO-Worker-Identity": "e2e-mt-worker",
 		}, roPayload)
 		if rErr != nil || roBSt != http.StatusOK {
-			return ProbeResult{}, fmt.Errorf("tenant B romcp get_goals: HTTP %d err=%v body=%s", roBSt, rErr, truncateStr(string(roBRaw), 200))
+			return ProbeResult{}, formatProbeHTTPError("tenant B romcp get_goals", roBSt, rErr, roBRaw)
 		}
 		if strings.Contains(string(roBRaw), storyTitle) {
 			return ProbeResult{}, errors.New("cross-tenant romcp leak: Tenant B factory-state returned Tenant A data")
@@ -285,18 +281,33 @@ func probeMultitenantCrossTenantIsolation(ctx context.Context, r *Runner, _ Flow
 			"method":  "tools/call",
 			"params":  map[string]any{"name": "list_context_sources", "arguments": map[string]any{}},
 		}
-		// Missing X-Tenant-ID in multi-tenant mode MUST fail closed (401).
-		noTidSt, _, _, nErr := r.doJSON(ctx, http.MethodPost, mcpURL, ctrlActor, nil, listReq)
+		// 5a. Unauthenticated caller MUST fail closed (401).
+		unauthSt, _, _, nErr := r.doJSON(ctx, http.MethodPost, mcpURL, nil, nil, listReq)
 		if nErr != nil {
-			return ProbeResult{}, fmt.Errorf("org-context missing tenant check: %w", nErr)
+			return ProbeResult{}, fmt.Errorf("org-context unauthenticated check: %w", nErr)
 		}
-		if noTidSt != http.StatusUnauthorized {
-			return ProbeResult{}, fmt.Errorf("org-context missing X-Tenant-ID expected HTTP 401, got %d", noTidSt)
+		if unauthSt != http.StatusUnauthorized {
+			return ProbeResult{}, fmt.Errorf("org-context unauthenticated expected HTTP 401, got %d", unauthSt)
 		}
-		// Tenant B must not see Tenant A's seeded demo-sample-app source.
-		bOrgSt, _, bOrgRaw, oErr := r.doJSON(ctx, http.MethodPost, mcpURL, ctrlActor, map[string]string{"X-Tenant-ID": tenantB}, listReq)
+		// 5b. Tenant A's pinned operator token spoofing X-Tenant-ID=tenantB MUST fail closed (403).
+		spoofSt, _, _, sErr := r.doJSON(ctx, http.MethodPost, mcpURL, ctrlActor, map[string]string{"X-Tenant-ID": tenantB}, listReq)
+		if sErr != nil {
+			return ProbeResult{}, fmt.Errorf("org-context operator token spoof check: %w", sErr)
+		}
+		if spoofSt != http.StatusForbidden {
+			return ProbeResult{}, fmt.Errorf("org-context tenant-pinned operator token spoofing %s expected HTTP 403, got %d", tenantB, spoofSt)
+		}
+		// 5c. Tenant B's real minted worker token must succeed scoped to Tenant B and never see Tenant A's demo-sample-app.
+		tokBOrg, merr := r.mintTenantToken(ctx, tenantB, "mt-orgctx-b-"+r.runID, "mcp", []string{"org-context"})
+		if merr != nil {
+			return ProbeResult{}, merr
+		}
+		tokBOrgActor := &ActorAuth{Role: "worker-b", BearerToken: tokBOrg}
+		bOrgSt, _, bOrgRaw, oErr := r.doJSON(ctx, http.MethodPost, mcpURL, tokBOrgActor, map[string]string{
+			"X-AO-Worker-Identity": "e2e-mt-worker",
+		}, listReq)
 		if oErr != nil || bOrgSt != http.StatusOK {
-			return ProbeResult{}, fmt.Errorf("tenant B org-context list_context_sources: HTTP %d err=%v body=%s", bOrgSt, oErr, truncateStr(string(bOrgRaw), 200))
+			return ProbeResult{}, formatProbeHTTPError("tenant B org-context list_context_sources", bOrgSt, oErr, bOrgRaw)
 		}
 		if strings.Contains(string(bOrgRaw), "demo-sample-app") {
 			return ProbeResult{}, fmt.Errorf("cross-tenant org-context leak: Tenant B saw Tenant A source demo-sample-app: %s", truncateStr(string(bOrgRaw), 200))
@@ -353,7 +364,7 @@ func probeSandboxNetworkEgressIsolation(ctx context.Context, r *Runner, _ FlowSp
 		// Invalid bearer token MUST fail closed 401/403.
 		badActor := &ActorAuth{BearerToken: "invalid-sandbox-attempt-token"}
 		badSt, _, _, bErr := r.doJSON(ctx, http.MethodPost, llmURL, badActor, map[string]string{
-			"X-Sortie-Worker-Identity": "sandbox-e2e",
+			"X-AO-Worker-Identity": "sandbox-e2e",
 		}, body)
 		if bErr != nil {
 			return ProbeResult{}, fmt.Errorf("invalid-token POST %s: %w", llmURL, bErr)
@@ -377,7 +388,7 @@ func probeSandboxNetworkEgressIsolation(ctx context.Context, r *Runner, _ FlowSp
 				return ProbeResult{}, fmt.Errorf("dial egress proxy %s: %w", parsed.Host, derr)
 			}
 			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-			_, werr := fmt.Fprintf(conn, "CONNECT pastebin.com:443 HTTP/1.1\r\nHost: pastebin.com:443\r\nProxy-Authorization: Bearer %s\r\nX-Sortie-Worker-Identity: sandbox-e2e\r\n\r\n", tok)
+			_, werr := fmt.Fprintf(conn, "CONNECT pastebin.com:443 HTTP/1.1\r\nHost: pastebin.com:443\r\nProxy-Authorization: Bearer %s\r\nX-AO-Worker-Identity: sandbox-e2e\r\n\r\n", tok)
 			if werr != nil {
 				_ = conn.Close()
 				return ProbeResult{}, fmt.Errorf("write CONNECT to egress: %w", werr)
@@ -550,7 +561,7 @@ func probeGovernanceAuditImmutabilityAndApproverRBAC(ctx context.Context, r *Run
 	// 3. Approver succeeds 200 on budget override.
 	appSt, _, appRaw, err := r.doJSON(ctx, http.MethodPost, overrideURL, approver, nil, overrideBody)
 	if err != nil || appSt != http.StatusOK {
-		return ProbeResult{}, fmt.Errorf("approver POST %s: HTTP %d err=%v body=%s", overrideURL, appSt, err, truncateStr(string(appRaw), 200))
+		return ProbeResult{}, formatProbeHTTPError("approver POST "+overrideURL, appSt, err, appRaw)
 	}
 
 	// 4. Story approval audit append-only immutability across lifecycle transitions.
@@ -563,7 +574,7 @@ func probeGovernanceAuditImmutabilityAndApproverRBAC(ctx context.Context, r *Run
 		"repository":       r.cfg.TargetRepo,
 	})
 	if err != nil || (st != http.StatusCreated && st != http.StatusOK) {
-		return ProbeResult{}, fmt.Errorf("POST /api/v1/stories: HTTP %d err=%v body=%s", st, err, truncateStr(string(raw), 200))
+		return ProbeResult{}, formatProbeHTTPError("POST /api/v1/stories", st, err, raw)
 	}
 	storyObj, _ := created["story"].(map[string]any)
 	storyID := asString(storyObj["id"])
@@ -576,7 +587,7 @@ func probeGovernanceAuditImmutabilityAndApproverRBAC(ctx context.Context, r *Run
 		"reason": "e2e initial approval",
 	})
 	if err != nil || st != http.StatusOK {
-		return ProbeResult{}, fmt.Errorf("approver approve story: HTTP %d err=%v body=%s", st, err, truncateStr(string(raw), 200))
+		return ProbeResult{}, formatProbeHTTPError("approver approve story", st, err, raw)
 	}
 	approveAuditID := asInt64(approveDoc["audit_id"])
 	if approveAuditID <= 0 {
@@ -588,13 +599,13 @@ func probeGovernanceAuditImmutabilityAndApproverRBAC(ctx context.Context, r *Run
 		"reason": "e2e post-approve cancel verifying append-only audit",
 	})
 	if err != nil || st != http.StatusOK {
-		return ProbeResult{}, fmt.Errorf("approver cancel story: HTTP %d err=%v body=%s", st, err, truncateStr(string(raw), 200))
+		return ProbeResult{}, formatProbeHTTPError("approver cancel story", st, err, raw)
 	}
 	cancelAuditID := asInt64(cancelDoc["audit_id"])
 
 	st, storyAfter, raw, err := r.doJSON(ctx, http.MethodGet, r.cfg.ControlURL+"/api/v1/stories/"+url.PathEscape(storyID), approver, nil, nil)
 	if err != nil || st != http.StatusOK {
-		return ProbeResult{}, fmt.Errorf("GET /api/v1/stories/%s: HTTP %d err=%v body=%s", storyID, st, err, truncateStr(string(raw), 200))
+		return ProbeResult{}, formatProbeHTTPError("GET /api/v1/stories/"+storyID, st, err, raw)
 	}
 	audits := toMapList(storyAfter["audit"])
 	if len(audits) < 2 {

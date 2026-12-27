@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
@@ -31,14 +32,14 @@ const (
 type Config struct {
 	// ControlTokens supplies one or more bearer secrets authenticating internal
 	// callers (control-plane services, egress, acp-gateway).
-	ControlTokens []string
+	ControlTokens []secret.Secret
 	// ControlTokenFile optionally loads an additional control bearer secret from
 	// disk. At least one non-empty control token is required (fail-closed).
 	ControlTokenFile string
 	// WorkerTokens optionally supplies least-privilege worker-fabric bearer
 	// secrets admitted ONLY on POST /api/v1/tokens/mint (never revoke,
 	// introspect, or forge-token).
-	WorkerTokens []string
+	WorkerTokens []secret.Secret
 	// Store persists active token hashes and grants. Defaults to NewMemoryStore().
 	Store TokenStore
 	// ForgeMinter optionally mints repository-scoped GitHub App installation
@@ -57,13 +58,6 @@ type Config struct {
 	Now func() time.Time
 	// Logger optionally records token lifecycle audit events (never raw tokens).
 	Logger *slog.Logger
-	// MultiTenant enforces explicit, valid tenant_id on Mint and Revoke requests
-	// fail-closed. When false (single-tenant compatibility mode), omitted
-	// tenant_id binds to DefaultTenantID.
-	MultiTenant bool
-	// DefaultTenantID is the tenant identifier bound when MultiTenant is false
-	// and a request omits tenant_id. Defaults to string(domain.DefaultTenantID).
-	DefaultTenantID string
 }
 
 type cachedForgeTokens struct {
@@ -84,8 +78,6 @@ type Service struct {
 	forgeRefreshLeeway time.Duration
 	nowFn              func() time.Time
 	log                *slog.Logger
-	multiTenant        bool
-	defaultTenantID    string
 
 	forgeMu    sync.Mutex
 	forgeCache map[[sha256.Size]byte]cachedForgeTokens
@@ -95,7 +87,7 @@ type Service struct {
 func NewService(cfg Config) (*Service, error) {
 	var digests [][sha256.Size]byte
 	for _, raw := range cfg.ControlTokens {
-		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+		if trimmed := strings.TrimSpace(raw.Expose()); trimmed != "" {
 			digests = append(digests, sha256.Sum256([]byte(trimmed)))
 		}
 	}
@@ -115,7 +107,7 @@ func NewService(cfg Config) (*Service, error) {
 	}
 	var workerDigests [][sha256.Size]byte
 	for _, raw := range cfg.WorkerTokens {
-		if trimmed := strings.TrimSpace(raw); trimmed != "" {
+		if trimmed := strings.TrimSpace(raw.Expose()); trimmed != "" {
 			workerDigests = append(workerDigests, sha256.Sum256([]byte(trimmed)))
 		}
 	}
@@ -147,13 +139,6 @@ func NewService(cfg Config) (*Service, error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	defaultTenant := domain.TenantID(cfg.DefaultTenantID).Normalized()
-	if defaultTenant == "" {
-		defaultTenant = domain.DefaultTenantID
-	}
-	if err := defaultTenant.Validate(); err != nil {
-		return nil, fmt.Errorf("tokens: invalid default_tenant_id: %w", err)
-	}
 
 	return &Service{
 		controlDigests:     digests,
@@ -165,8 +150,6 @@ func NewService(cfg Config) (*Service, error) {
 		forgeRefreshLeeway: leeway,
 		nowFn:              nowFn,
 		log:                log,
-		multiTenant:        cfg.MultiTenant,
-		defaultTenantID:    string(defaultTenant),
 		forgeCache:         map[[sha256.Size]byte]cachedForgeTokens{},
 	}, nil
 }
@@ -294,13 +277,10 @@ func (s *Service) Mint(ctx context.Context, req MintRequest) (MintResponse, erro
 func (s *Service) resolveTenantID(raw string) (string, error) {
 	tid := domain.TenantID(raw).Normalized()
 	if tid == "" {
-		if s.multiTenant {
-			return "", fmt.Errorf("%w: tenant_id is required in multi-tenant mode", ErrInvalidRequest)
-		}
-		tid = domain.TenantID(s.defaultTenantID)
+		return "", fmt.Errorf("%w: tenant_id is required", ErrInvalidRequest)
 	}
 	if err := tid.Validate(); err != nil {
-		return "", fmt.Errorf("%w: %v", ErrInvalidRequest, err)
+		return "", fmt.Errorf("%w: %w", ErrInvalidRequest, err)
 	}
 	return string(tid), nil
 }
@@ -412,22 +392,20 @@ func (s *Service) Revoke(ctx context.Context, req RevokeRequest) (RevokeResponse
 	switch {
 	case tok != "":
 		hash := sha256.Sum256([]byte(tok))
-		if s.multiTenant || strings.TrimSpace(req.TenantID) != "" {
-			tenantID, err = s.resolveTenantID(req.TenantID)
-			if err != nil {
-				return RevokeResponse{}, err
-			}
-			rec, lookupErr := s.store.Lookup(ctx, hash, s.nowFn().UTC())
-			if lookupErr != nil {
-				return RevokeResponse{}, fmt.Errorf("tokens: revoke: %w", lookupErr)
-			}
-			if rec == nil {
-				s.evictForgeHash(hash)
-				return RevokeResponse{Revoked: 0}, nil
-			}
-			if rec.Grant.TenantID != tenantID {
-				return RevokeResponse{Revoked: 0}, nil
-			}
+		tenantID, err = s.resolveTenantID(req.TenantID)
+		if err != nil {
+			return RevokeResponse{}, err
+		}
+		rec, lookupErr := s.store.Lookup(ctx, hash, s.nowFn().UTC())
+		if lookupErr != nil {
+			return RevokeResponse{}, fmt.Errorf("tokens: revoke: %w", lookupErr)
+		}
+		if rec == nil {
+			s.evictForgeHash(hash)
+			return RevokeResponse{Revoked: 0}, nil
+		}
+		if rec.Grant.TenantID != tenantID {
+			return RevokeResponse{Revoked: 0}, nil
 		}
 		n, err = s.store.RevokeByHash(ctx, hash)
 		s.evictForgeHash(hash)
