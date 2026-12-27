@@ -593,6 +593,27 @@ func (h *mcpHandler) rpcErrorFromErr(err error) (int, *mcpRPCError) {
 		if status < 400 || status > 599 {
 			status = http.StatusInternalServerError
 		}
+		if status >= http.StatusInternalServerError {
+			slog.Error("mcp remote task 5xx error",
+				slog.Int("status", status),
+				slog.String("code", rte.Code),
+				slog.String("error", h.redactor.Scrub(rte.Message)),
+			)
+			code := rte.Code
+			if code == "" {
+				code = "internal_error"
+			}
+			safeMsg := clientSafe5xxMessage(status)
+			return status, &mcpRPCError{
+				Code:    rpcCodeForHTTPStatus(status),
+				Message: safeMsg,
+				Data: map[string]any{
+					"code":        code,
+					"message":     safeMsg,
+					"http_status": status,
+				},
+			}
+		}
 		data := rte.AsMap(h.redactor)
 		data["http_status"] = status
 		return status, &mcpRPCError{

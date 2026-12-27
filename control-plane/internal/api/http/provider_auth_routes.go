@@ -178,7 +178,8 @@ func (c *HTTPACPGatewayClient) ListProviders(ctx context.Context, req GatewayPro
 
 	resp, err := c.client.Do(httpReq) // #nosec G704 -- operator-configured acp-gateway base URL
 	if err != nil {
-		return GatewayCatalogResponse{}, newSessionError(http.StatusBadGateway, "acp_gateway_unreachable", scrubSecretValues(fmt.Sprintf("cannot reach acp-gateway: %v", err), c.token))
+		slog.Error("acp-gateway catalog request failed", slog.String("error", scrubSecretValues(err.Error(), c.token)))
+		return GatewayCatalogResponse{}, newSessionError(http.StatusBadGateway, "acp_gateway_unreachable", "acp-gateway unreachable")
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -258,7 +259,8 @@ func (c *HTTPACPGatewayClient) postAuthJSON(ctx context.Context, endpoint, princ
 
 	resp, err := c.client.Do(httpReq) // #nosec G704 -- operator-configured acp-gateway URL with validated provider slug
 	if err != nil {
-		return nil, newSessionError(http.StatusBadGateway, "acp_gateway_unreachable", scrubSecretValues(fmt.Sprintf("cannot reach acp-gateway: %v", err), secrets...))
+		slog.Error("acp-gateway auth request failed", slog.String("error", scrubSecretValues(err.Error(), secrets...)))
+		return nil, newSessionError(http.StatusBadGateway, "acp_gateway_unreachable", "acp-gateway unreachable")
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -303,7 +305,11 @@ func gatewayHTTPError(status int, raw []byte, secrets ...string) error {
 	}
 	mappedStatus := status
 	if mappedStatus >= 500 || mappedStatus == http.StatusUnauthorized {
-		mappedStatus = http.StatusBadGateway
+		slog.Error("acp-gateway upstream error",
+			slog.Int("status", status),
+			slog.String("error", msg),
+		)
+		return newSessionError(http.StatusBadGateway, "acp_gateway_error", "acp-gateway upstream error")
 	}
 	return newSessionError(mappedStatus, "acp_gateway_error", msg)
 }

@@ -540,10 +540,11 @@ func (s *RemoteTaskService) DispatchTask(
 		if rte, ok := errors.AsType[*RemoteTaskError](err); ok {
 			return nil, rte
 		}
+		slog.Error("remote task dispatch failed", slog.String("error", s.redactor.Scrub(err.Error())))
 		return nil, &RemoteTaskError{
 			Status:  http.StatusBadGateway,
 			Code:    "dispatch_failed",
-			Message: s.redactor.Scrub(err.Error()),
+			Message: "upstream dispatch service unavailable",
 		}
 	}
 
@@ -918,10 +919,11 @@ func (s *RemoteTaskService) CancelTask(
 			if rte, ok := errors.AsType[*RemoteTaskError](err); ok {
 				return nil, rte
 			}
+			slog.Error("remote task cancel failed", slog.String("workstream_id", ws.ID), slog.String("error", s.redactor.Scrub(err.Error())))
 			return nil, &RemoteTaskError{
 				Status:  http.StatusBadGateway,
 				Code:    "cancel_failed",
-				Message: s.redactor.Scrub(err.Error()),
+				Message: "upstream cancellation service unavailable",
 			}
 		}
 		hatchetCancelled = true

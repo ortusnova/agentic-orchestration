@@ -562,6 +562,19 @@ func decodeRequestJSON(w http.ResponseWriter, r *http.Request, maxBytes int64, d
 
 var defaultErrorRedactor = NewSecretRedactor()
 
+func clientSafe5xxMessage(status int) string {
+	switch status {
+	case http.StatusBadGateway:
+		return "upstream service unavailable"
+	case http.StatusServiceUnavailable:
+		return "service temporarily unavailable"
+	case http.StatusGatewayTimeout:
+		return "upstream service timed out"
+	default:
+		return "internal server error"
+	}
+}
+
 func mapDomainErrorStatus(code domain.ErrorCode) int {
 	switch code {
 	case domain.ErrCodeValidation:

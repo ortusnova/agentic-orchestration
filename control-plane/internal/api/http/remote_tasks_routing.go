@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"maps"
 	"math"
 	"net/http"
@@ -243,10 +244,14 @@ func (s *RemoteTaskService) evaluatePolicy(
 		if tid, err := tenantIDFromContext(ctx, s.defaultTenantID); err == nil && !tid.IsEmpty() {
 			tenantCat, rerr := s.workClassResolver(ctx, tid)
 			if rerr != nil {
+				slog.Error("remote task tenant workclass catalog resolution failed",
+					slog.String("tenant_id", string(tid)),
+					slog.String("error", s.redactor.Scrub(rerr.Error())),
+				)
 				return workclass.WorkClass{}, nil, false, &RemoteTaskError{
 					Status:  http.StatusServiceUnavailable,
 					Code:    "policy_unavailable",
-					Message: s.redactor.Scrub("failed to resolve tenant workclass catalog: " + rerr.Error()),
+					Message: "tenant workclass policy temporarily unavailable",
 				}
 			}
 			if tenantCat != nil {

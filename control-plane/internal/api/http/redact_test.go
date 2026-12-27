@@ -399,3 +399,70 @@ func TestRequestBodyLimiters_Return413AcrossRoutes(t *testing.T) {
 		})
 	}
 }
+
+func TestCentral5xxSanitizationGuards(t *testing.T) {
+	const rawSecretSQL = `dial tcp 10.96.0.15:5432: SQLSTATE 23505 secret_internal_table_name`
+
+	t.Run("writeSessionErr and mapPolicyOrStoreErr sanitize 5xx InteractiveSessionError", func(t *testing.T) {
+		for _, status := range []int{http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable} {
+			rec := httptest.NewRecorder()
+			writeSessionErr(rec, newSessionError(status, "upstream_fail", rawSecretSQL))
+			if rec.Code != status {
+				t.Fatalf("status = %d, want %d", rec.Code, status)
+			}
+			body := rec.Body.String()
+			if strings.Contains(body, "10.96.0.15") || strings.Contains(body, "SQLSTATE") || strings.Contains(body, "secret_internal_table_name") {
+				t.Fatalf("writeSessionErr leaked raw 5xx error (%d): %s", status, body)
+			}
+		}
+	})
+
+	t.Run("writeTaskError sanitizes 5xx RemoteTaskError", func(t *testing.T) {
+		h := &remoteTaskHandler{svc: &RemoteTaskService{redactor: NewSecretRedactor()}}
+		for _, status := range []int{http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable} {
+			rec := httptest.NewRecorder()
+			h.writeTaskError(rec, &RemoteTaskError{Status: status, Code: "policy_unavailable", Message: rawSecretSQL})
+			if rec.Code != status {
+				t.Fatalf("status = %d, want %d", rec.Code, status)
+			}
+			body := rec.Body.String()
+			if strings.Contains(body, "10.96.0.15") || strings.Contains(body, "SQLSTATE") || strings.Contains(body, "secret_internal_table_name") {
+				t.Fatalf("writeTaskError leaked raw 5xx error (%d): %s", status, body)
+			}
+		}
+	})
+
+	t.Run("mcpHandler rpcErrorFromErr sanitizes 5xx RemoteTaskError", func(t *testing.T) {
+		h := &mcpHandler{redactor: NewSecretRedactor()}
+		for _, status := range []int{http.StatusInternalServerError, http.StatusBadGateway, http.StatusServiceUnavailable} {
+			gotStatus, rpcErr := h.rpcErrorFromErr(&RemoteTaskError{Status: status, Code: "dispatch_failed", Message: rawSecretSQL})
+			if gotStatus != status {
+				t.Fatalf("status = %d, want %d", gotStatus, status)
+			}
+			raw, _ := json.Marshal(rpcErr)
+			if strings.Contains(string(raw), "10.96.0.15") || strings.Contains(string(raw), "SQLSTATE") || strings.Contains(string(raw), "secret_internal_table_name") {
+				t.Fatalf("rpcErrorFromErr leaked raw 5xx error (%d): %s", status, string(raw))
+			}
+		}
+	})
+
+	t.Run("mapOrchestratorErr and gatewayHTTPError sanitize 5xx upstream details", func(t *testing.T) {
+		orchErr := mapOrchestratorErr(errors.New(rawSecretSQL))
+		se, ok := errors.AsType[*InteractiveSessionError](orchErr)
+		if !ok || se.Status != http.StatusBadGateway {
+			t.Fatalf("mapOrchestratorErr = %v, want 502 InteractiveSessionError", orchErr)
+		}
+		if strings.Contains(se.Message, "10.96.0.15") || strings.Contains(se.Message, "SQLSTATE") {
+			t.Fatalf("mapOrchestratorErr leaked raw error: %s", se.Message)
+		}
+
+		gwErr := gatewayHTTPError(http.StatusInternalServerError, []byte(rawSecretSQL))
+		gse, ok := errors.AsType[*InteractiveSessionError](gwErr)
+		if !ok || gse.Status != http.StatusBadGateway {
+			t.Fatalf("gatewayHTTPError(500) = %v, want 502 InteractiveSessionError", gwErr)
+		}
+		if strings.Contains(gse.Message, "10.96.0.15") || strings.Contains(gse.Message, "SQLSTATE") {
+			t.Fatalf("gatewayHTTPError(500) leaked raw upstream body: %s", gse.Message)
+		}
+	})
+}

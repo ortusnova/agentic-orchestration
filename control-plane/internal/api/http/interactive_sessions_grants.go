@@ -502,6 +502,22 @@ func mapPolicyOrStoreErr(err error) error {
 		return nil
 	}
 	if se, ok := errors.AsType[*InteractiveSessionError](err); ok {
+		status := se.Status
+		if status < 400 || status > 599 {
+			status = http.StatusInternalServerError
+		}
+		if status >= http.StatusInternalServerError {
+			slog.Error("api_http session 5xx error",
+				slog.Int("status", status),
+				slog.String("code", se.Code),
+				slog.String("error", defaultErrorRedactor.Scrub(se.Message)),
+			)
+			code := se.Code
+			if code == "" {
+				code = "internal_error"
+			}
+			return newSessionError(status, code, clientSafe5xxMessage(status))
+		}
 		return se
 	}
 	if pe, ok := errors.AsType[*filespolicy.PolicyError](err); ok {

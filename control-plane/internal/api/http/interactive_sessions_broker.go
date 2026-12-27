@@ -537,15 +537,21 @@ func (m *InteractiveSessionManager) ForwardPromptToBroker(
 	}
 	resp, err := m.brokerClient.Do(req) // #nosec G704 -- broker URL validated on registration
 	if err != nil {
-		return nil, newSessionError(http.StatusBadGateway, "broker_unreachable", fmt.Sprintf("acp-broker unreachable: %v", err))
+		slog.Error("acp-broker prompt request failed", slog.String("error", defaultErrorRedactor.Scrub(err.Error())))
+		return nil, newSessionError(http.StatusBadGateway, "broker_unreachable", "acp-broker unreachable")
 	}
 	defer func() { _ = resp.Body.Close() }()
 	bodyBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxBrokerResponseBytes))
 	if err != nil {
-		return nil, newSessionError(http.StatusBadGateway, "broker_read_error", fmt.Sprintf("failed reading broker response: %v", err))
+		slog.Error("acp-broker response read failed", slog.String("error", defaultErrorRedactor.Scrub(err.Error())))
+		return nil, newSessionError(http.StatusBadGateway, "broker_read_error", "failed reading acp-broker response")
 	}
 	if resp.StatusCode >= 400 {
-		return nil, newSessionError(http.StatusBadGateway, "broker_error", fmt.Sprintf("acp-broker rejected prompt (%d): %s", resp.StatusCode, strings.TrimSpace(string(bodyBytes))))
+		slog.Error("acp-broker rejected prompt",
+			slog.Int("status", resp.StatusCode),
+			slog.String("body", defaultErrorRedactor.Scrub(strings.TrimSpace(string(bodyBytes)))),
+		)
+		return nil, newSessionError(http.StatusBadGateway, "broker_error", "acp-broker rejected prompt")
 	}
 	var body map[string]any
 	if len(bytes.TrimSpace(bodyBytes)) > 0 {
@@ -606,7 +612,8 @@ func (m *InteractiveSessionManager) ForwardPromptToBroker(
 				continue
 			}
 			if errObj := ev["error"]; errObj != nil {
-				return nil, newSessionError(http.StatusBadGateway, "broker_prompt_failed", fmt.Sprintf("acp-broker prompt error: %v", errObj))
+				slog.Error("acp-broker prompt returned error", slog.String("error", defaultErrorRedactor.Scrub(fmt.Sprint(errObj))))
+				return nil, newSessionError(http.StatusBadGateway, "broker_prompt_failed", "acp-broker prompt execution failed")
 			}
 			resMap, _ := ev["result"].(map[string]any)
 			stopReason := firstNonEmpty(asString(resMap["stopReason"]), "end_turn")

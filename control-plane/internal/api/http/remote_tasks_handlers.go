@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -386,6 +387,19 @@ func (h *remoteTaskHandler) writeTaskError(w http.ResponseWriter, err error) {
 		status := rte.Status
 		if status < 400 || status > 599 {
 			status = http.StatusInternalServerError
+		}
+		if status >= http.StatusInternalServerError {
+			slog.Error("api_http remote task 5xx error",
+				slog.Int("status", status),
+				slog.String("code", rte.Code),
+				slog.String("error", h.svc.redactor.Scrub(rte.Message)),
+			)
+			code := rte.Code
+			if code == "" {
+				code = "internal_error"
+			}
+			writeError(w, status, code, clientSafe5xxMessage(status))
+			return
 		}
 		writeJSON(w, status, map[string]any{
 			"error": rte.AsMap(h.svc.redactor),

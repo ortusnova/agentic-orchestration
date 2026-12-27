@@ -214,7 +214,8 @@ func (c *acpWSClient) handleFrame(raw []byte) {
 			_ = c.ws.sendJSON(rpcErrorFrame(reqID, statusToRPCCode(se.Status), se.Message, se.Payload()))
 			return
 		}
-		_ = c.ws.sendJSON(rpcErrorFrame(reqID, -32000, err.Error(), nil))
+		slog.Error("acp_ws unmapped error", slog.String("error", defaultErrorRedactor.Scrub(err.Error())))
+		_ = c.ws.sendJSON(rpcErrorFrame(reqID, -32000, "internal server error", nil))
 	}
 
 	switch method {
@@ -262,7 +263,8 @@ func (c *acpWSClient) handleFrame(raw []byte) {
 				return
 			}
 			if err := stream.Send(c.ctx, raw); err != nil {
-				sendErr(newSessionError(http.StatusBadGateway, "acp_upstream_send_failed", err.Error()))
+				slog.Error("acp_ws upstream send failed", slog.String("session_id", sid), slog.String("error", defaultErrorRedactor.Scrub(err.Error())))
+				sendErr(newSessionError(http.StatusBadGateway, "acp_upstream_send_failed", "upstream ACP send failed"))
 			}
 			return
 		}
@@ -445,7 +447,8 @@ func (c *acpWSClient) handleSessionPrompt(raw []byte, reqID any, hasID bool, par
 			return
 		}
 		if err := stream.Send(c.ctx, raw); err != nil {
-			sendErr(newSessionError(http.StatusBadGateway, "acp_upstream_send_failed", err.Error()))
+			slog.Error("acp_ws prompt upstream send failed", slog.String("session_id", sid), slog.String("error", defaultErrorRedactor.Scrub(err.Error())))
+			sendErr(newSessionError(http.StatusBadGateway, "acp_upstream_send_failed", "upstream ACP send failed"))
 		}
 		return
 	}
@@ -493,7 +496,8 @@ func (c *acpWSClient) handleSessionCancel(raw []byte, reqID any, hasID bool, par
 	c.attachMu.Unlock()
 	if upstream != nil {
 		if err := upstream.Send(c.ctx, raw); err != nil {
-			sendErr(newSessionError(http.StatusBadGateway, "acp_upstream_send_failed", err.Error()))
+			slog.Error("acp_ws cancel upstream send failed", slog.String("session_id", sid), slog.String("error", defaultErrorRedactor.Scrub(err.Error())))
+			sendErr(newSessionError(http.StatusBadGateway, "acp_upstream_send_failed", "upstream ACP send failed"))
 			return
 		}
 		_, _ = c.handler.manager.CancelPrompt(c.ctx, c.principal, sid)
@@ -534,7 +538,8 @@ func (c *acpWSClient) attachUpstreamStream(sess domain.Session) (ACPStream, erro
 
 	stream, err := c.handler.dialer.DialSession(c.ctx, sess, c.principal)
 	if err != nil {
-		return nil, newSessionError(http.StatusBadGateway, "acp_upstream_dial_failed", err.Error())
+		slog.Error("acp_ws upstream dial failed", slog.String("session_id", sess.ID), slog.String("error", defaultErrorRedactor.Scrub(err.Error())))
+		return nil, newSessionError(http.StatusBadGateway, "acp_upstream_dial_failed", "upstream ACP dial failed")
 	}
 
 	c.attachMu.Lock()
