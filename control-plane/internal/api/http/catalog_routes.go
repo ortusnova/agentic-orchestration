@@ -51,54 +51,47 @@ func RegisterCatalogRoutes(mux *http.ServeMux, auth *Authenticator, deps Catalog
 		log: log,
 	}
 
-	protect := func(fn http.HandlerFunc, role domain.Role, requireMFA, requireCSRF bool, action string) http.Handler {
-		return auth.Protect(fn, RouteSecurityOptions{
-			Role:          role,
-			RequireMFA:    requireMFA,
-			RequireCSRF:   requireCSRF,
-			Action:        action,
-			Observability: deps.Observability,
-		})
-	}
+	tr := NewTypedRouter(mux, auth)
+	obs := deps.Observability
 
 	// WorkstreamFlow routes: operator read, planner write.
-	mux.Handle("GET /api/v1/flows", protect(h.handleListFlows, domain.RoleOperator, false, false, "flow.list"))
-	mux.Handle("POST /api/v1/flows", protect(h.handleCreateFlow, domain.RolePlanner, false, true, "flow.create"))
-	mux.Handle("GET /api/v1/flows/{id}", protect(h.handleGetFlow, domain.RoleOperator, false, false, "flow.get"))
-	mux.Handle("PUT /api/v1/flows/{id}", protect(h.handleUpdateFlow, domain.RolePlanner, false, true, "flow.update"))
-	mux.Handle("DELETE /api/v1/flows/{id}", protect(h.handleDeleteFlow, domain.RolePlanner, false, true, "flow.delete"))
+	tr.HandleTenantFunc("GET /api/v1/flows", RouteSecurity{Role: domain.RoleOperator, AuditAction: "flow.list", Observability: obs}, h.handleListFlows)
+	tr.HandleTenantFunc("POST /api/v1/flows", RouteSecurity{Role: domain.RolePlanner, AuditAction: "flow.create", Observability: obs}, h.handleCreateFlow)
+	tr.HandleTenantFunc("GET /api/v1/flows/{id}", RouteSecurity{Role: domain.RoleOperator, AuditAction: "flow.get", Observability: obs}, h.handleGetFlow)
+	tr.HandleTenantFunc("PUT /api/v1/flows/{id}", RouteSecurity{Role: domain.RolePlanner, AuditAction: "flow.update", Observability: obs}, h.handleUpdateFlow)
+	tr.HandleTenantFunc("DELETE /api/v1/flows/{id}", RouteSecurity{Role: domain.RolePlanner, AuditAction: "flow.delete", Observability: obs}, h.handleDeleteFlow)
 
 	// Catalog project routes: operator read, planner write.
-	mux.Handle("GET /api/v1/catalog/projects", protect(h.handleListProjects, domain.RoleOperator, false, false, "catalog.project.list"))
-	mux.Handle("POST /api/v1/catalog/projects", protect(h.handleCreateProject, domain.RolePlanner, false, true, "catalog.project.create"))
-	mux.Handle("GET /api/v1/catalog/projects/{id}", protect(h.handleGetProject, domain.RoleOperator, false, false, "catalog.project.get"))
-	mux.Handle("PUT /api/v1/catalog/projects/{id}", protect(h.handleUpdateProject, domain.RolePlanner, false, true, "catalog.project.update"))
-	mux.Handle("DELETE /api/v1/catalog/projects/{id}", protect(h.handleDeleteProject, domain.RolePlanner, false, true, "catalog.project.delete"))
+	tr.HandleTenantFunc("GET /api/v1/catalog/projects", RouteSecurity{Role: domain.RoleOperator, AuditAction: "catalog.project.list", Observability: obs}, h.handleListProjects)
+	tr.HandleTenantFunc("POST /api/v1/catalog/projects", RouteSecurity{Role: domain.RolePlanner, AuditAction: "catalog.project.create", Observability: obs}, h.handleCreateProject)
+	tr.HandleTenantFunc("GET /api/v1/catalog/projects/{id}", RouteSecurity{Role: domain.RoleOperator, AuditAction: "catalog.project.get", Observability: obs}, h.handleGetProject)
+	tr.HandleTenantFunc("PUT /api/v1/catalog/projects/{id}", RouteSecurity{Role: domain.RolePlanner, AuditAction: "catalog.project.update", Observability: obs}, h.handleUpdateProject)
+	tr.HandleTenantFunc("DELETE /api/v1/catalog/projects/{id}", RouteSecurity{Role: domain.RolePlanner, AuditAction: "catalog.project.delete", Observability: obs}, h.handleDeleteProject)
 
 	// Catalog repository routes: operator read, planner write.
-	mux.Handle("GET /api/v1/catalog/repositories", protect(h.handleListRepositories, domain.RoleOperator, false, false, "catalog.repository.list"))
-	mux.Handle("POST /api/v1/catalog/repositories", protect(h.handleCreateRepository, domain.RolePlanner, false, true, "catalog.repository.create"))
-	mux.Handle("GET /api/v1/catalog/repositories/{id}", protect(h.handleGetRepository, domain.RoleOperator, false, false, "catalog.repository.get"))
-	mux.Handle("PUT /api/v1/catalog/repositories/{id}", protect(h.handleUpdateRepository, domain.RolePlanner, false, true, "catalog.repository.update"))
-	mux.Handle("DELETE /api/v1/catalog/repositories/{id}", protect(h.handleDeleteRepository, domain.RolePlanner, false, true, "catalog.repository.delete"))
+	tr.HandleTenantFunc("GET /api/v1/catalog/repositories", RouteSecurity{Role: domain.RoleOperator, AuditAction: "catalog.repository.list", Observability: obs}, h.handleListRepositories)
+	tr.HandleTenantFunc("POST /api/v1/catalog/repositories", RouteSecurity{Role: domain.RolePlanner, AuditAction: "catalog.repository.create", Observability: obs}, h.handleCreateRepository)
+	tr.HandleTenantFunc("GET /api/v1/catalog/repositories/{id}", RouteSecurity{Role: domain.RoleOperator, AuditAction: "catalog.repository.get", Observability: obs}, h.handleGetRepository)
+	tr.HandleTenantFunc("PUT /api/v1/catalog/repositories/{id}", RouteSecurity{Role: domain.RolePlanner, AuditAction: "catalog.repository.update", Observability: obs}, h.handleUpdateRepository)
+	tr.HandleTenantFunc("DELETE /api/v1/catalog/repositories/{id}", RouteSecurity{Role: domain.RolePlanner, AuditAction: "catalog.repository.delete", Observability: obs}, h.handleDeleteRepository)
 
 	// Catalog workclass routes: operator read, approver write.
-	mux.Handle("GET /api/v1/catalog/workclasses", protect(h.handleListWorkClasses, domain.RoleOperator, false, false, "catalog.workclass.list"))
-	mux.Handle("POST /api/v1/catalog/workclasses", protect(h.handleCreateWorkClass, domain.RoleApprover, deps.RequireMFA, true, "catalog.workclass.create"))
-	mux.Handle("GET /api/v1/catalog/workclasses/{id}", protect(h.handleGetWorkClass, domain.RoleOperator, false, false, "catalog.workclass.get"))
-	mux.Handle("PUT /api/v1/catalog/workclasses/{id}", protect(h.handleUpdateWorkClass, domain.RoleApprover, deps.RequireMFA, true, "catalog.workclass.update"))
-	mux.Handle("DELETE /api/v1/catalog/workclasses/{id}", protect(h.handleDeleteWorkClass, domain.RoleApprover, deps.RequireMFA, true, "catalog.workclass.delete"))
+	tr.HandleTenantFunc("GET /api/v1/catalog/workclasses", RouteSecurity{Role: domain.RoleOperator, AuditAction: "catalog.workclass.list", Observability: obs}, h.handleListWorkClasses)
+	tr.HandleTenantFunc("POST /api/v1/catalog/workclasses", RouteSecurity{Role: domain.RoleApprover, RequireMFA: deps.RequireMFA, AuditAction: "catalog.workclass.create", Observability: obs}, h.handleCreateWorkClass)
+	tr.HandleTenantFunc("GET /api/v1/catalog/workclasses/{id}", RouteSecurity{Role: domain.RoleOperator, AuditAction: "catalog.workclass.get", Observability: obs}, h.handleGetWorkClass)
+	tr.HandleTenantFunc("PUT /api/v1/catalog/workclasses/{id}", RouteSecurity{Role: domain.RoleApprover, RequireMFA: deps.RequireMFA, AuditAction: "catalog.workclass.update", Observability: obs}, h.handleUpdateWorkClass)
+	tr.HandleTenantFunc("DELETE /api/v1/catalog/workclasses/{id}", RouteSecurity{Role: domain.RoleApprover, RequireMFA: deps.RequireMFA, AuditAction: "catalog.workclass.delete", Observability: obs}, h.handleDeleteWorkClass)
 
 	// Catalog provider-route routes: operator read, approver write.
-	mux.Handle("GET /api/v1/catalog/provider-routes", protect(h.handleListProviderRoutes, domain.RoleOperator, false, false, "catalog.provider_route.list"))
-	mux.Handle("POST /api/v1/catalog/provider-routes", protect(h.handleCreateProviderRoute, domain.RoleApprover, deps.RequireMFA, true, "catalog.provider_route.create"))
-	mux.Handle("DELETE /api/v1/catalog/provider-routes/{id}", protect(h.handleDeleteProviderRoute, domain.RoleApprover, deps.RequireMFA, true, "catalog.provider_route.delete"))
+	tr.HandleTenantFunc("GET /api/v1/catalog/provider-routes", RouteSecurity{Role: domain.RoleOperator, AuditAction: "catalog.provider_route.list", Observability: obs}, h.handleListProviderRoutes)
+	tr.HandleTenantFunc("POST /api/v1/catalog/provider-routes", RouteSecurity{Role: domain.RoleApprover, RequireMFA: deps.RequireMFA, AuditAction: "catalog.provider_route.create", Observability: obs}, h.handleCreateProviderRoute)
+	tr.HandleTenantFunc("DELETE /api/v1/catalog/provider-routes/{id}", RouteSecurity{Role: domain.RoleApprover, RequireMFA: deps.RequireMFA, AuditAction: "catalog.provider_route.delete", Observability: obs}, h.handleDeleteProviderRoute)
 
 	// Metering usage & quota routes: operator read, approver write.
-	mux.Handle("GET /api/v1/metering/usage", protect(h.handleListUsage, domain.RoleOperator, false, false, "metering.usage.list"))
-	mux.Handle("POST /api/v1/metering/usage", protect(h.handleRecordUsage, domain.RoleApprover, deps.RequireMFA, true, "metering.usage.record"))
-	mux.Handle("GET /api/v1/metering/quotas", protect(h.handleListQuotas, domain.RoleOperator, false, false, "metering.quota.list"))
-	mux.Handle("PUT /api/v1/metering/quotas", protect(h.handleUpsertQuota, domain.RoleApprover, deps.RequireMFA, true, "metering.quota.upsert"))
+	tr.HandleTenantFunc("GET /api/v1/metering/usage", RouteSecurity{Role: domain.RoleOperator, AuditAction: "metering.usage.list", Observability: obs}, h.handleListUsage)
+	tr.HandleTenantFunc("POST /api/v1/metering/usage", RouteSecurity{Role: domain.RoleApprover, RequireMFA: deps.RequireMFA, AuditAction: "metering.usage.record", Observability: obs}, h.handleRecordUsage)
+	tr.HandleTenantFunc("GET /api/v1/metering/quotas", RouteSecurity{Role: domain.RoleOperator, AuditAction: "metering.quota.list", Observability: obs}, h.handleListQuotas)
+	tr.HandleTenantFunc("PUT /api/v1/metering/quotas", RouteSecurity{Role: domain.RoleApprover, RequireMFA: deps.RequireMFA, AuditAction: "metering.quota.upsert", Observability: obs}, h.handleUpsertQuota)
 }
 
 func (h *catalogHandler) ensureService(w http.ResponseWriter) bool {

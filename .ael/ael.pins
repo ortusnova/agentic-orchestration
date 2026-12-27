@@ -119,7 +119,7 @@
         "control-plane::internal::archtest::arch_test::TestArch_HTTPRoutesAuthCoverage": {
           "file": "control-plane/internal/archtest/arch_test.go",
           "signature_hash": "059b0ce14c5b07638cb9c4b49a9ea65975105394451c853601ce0f77ad053ce3",
-          "body_hash": "449e66214820a799c0949e78293dc9e8b424e7c9c5549fe0e35d41d77b749c53"
+          "body_hash": "31dd438c53f28792686d4bf23cb1d99f26bac86a3812d328b6acae280ef0002a"
         }
       }
     },

@@ -986,3 +986,92 @@ func AttemptDotImport(ctx context.Context) {
 		t.Fatalf("expected 2 violations for dot-import bypass, got %d:\n- %s", len(dotViolations), strings.Join(dotViolations, "\n- "))
 	}
 }
+
+func TestArch_TypedRouterCSRFEnforcementSynthetic(t *testing.T) {
+	const src = `package apihttp
+
+import "net/http"
+
+type RouteSecurity struct {
+	CSRFExempt       bool
+	CSRFExemptReason string
+}
+
+type TypedRouter struct{}
+
+func (*TypedRouter) HandleTenant(string, RouteSecurity, http.Handler)          {}
+func (*TypedRouter) HandleTenantFunc(string, RouteSecurity, http.HandlerFunc)  {}
+func (*TypedRouter) HandlePublic(string, string, http.Handler)                 {}
+func (*TypedRouter) HandlePublicFunc(string, string, http.HandlerFunc)         {}
+
+func register(tr *TypedRouter, dynamicSec RouteSecurity, flag bool, h http.HandlerFunc) {
+	tr.HandleTenantFunc("POST /valid/default", RouteSecurity{}, h)
+	tr.HandleTenantFunc("POST /valid/explicit-false", RouteSecurity{CSRFExempt: false}, h)
+	tr.HandleTenantFunc("POST /loophole/csrf-exempt", RouteSecurity{CSRFExempt: true, CSRFExemptReason: "reason"}, h)
+	tr.HandleTenantFunc("POST /loophole/non-const-csrf", RouteSecurity{CSRFExempt: flag}, h)
+	tr.HandleTenantFunc("POST /loophole/dynamic-sec", dynamicSec, h)
+	tr.HandleTenantFunc("POST /loophole/positional", RouteSecurity{false, ""}, h)
+	tr.HandlePublicFunc("POST /public/route", "justified", h)
+}
+`
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, "synthetic_typed.go", src, 0)
+	if err != nil {
+		t.Fatalf("parse synthetic: %v", err)
+	}
+	info := &types.Info{
+		Types:      make(map[ast.Expr]types.TypeAndValue),
+		Defs:       make(map[*ast.Ident]types.Object),
+		Uses:       make(map[*ast.Ident]types.Object),
+		Selections: make(map[*ast.SelectorExpr]*types.Selection),
+	}
+	if _, err := (&types.Config{Importer: importer.Default()}).Check(apiHTTPPkgPath, fset, []*ast.File{file}, info); err != nil {
+		t.Fatalf("typecheck synthetic: %v", err)
+	}
+
+	want := map[string]struct {
+		isTenant    bool
+		defaultCSRF bool
+	}{
+		"POST /valid/default":           {isTenant: true, defaultCSRF: true},
+		"POST /valid/explicit-false":    {isTenant: true, defaultCSRF: true},
+		"POST /loophole/csrf-exempt":    {isTenant: true, defaultCSRF: false},
+		"POST /loophole/non-const-csrf": {isTenant: true, defaultCSRF: false},
+		"POST /loophole/dynamic-sec":    {isTenant: true, defaultCSRF: false},
+		"POST /loophole/positional":     {isTenant: true, defaultCSRF: false},
+		"POST /public/route":            {isTenant: false, defaultCSRF: false},
+	}
+
+	seen := 0
+	ast.Inspect(file, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok {
+			return true
+		}
+		tr, ok := resolveTypedRouterCall(info, call)
+		if !ok {
+			return true
+		}
+		pat, ok := evalStringConstant(info, tr.patternExpr)
+		if !ok {
+			return true
+		}
+		exp, exists := want[pat]
+		if !exists {
+			t.Fatalf("unexpected synthetic route %q", pat)
+		}
+		seen++
+		gotCSRF := false
+		if tr.isTenant {
+			gotCSRF = routeSecurityEnforcesDefaultCSRF(info, tr.policyExpr)
+		}
+		if tr.isTenant != exp.isTenant || gotCSRF != exp.defaultCSRF {
+			t.Errorf("route %s: got (isTenant=%v, defaultCSRF=%v), want (isTenant=%v, defaultCSRF=%v)",
+				pat, tr.isTenant, gotCSRF, exp.isTenant, exp.defaultCSRF)
+		}
+		return true
+	})
+	if seen != len(want) {
+		t.Fatalf("audited %d synthetic TypedRouter routes, want %d", seen, len(want))
+	}
+}

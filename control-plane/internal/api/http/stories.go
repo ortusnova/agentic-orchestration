@@ -79,24 +79,31 @@ func NewStoriesHandler(cfg StoriesConfig) (*StoriesHandler, error) {
 
 // RegisterRoutes mounts the RBAC story and approval ledger routes on mux.
 func (h *StoriesHandler) RegisterRoutes(mux *http.ServeMux) {
-	mux.Handle("GET /api/v1/stories", h.auth.RequireOperator(http.HandlerFunc(h.handleListStories)))
-	mux.Handle("POST /api/v1/stories", h.auth.RequireOrigin(h.auth.RequirePlanner(http.HandlerFunc(h.handleCreateStory))))
-	mux.Handle("GET /api/v1/stories/{id}", h.auth.RequireOperator(http.HandlerFunc(h.handleGetStory)))
-	mux.Handle("POST /api/v1/stories/{id}/approve",
-		h.auth.RequireOrigin(h.auth.RequireApprover(h.requireMFA)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			h.handleStoryDecision(w, r, domain.DecisionApprove)
-		}))),
-	)
-	mux.Handle("POST /api/v1/stories/{id}/reject",
-		h.auth.RequireOrigin(h.auth.RequireApprover(h.requireMFA)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			h.handleStoryDecision(w, r, domain.DecisionReject)
-		}))),
-	)
-	mux.Handle("POST /api/v1/stories/{id}/cancel",
-		h.auth.RequireOrigin(h.auth.RequireApprover(h.requireMFA)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			h.handleStoryDecision(w, r, domain.DecisionCancel)
-		}))),
-	)
+	tr := NewTypedRouter(mux, h.auth)
+	tr.HandleTenantFunc("GET /api/v1/stories", RouteSecurity{Role: domain.RoleOperator, AuditAction: "story.list"}, h.handleListStories)
+	tr.HandleTenantFunc("POST /api/v1/stories", RouteSecurity{Role: domain.RolePlanner, AuditAction: "story.create"}, h.handleCreateStory)
+	tr.HandleTenantFunc("GET /api/v1/stories/{id}", RouteSecurity{Role: domain.RoleOperator, AuditAction: "story.get"}, h.handleGetStory)
+	tr.HandleTenantFunc("POST /api/v1/stories/{id}/approve", RouteSecurity{
+		Role:        domain.RoleApprover,
+		RequireMFA:  h.requireMFA,
+		AuditAction: "story.approve",
+	}, func(w http.ResponseWriter, r *http.Request) {
+		h.handleStoryDecision(w, r, domain.DecisionApprove)
+	})
+	tr.HandleTenantFunc("POST /api/v1/stories/{id}/reject", RouteSecurity{
+		Role:        domain.RoleApprover,
+		RequireMFA:  h.requireMFA,
+		AuditAction: "story.reject",
+	}, func(w http.ResponseWriter, r *http.Request) {
+		h.handleStoryDecision(w, r, domain.DecisionReject)
+	})
+	tr.HandleTenantFunc("POST /api/v1/stories/{id}/cancel", RouteSecurity{
+		Role:        domain.RoleApprover,
+		RequireMFA:  h.requireMFA,
+		AuditAction: "story.cancel",
+	}, func(w http.ResponseWriter, r *http.Request) {
+		h.handleStoryDecision(w, r, domain.DecisionCancel)
+	})
 }
 
 // StoryDTO is the JSON wire representation of a Story.

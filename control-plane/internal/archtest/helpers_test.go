@@ -705,6 +705,183 @@ func cloneVisited(in map[types.Object]bool) map[types.Object]bool {
 	return out
 }
 
+// typedRouterRegistration represents a resolved call to (*TypedRouter).HandleTenant,
+// HandleTenantFunc, HandlePublic, or HandlePublicFunc in control-plane/internal/api/http.
+type typedRouterRegistration struct {
+	isTenant    bool
+	method      string
+	patternExpr ast.Expr
+	policyExpr  ast.Expr // RouteSecurity for HandleTenant*; justification string for HandlePublic*
+	handlerExpr ast.Expr
+}
+
+// resolveTypedRouterCall matches calls to (*apihttp.TypedRouter).HandleTenant,
+// HandleTenantFunc, HandlePublic, and HandlePublicFunc using go/types resolution.
+func resolveTypedRouterCall(info *types.Info, call *ast.CallExpr) (typedRouterRegistration, bool) {
+	if len(call.Args) != 3 {
+		return typedRouterRegistration{}, false
+	}
+	sel, ok := unwrapParens(call.Fun).(*ast.SelectorExpr)
+	if !ok {
+		return typedRouterRegistration{}, false
+	}
+	selection := info.Selections[sel]
+	if selection == nil {
+		return typedRouterRegistration{}, false
+	}
+	fn, ok := selection.Obj().(*types.Func)
+	if !ok || fn.Pkg() == nil || fn.Pkg().Path() != apiHTTPPkgPath {
+		return typedRouterRegistration{}, false
+	}
+	recv := selection.Recv()
+	if ptr, ok := recv.(*types.Pointer); ok {
+		recv = ptr.Elem()
+	}
+	named, ok := recv.(*types.Named)
+	if !ok || named.Obj().Name() != "TypedRouter" {
+		return typedRouterRegistration{}, false
+	}
+	switch fn.Name() {
+	case "HandleTenant", "HandleTenantFunc":
+		return typedRouterRegistration{
+			isTenant:    true,
+			method:      fn.Name(),
+			patternExpr: call.Args[0],
+			policyExpr:  call.Args[1],
+			handlerExpr: call.Args[2],
+		}, true
+	case "HandlePublic", "HandlePublicFunc":
+		return typedRouterRegistration{
+			isTenant:    false,
+			method:      fn.Name(),
+			patternExpr: call.Args[0],
+			policyExpr:  call.Args[1],
+			handlerExpr: call.Args[2],
+		}, true
+	default:
+		return typedRouterRegistration{}, false
+	}
+}
+
+// routeSecurityEnforcesDefaultCSRF reports whether a RouteSecurity expression
+// passed to HandleTenant / HandleTenantFunc statically guarantees that
+// CSRFExempt is false (either omitted in a RouteSecurity composite literal or
+// explicitly set to constant false). Non-literal expressions fail closed.
+func routeSecurityEnforcesDefaultCSRF(info *types.Info, expr ast.Expr) bool {
+	lit, ok := unwrapParens(expr).(*ast.CompositeLit)
+	if !ok {
+		return false
+	}
+	named, ok := namedStructType(info.TypeOf(lit))
+	if !ok || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != apiHTTPPkgPath || named.Obj().Name() != "RouteSecurity" {
+		return false
+	}
+	for _, elt := range lit.Elts {
+		kv, ok := elt.(*ast.KeyValueExpr)
+		if !ok {
+			// Positional RouteSecurity literals are rejected fail-closed so
+			// CSRFExempt can never be smuggled positionally.
+			return false
+		}
+		key, ok := kv.Key.(*ast.Ident)
+		if !ok || key.Name != "CSRFExempt" {
+			continue
+		}
+		tv, ok := info.Types[kv.Value]
+		if !ok || tv.Value == nil || tv.Value.Kind() != constant.Bool {
+			return false
+		}
+		return !constant.BoolVal(tv.Value)
+	}
+	return true
+}
+
+// verifyTypedRouterImplementation mechanically verifies via go/types + AST
+// that (*TypedRouter).HandleTenant in control-plane/internal/api/http genuinely
+// wraps handlers in blocking *Authenticator middleware (Protect and
+// RequireAuthenticated) and CSRF middleware (RequireCSRF) on every execution
+// path into r.mux.Handle.
+func verifyTypedRouterImplementation(idx *pkgExprIndex) []string {
+	var handleTenantFn *types.Func
+	for fn := range idx.funcDecls {
+		if fn.Name() != "HandleTenant" {
+			continue
+		}
+		sig, ok := fn.Type().(*types.Signature)
+		if !ok || sig.Recv() == nil {
+			continue
+		}
+		if named, ok := namedStructType(sig.Recv().Type()); ok && named.Obj().Name() == "TypedRouter" {
+			handleTenantFn = fn
+			break
+		}
+	}
+	if handleTenantFn == nil {
+		return []string{"(*TypedRouter).HandleTenant method not found in internal/api/http"}
+	}
+	decl := idx.funcDecls[handleTenantFn]
+	if decl == nil || decl.Body == nil {
+		return []string{"(*TypedRouter).HandleTenant has empty body"}
+	}
+
+	var violations []string
+	muxHandleCalls := 0
+	ast.Inspect(decl.Body, func(n ast.Node) bool {
+		call, ok := n.(*ast.CallExpr)
+		if !ok || !isServeMuxRegistration(idx.info, call) || len(call.Args) < 2 {
+			return true
+		}
+		muxHandleCalls++
+		if !exprHasBlockingAuth(idx, call.Args[1], nil, nil) {
+			violations = append(violations, "(*TypedRouter).HandleTenant registers handler on ServeMux without blocking *Authenticator middleware on all paths")
+		}
+		return true
+	})
+	if muxHandleCalls == 0 {
+		violations = append(violations, "(*TypedRouter).HandleTenant does not register on ServeMux")
+	}
+
+	// Verify Protect and RequireCSRF are both referenced inside HandleTenant's call graph.
+	callsProtect := false
+	callsRequireCSRF := false
+	var walkBody func(ast.Node, map[*types.Func]bool)
+	walkBody = func(root ast.Node, visited map[*types.Func]bool) {
+		ast.Inspect(root, func(n ast.Node) bool {
+			sel, ok := n.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			if method, ok := authenticatorMethodName(idx.info, sel); ok {
+				if method == "Protect" {
+					callsProtect = true
+				}
+				if method == "RequireCSRF" || method == "RequireOrigin" {
+					callsRequireCSRF = true
+				}
+			}
+			if selection := idx.info.Selections[sel]; selection != nil {
+				if callee, ok := selection.Obj().(*types.Func); ok &&
+					callee.Pkg() != nil && callee.Pkg().Path() == apiHTTPPkgPath &&
+					!visited[callee] {
+					visited[callee] = true
+					if d := idx.funcDecls[callee]; d != nil && d.Body != nil {
+						walkBody(d.Body, visited)
+					}
+				}
+			}
+			return true
+		})
+	}
+	walkBody(decl.Body, map[*types.Func]bool{handleTenantFn: true})
+	if !callsProtect {
+		violations = append(violations, "(*TypedRouter).HandleTenant must delegate default tenant-scoped routes to (*Authenticator).Protect")
+	}
+	if !callsRequireCSRF {
+		violations = append(violations, "(*TypedRouter).HandleTenant must enforce (*Authenticator).RequireCSRF / RequireOrigin")
+	}
+	return violations
+}
+
 // isServeMuxRegistration matches BOTH (*net/http.ServeMux).Handle/HandleFunc
 // AND package-level net/http.Handle/HandleFunc (http.DefaultServeMux).
 func isServeMuxRegistration(info *types.Info, call *ast.CallExpr) bool {

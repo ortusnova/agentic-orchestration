@@ -109,13 +109,12 @@ func NewACPWebSocketHandler(auth *Authenticator, deps ACPWebSocketRouteDeps) *AC
 
 // RegisterRoutes mounts GET /api/v1/acp onto mux.
 func (h *ACPWebSocketHandler) RegisterRoutes(mux *http.ServeMux) {
-	if h.auth == nil {
-		mux.Handle("GET "+PathACPWebSocket, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			writeError(w, http.StatusUnauthorized, "unauthorized", "authenticator is not configured")
-		}))
-		return
-	}
-	mux.Handle("GET "+PathACPWebSocket, h.auth.RequireOrigin(h.auth.RequireOperator(http.HandlerFunc(h.ServeHTTP))))
+	tr := NewTypedRouter(mux, h.auth)
+	tr.HandleTenantFunc("GET "+PathACPWebSocket, RouteSecurity{
+		Role:          domain.RoleOperator,
+		RequireOrigin: true,
+		AuditAction:   "acp.websocket",
+	}, h.ServeHTTP)
 }
 
 // ServeHTTP upgrades an authenticated, Origin-verified request to RFC 6455

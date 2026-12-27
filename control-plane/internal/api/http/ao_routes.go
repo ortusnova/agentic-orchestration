@@ -77,15 +77,16 @@ func RegisterAORoutes(mux *http.ServeMux, auth *Authenticator, deps AORouteDeps)
 		log:                   log,
 	}
 
-	mux.Handle("GET /api/ao/goals", auth.RequireOperator(http.HandlerFunc(h.handleListGoals)))
-	mux.Handle("POST /api/ao/goals", auth.RequireOrigin(auth.RequirePlanner(http.HandlerFunc(h.handleCreateGoal))))
-	mux.Handle("GET /api/ao/goals/{id}", auth.RequireOperator(http.HandlerFunc(h.handleGetGoal)))
-	mux.Handle("POST /api/ao/goals/{id}/pause", auth.RequireOrigin(auth.RequireOperator(http.HandlerFunc(h.handlePauseGoal))))
-	mux.Handle("POST /api/ao/goals/{id}/resume", auth.RequireOrigin(auth.RequireOperator(http.HandlerFunc(h.handleResumeGoal))))
-	mux.Handle("POST /api/ao/goals/{id}/reprioritize", auth.RequireOrigin(auth.RequireOperator(http.HandlerFunc(h.handleReprioritizeGoal))))
-	mux.Handle("POST /api/ao/gates/{id}/decision", auth.RequireOrigin(auth.RequireApprover(deps.RequireMFAForApprovals)(http.HandlerFunc(h.handleGateDecision))))
-	mux.Handle("GET /api/ao/workstreams/{id}/events", auth.RequireOperator(http.HandlerFunc(h.handleWorkstreamEvents)))
-	mux.Handle("POST /api/ao/workstreams/{id}/commands", auth.RequireOrigin(auth.RequireOperator(http.HandlerFunc(h.handleWorkstreamCommand))))
+	tr := NewTypedRouter(mux, auth)
+	tr.HandleTenantFunc("GET /api/ao/goals", RouteSecurity{Role: domain.RoleOperator, AuditAction: "ao.goal.list"}, h.handleListGoals)
+	tr.HandleTenantFunc("POST /api/ao/goals", RouteSecurity{Role: domain.RolePlanner, AuditAction: "ao.goal.create"}, h.handleCreateGoal)
+	tr.HandleTenantFunc("GET /api/ao/goals/{id}", RouteSecurity{Role: domain.RoleOperator, AuditAction: "ao.goal.get"}, h.handleGetGoal)
+	tr.HandleTenantFunc("POST /api/ao/goals/{id}/pause", RouteSecurity{Role: domain.RoleOperator, AuditAction: "ao.goal.pause"}, h.handlePauseGoal)
+	tr.HandleTenantFunc("POST /api/ao/goals/{id}/resume", RouteSecurity{Role: domain.RoleOperator, AuditAction: "ao.goal.resume"}, h.handleResumeGoal)
+	tr.HandleTenantFunc("POST /api/ao/goals/{id}/reprioritize", RouteSecurity{Role: domain.RoleOperator, AuditAction: "ao.goal.reprioritize"}, h.handleReprioritizeGoal)
+	tr.HandleTenantFunc("POST /api/ao/gates/{id}/decision", RouteSecurity{Role: domain.RoleApprover, RequireMFA: deps.RequireMFAForApprovals, AuditAction: "ao.gate.decision"}, h.handleGateDecision)
+	tr.HandleTenantFunc("GET /api/ao/workstreams/{id}/events", RouteSecurity{Role: domain.RoleOperator, AuditAction: "ao.workstream.events"}, h.handleWorkstreamEvents)
+	tr.HandleTenantFunc("POST /api/ao/workstreams/{id}/commands", RouteSecurity{Role: domain.RoleOperator, AuditAction: "ao.workstream.command"}, h.handleWorkstreamCommand)
 }
 
 type aoHandler struct {

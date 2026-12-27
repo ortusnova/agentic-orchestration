@@ -107,12 +107,11 @@ func RegisterEgressRoutes(mux *http.ServeMux, auth *Authenticator, deps EgressRo
 
 	// Fail closed by default: budget overrides always require RoleApprover
 	// (and MFA step-up when deps.RequireMFA is enabled).
-	overrideRole := auth.RequireApprover(deps.RequireMFA)
-
-	mux.Handle("GET /api/egress/usage", auth.RequireOperator(http.HandlerFunc(h.handleGlobalUsage)))
-	mux.Handle("POST /api/egress/budget-override", auth.RequireOrigin(overrideRole(http.HandlerFunc(h.handleGlobalOverride))))
-	mux.Handle("GET /api/projects/{slug}/egress/usage", auth.RequireOperator(http.HandlerFunc(h.handleProjectUsage)))
-	mux.Handle("POST /api/projects/{slug}/egress/budget-override", auth.RequireOrigin(overrideRole(http.HandlerFunc(h.handleProjectOverride))))
+	tr := NewTypedRouter(mux, auth)
+	tr.HandleTenantFunc("GET /api/egress/usage", RouteSecurity{Role: domain.RoleOperator, AuditAction: "egress.usage.global"}, h.handleGlobalUsage)
+	tr.HandleTenantFunc("POST /api/egress/budget-override", RouteSecurity{Role: domain.RoleApprover, RequireMFA: deps.RequireMFA, AuditAction: "egress.budget_override.global"}, h.handleGlobalOverride)
+	tr.HandleTenantFunc("GET /api/projects/{slug}/egress/usage", RouteSecurity{Role: domain.RoleOperator, AuditAction: "egress.usage.project"}, h.handleProjectUsage)
+	tr.HandleTenantFunc("POST /api/projects/{slug}/egress/budget-override", RouteSecurity{Role: domain.RoleApprover, RequireMFA: deps.RequireMFA, AuditAction: "egress.budget_override.project"}, h.handleProjectOverride)
 }
 
 // ---------------------------------------------------------------------------

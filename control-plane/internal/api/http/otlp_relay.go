@@ -119,15 +119,16 @@ func RegisterOTLPRelayRoutes(mux *http.ServeMux, cfg OTLPRelayConfig) {
 		log:             log,
 	}
 
-	mux.Handle("POST "+OTLPRelayTracesPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	tr := NewTypedRouter(mux, cfg.Authenticator)
+	tr.HandlePublicFunc("POST "+OTLPRelayTracesPath, "control-token, attempt-grant, or Authenticator+CSRF verification in OTLP relay", func(w http.ResponseWriter, r *http.Request) {
 		h.serveSignal(w, r, "traces", "resourceSpans", "/v1/traces")
-	}))
-	mux.Handle("POST "+OTLPRelayMetricsPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	})
+	tr.HandlePublicFunc("POST "+OTLPRelayMetricsPath, "control-token, attempt-grant, or Authenticator+CSRF verification in OTLP relay", func(w http.ResponseWriter, r *http.Request) {
 		h.serveSignal(w, r, "metrics", "resourceMetrics", "/v1/metrics")
-	}))
-	mux.Handle("POST "+OTLPRelayLogsPath, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	})
+	tr.HandlePublicFunc("POST "+OTLPRelayLogsPath, "control-token, attempt-grant, or Authenticator+CSRF verification in OTLP relay", func(w http.ResponseWriter, r *http.Request) {
 		h.serveSignal(w, r, "logs", "resourceLogs", "/v1/logs")
-	}))
+	})
 }
 
 func normalizeOTLPBaseEndpoint(raw string) string {

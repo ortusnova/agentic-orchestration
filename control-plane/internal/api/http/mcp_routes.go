@@ -88,22 +88,23 @@ func RegisterMCPRoutes(mux *http.ServeMux, auth *Authenticator, deps MCPRouteDep
 		workerHeader = "X-AO-Worker-Identity"
 	}
 
-	mux.Handle("POST /mcp/remote", auth.Authenticate(http.HandlerFunc(h.handleRemotePost)))
-	mux.Handle("GET /mcp/remote", auth.Authenticate(http.HandlerFunc(h.handleMethodNotAllowed)))
+	tr := NewTypedRouter(mux, auth)
+	tr.HandlePublic("POST /mcp/remote", "custom JSON-RPC principal and CSRF verification in handleRemotePost", auth.Authenticate(http.HandlerFunc(h.handleRemotePost)))
+	tr.HandlePublic("GET /mcp/remote", "405 method-not-allowed JSON-RPC stub for GET /mcp/remote", auth.Authenticate(http.HandlerFunc(h.handleMethodNotAllowed)))
 	wsPost := auth.Authenticate(http.HandlerFunc(h.handleWorkstreamPost))
 	if deps.WorkstreamWorkerHandler != nil {
 		wsHandler := deps.WorkstreamWorkerHandler
-		mux.Handle("POST /mcp/workstream", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tr.HandlePublicFunc("POST /mcp/workstream", "worker identity or JSON-RPC principal and CSRF verification in RegisterMCPRoutes", func(w http.ResponseWriter, r *http.Request) {
 			if strings.TrimSpace(r.Header.Get(workerHeader)) != "" {
 				wsHandler.ServeHTTP(w, r)
 				return
 			}
 			wsPost.ServeHTTP(w, r)
-		}))
+		})
 	} else {
-		mux.Handle("POST /mcp/workstream", wsPost)
+		tr.HandlePublic("POST /mcp/workstream", "JSON-RPC principal and CSRF verification in handleWorkstreamPost", wsPost)
 	}
-	mux.Handle("GET /mcp/workstream", auth.Authenticate(http.HandlerFunc(h.handleMethodNotAllowed)))
+	tr.HandlePublic("GET /mcp/workstream", "405 method-not-allowed JSON-RPC stub for GET /mcp/workstream", auth.Authenticate(http.HandlerFunc(h.handleMethodNotAllowed)))
 }
 
 type mcpHandler struct {

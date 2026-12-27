@@ -174,41 +174,26 @@ func NewInteractiveSessionRouter(auth *Authenticator, deps InteractiveSessionRou
 
 // RegisterRoutes mounts all /api/v1/sessions* routes onto mux.
 func (rt *InteractiveSessionRouter) RegisterRoutes(mux *http.ServeMux) {
-	requireRead := func(h http.HandlerFunc) http.Handler {
-		if rt.auth == nil {
-			return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				writeError(w, http.StatusUnauthorized, "unauthorized", "authenticator is not configured")
-			})
-		}
-		return rt.auth.RequireOperator(h)
-	}
-	requireMutation := func(h http.HandlerFunc) http.Handler {
-		if rt.auth == nil {
-			return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				writeError(w, http.StatusUnauthorized, "unauthorized", "authenticator is not configured")
-			})
-		}
-		return rt.auth.RequireOrigin(rt.auth.RequireOperator(h))
-	}
+	tr := NewTypedRouter(mux, rt.auth)
 
 	// Exact filespolicy routes (authoritative principal groups resolved via Authenticator).
-	mux.Handle("POST "+filespolicy.PathValidateBindings, requireMutation(rt.fpHandler.HandleValidateBindings))
-	mux.Handle("POST "+filespolicy.PathCapabilityGrants, requireMutation(rt.fpHandler.HandleMintCapabilityGrant))
+	tr.HandleTenantFunc("POST "+filespolicy.PathValidateBindings, RouteSecurity{Role: domain.RoleOperator, AuditAction: "session.validate_bindings"}, rt.fpHandler.HandleValidateBindings)
+	tr.HandleTenantFunc("POST "+filespolicy.PathCapabilityGrants, RouteSecurity{Role: domain.RoleOperator, AuditAction: "session.capability_grant"}, rt.fpHandler.HandleMintCapabilityGrant)
 
 	// Interactive session CRUD & lifecycle.
-	mux.Handle("POST /api/v1/sessions", requireMutation(rt.handleCreateSession))
-	mux.Handle("GET /api/v1/sessions", requireRead(rt.handleListSessions))
-	mux.Handle("GET /api/v1/sessions/{id}", requireRead(rt.handleGetSession))
-	mux.Handle("DELETE /api/v1/sessions/{id}", requireMutation(rt.handleDeleteSession))
-	mux.Handle("POST /api/v1/sessions/{id}/checkpoint", requireMutation(rt.handleCheckpointSession))
-	mux.Handle("POST /api/v1/sessions/{id}/stop", requireMutation(rt.handleStopSession))
-	mux.Handle("POST /api/v1/sessions/{id}/grant", requireMutation(rt.handleGrantSession))
-	mux.Handle("GET /api/v1/sessions/{id}/events", requireRead(rt.handleSessionEvents))
+	tr.HandleTenantFunc("POST /api/v1/sessions", RouteSecurity{Role: domain.RoleOperator, AuditAction: "session.create"}, rt.handleCreateSession)
+	tr.HandleTenantFunc("GET /api/v1/sessions", RouteSecurity{Role: domain.RoleOperator, AuditAction: "session.list"}, rt.handleListSessions)
+	tr.HandleTenantFunc("GET /api/v1/sessions/{id}", RouteSecurity{Role: domain.RoleOperator, AuditAction: "session.get"}, rt.handleGetSession)
+	tr.HandleTenantFunc("DELETE /api/v1/sessions/{id}", RouteSecurity{Role: domain.RoleOperator, AuditAction: "session.delete"}, rt.handleDeleteSession)
+	tr.HandleTenantFunc("POST /api/v1/sessions/{id}/checkpoint", RouteSecurity{Role: domain.RoleOperator, AuditAction: "session.checkpoint"}, rt.handleCheckpointSession)
+	tr.HandleTenantFunc("POST /api/v1/sessions/{id}/stop", RouteSecurity{Role: domain.RoleOperator, AuditAction: "session.stop"}, rt.handleStopSession)
+	tr.HandleTenantFunc("POST /api/v1/sessions/{id}/grant", RouteSecurity{Role: domain.RoleOperator, AuditAction: "session.grant"}, rt.handleGrantSession)
+	tr.HandleTenantFunc("GET /api/v1/sessions/{id}/events", RouteSecurity{Role: domain.RoleOperator, AuditAction: "session.events"}, rt.handleSessionEvents)
 
 	// Dual human-operator (CSRF + RBAC) and worker/acp-broker session bearer callback routes.
-	mux.Handle("POST /api/v1/sessions/{id}/commands", http.HandlerFunc(rt.handleSessionCommands))
-	mux.Handle("POST /api/v1/sessions/{id}/escalate", http.HandlerFunc(rt.handleSessionEscalate))
-	mux.Handle("POST /api/v1/sessions/{id}/broker", http.HandlerFunc(rt.handleSessionBroker))
+	tr.HandlePublicFunc("POST /api/v1/sessions/{id}/commands", "dual human CSRF+RBAC and worker session-token verification in handleSessionCommands", rt.handleSessionCommands)
+	tr.HandlePublicFunc("POST /api/v1/sessions/{id}/escalate", "dual human CSRF+RBAC and worker session-token verification in handleSessionEscalate", rt.handleSessionEscalate)
+	tr.HandlePublicFunc("POST /api/v1/sessions/{id}/broker", "dual human CSRF+RBAC and acp-broker session-token verification in handleSessionBroker", rt.handleSessionBroker)
 }
 
 func (rt *InteractiveSessionRouter) handleCreateSession(w http.ResponseWriter, r *http.Request) {

@@ -238,7 +238,11 @@ func RegisterTenantSpecPRRoutes(
 	if auth == nil {
 		return
 	}
-	mux.Handle("GET /api/v1/spec-prs", auth.RequireOperator(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	tr := NewTypedRouter(mux, auth)
+	tr.HandleTenantFunc("GET /api/v1/spec-prs", RouteSecurity{
+		Role:        domain.RoleOperator,
+		AuditAction: "spec_pr.list",
+	}, func(w http.ResponseWriter, r *http.Request) {
 		_, tenantID, ok := requirePrincipalTenant(w, r)
 		if !ok {
 			return
@@ -277,7 +281,7 @@ func RegisterTenantSpecPRRoutes(
 			return
 		}
 		writeJSON(w, http.StatusOK, res)
-	})))
+	})
 }
 
 // HTTPSpecPRClient implements SpecPRClient by delegating directly to the

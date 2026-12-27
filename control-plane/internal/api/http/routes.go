@@ -36,13 +36,17 @@ func (a *Authenticator) RegisterAuthRoutes(mux *http.ServeMux) {
 
 // RegisterAuthRoutes mounts all authentication routes on mux.
 func (rt *AuthRouter) RegisterAuthRoutes(mux *http.ServeMux) {
-	mux.Handle("GET /api/auth/mode", http.HandlerFunc(rt.handleAuthMode))
-	mux.Handle("GET /api/about", http.HandlerFunc(rt.handleAbout))
-	mux.Handle("GET /api/me", rt.auth.RequireAuthenticated(http.HandlerFunc(rt.handleMe)))
-	mux.Handle("POST /api/login", rt.auth.RequireOrigin(http.HandlerFunc(rt.handleLogin)))
-	mux.Handle("POST /api/logout", rt.auth.RequireOrigin(http.HandlerFunc(rt.handleLogout)))
-	mux.Handle("GET /api/auth/login", http.HandlerFunc(rt.handleOIDCLogin))
-	mux.Handle("GET /api/auth/callback", http.HandlerFunc(rt.handleOIDCCallback))
+	tr := NewTypedRouter(mux, rt.auth)
+	tr.HandlePublicFunc("GET /api/auth/mode", "public auth mode discovery", rt.handleAuthMode)
+	tr.HandlePublicFunc("GET /api/about", "public version/about metadata", rt.handleAbout)
+	tr.HandleTenantFunc("GET /api/me", RouteSecurity{
+		SkipTenantContext: true,
+		AuditAction:       "auth.me",
+	}, rt.handleMe)
+	tr.HandlePublic("POST /api/login", "public password login endpoint (RequireOrigin CSRF enforced)", rt.auth.RequireOrigin(http.HandlerFunc(rt.handleLogin)))
+	tr.HandlePublic("POST /api/logout", "public session logout endpoint (RequireOrigin CSRF enforced)", rt.auth.RequireOrigin(http.HandlerFunc(rt.handleLogout)))
+	tr.HandlePublicFunc("GET /api/auth/login", "public OIDC login initiation", rt.handleOIDCLogin)
+	tr.HandlePublicFunc("GET /api/auth/callback", "public OIDC authorization code callback", rt.handleOIDCCallback)
 }
 
 // Handler returns a standalone http.Handler serving all auth routes.

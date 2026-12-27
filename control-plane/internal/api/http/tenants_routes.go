@@ -57,21 +57,35 @@ func RegisterTenantRoutes(mux *http.ServeMux, auth *Authenticator, deps TenantRo
 		log:  log,
 	}
 
-	protect := func(fn http.HandlerFunc, role domain.Role, requireMFA, requireCSRF bool, action string) http.Handler {
-		return auth.Protect(fn, RouteSecurityOptions{
-			Role:          role,
-			RequireMFA:    requireMFA,
-			RequireCSRF:   requireCSRF,
-			Action:        action,
-			Observability: deps.Observability,
-		})
-	}
-
-	mux.Handle("GET /api/v1/tenants", auth.RequireAuthenticated(http.HandlerFunc(h.handleListTenants)))
-	mux.Handle("POST /api/v1/tenants", protect(h.handleUpsertTenant, domain.RoleApprover, deps.RequireMFA, true, "tenant.upsert"))
-	mux.Handle("GET /api/v1/tenants/{id}/memberships", protect(h.handleListMemberships, domain.RoleApprover, false, false, "tenant.membership.list"))
-	mux.Handle("POST /api/v1/tenants/{id}/memberships", protect(h.handleUpsertMembership, domain.RoleApprover, deps.RequireMFA, true, "tenant.membership.upsert"))
-	mux.Handle("DELETE /api/v1/tenants/{id}/memberships", protect(h.handleDeleteMembership, domain.RoleApprover, deps.RequireMFA, true, "tenant.membership.delete"))
+	tr := NewTypedRouter(mux, auth)
+	tr.HandleTenantFunc("GET /api/v1/tenants", RouteSecurity{
+		SkipTenantContext: true,
+		AuditAction:       "tenant.list",
+		Observability:     deps.Observability,
+	}, h.handleListTenants)
+	tr.HandleTenantFunc("POST /api/v1/tenants", RouteSecurity{
+		Role:          domain.RoleApprover,
+		RequireMFA:    deps.RequireMFA,
+		AuditAction:   "tenant.upsert",
+		Observability: deps.Observability,
+	}, h.handleUpsertTenant)
+	tr.HandleTenantFunc("GET /api/v1/tenants/{id}/memberships", RouteSecurity{
+		Role:          domain.RoleApprover,
+		AuditAction:   "tenant.membership.list",
+		Observability: deps.Observability,
+	}, h.handleListMemberships)
+	tr.HandleTenantFunc("POST /api/v1/tenants/{id}/memberships", RouteSecurity{
+		Role:          domain.RoleApprover,
+		RequireMFA:    deps.RequireMFA,
+		AuditAction:   "tenant.membership.upsert",
+		Observability: deps.Observability,
+	}, h.handleUpsertMembership)
+	tr.HandleTenantFunc("DELETE /api/v1/tenants/{id}/memberships", RouteSecurity{
+		Role:          domain.RoleApprover,
+		RequireMFA:    deps.RequireMFA,
+		AuditAction:   "tenant.membership.delete",
+		Observability: deps.Observability,
+	}, h.handleDeleteMembership)
 }
 
 // accessibleTenantsForPrincipal returns the deduplicated list of active tenants

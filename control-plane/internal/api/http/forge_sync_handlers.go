@@ -21,22 +21,26 @@ func RegisterForgeSyncRoutes(mux *http.ServeMux, auth *Authenticator, svc *Forge
 	if svc == nil {
 		return
 	}
+	tr := NewTypedRouter(mux, auth)
 	if auth != nil {
-		mux.Handle("POST /api/v1/forge/sync", auth.RequireOrigin(auth.RequireOperator(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tr.HandleTenantFunc("POST /api/v1/forge/sync", RouteSecurity{
+			Role:        domain.RoleOperator,
+			AuditAction: "forge.sync",
+		}, func(w http.ResponseWriter, r *http.Request) {
 			handleTriggerForgeSync(w, r, svc)
-		}))))
+		})
 	}
-	mux.Handle("POST /api/v1/webhooks/forge", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	tr.HandlePublicFunc("POST /api/v1/webhooks/forge", "fail-closed HMAC webhook signature verification in ForgeSyncService", func(w http.ResponseWriter, r *http.Request) {
 		handleForgeWebhook(w, r, svc, "")
-	}))
-	mux.Handle("POST /api/v1/webhooks/{forge}", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	})
+	tr.HandlePublicFunc("POST /api/v1/webhooks/{forge}", "fail-closed HMAC webhook signature verification in ForgeSyncService", func(w http.ResponseWriter, r *http.Request) {
 		forgeKind := strings.ToLower(strings.TrimSpace(r.PathValue("forge")))
 		if forgeKind != string(domain.ForgeKindGitHub) && forgeKind != string(domain.ForgeKindForgejo) {
 			writeError(w, http.StatusNotFound, "unknown_forge", fmt.Sprintf("unsupported forge %q", forgeKind))
 			return
 		}
 		handleForgeWebhook(w, r, svc, forgeKind)
-	}))
+	})
 }
 
 func handleTriggerForgeSync(w http.ResponseWriter, r *http.Request, svc *ForgeSyncService) {

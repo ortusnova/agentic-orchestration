@@ -425,27 +425,11 @@ func NewProviderAuthRouter(auth *Authenticator, deps ProviderAuthRouteDeps) *Pro
 
 // RegisterRoutes mounts the model catalog and provider custody endpoints onto mux.
 func (rt *ProviderAuthRouter) RegisterRoutes(mux *http.ServeMux) {
-	requireRead := func(h http.HandlerFunc) http.Handler {
-		if rt.auth == nil {
-			return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				writeError(w, http.StatusUnauthorized, "unauthorized", "authenticator is not configured")
-			})
-		}
-		return rt.auth.RequireOperator(h)
-	}
-	requireMutation := func(h http.HandlerFunc) http.Handler {
-		if rt.auth == nil {
-			return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				writeError(w, http.StatusUnauthorized, "unauthorized", "authenticator is not configured")
-			})
-		}
-		return rt.auth.RequireOrigin(rt.auth.RequireOperator(h))
-	}
-
-	mux.Handle("GET /api/v1/models", requireRead(rt.handleListModels))
-	mux.Handle("GET /api/v1/auth/providers", requireRead(rt.handleListProviders))
-	mux.Handle("POST /api/v1/auth/connect", requireMutation(rt.handleConnectProvider))
-	mux.Handle("POST /api/v1/auth/revoke", requireMutation(rt.handleRevokeProvider))
+	tr := NewTypedRouter(mux, rt.auth)
+	tr.HandleTenantFunc("GET /api/v1/models", RouteSecurity{Role: domain.RoleOperator, AuditAction: "provider.model.list"}, rt.handleListModels)
+	tr.HandleTenantFunc("GET /api/v1/auth/providers", RouteSecurity{Role: domain.RoleOperator, AuditAction: "provider.connection.list"}, rt.handleListProviders)
+	tr.HandleTenantFunc("POST /api/v1/auth/connect", RouteSecurity{Role: domain.RoleOperator, AuditAction: "provider.connection.connect"}, rt.handleConnectProvider)
+	tr.HandleTenantFunc("POST /api/v1/auth/revoke", RouteSecurity{Role: domain.RoleOperator, AuditAction: "provider.connection.revoke"}, rt.handleRevokeProvider)
 }
 
 // ListModels aggregates entitled models from acp-gateway and connected provider

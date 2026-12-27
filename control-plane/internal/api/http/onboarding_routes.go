@@ -57,18 +57,18 @@ func RegisterOnboardingRoutes(mux *http.ServeMux, auth *Authenticator, deps Onbo
 		log: log,
 	}
 
-	protect := func(fn http.HandlerFunc, role domain.Role, requireMFA, requireCSRF bool, action string) http.Handler {
-		return auth.Protect(fn, RouteSecurityOptions{
-			Role:          role,
-			RequireMFA:    requireMFA,
-			RequireCSRF:   requireCSRF,
-			Action:        action,
-			Observability: deps.Observability,
-		})
-	}
-
-	mux.Handle("GET /api/v1/onboarding/status", protect(h.handleStatus, domain.RoleOperator, false, false, "onboarding.status"))
-	mux.Handle("POST /api/v1/onboarding/bootstrap", protect(h.handleBootstrap, domain.RoleApprover, deps.RequireMFA, true, "onboarding.bootstrap"))
+	tr := NewTypedRouter(mux, auth)
+	tr.HandleTenantFunc("GET /api/v1/onboarding/status", RouteSecurity{
+		Role:          domain.RoleOperator,
+		AuditAction:   "onboarding.status",
+		Observability: deps.Observability,
+	}, h.handleStatus)
+	tr.HandleTenantFunc("POST /api/v1/onboarding/bootstrap", RouteSecurity{
+		Role:          domain.RoleApprover,
+		RequireMFA:    deps.RequireMFA,
+		AuditAction:   "onboarding.bootstrap",
+		Observability: deps.Observability,
+	}, h.handleBootstrap)
 }
 
 func (h *onboardingHandler) handleStatus(w http.ResponseWriter, r *http.Request) {

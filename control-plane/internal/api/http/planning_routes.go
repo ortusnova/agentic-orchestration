@@ -182,16 +182,17 @@ func (rt *WorkLedgerRouter) RegisterRoutes(mux *http.ServeMux) {
 	rt.projects.RegisterProjectRoutes(mux, rt.auth)
 
 	// 5. Planning snapshot, goals, plan status, operator read routes & telemetry
-	mux.Handle("GET /api/v1/planning-store/snapshot", http.HandlerFunc(rt.handlePlanningStoreSnapshot))
-	mux.Handle("GET /api/v1/goals", rt.auth.RequireOperator(http.HandlerFunc(rt.handleGoals)))
-	mux.Handle("GET /api/v1/plan/status", rt.auth.RequireOperator(http.HandlerFunc(rt.handlePlanStatus)))
-	mux.Handle("GET /api/v1/inbox", rt.auth.RequireOperator(http.HandlerFunc(rt.handleListInbox)))
-	mux.Handle("POST /api/v1/inbox", rt.auth.RequireOrigin(rt.auth.RequireApprover(rt.requireMFA)(http.HandlerFunc(rt.handleCreateInboxItem))))
-	mux.Handle("GET /api/v1/boundary-proposals", rt.auth.RequireOperator(http.HandlerFunc(rt.handleListBoundaryProposals)))
-	mux.Handle("GET /api/v1/deliveries", rt.auth.RequireOperator(http.HandlerFunc(rt.handleListDeliveries)))
-	mux.Handle("GET /api/v1/workstreams", rt.auth.RequireOperator(http.HandlerFunc(rt.handleListWorkstreams)))
-	mux.Handle("GET /api/v1/backlog/next", rt.auth.RequireOperator(http.HandlerFunc(rt.handleBacklogNext)))
-	mux.Handle("POST /api/v1/telemetry/client-error", rt.auth.RequireOrigin(rt.auth.RequireAuthenticated(http.HandlerFunc(rt.handleClientError))))
+	tr := NewTypedRouter(mux, rt.auth)
+	tr.HandlePublicFunc("GET /api/v1/planning-store/snapshot", "worker or operator auth verified inside handlePlanningStoreSnapshot", rt.handlePlanningStoreSnapshot)
+	tr.HandleTenantFunc("GET /api/v1/goals", RouteSecurity{Role: domain.RoleOperator, AuditAction: "planning.goal.list"}, rt.handleGoals)
+	tr.HandleTenantFunc("GET /api/v1/plan/status", RouteSecurity{Role: domain.RoleOperator, AuditAction: "planning.status"}, rt.handlePlanStatus)
+	tr.HandleTenantFunc("GET /api/v1/inbox", RouteSecurity{Role: domain.RoleOperator, AuditAction: "inbox.list"}, rt.handleListInbox)
+	tr.HandleTenantFunc("POST /api/v1/inbox", RouteSecurity{Role: domain.RoleApprover, RequireMFA: rt.requireMFA, AuditAction: "inbox.create"}, rt.handleCreateInboxItem)
+	tr.HandleTenantFunc("GET /api/v1/boundary-proposals", RouteSecurity{Role: domain.RoleOperator, AuditAction: "boundary_proposal.list"}, rt.handleListBoundaryProposals)
+	tr.HandleTenantFunc("GET /api/v1/deliveries", RouteSecurity{Role: domain.RoleOperator, AuditAction: "delivery.list"}, rt.handleListDeliveries)
+	tr.HandleTenantFunc("GET /api/v1/workstreams", RouteSecurity{Role: domain.RoleOperator, AuditAction: "workstream.list"}, rt.handleListWorkstreams)
+	tr.HandleTenantFunc("GET /api/v1/backlog/next", RouteSecurity{Role: domain.RoleOperator, AuditAction: "backlog.next"}, rt.handleBacklogNext)
+	tr.HandleTenantFunc("POST /api/v1/telemetry/client-error", RouteSecurity{AuditAction: "telemetry.client_error"}, rt.handleClientError)
 }
 
 // ---------------------------------------------------------------------------

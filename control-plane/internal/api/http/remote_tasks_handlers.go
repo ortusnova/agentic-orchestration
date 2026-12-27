@@ -22,11 +22,12 @@ const (
 // endpoints on mux with authentication, RBAC, and CSRF/Origin protection.
 func RegisterRemoteTaskRoutes(mux *http.ServeMux, auth *Authenticator, svc *RemoteTaskService) {
 	h := &remoteTaskHandler{svc: svc}
-	mux.Handle("POST /api/v1/remote-tasks", auth.RequireOrigin(auth.RequireOperator(http.HandlerFunc(h.handleDispatch))))
-	mux.Handle("GET /api/v1/remote-tasks", auth.RequireOperator(http.HandlerFunc(h.handleList)))
-	mux.Handle("GET /api/v1/remote-tasks/{task_id}", auth.RequireOperator(http.HandlerFunc(h.handleGet)))
-	mux.Handle("GET /api/v1/remote-tasks/{task_id}/events", auth.RequireOperator(http.HandlerFunc(h.handleEvents)))
-	mux.Handle("POST /api/v1/remote-tasks/{task_id}/cancel", auth.RequireOrigin(auth.RequireOperator(http.HandlerFunc(h.handleCancel))))
+	tr := NewTypedRouter(mux, auth)
+	tr.HandleTenantFunc("POST /api/v1/remote-tasks", RouteSecurity{Role: domain.RoleOperator, AuditAction: "remote_task.dispatch"}, h.handleDispatch)
+	tr.HandleTenantFunc("GET /api/v1/remote-tasks", RouteSecurity{Role: domain.RoleOperator, AuditAction: "remote_task.list"}, h.handleList)
+	tr.HandleTenantFunc("GET /api/v1/remote-tasks/{task_id}", RouteSecurity{Role: domain.RoleOperator, AuditAction: "remote_task.get"}, h.handleGet)
+	tr.HandleTenantFunc("GET /api/v1/remote-tasks/{task_id}/events", RouteSecurity{Role: domain.RoleOperator, AuditAction: "remote_task.events"}, h.handleEvents)
+	tr.HandleTenantFunc("POST /api/v1/remote-tasks/{task_id}/cancel", RouteSecurity{Role: domain.RoleOperator, AuditAction: "remote_task.cancel"}, h.handleCancel)
 }
 
 type remoteTaskHandler struct {
