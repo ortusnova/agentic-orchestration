@@ -103,6 +103,30 @@ func TestRedactorScrubLiteralsAndCanonicalPatterns(t *testing.T) {
 			leaked:   "secretcred987654",
 			expected: "auth1=Bearer\t[REDACTED]\nauth2=Basic\n[REDACTED]",
 		},
+		{
+			name:     "base64 value with trailing = padding",
+			input:    "token=YWJjZGVmZ2hpamtsbW5vcA==",
+			leaked:   "YWJjZGVm",
+			expected: "token=[REDACTED]",
+		},
+		{
+			name:     "value with embedded colons",
+			input:    "api_key=sk_live:123456:tail",
+			leaked:   "sk_live",
+			expected: "api_key=[REDACTED]",
+		},
+		{
+			name:     "value with embedded equals",
+			input:    "password=foo=bar",
+			leaked:   "foo=bar",
+			expected: "password=[REDACTED]",
+		},
+		{
+			name:     "multiline whitespace after separator",
+			input:    "token=\n  secret123",
+			leaked:   "secret123",
+			expected: "token=\n  [REDACTED]",
+		},
 	}
 
 	for _, tc := range cases {

@@ -86,13 +86,15 @@ var canonicalPatterns = []patternRule{
 	{
 		re: regexp.MustCompile(`(?i)(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|viewer[_-]?token|hatchet[_-]?token|operator[_-]?token|auth[_-]?token|session[_-]?token|password|passwd|secret|token)["']?\s*[:=]\s*["']?)(\[REDACTED\]|[^\s"',;}\]]{4,})`),
 		replace: func(match string) (string, bool) {
-			// Split at the last separator ('=' or ':') followed by optional whitespace/quote.
-			sepIdx := strings.LastIndexAny(match, ":=")
+			// Split at the first separator ('=' or ':') followed by optional whitespace and at most one opening quote.
+			sepIdx := strings.IndexAny(match, ":=")
 			if sepIdx < 0 {
 				return match, false
 			}
-			valStart := sepIdx + 1
-			for valStart < len(match) && (match[valStart] == ' ' || match[valStart] == '\t' || match[valStart] == '"' || match[valStart] == '\'') {
+			rest := match[sepIdx+1:]
+			trimmed := strings.TrimLeftFunc(rest, unicode.IsSpace)
+			valStart := len(match) - len(trimmed)
+			if valStart < len(match) && (match[valStart] == '"' || match[valStart] == '\'') {
 				valStart++
 			}
 			val := match[valStart:]

@@ -3,6 +3,7 @@ package secret_test
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -88,6 +89,34 @@ func TestSecretUnmarshalJSONAndText(t *testing.T) {
 		t.Fatalf("expected empty secret after null unmarshal, got non-empty")
 	}
 
+	// JSON empty string clears an existing secret.
+	got.Token = secret.New("non-empty")
+	if err := json.Unmarshal([]byte(`{"token":""}`), &got); err != nil {
+		t.Fatalf("json.Unmarshal empty string: %v", err)
+	}
+	if !got.Token.IsEmpty() {
+		t.Fatalf("expected empty secret after empty-string unmarshal, got non-empty")
+	}
+
+	// JSON "[REDACTED]" sentinel fails closed and preserves existing value.
+	got.Token = secret.New("live-cred")
+	if err := json.Unmarshal([]byte(`{"token":"[REDACTED]"}`), &got); !errors.Is(err, secret.ErrRedactedSentinel) {
+		t.Fatalf("json.Unmarshal redacted sentinel err = %v, want ErrRedactedSentinel", err)
+	}
+	if got.Token.Expose() != "live-cred" {
+		t.Fatalf("failed UnmarshalJSON clobbered existing secret")
+	}
+
+	// Round-tripping MarshalJSON -> UnmarshalJSON fails closed.
+	marshaled, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	var roundTrip cfg
+	if err := json.Unmarshal(marshaled, &roundTrip); !errors.Is(err, secret.ErrRedactedSentinel) {
+		t.Fatalf("round-trip UnmarshalJSON err = %v, want ErrRedactedSentinel", err)
+	}
+
 	// Invalid JSON type fails closed.
 	if err := json.Unmarshal([]byte(`{"token":123}`), &got); err == nil {
 		t.Fatal("expected error unmarshaling number into Secret")
@@ -99,6 +128,18 @@ func TestSecretUnmarshalJSONAndText(t *testing.T) {
 	}
 	if txt.Expose() != "text-secret-val" {
 		t.Fatalf("Expose() after UnmarshalText = %q", txt.Expose())
+	}
+	if err := txt.UnmarshalText([]byte(secret.Redacted)); !errors.Is(err, secret.ErrRedactedSentinel) {
+		t.Fatalf("UnmarshalText redacted sentinel err = %v, want ErrRedactedSentinel", err)
+	}
+	if txt.Expose() != "text-secret-val" {
+		t.Fatalf("failed UnmarshalText clobbered existing secret")
+	}
+	if err := txt.UnmarshalText([]byte("")); err != nil {
+		t.Fatalf("UnmarshalText empty: %v", err)
+	}
+	if !txt.IsEmpty() {
+		t.Fatal("expected empty secret after empty UnmarshalText")
 	}
 }
 

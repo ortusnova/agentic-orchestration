@@ -7,12 +7,18 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"log/slog"
 )
 
 // Redacted is the canonical replacement placeholder emitted whenever a Secret
 // is formatted, logged, marshaled, or scrubbed by a Redactor.
 const Redacted = "[REDACTED]"
+
+// ErrRedactedSentinel is returned when UnmarshalText or UnmarshalJSON receives
+// the Redacted placeholder so accidentally serialized secrets fail closed
+// instead of persisting "[REDACTED]" as a live credential.
+var ErrRedactedSentinel = errors.New("secret: refusing to unmarshal redacted sentinel")
 
 // Secret wraps a sensitive string value so that formatting, logging, and
 // encoding paths always emit Redacted instead of leaking raw bytes.
@@ -70,8 +76,11 @@ func (s Secret) MarshalText() ([]byte, error) {
 }
 
 // UnmarshalText implements encoding.TextUnmarshaler so text/env/config inputs
-// decode directly into a Secret.
+// decode directly into a Secret. The Redacted sentinel is rejected fail-closed.
 func (s *Secret) UnmarshalText(b []byte) error {
+	if string(b) == Redacted {
+		return ErrRedactedSentinel
+	}
 	s.value = string(b)
 	return nil
 }
@@ -82,7 +91,8 @@ func (s Secret) MarshalJSON() ([]byte, error) {
 }
 
 // UnmarshalJSON implements json.Unmarshaler so JSON configs or wire payloads
-// decode directly into a Secret. JSON null clears the secret.
+// decode directly into a Secret. JSON null or "" clears the secret; the
+// Redacted sentinel is rejected fail-closed.
 func (s *Secret) UnmarshalJSON(b []byte) error {
 	if bytes.Equal(bytes.TrimSpace(b), []byte("null")) {
 		s.value = ""
@@ -91,6 +101,9 @@ func (s *Secret) UnmarshalJSON(b []byte) error {
 	var raw string
 	if err := json.Unmarshal(b, &raw); err != nil {
 		return err
+	}
+	if raw == Redacted {
+		return ErrRedactedSentinel
 	}
 	s.value = raw
 	return nil
