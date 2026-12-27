@@ -67,6 +67,14 @@ var explicitPublicOrCustomAuthRoutes = map[string]string{
 	"POST /api/v1/telemetry/otlp/v1/logs":    "control-token / attempt-grant / Authenticator verification in OTLP relay",
 }
 
+// explicitSkipTenantContextRoutes is the CODEOWNERS-reviewed allowlist of
+// authenticated TypedRouter.HandleTenant routes that intentionally set
+// SkipTenantContext: true for cross-tenant/bootstrap discovery.
+var explicitSkipTenantContextRoutes = map[string]string{
+	"GET /api/me":         "authenticated principal discovery and accessible-tenant listing",
+	"GET /api/v1/tenants": "authenticated cross-tenant listing of accessible tenants",
+}
+
 // explicitNonCookieCSRFRoutes lists mutating routes in api/http that never
 // accept browser session cookies (e.g. inbound forge HMAC webhooks).
 var explicitNonCookieCSRFRoutes = map[string]string{
@@ -573,9 +581,9 @@ func discoverAPIv1WriteResources(
 			if tr, isTyped := resolveTypedRouterCall(httpPkg.TypesInfo, call); isTyped {
 				patternExpr = tr.patternExpr
 				handlerExpr = tr.handlerExpr
-			} else if isServeMuxRegistration(httpPkg.TypesInfo, call) && len(call.Args) >= 2 {
-				patternExpr = call.Args[0]
-				handlerExpr = call.Args[1]
+			} else if sm, isMux := resolveServeMuxCall(httpPkg.TypesInfo, call); isMux {
+				patternExpr = sm.patternExpr
+				handlerExpr = sm.handlerExpr
 			} else {
 				return true
 			}
@@ -1443,6 +1451,7 @@ func TestArch_HTTPRoutesAuthCoverage(t *testing.T) {
 
 	httpIdx := newPkgExprIndex(httpPkg)
 	seenAllowlistedAuth := make(map[string]bool)
+	seenSkipTenantContext := make(map[string]bool)
 	seenNonCookieCSRF := make(map[string]bool)
 	seenInternalCSRF := make(map[string]bool)
 	seenTrackedCSRFGap := make(map[string]bool)
@@ -1456,7 +1465,8 @@ func TestArch_HTTPRoutesAuthCoverage(t *testing.T) {
 	// *Authenticator + CSRF middleware, then audit every route in
 	// internal/api/http:
 	//   - Zero raw (*http.ServeMux).Handle / HandleFunc or http.Handle /
-	//     HandleFunc calls are permitted outside typed_router.go.
+	//     HandleFunc calls are permitted outside (*TypedRouter).HandleTenant
+	//     and (*TypedRouter).HandlePublic in typed_router.go.
 	//   - Every route must go through TypedRouter.HandleTenant / HandleTenantFunc
 	//     or TypedRouter.HandlePublic / HandlePublicFunc with a constant pattern.
 	violations = append(violations, verifyTypedRouterImplementation(httpIdx)...)
@@ -1466,95 +1476,122 @@ func TestArch_HTTPRoutesAuthCoverage(t *testing.T) {
 		if i < len(httpPkg.CompiledGoFiles) {
 			base = filepath.Base(httpPkg.CompiledGoFiles[i])
 		}
-		ast.Inspect(file, func(n ast.Node) bool {
-			call, ok := n.(*ast.CallExpr)
-			if !ok {
-				return true
-			}
-			pos := httpPkg.Fset.Position(call.Pos())
-
-			// 1a. Forbid raw ServeMux registrations outside typed_router.go.
-			if isServeMuxRegistration(httpPkg.TypesInfo, call) {
-				if base != "typed_router.go" {
-					violations = append(violations, pos.String()+": raw ServeMux registration forbidden in api/http outside typed_router.go; use TypedRouter.HandleTenant/HandlePublic")
+		for _, decl := range file.Decls {
+			enclosingMethod, isTypedRouterMethod := enclosingTypedRouterMethod(httpPkg.TypesInfo, decl)
+			ast.Inspect(decl, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
 				}
-				return true
-			}
+				pos := httpPkg.Fset.Position(call.Pos())
 
-			tr, isTyped := resolveTypedRouterCall(httpPkg.TypesInfo, call)
-			if !isTyped || base == "typed_router.go" {
-				return true
-			}
-			pattern, ok := evalStringConstant(httpPkg.TypesInfo, tr.patternExpr)
-			if !ok {
-				violations = append(violations, pos.String()+": TypedRouter route pattern in api/http must be a statically resolvable string constant")
-				return true
-			}
-			totalAPIHTTPRoutes++
-
-			// 1b. Auth coverage: HandleTenant enforces blocking *Authenticator
-			// middleware structurally; HandlePublic must either wrap in blocking
-			// auth or carry a non-empty constant justification AND appear in
-			// explicitPublicOrCustomAuthRoutes.
-			if !tr.isTenant {
-				just, ok := evalStringConstant(httpPkg.TypesInfo, tr.policyExpr)
-				if !ok || strings.TrimSpace(just) == "" {
-					violations = append(violations, pos.String()+": TypedRouter."+tr.method+" for "+pattern+" must provide a non-empty constant justification")
+				// 1a. Forbid raw ServeMux registrations outside
+				// (*TypedRouter).HandleTenant / (*TypedRouter).HandlePublic.
+				if isServeMuxRegistration(httpPkg.TypesInfo, call) {
+					allowedRawMux := base == "typed_router.go" && isTypedRouterMethod &&
+						(enclosingMethod == "HandleTenant" || enclosingMethod == "HandlePublic")
+					if !allowedRawMux {
+						violations = append(violations, pos.String()+": raw ServeMux registration forbidden in api/http outside (*TypedRouter).HandleTenant/HandlePublic; use TypedRouter")
+					}
+					return true
 				}
-				if !exprHasBlockingAuth(httpIdx, tr.handlerExpr, nil, nil) {
+
+				tr, isTyped := resolveTypedRouterCall(httpPkg.TypesInfo, call)
+				if !isTyped {
+					return true
+				}
+				// Exempt only the direct Func -> Handler delegating calls inside
+				// (*TypedRouter).HandleTenantFunc / HandlePublicFunc.
+				if base == "typed_router.go" && isTypedRouterMethod &&
+					((enclosingMethod == "HandleTenantFunc" && tr.method == "HandleTenant") ||
+						(enclosingMethod == "HandlePublicFunc" && tr.method == "HandlePublic")) {
+					return true
+				}
+				pattern, ok := evalStringConstant(httpPkg.TypesInfo, tr.patternExpr)
+				if !ok {
+					violations = append(violations, pos.String()+": TypedRouter route pattern in api/http must be a statically resolvable string constant")
+					return true
+				}
+				totalAPIHTTPRoutes++
+
+				// 1b. Auth & TenantContext coverage:
+				//   - HandleTenant enforces blocking *Authenticator middleware
+				//     structurally AND enforces RequireTenantContext unless
+				//     explicitly allowlisted in explicitSkipTenantContextRoutes.
+				//   - HandlePublic ALWAYS requires a non-empty constant
+				//     justification AND explicit membership in
+				//     explicitPublicOrCustomAuthRoutes (even if its handler
+				//     wraps auth middleware, so HandlePublic can never silently
+				//     bypass RequireTenantContext).
+				if tr.isTenant {
+					enforcesTenant := routeSecurityEnforcesTenantContext(httpPkg.TypesInfo, tr.policyExpr)
+					_, skipAllowed := explicitSkipTenantContextRoutes[pattern]
+					switch {
+					case enforcesTenant && skipAllowed:
+						violations = append(violations, pos.String()+": stale explicitSkipTenantContextRoutes entry "+pattern+": route now enforces tenant context; remove it")
+					case !enforcesTenant && skipAllowed:
+						seenSkipTenantContext[pattern] = true
+					case !enforcesTenant && !skipAllowed:
+						violations = append(violations, pos.String()+": HTTP route "+pattern+" disables or obscures SkipTenantContext without appearing in explicitSkipTenantContextRoutes")
+					}
+				} else {
+					just, ok := evalStringConstant(httpPkg.TypesInfo, tr.policyExpr)
+					if !ok || strings.TrimSpace(just) == "" {
+						violations = append(violations, pos.String()+": TypedRouter."+tr.method+" for "+pattern+" must provide a non-empty constant justification")
+					}
 					if _, allowed := explicitPublicOrCustomAuthRoutes[pattern]; allowed {
 						seenAllowlistedAuth[pattern] = true
 					} else {
-						violations = append(violations, pos.String()+": HTTP route "+pattern+" registered via "+tr.method+" without blocking Authenticator middleware and not in explicitPublicOrCustomAuthRoutes")
+						violations = append(violations, pos.String()+": HTTP route "+pattern+" registered via "+tr.method+" is not in explicitPublicOrCustomAuthRoutes (use HandleTenant for authenticated routes)")
 					}
 				}
-			}
 
-			// 1c. CSRF coverage for mutating routes (POST/PUT/PATCH/DELETE).
-			if isMutatingHTTPPattern(pattern) {
-				var hasMuxCSRF bool
-				if tr.isTenant {
-					hasMuxCSRF = routeSecurityEnforcesDefaultCSRF(httpPkg.TypesInfo, tr.policyExpr) ||
-						exprHasCSRFWrapper(httpIdx, tr.handlerExpr, nil, nil)
-				} else {
-					hasMuxCSRF = exprHasCSRFWrapper(httpIdx, tr.handlerExpr, nil, nil)
-				}
-				hasInternalCSRF := !hasMuxCSRF && handlerCallsInternalCSRF(httpIdx, tr.handlerExpr)
-				_, isNonCookie := explicitNonCookieCSRFRoutes[pattern]
-				_, isInternalAllow := explicitInternalCSRFRoutes[pattern]
-				_, isTrackedGap := trackedCSRFGaps[pattern]
-
-				switch {
-				case hasMuxCSRF:
-					if isTrackedGap {
-						violations = append(violations, pos.String()+": stale trackedCSRFGaps entry "+pattern+": route now enforces mux-level CSRF; remove it from trackedCSRFGaps")
-					}
-					if isInternalAllow {
-						violations = append(violations, pos.String()+": stale explicitInternalCSRFRoutes entry "+pattern+": route now enforces mux-level CSRF; remove it")
-					}
-					if isNonCookie {
-						violations = append(violations, pos.String()+": stale explicitNonCookieCSRFRoutes entry "+pattern+": route now enforces mux-level CSRF; remove it")
-					}
-				case hasInternalCSRF:
-					if isTrackedGap {
-						violations = append(violations, pos.String()+": stale trackedCSRFGaps entry "+pattern+": handler now calls internal CSRF check; remove it from trackedCSRFGaps")
-					} else if isInternalAllow {
-						seenInternalCSRF[pattern] = true
+				// 1c. CSRF coverage for mutating routes (POST/PUT/PATCH/DELETE).
+				if isMutatingHTTPPattern(pattern) {
+					var hasMuxCSRF bool
+					if tr.isTenant {
+						hasMuxCSRF = routeSecurityEnforcesDefaultCSRF(httpPkg.TypesInfo, tr.policyExpr) ||
+							exprHasCSRFWrapper(httpIdx, tr.handlerExpr, nil, nil)
 					} else {
-						violations = append(violations, pos.String()+": mutating route "+pattern+" checks CSRF internally rather than at mux registration and is not listed in explicitInternalCSRFRoutes")
+						hasMuxCSRF = exprHasCSRFWrapper(httpIdx, tr.handlerExpr, nil, nil)
 					}
-				case isNonCookie:
-					seenNonCookieCSRF[pattern] = true
-				case isTrackedGap:
-					seenTrackedCSRFGap[pattern] = true
-				case isInternalAllow:
-					violations = append(violations, pos.String()+": explicitInternalCSRFRoutes entry "+pattern+" does not call RequireOrigin/RequireCSRF/checkOrigin in its handler call graph")
-				default:
-					violations = append(violations, pos.String()+": mutating HTTP route "+pattern+" registered without CSRF middleware (TypedRouter default CSRF, RequireOrigin, RequireCSRF, or Protect{RequireCSRF:true})")
+					hasInternalCSRF := !hasMuxCSRF && handlerCallsInternalCSRF(httpIdx, tr.handlerExpr)
+					_, isNonCookie := explicitNonCookieCSRFRoutes[pattern]
+					_, isInternalAllow := explicitInternalCSRFRoutes[pattern]
+					_, isTrackedGap := trackedCSRFGaps[pattern]
+
+					switch {
+					case hasMuxCSRF:
+						if isTrackedGap {
+							violations = append(violations, pos.String()+": stale trackedCSRFGaps entry "+pattern+": route now enforces mux-level CSRF; remove it from trackedCSRFGaps")
+						}
+						if isInternalAllow {
+							violations = append(violations, pos.String()+": stale explicitInternalCSRFRoutes entry "+pattern+": route now enforces mux-level CSRF; remove it")
+						}
+						if isNonCookie {
+							violations = append(violations, pos.String()+": stale explicitNonCookieCSRFRoutes entry "+pattern+": route now enforces mux-level CSRF; remove it")
+						}
+					case hasInternalCSRF:
+						if isTrackedGap {
+							violations = append(violations, pos.String()+": stale trackedCSRFGaps entry "+pattern+": handler now calls internal CSRF check; remove it from trackedCSRFGaps")
+						} else if isInternalAllow {
+							seenInternalCSRF[pattern] = true
+						} else {
+							violations = append(violations, pos.String()+": mutating route "+pattern+" checks CSRF internally rather than at mux registration and is not listed in explicitInternalCSRFRoutes")
+						}
+					case isNonCookie:
+						seenNonCookieCSRF[pattern] = true
+					case isTrackedGap:
+						seenTrackedCSRFGap[pattern] = true
+					case isInternalAllow:
+						violations = append(violations, pos.String()+": explicitInternalCSRFRoutes entry "+pattern+" does not call RequireOrigin/RequireCSRF/checkOrigin in its handler call graph")
+					default:
+						violations = append(violations, pos.String()+": mutating HTTP route "+pattern+" registered without CSRF middleware (TypedRouter default CSRF, RequireOrigin, RequireCSRF, or Protect{RequireCSRF:true})")
+					}
 				}
-			}
-			return true
-		})
+				return true
+			})
+		}
 	}
 
 	// 2. Audit every ServeMux route across ALL non-api/http control-plane packages.
@@ -1566,13 +1603,17 @@ func TestArch_HTTPRoutesAuthCoverage(t *testing.T) {
 		for _, file := range pkg.Syntax {
 			ast.Inspect(file, func(n ast.Node) bool {
 				call, ok := n.(*ast.CallExpr)
-				if !ok || !isServeMuxRegistration(pkg.TypesInfo, call) || len(call.Args) < 2 {
+				if !ok {
+					return true
+				}
+				sm, ok := resolveServeMuxCall(pkg.TypesInfo, call)
+				if !ok {
 					return true
 				}
 				totalNonAPIHTTPRoutes++
-				pattern, ok := evalStringConstant(pkg.TypesInfo, call.Args[0])
+				pattern, ok := evalStringConstant(pkg.TypesInfo, sm.patternExpr)
 				if !ok {
-					pattern = types.ExprString(call.Args[0])
+					pattern = types.ExprString(sm.patternExpr)
 				}
 				key := relPkg + ":" + pattern
 				if _, allowed := explicitNonAPIHTTPRoutes[key]; allowed {
@@ -1595,7 +1636,12 @@ func TestArch_HTTPRoutesAuthCoverage(t *testing.T) {
 
 	for _, pattern := range sortedKeys(explicitPublicOrCustomAuthRoutes) {
 		if !seenAllowlistedAuth[pattern] {
-			violations = append(violations, "stale explicitPublicOrCustomAuthRoutes entry: "+pattern+" (route no longer registered without blocking auth)")
+			violations = append(violations, "stale explicitPublicOrCustomAuthRoutes entry: "+pattern+" (route no longer registered via HandlePublic)")
+		}
+	}
+	for _, pattern := range sortedKeys(explicitSkipTenantContextRoutes) {
+		if !seenSkipTenantContext[pattern] {
+			violations = append(violations, "stale explicitSkipTenantContextRoutes entry: "+pattern+" (route no longer skips tenant context)")
 		}
 	}
 	for _, pattern := range sortedKeys(explicitNonCookieCSRFRoutes) {

@@ -128,6 +128,16 @@ func TestTypedRouter_RegistrationPanicsFailClosed(t *testing.T) {
 	assertPanicsContaining(t, "HTTP method", func() {
 		NewTypedRouter(mux, auth).HandleTenant("BREW /api/v1/coffee", RouteSecurity{Role: domain.RoleOperator}, noop)
 	})
+	assertPanicsContaining(t, "invalid role", func() {
+		NewTypedRouter(mux, auth).HandleTenant("GET /api/v1/bad-role", RouteSecurity{
+			Role: domain.Role("admin"),
+		}, noop)
+	})
+	assertPanicsContaining(t, "invalid role", func() {
+		NewTypedRouter(mux, auth).HandleTenant("GET /api/v1/typo-role", RouteSecurity{
+			Role: domain.Role("operater"),
+		}, noop)
+	})
 	assertPanicsContaining(t, "CSRFExemptReason", func() {
 		NewTypedRouter(mux, auth).HandleTenant("POST /api/v1/mutate", RouteSecurity{
 			Role:       domain.RoleOperator,

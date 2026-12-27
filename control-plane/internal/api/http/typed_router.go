@@ -91,6 +91,9 @@ func (r *TypedRouter) HandleTenant(pattern string, sec RouteSecurity, h http.Han
 	if !ok {
 		panic("apihttp: TypedRouter.HandleTenant pattern must specify an HTTP method: " + pattern)
 	}
+	if sec.Role != "" && !domain.IsValidRole(sec.Role) {
+		panic("apihttp: TypedRouter.HandleTenant invalid role: " + string(sec.Role))
+	}
 	if sec.CSRFExempt && strings.TrimSpace(sec.CSRFExemptReason) == "" {
 		panic("apihttp: TypedRouter.HandleTenant with CSRFExempt requires non-empty CSRFExemptReason: " + pattern)
 	}

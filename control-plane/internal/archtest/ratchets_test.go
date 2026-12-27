@@ -378,10 +378,14 @@ func register(mux *http.ServeMux, auth *Authenticator, devMode bool, h http.Hand
 	seen := 0
 	ast.Inspect(file, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
-		if !ok || !isServeMuxRegistration(info, call) || len(call.Args) < 2 {
+		if !ok {
 			return true
 		}
-		pat, ok := evalStringConstant(info, call.Args[0])
+		sm, ok := resolveServeMuxCall(info, call)
+		if !ok {
+			return true
+		}
+		pat, ok := evalStringConstant(info, sm.patternExpr)
 		if !ok {
 			return true
 		}
@@ -390,8 +394,8 @@ func register(mux *http.ServeMux, auth *Authenticator, devMode bool, h http.Hand
 			t.Fatalf("unexpected synthetic route %q", pat)
 		}
 		seen++
-		gotAuth := exprHasBlockingAuth(idx, call.Args[1], nil, nil)
-		gotCSRF := exprHasCSRFWrapper(idx, call.Args[1], nil, nil)
+		gotAuth := exprHasBlockingAuth(idx, sm.handlerExpr, nil, nil)
+		gotCSRF := exprHasCSRFWrapper(idx, sm.handlerExpr, nil, nil)
 		gotMut := isMutatingHTTPPattern(pat)
 		if gotAuth != exp.auth || gotCSRF != exp.csrf || gotMut != exp.mutating {
 			t.Errorf("route %s: got (auth=%v, csrf=%v, mutating=%v), want (auth=%v, csrf=%v, mutating=%v)",
@@ -993,26 +997,66 @@ func TestArch_TypedRouterCSRFEnforcementSynthetic(t *testing.T) {
 import "net/http"
 
 type RouteSecurity struct {
-	CSRFExempt       bool
-	CSRFExemptReason string
+	CSRFExempt        bool
+	CSRFExemptReason  string
+	SkipTenantContext bool
 }
+
+type RouteSecurityAlias = RouteSecurity
 
 type TypedRouter struct{}
 
-func (*TypedRouter) HandleTenant(string, RouteSecurity, http.Handler)          {}
-func (*TypedRouter) HandleTenantFunc(string, RouteSecurity, http.HandlerFunc)  {}
-func (*TypedRouter) HandlePublic(string, string, http.Handler)                 {}
-func (*TypedRouter) HandlePublicFunc(string, string, http.HandlerFunc)         {}
+func (*TypedRouter) HandleTenant(string, RouteSecurity, http.Handler)         {}
+func (*TypedRouter) HandleTenantFunc(string, RouteSecurity, http.HandlerFunc) {}
+func (*TypedRouter) HandlePublic(string, string, http.Handler)                {}
+func (*TypedRouter) HandlePublicFunc(string, string, http.HandlerFunc)        {}
 
-func register(tr *TypedRouter, dynamicSec RouteSecurity, flag bool, h http.HandlerFunc) {
+type RouterAlias = TypedRouter
+type embeddedRouter struct{ *TypedRouter }
+type otherType struct{}
+
+func (*otherType) HandleTenant() {}
+
+type MuxAlias = http.ServeMux
+type embeddedMux struct{ *http.ServeMux }
+
+func register(
+	tr *TypedRouter,
+	alias *RouterAlias,
+	emb *embeddedRouter,
+	mux *http.ServeMux,
+	muxAlias *MuxAlias,
+	embMux *embeddedMux,
+	dynamicSec RouteSecurity,
+	flag bool,
+	h http.HandlerFunc,
+) {
 	tr.HandleTenantFunc("POST /valid/default", RouteSecurity{}, h)
-	tr.HandleTenantFunc("POST /valid/explicit-false", RouteSecurity{CSRFExempt: false}, h)
+	tr.HandleTenantFunc("POST /valid/explicit-false", RouteSecurity{CSRFExempt: false, SkipTenantContext: false}, h)
+	tr.HandleTenantFunc("POST /valid/sec-alias", RouteSecurityAlias{}, h)
 	tr.HandleTenantFunc("POST /loophole/csrf-exempt", RouteSecurity{CSRFExempt: true, CSRFExemptReason: "reason"}, h)
 	tr.HandleTenantFunc("POST /loophole/non-const-csrf", RouteSecurity{CSRFExempt: flag}, h)
+	tr.HandleTenantFunc("POST /loophole/skip-tenant", RouteSecurity{SkipTenantContext: true}, h)
+	tr.HandleTenantFunc("POST /loophole/non-const-skip-tenant", RouteSecurity{SkipTenantContext: flag}, h)
 	tr.HandleTenantFunc("POST /loophole/dynamic-sec", dynamicSec, h)
-	tr.HandleTenantFunc("POST /loophole/positional", RouteSecurity{false, ""}, h)
+	tr.HandleTenantFunc("POST /loophole/positional", RouteSecurity{false, "", false}, h)
 	tr.HandlePublicFunc("POST /public/route", "justified", h)
+
+	// Alias, embedded, and method-expression TypedRouter bypasses MUST be caught.
+	alias.HandlePublicFunc("GET /bypass/router-alias-public", "alias", h)
+	alias.HandleTenantFunc("POST /bypass/router-alias-tenant", RouteSecurity{SkipTenantContext: true}, h)
+	emb.HandlePublicFunc("GET /bypass/embedded-router-public", "embedded", h)
+	emb.HandleTenantFunc("POST /bypass/embedded-router-tenant", RouteSecurity{CSRFExempt: true, CSRFExemptReason: "r"}, h)
+	(*TypedRouter).HandlePublicFunc(tr, "GET /bypass/method-expr-public", "method-expr", h)
+	(*TypedRouter).HandleTenantFunc(tr, "POST /bypass/method-expr-tenant", RouteSecurity{SkipTenantContext: true}, h)
+
+	// Alias, embedded, and method-expression ServeMux bypasses MUST be caught.
+	muxAlias.HandleFunc("GET /bypass/mux-alias", h)
+	embMux.Handle("GET /bypass/mux-embedded", h)
+	(*http.ServeMux).HandleFunc(mux, "GET /bypass/mux-method-expr", h)
 }
+
+func rogueFunc() {}
 `
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "synthetic_typed.go", src, 0)
@@ -1029,23 +1073,51 @@ func register(tr *TypedRouter, dynamicSec RouteSecurity, flag bool, h http.Handl
 		t.Fatalf("typecheck synthetic: %v", err)
 	}
 
-	want := map[string]struct {
-		isTenant    bool
-		defaultCSRF bool
+	wantTyped := map[string]struct {
+		isTenant       bool
+		defaultCSRF    bool
+		enforcesTenant bool
 	}{
-		"POST /valid/default":           {isTenant: true, defaultCSRF: true},
-		"POST /valid/explicit-false":    {isTenant: true, defaultCSRF: true},
-		"POST /loophole/csrf-exempt":    {isTenant: true, defaultCSRF: false},
-		"POST /loophole/non-const-csrf": {isTenant: true, defaultCSRF: false},
-		"POST /loophole/dynamic-sec":    {isTenant: true, defaultCSRF: false},
-		"POST /loophole/positional":     {isTenant: true, defaultCSRF: false},
-		"POST /public/route":            {isTenant: false, defaultCSRF: false},
+		"POST /valid/default":                  {isTenant: true, defaultCSRF: true, enforcesTenant: true},
+		"POST /valid/explicit-false":           {isTenant: true, defaultCSRF: true, enforcesTenant: true},
+		"POST /valid/sec-alias":                {isTenant: true, defaultCSRF: true, enforcesTenant: true},
+		"POST /loophole/csrf-exempt":           {isTenant: true, defaultCSRF: false, enforcesTenant: true},
+		"POST /loophole/non-const-csrf":        {isTenant: true, defaultCSRF: false, enforcesTenant: true},
+		"POST /loophole/skip-tenant":           {isTenant: true, defaultCSRF: true, enforcesTenant: false},
+		"POST /loophole/non-const-skip-tenant": {isTenant: true, defaultCSRF: true, enforcesTenant: false},
+		"POST /loophole/dynamic-sec":           {isTenant: true, defaultCSRF: false, enforcesTenant: false},
+		"POST /loophole/positional":            {isTenant: true, defaultCSRF: false, enforcesTenant: false},
+		"POST /public/route":                   {isTenant: false, defaultCSRF: false, enforcesTenant: false},
+		"GET /bypass/router-alias-public":      {isTenant: false, defaultCSRF: false, enforcesTenant: false},
+		"POST /bypass/router-alias-tenant":     {isTenant: true, defaultCSRF: true, enforcesTenant: false},
+		"GET /bypass/embedded-router-public":   {isTenant: false, defaultCSRF: false, enforcesTenant: false},
+		"POST /bypass/embedded-router-tenant":  {isTenant: true, defaultCSRF: false, enforcesTenant: true},
+		"GET /bypass/method-expr-public":       {isTenant: false, defaultCSRF: false, enforcesTenant: false},
+		"POST /bypass/method-expr-tenant":      {isTenant: true, defaultCSRF: true, enforcesTenant: false},
 	}
 
-	seen := 0
+	wantRawMux := map[string]bool{
+		"GET /bypass/mux-alias":       true,
+		"GET /bypass/mux-embedded":    true,
+		"GET /bypass/mux-method-expr": true,
+	}
+
+	seenTyped := 0
+	seenRawMux := 0
 	ast.Inspect(file, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
 		if !ok {
+			return true
+		}
+		if sm, ok := resolveServeMuxCall(info, call); ok {
+			pat, ok := evalStringConstant(info, sm.patternExpr)
+			if !ok {
+				t.Fatalf("expected constant ServeMux pattern, got %s", types.ExprString(sm.patternExpr))
+			}
+			if !wantRawMux[pat] {
+				t.Fatalf("unexpected synthetic ServeMux route %q", pat)
+			}
+			seenRawMux++
 			return true
 		}
 		tr, ok := resolveTypedRouterCall(info, call)
@@ -1054,24 +1126,47 @@ func register(tr *TypedRouter, dynamicSec RouteSecurity, flag bool, h http.Handl
 		}
 		pat, ok := evalStringConstant(info, tr.patternExpr)
 		if !ok {
-			return true
+			t.Fatalf("expected constant TypedRouter pattern, got %s", types.ExprString(tr.patternExpr))
 		}
-		exp, exists := want[pat]
+		exp, exists := wantTyped[pat]
 		if !exists {
-			t.Fatalf("unexpected synthetic route %q", pat)
+			t.Fatalf("unexpected synthetic TypedRouter route %q", pat)
 		}
-		seen++
+		seenTyped++
 		gotCSRF := false
+		gotTenant := false
 		if tr.isTenant {
 			gotCSRF = routeSecurityEnforcesDefaultCSRF(info, tr.policyExpr)
+			gotTenant = routeSecurityEnforcesTenantContext(info, tr.policyExpr)
 		}
-		if tr.isTenant != exp.isTenant || gotCSRF != exp.defaultCSRF {
-			t.Errorf("route %s: got (isTenant=%v, defaultCSRF=%v), want (isTenant=%v, defaultCSRF=%v)",
-				pat, tr.isTenant, gotCSRF, exp.isTenant, exp.defaultCSRF)
+		if tr.isTenant != exp.isTenant || gotCSRF != exp.defaultCSRF || gotTenant != exp.enforcesTenant {
+			t.Errorf("route %s: got (isTenant=%v, defaultCSRF=%v, enforcesTenant=%v), want (isTenant=%v, defaultCSRF=%v, enforcesTenant=%v)",
+				pat, tr.isTenant, gotCSRF, gotTenant, exp.isTenant, exp.defaultCSRF, exp.enforcesTenant)
 		}
 		return true
 	})
-	if seen != len(want) {
-		t.Fatalf("audited %d synthetic TypedRouter routes, want %d", seen, len(want))
+	if seenTyped != len(wantTyped) {
+		t.Fatalf("audited %d synthetic TypedRouter routes, want %d", seenTyped, len(wantTyped))
+	}
+	if seenRawMux != len(wantRawMux) {
+		t.Fatalf("audited %d synthetic raw ServeMux routes, want %d", seenRawMux, len(wantRawMux))
+	}
+
+	// Verify enclosingTypedRouterMethod matches ONLY (*TypedRouter) methods,
+	// rejecting package-level functions and identically named methods on other types.
+	typedMethods := 0
+	for _, decl := range file.Decls {
+		name, ok := enclosingTypedRouterMethod(info, decl)
+		if ok {
+			typedMethods++
+			switch name {
+			case "HandleTenant", "HandleTenantFunc", "HandlePublic", "HandlePublicFunc":
+			default:
+				t.Errorf("unexpected TypedRouter method %q", name)
+			}
+		}
+	}
+	if typedMethods != 4 {
+		t.Fatalf("enclosingTypedRouterMethod matched %d decls, want 4", typedMethods)
 	}
 }

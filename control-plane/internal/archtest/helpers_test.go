@@ -119,12 +119,8 @@ func authenticatorMethodName(info *types.Info, expr ast.Expr) (string, bool) {
 	if !ok || fn.Pkg() == nil || fn.Pkg().Path() != apiHTTPPkgPath {
 		return "", false
 	}
-	recv := selection.Recv()
-	if ptr, ok := recv.(*types.Pointer); ok {
-		recv = ptr.Elem()
-	}
-	named, ok := recv.(*types.Named)
-	if !ok || named.Obj().Name() != "Authenticator" {
+	named, ok := declaredRecvNamed(fn)
+	if !ok || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != apiHTTPPkgPath || named.Obj().Name() != "Authenticator" {
 		return "", false
 	}
 	return fn.Name(), true
@@ -716,11 +712,10 @@ type typedRouterRegistration struct {
 }
 
 // resolveTypedRouterCall matches calls to (*apihttp.TypedRouter).HandleTenant,
-// HandleTenantFunc, HandlePublic, and HandlePublicFunc using go/types resolution.
+// HandleTenantFunc, HandlePublic, and HandlePublicFunc using go/types
+// resolution against the method's declared receiver type (catching type
+// aliases, embedded *TypedRouter wrappers, and method-expression calls).
 func resolveTypedRouterCall(info *types.Info, call *ast.CallExpr) (typedRouterRegistration, bool) {
-	if len(call.Args) != 3 {
-		return typedRouterRegistration{}, false
-	}
 	sel, ok := unwrapParens(call.Fun).(*ast.SelectorExpr)
 	if !ok {
 		return typedRouterRegistration{}, false
@@ -733,12 +728,15 @@ func resolveTypedRouterCall(info *types.Info, call *ast.CallExpr) (typedRouterRe
 	if !ok || fn.Pkg() == nil || fn.Pkg().Path() != apiHTTPPkgPath {
 		return typedRouterRegistration{}, false
 	}
-	recv := selection.Recv()
-	if ptr, ok := recv.(*types.Pointer); ok {
-		recv = ptr.Elem()
+	named, ok := declaredRecvNamed(fn)
+	if !ok || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != apiHTTPPkgPath || named.Obj().Name() != "TypedRouter" {
+		return typedRouterRegistration{}, false
 	}
-	named, ok := recv.(*types.Named)
-	if !ok || named.Obj().Name() != "TypedRouter" {
+	argOffset := 0
+	if selection.Kind() == types.MethodExpr {
+		argOffset = 1
+	}
+	if len(call.Args) != argOffset+3 {
 		return typedRouterRegistration{}, false
 	}
 	switch fn.Name() {
@@ -746,28 +744,28 @@ func resolveTypedRouterCall(info *types.Info, call *ast.CallExpr) (typedRouterRe
 		return typedRouterRegistration{
 			isTenant:    true,
 			method:      fn.Name(),
-			patternExpr: call.Args[0],
-			policyExpr:  call.Args[1],
-			handlerExpr: call.Args[2],
+			patternExpr: call.Args[argOffset],
+			policyExpr:  call.Args[argOffset+1],
+			handlerExpr: call.Args[argOffset+2],
 		}, true
 	case "HandlePublic", "HandlePublicFunc":
 		return typedRouterRegistration{
 			isTenant:    false,
 			method:      fn.Name(),
-			patternExpr: call.Args[0],
-			policyExpr:  call.Args[1],
-			handlerExpr: call.Args[2],
+			patternExpr: call.Args[argOffset],
+			policyExpr:  call.Args[argOffset+1],
+			handlerExpr: call.Args[argOffset+2],
 		}, true
 	default:
 		return typedRouterRegistration{}, false
 	}
 }
 
-// routeSecurityEnforcesDefaultCSRF reports whether a RouteSecurity expression
-// passed to HandleTenant / HandleTenantFunc statically guarantees that
-// CSRFExempt is false (either omitted in a RouteSecurity composite literal or
-// explicitly set to constant false). Non-literal expressions fail closed.
-func routeSecurityEnforcesDefaultCSRF(info *types.Info, expr ast.Expr) bool {
+// routeSecurityBoolFieldIsFalse reports whether expr is a keyed RouteSecurity
+// composite literal in which fieldName is either omitted (zero-value false) or
+// explicitly set to constant false. Non-literal expressions, positional
+// literals, and non-constant bool expressions fail closed (return false).
+func routeSecurityBoolFieldIsFalse(info *types.Info, expr ast.Expr, fieldName string) bool {
 	lit, ok := unwrapParens(expr).(*ast.CompositeLit)
 	if !ok {
 		return false
@@ -780,11 +778,11 @@ func routeSecurityEnforcesDefaultCSRF(info *types.Info, expr ast.Expr) bool {
 		kv, ok := elt.(*ast.KeyValueExpr)
 		if !ok {
 			// Positional RouteSecurity literals are rejected fail-closed so
-			// CSRFExempt can never be smuggled positionally.
+			// security bypass flags can never be smuggled positionally.
 			return false
 		}
 		key, ok := kv.Key.(*ast.Ident)
-		if !ok || key.Name != "CSRFExempt" {
+		if !ok || key.Name != fieldName {
 			continue
 		}
 		tv, ok := info.Types[kv.Value]
@@ -794,6 +792,38 @@ func routeSecurityEnforcesDefaultCSRF(info *types.Info, expr ast.Expr) bool {
 		return !constant.BoolVal(tv.Value)
 	}
 	return true
+}
+
+// routeSecurityEnforcesDefaultCSRF reports whether a RouteSecurity expression
+// passed to HandleTenant / HandleTenantFunc statically guarantees that
+// CSRFExempt is false.
+func routeSecurityEnforcesDefaultCSRF(info *types.Info, expr ast.Expr) bool {
+	return routeSecurityBoolFieldIsFalse(info, expr, "CSRFExempt")
+}
+
+// routeSecurityEnforcesTenantContext reports whether a RouteSecurity expression
+// passed to HandleTenant / HandleTenantFunc statically guarantees that
+// SkipTenantContext is false.
+func routeSecurityEnforcesTenantContext(info *types.Info, expr ast.Expr) bool {
+	return routeSecurityBoolFieldIsFalse(info, expr, "SkipTenantContext")
+}
+
+// enclosingTypedRouterMethod returns the method name when decl is a method
+// declared on apihttp.TypedRouter (or *apihttp.TypedRouter).
+func enclosingTypedRouterMethod(info *types.Info, decl ast.Decl) (string, bool) {
+	fd, ok := decl.(*ast.FuncDecl)
+	if !ok || fd.Name == nil {
+		return "", false
+	}
+	fn, ok := info.Defs[fd.Name].(*types.Func)
+	if !ok {
+		return "", false
+	}
+	named, ok := declaredRecvNamed(fn)
+	if !ok || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != apiHTTPPkgPath || named.Obj().Name() != "TypedRouter" {
+		return "", false
+	}
+	return fd.Name.Name, true
 }
 
 // verifyTypedRouterImplementation mechanically verifies via go/types + AST
@@ -807,11 +837,7 @@ func verifyTypedRouterImplementation(idx *pkgExprIndex) []string {
 		if fn.Name() != "HandleTenant" {
 			continue
 		}
-		sig, ok := fn.Type().(*types.Signature)
-		if !ok || sig.Recv() == nil {
-			continue
-		}
-		if named, ok := namedStructType(sig.Recv().Type()); ok && named.Obj().Name() == "TypedRouter" {
+		if named, ok := declaredRecvNamed(fn); ok && named.Obj().Name() == "TypedRouter" {
 			handleTenantFn = fn
 			break
 		}
@@ -828,11 +854,15 @@ func verifyTypedRouterImplementation(idx *pkgExprIndex) []string {
 	muxHandleCalls := 0
 	ast.Inspect(decl.Body, func(n ast.Node) bool {
 		call, ok := n.(*ast.CallExpr)
-		if !ok || !isServeMuxRegistration(idx.info, call) || len(call.Args) < 2 {
+		if !ok {
+			return true
+		}
+		sm, ok := resolveServeMuxCall(idx.info, call)
+		if !ok {
 			return true
 		}
 		muxHandleCalls++
-		if !exprHasBlockingAuth(idx, call.Args[1], nil, nil) {
+		if !exprHasBlockingAuth(idx, sm.handlerExpr, nil, nil) {
 			violations = append(violations, "(*TypedRouter).HandleTenant registers handler on ServeMux without blocking *Authenticator middleware on all paths")
 		}
 		return true
@@ -882,37 +912,72 @@ func verifyTypedRouterImplementation(idx *pkgExprIndex) []string {
 	return violations
 }
 
-// isServeMuxRegistration matches BOTH (*net/http.ServeMux).Handle/HandleFunc
-// AND package-level net/http.Handle/HandleFunc (http.DefaultServeMux).
-func isServeMuxRegistration(info *types.Info, call *ast.CallExpr) bool {
+// serveMuxRegistration represents a resolved call to (*net/http.ServeMux).Handle,
+// (*net/http.ServeMux).HandleFunc, net/http.Handle, or net/http.HandleFunc.
+type serveMuxRegistration struct {
+	patternExpr ast.Expr
+	handlerExpr ast.Expr
+}
+
+// resolveServeMuxCall matches BOTH (*net/http.ServeMux).Handle/HandleFunc
+// (including type aliases, embedded *http.ServeMux structs, and method
+// expressions with receiver-first argument offset) AND package-level
+// net/http.Handle/HandleFunc (http.DefaultServeMux).
+func resolveServeMuxCall(info *types.Info, call *ast.CallExpr) (serveMuxRegistration, bool) {
 	switch fun := unwrapParens(call.Fun).(type) {
 	case *ast.SelectorExpr:
 		if selection := info.Selections[fun]; selection != nil {
 			fn, ok := selection.Obj().(*types.Func)
 			if !ok || fn.Pkg() == nil || fn.Pkg().Path() != "net/http" {
-				return false
+				return serveMuxRegistration{}, false
 			}
 			if fn.Name() != "Handle" && fn.Name() != "HandleFunc" {
-				return false
+				return serveMuxRegistration{}, false
 			}
-			recv := selection.Recv()
-			if ptr, ok := recv.(*types.Pointer); ok {
-				recv = ptr.Elem()
+			named, ok := declaredRecvNamed(fn)
+			if !ok || named.Obj().Pkg() == nil || named.Obj().Pkg().Path() != "net/http" || named.Obj().Name() != "ServeMux" {
+				return serveMuxRegistration{}, false
 			}
-			named, ok := recv.(*types.Named)
-			return ok && named.Obj().Name() == "ServeMux"
+			argOffset := 0
+			if selection.Kind() == types.MethodExpr {
+				argOffset = 1
+			}
+			if len(call.Args) < argOffset+2 {
+				return serveMuxRegistration{}, false
+			}
+			return serveMuxRegistration{
+				patternExpr: call.Args[argOffset],
+				handlerExpr: call.Args[argOffset+1],
+			}, true
 		}
 		// Package-level http.Handle / http.HandleFunc (DefaultServeMux).
 		if fn, ok := info.Uses[fun.Sel].(*types.Func); ok && fn.Pkg() != nil && fn.Pkg().Path() == "net/http" {
-			return fn.Name() == "Handle" || fn.Name() == "HandleFunc"
+			if (fn.Name() == "Handle" || fn.Name() == "HandleFunc") && len(call.Args) >= 2 {
+				return serveMuxRegistration{
+					patternExpr: call.Args[0],
+					handlerExpr: call.Args[1],
+				}, true
+			}
 		}
 	case *ast.Ident:
 		// Dot-imported Handle / HandleFunc from net/http.
 		if fn, ok := info.Uses[fun].(*types.Func); ok && fn.Pkg() != nil && fn.Pkg().Path() == "net/http" {
-			return fn.Name() == "Handle" || fn.Name() == "HandleFunc"
+			if (fn.Name() == "Handle" || fn.Name() == "HandleFunc") && len(call.Args) >= 2 {
+				return serveMuxRegistration{
+					patternExpr: call.Args[0],
+					handlerExpr: call.Args[1],
+				}, true
+			}
 		}
 	}
-	return false
+	return serveMuxRegistration{}, false
+}
+
+// isServeMuxRegistration matches BOTH (*net/http.ServeMux).Handle/HandleFunc
+// AND package-level net/http.Handle/HandleFunc (http.DefaultServeMux).
+func isServeMuxRegistration(info *types.Info, call *ast.CallExpr) bool {
+	_, ok := resolveServeMuxCall(info, call)
+	return ok
 }
 
 // isMutatingHTTPPattern reports whether a Go 1.22+ ServeMux pattern can match
@@ -965,12 +1030,24 @@ func resolvedPackageFunc(info *types.Info, call *ast.CallExpr) (string, bool) {
 	return fn.Pkg().Path() + "." + fn.Name(), true
 }
 
+func declaredRecvNamed(fn *types.Func) (*types.Named, bool) {
+	if fn == nil {
+		return nil, false
+	}
+	sig, ok := fn.Type().(*types.Signature)
+	if !ok || sig.Recv() == nil {
+		return nil, false
+	}
+	return namedStructType(sig.Recv().Type())
+}
+
 func namedStructType(t types.Type) (*types.Named, bool) {
 	if t == nil {
 		return nil, false
 	}
+	t = types.Unalias(t)
 	if ptr, ok := t.(*types.Pointer); ok {
-		t = ptr.Elem()
+		t = types.Unalias(ptr.Elem())
 	}
 	named, ok := t.(*types.Named)
 	return named, ok
