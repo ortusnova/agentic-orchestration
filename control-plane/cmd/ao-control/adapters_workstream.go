@@ -363,7 +363,11 @@ func (r *httpWorkstreamRelay) StreamEvents(
 	if strings.TrimSpace(lastEventID) != "" {
 		req.Header.Set("Last-Event-ID", strings.TrimSpace(lastEventID))
 	}
-	streamClient := &http.Client{}
+	streamClient := &http.Client{
+		Transport: &http.Transport{
+			ResponseHeaderTimeout: 30 * time.Second,
+		},
+	}
 	resp, err := streamClient.Do(req) // #nosec G704 -- validated acp-broker URL
 	if err != nil {
 		return err

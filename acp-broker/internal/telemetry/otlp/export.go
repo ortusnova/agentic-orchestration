@@ -91,9 +91,6 @@ type Exporter struct {
 
 // New returns an exporter for cfg. Start it with Run.
 func New(cfg Config) *Exporter {
-	if cfg.HTTP == nil {
-		cfg.HTTP = &http.Client{}
-	}
 	if cfg.BufferSize <= 0 {
 		cfg.BufferSize = DefaultBufferSize
 	}
@@ -105,6 +102,9 @@ func New(cfg Config) *Exporter {
 	}
 	if cfg.RequestTimeout <= 0 {
 		cfg.RequestTimeout = DefaultRequestTimeout
+	}
+	if cfg.HTTP == nil {
+		cfg.HTTP = &http.Client{Timeout: cfg.RequestTimeout}
 	}
 	if cfg.MinBackoff <= 0 {
 		cfg.MinBackoff = DefaultMinBackoff
