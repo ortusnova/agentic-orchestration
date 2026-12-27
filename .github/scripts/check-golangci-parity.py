@@ -258,6 +258,19 @@ EXPECTED_DEPGUARD_RULES: dict[str, dict[str, dict[str, Any]]] = {
                 }
             ),
         },
+        "domain-stdlib-only": {
+            "keys": frozenset({"list-mode", "files", "allow", "deny"}),
+            "list-mode": "strict",
+            "files": frozenset(
+                {
+                    "**/internal/api/domain/*.go",
+                    "**/internal/api/domain/**/*.go",
+                    "!$test",
+                }
+            ),
+            "allow": frozenset({"$gostd"}),
+            "deny": frozenset({"database/sql", "net/http"}),
+        },
     },
 }
 

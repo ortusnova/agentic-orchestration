@@ -203,6 +203,20 @@ class CheckGolangciParityTests(unittest.TestCase):
                 any("http-no-direct-store-repos.files drifted" in e for e in errors), errors
             )
 
+    def test_bypass_depguard_domain_stdlib_only_tampering_rejected(self) -> None:
+        base = self._real_cfg("control-plane")
+        mutated = base.replace(
+            '            - $gostd\n',
+            '            - $gostd\n            - github.com/jackc/pgx/v5\n',
+            1,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._write_module_cfg(tmp, "control-plane", mutated)
+            errors = PARITY.check_module_config(root, "control-plane")
+            self.assertTrue(
+                any("domain-stdlib-only.allow drifted" in e for e in errors), errors
+            )
+
     def test_bypass_depguard_files_tampering_worker_daemon_rejected(self) -> None:
         base = self._real_cfg("worker-daemon")
         mutated = base.replace(
