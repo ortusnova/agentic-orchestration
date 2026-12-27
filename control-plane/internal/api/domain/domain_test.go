@@ -130,6 +130,65 @@ func TestPrincipalRBACAndFailClosed(t *testing.T) {
 			t.Fatalf("NormalizedAMR = %v, want [pwd hwk]", amr)
 		}
 	})
+
+	t.Run("WithTenantAndRoles rebinds verified principal, normalizes roles, clones slices, and rejects invalid tenant", func(t *testing.T) {
+		origRoles := []Role{RoleOperator}
+		origGroups := []string{"eng"}
+		origAMR := []string{"pwd", "hwk"}
+		base, err := NewVerifiedPrincipal(VerifiedPrincipalClaims{
+			TenantID:   "tenant-a",
+			Issuer:     "https://idp.example.test",
+			Subject:    "sub-rebind",
+			Username:   "alice",
+			Roles:      origRoles,
+			Groups:     origGroups,
+			AuthMethod: AuthMethodOIDC,
+			AMR:        origAMR,
+		})
+		if err != nil {
+			t.Fatalf("NewVerifiedPrincipal: %v", err)
+		}
+
+		// Invalid and empty tenant IDs fail closed.
+		if _, err := base.WithTenantAndRoles("", []Role{RoleApprover}); !IsCode(err, ErrCodeValidation) {
+			t.Fatalf("WithTenantAndRoles(empty) err = %v, want ErrCodeValidation", err)
+		}
+		if _, err := base.WithTenantAndRoles("bad tenant!", []Role{RoleApprover}); !IsCode(err, ErrCodeValidation) {
+			t.Fatalf("WithTenantAndRoles(invalid) err = %v, want ErrCodeValidation", err)
+		}
+
+		// Empty roles preserves existing roles and defensively clones all slices.
+		preserved, err := base.WithTenantAndRoles("  tenant-b  ", nil)
+		if err != nil {
+			t.Fatalf("WithTenantAndRoles(preserve): %v", err)
+		}
+		if !preserved.IsVerified() || preserved.TenantID != "tenant-b" || !preserved.CanOperate() || preserved.CanApprove() {
+			t.Fatalf("unexpected preserved principal: %+v", preserved)
+		}
+		base.Roles[0] = RoleApprover
+		base.Groups[0] = "mutated-group"
+		base.AMR[1] = "mutated-amr"
+		if preserved.CanApprove() || preserved.Groups[0] != "eng" || preserved.AMR[1] != "hwk" {
+			t.Fatalf("WithTenantAndRoles aliased base slices: %+v", preserved)
+		}
+
+		// Non-empty roles replaces and normalizes (filtering unknown/duplicate roles) and clones input slice.
+		newRoles := []Role{Role("APPROVER"), Role("unknown"), Role("planner"), Role("approver")}
+		rebound, err := preserved.WithTenantAndRoles("tenant-c", newRoles)
+		if err != nil {
+			t.Fatalf("WithTenantAndRoles(rebind): %v", err)
+		}
+		newRoles[0] = RoleOperator
+		if !rebound.IsVerified() || rebound.TenantID != "tenant-c" {
+			t.Fatalf("unexpected rebound principal: %+v", rebound)
+		}
+		if len(rebound.Roles) != 2 || rebound.Roles[0] != RoleApprover || rebound.Roles[1] != RolePlanner {
+			t.Fatalf("rebound.Roles = %v, want [approver planner]", rebound.Roles)
+		}
+		if !rebound.CanApprove() || !rebound.CanPlan() || !rebound.HasMFA() {
+			t.Fatalf("expected rebound principal to hold approver, planner, and MFA: %+v", rebound)
+		}
+	})
 }
 
 func TestValidateDecisionFailClosed(t *testing.T) {

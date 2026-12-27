@@ -151,8 +151,9 @@ func (p Principal) IsVerified() bool {
 }
 
 // WithTenantAndRoles returns a copy of an already-verified Principal bound to
-// tenantID and (when non-empty) updated tenant-scoped RBAC roles. Fails closed
-// if p is unverified or tenantID is invalid.
+// tenantID and (when non-empty) updated tenant-scoped RBAC roles, defensively
+// cloning all slice fields. Fails closed if p is unverified or tenantID is
+// invalid.
 func (p Principal) WithTenantAndRoles(tenantID TenantID, roles []Role) (Principal, error) {
 	if !p.verified || !p.IsAuthenticated() {
 		return Principal{}, NewError(ErrCodeUnauthorized, "cannot bind tenant to unverified principal")
@@ -165,7 +166,11 @@ func (p Principal) WithTenantAndRoles(tenantID TenantID, roles []Role) (Principa
 	out.TenantID = cleanTenant
 	if len(roles) > 0 {
 		out.Roles = NormalizeRoles(roles)
+	} else {
+		out.Roles = slices.Clone(p.Roles)
 	}
+	out.Groups = slices.Clone(p.Groups)
+	out.AMR = slices.Clone(p.AMR)
 	return out, nil
 }
 

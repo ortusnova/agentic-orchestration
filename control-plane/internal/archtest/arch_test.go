@@ -2,6 +2,7 @@ package archtest_test
 
 import (
 	"go/ast"
+	"go/token"
 	"go/types"
 	"maps"
 	"path/filepath"
@@ -1571,9 +1572,13 @@ func TestArch_HTTPRoutesAuthCoverage(t *testing.T) {
 
 // TestArch_SealedPrincipalAndAuthBoundaries mechanically enforces that:
 //  1. No non-test production package imports control-plane/internal/authtest.
-//  2. Only the authentication boundary (control-plane/internal/api/http) and
-//     test-only authtest helper package may call domain.NewVerifiedPrincipal or
-//     domain.ContextWithVerifiedPrincipal in non-test code.
+//  2. Only the authentication boundary (control-plane/internal/api/http),
+//     domain itself, and test-only authtest helper package may reference
+//     domain.NewVerifiedPrincipal, domain.ContextWithVerifiedPrincipal, or
+//     domain.Principal.WithTenantAndRoles in non-test code — checked via full
+//     go/types Uses and Selections tables so dot-imports, function-value
+//     aliases, parentheses, callback indirection, and method expressions are
+//     all caught fail-closed.
 func TestArch_SealedPrincipalAndAuthBoundaries(t *testing.T) {
 	pkgs := loadControlPlanePackages(t)
 	const (
@@ -1594,28 +1599,101 @@ func TestArch_SealedPrincipalAndAuthBoundaries(t *testing.T) {
 		if pkg.PkgPath == apiHTTPPkgPath || pkg.PkgPath == domainPkgPath {
 			continue
 		}
-		for _, file := range pkg.Syntax {
-			ast.Inspect(file, func(n ast.Node) bool {
-				call, ok := n.(*ast.CallExpr)
-				if !ok {
-					return true
-				}
-				qual, ok := resolvedPackageFunc(pkg.TypesInfo, call)
-				if !ok {
-					return true
-				}
-				switch qual {
-				case domainPkgPath + ".NewVerifiedPrincipal",
-					domainPkgPath + ".ContextWithVerifiedPrincipal":
-					pos := pkg.Fset.Position(call.Pos())
-					violations = append(violations, pos.String()+": forbidden production call to "+qual+" outside internal/api/http authentication boundary")
-				}
-				return true
-			})
-		}
+		violations = append(violations, auditSealedPrincipalReferences(pkg.Fset, pkg.TypesInfo)...)
 	}
 
 	if len(violations) > 0 {
 		t.Fatalf("sealed principal & auth boundary audit failed:\n- %s", strings.Join(violations, "\n- "))
 	}
+}
+
+func forbiddenSealedPrincipalFunc(fn *types.Func) (string, bool) {
+	const domainPkgPath = cpModulePath + "/internal/api/domain"
+	if fn == nil || fn.Pkg() == nil || fn.Pkg().Path() != domainPkgPath {
+		return "", false
+	}
+	if sig, ok := fn.Type().(*types.Signature); ok && sig.Recv() != nil {
+		if named, ok := namedStructType(sig.Recv().Type()); ok &&
+			named.Obj().Pkg() != nil &&
+			named.Obj().Pkg().Path() == domainPkgPath &&
+			named.Obj().Name() == "Principal" &&
+			fn.Name() == "WithTenantAndRoles" {
+			return domainPkgPath + ".Principal.WithTenantAndRoles", true
+		}
+		return "", false
+	}
+	switch fn.Name() {
+	case "NewVerifiedPrincipal", "ContextWithVerifiedPrincipal":
+		return domainPkgPath + "." + fn.Name(), true
+	default:
+		return "", false
+	}
+}
+
+func auditSealedPrincipalReferences(fset *token.FileSet, info *types.Info) []string {
+	if info == nil {
+		return nil
+	}
+	type hit struct {
+		pos  token.Position
+		qual string
+	}
+	seen := make(map[string]struct{})
+	var hits []hit
+	record := func(p token.Pos, qual string) {
+		pos := fset.Position(p)
+		key := pos.String() + "|" + qual
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		hits = append(hits, hit{pos: pos, qual: qual})
+	}
+
+	for ident, obj := range info.Uses {
+		fn, ok := obj.(*types.Func)
+		if !ok {
+			continue
+		}
+		if qual, banned := forbiddenSealedPrincipalFunc(fn); banned {
+			record(ident.Pos(), qual)
+		}
+	}
+	for sel, selection := range info.Selections {
+		if selection == nil {
+			continue
+		}
+		fn, ok := selection.Obj().(*types.Func)
+		if !ok {
+			continue
+		}
+		if qual, banned := forbiddenSealedPrincipalFunc(fn); banned {
+			record(sel.Sel.Pos(), qual)
+		}
+	}
+
+	slices.SortFunc(hits, func(a, b hit) int {
+		if c := strings.Compare(a.pos.Filename, b.pos.Filename); c != 0 {
+			return c
+		}
+		if a.pos.Line != b.pos.Line {
+			if a.pos.Line < b.pos.Line {
+				return -1
+			}
+			return 1
+		}
+		if a.pos.Column != b.pos.Column {
+			if a.pos.Column < b.pos.Column {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.qual, b.qual)
+	})
+
+	violations := make([]string, 0, len(hits))
+	for _, h := range hits {
+		violations = append(violations, h.pos.String()+": forbidden production reference to "+h.qual+" outside internal/api/http authentication boundary")
+	}
+	return violations
 }

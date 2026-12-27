@@ -423,13 +423,25 @@ func (a *Authenticator) resolveTenantContext(
 	principal domain.Principal,
 	viaCookie bool,
 ) (domain.Principal, int, string, string) {
+	if !principal.IsVerified() || !principal.IsAuthenticated() {
+		return domain.Principal{}, http.StatusUnauthorized, "unauthorized", "unverified principal"
+	}
 	p := principal
+	rebind := func(tid domain.TenantID, roles []domain.Role) (domain.Principal, int, string, string) {
+		bound, err := p.WithTenantAndRoles(tid, roles)
+		if err != nil {
+			if domain.IsCode(err, domain.ErrCodeUnauthorized) {
+				return domain.Principal{}, http.StatusUnauthorized, "unauthorized", "unverified principal"
+			}
+			return domain.Principal{}, http.StatusForbidden, "invalid_tenant", "invalid tenant identifier"
+		}
+		return bound, 0, "", ""
+	}
 	claimTenant := p.TenantID.Normalized()
 	if !claimTenant.IsEmpty() {
 		if err := claimTenant.Validate(); err != nil {
 			return domain.Principal{}, http.StatusForbidden, "invalid_tenant", "invalid tenant identifier"
 		}
-		p.TenantID = claimTenant
 	}
 
 	// Always multi-tenant fail-closed mode.
@@ -467,11 +479,7 @@ func (a *Authenticator) resolveTenantContext(
 			}
 			return domain.Principal{}, http.StatusUnauthorized, "membership_revoked", "tenant membership revoked or missing"
 		}
-		p.TenantID = membership.TenantID
-		if len(membership.Roles) > 0 {
-			p.Roles = slices.Clone(membership.Roles)
-		}
-		return p, 0, "", ""
+		return rebind(membership.TenantID, membership.Roles)
 	}
 
 	// Static bearer tokens and local_scrypt are pinned strictly to their
@@ -483,8 +491,7 @@ func (a *Authenticator) resolveTenantContext(
 		if !requested.IsEmpty() && requested != claimTenant {
 			return domain.Principal{}, http.StatusForbidden, "tenant_forbidden", "cannot switch tenant on static credential"
 		}
-		p.TenantID = claimTenant
-		return p, 0, "", ""
+		return rebind(claimTenant, nil)
 	}
 
 	// Non-cookie OIDC / Authentik proxy requests in multi-tenant mode.
@@ -495,11 +502,7 @@ func (a *Authenticator) resolveTenantContext(
 				return domain.Principal{}, http.StatusForbidden, "membership_check_failed", "failed to verify tenant membership"
 			}
 			if ok {
-				p.TenantID = membership.TenantID
-				if len(membership.Roles) > 0 {
-					p.Roles = slices.Clone(membership.Roles)
-				}
-				return p, 0, "", ""
+				return rebind(membership.TenantID, membership.Roles)
 			}
 			if !claimTenant.IsEmpty() && requested == claimTenant {
 				hasAny, activeOK, err := a.checkClaimTenantWithoutMembership(ctx, p.Issuer, p.Subject, claimTenant)
@@ -507,8 +510,7 @@ func (a *Authenticator) resolveTenantContext(
 					return domain.Principal{}, http.StatusForbidden, "membership_check_failed", "failed to verify tenant context"
 				}
 				if !hasAny && activeOK {
-					p.TenantID = claimTenant
-					return p, 0, "", ""
+					return rebind(claimTenant, nil)
 				}
 			}
 			return domain.Principal{}, http.StatusForbidden, "tenant_forbidden", "principal does not have access to requested tenant"
@@ -520,11 +522,7 @@ func (a *Authenticator) resolveTenantContext(
 				return domain.Principal{}, http.StatusForbidden, "membership_check_failed", "failed to verify tenant membership"
 			}
 			if ok {
-				p.TenantID = membership.TenantID
-				if len(membership.Roles) > 0 {
-					p.Roles = slices.Clone(membership.Roles)
-				}
-				return p, 0, "", ""
+				return rebind(membership.TenantID, membership.Roles)
 			}
 			hasAny, activeOK, err := a.checkClaimTenantWithoutMembership(ctx, p.Issuer, p.Subject, claimTenant)
 			if err != nil {
@@ -533,8 +531,7 @@ func (a *Authenticator) resolveTenantContext(
 			if hasAny || !activeOK {
 				return domain.Principal{}, http.StatusForbidden, "tenant_forbidden", "principal does not have active membership in claimed tenant"
 			}
-			p.TenantID = claimTenant
-			return p, 0, "", ""
+			return rebind(claimTenant, nil)
 		}
 
 		// No explicit tenant claim: resolve from tenant_memberships (only if unambiguous).
@@ -548,11 +545,7 @@ func (a *Authenticator) resolveTenantContext(
 		if len(activeMemberships) > 1 {
 			return domain.Principal{}, http.StatusForbidden, "tenant_ambiguous", "multiple tenant memberships exist; select a tenant"
 		}
-		p.TenantID = activeMemberships[0].TenantID
-		if len(activeMemberships[0].Roles) > 0 {
-			p.Roles = slices.Clone(activeMemberships[0].Roles)
-		}
-		return p, 0, "", ""
+		return rebind(activeMemberships[0].TenantID, activeMemberships[0].Roles)
 	}
 
 	// Multi-tenant mode without SystemStore: rely strictly on verified IdP/proxy claim.
@@ -562,8 +555,7 @@ func (a *Authenticator) resolveTenantContext(
 	if !requested.IsEmpty() && requested != claimTenant {
 		return domain.Principal{}, http.StatusForbidden, "tenant_forbidden", "principal does not have access to requested tenant"
 	}
-	p.TenantID = claimTenant
-	return p, 0, "", ""
+	return rebind(claimTenant, nil)
 }
 
 func (a *Authenticator) lookupActiveMembership(ctx context.Context, issuer, subject string, tenantID domain.TenantID) (domain.TenantMembership, bool, error) {

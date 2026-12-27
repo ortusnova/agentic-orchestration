@@ -898,3 +898,116 @@ func UseBenignAlias() string {
 		}
 	})
 }
+
+func TestArch_SealedPrincipalAndAuthBoundariesSynthetic(t *testing.T) {
+	const domainPkgPath = cpModulePath + "/internal/api/domain"
+	const fakeDomainSrc = `package domain
+
+import "context"
+
+type TenantID string
+type Role string
+type VerifiedPrincipalClaims struct{}
+type Principal struct{ verified bool }
+
+func NewVerifiedPrincipal(VerifiedPrincipalClaims) (Principal, error) { return Principal{verified: true}, nil }
+func ContextWithVerifiedPrincipal(ctx context.Context, _ Principal) context.Context { return ctx }
+func (p Principal) WithTenantAndRoles(TenantID, []Role) (Principal, error) { return p, nil }
+func (p Principal) IsAuthenticated() bool { return p.verified }
+`
+
+	// Case 1: function-value alias, parenthesized call, callback indirection,
+	// method call, method value, and method expression from a non-auth package.
+	const bypassSrc = `package evil
+import (
+	"context"
+	domain "` + domainPkgPath + `"
+)
+func take(fn func(context.Context, domain.Principal) context.Context) { _ = fn }
+func AttemptBypasses(ctx context.Context, p domain.Principal) {
+	forge := domain.NewVerifiedPrincipal
+	_, _ = forge(domain.VerifiedPrincipalClaims{})
+	_ = (domain.ContextWithVerifiedPrincipal)(ctx, p)
+	take(domain.ContextWithVerifiedPrincipal)
+	_, _ = p.WithTenantAndRoles("t1", nil)
+	rebindVal := p.WithTenantAndRoles
+	_, _ = rebindVal("t2", nil)
+	rebindExpr := domain.Principal.WithTenantAndRoles
+	_, _ = rebindExpr(p, "t3", nil)
+	// Allowed read-only inspection must NOT be flagged.
+	_ = p.IsAuthenticated()
+}
+`
+
+	// Case 2: dot-import bypass.
+	const dotImportSrc = `package evildot
+import (
+	"context"
+	. "` + domainPkgPath + `"
+)
+func AttemptDotImport(ctx context.Context) {
+	p, _ := NewVerifiedPrincipal(VerifiedPrincipalClaims{})
+	_ = ContextWithVerifiedPrincipal(ctx, p)
+}
+`
+
+	fset := token.NewFileSet()
+	domFile, err := parser.ParseFile(fset, "domain.go", fakeDomainSrc, 0)
+	if err != nil {
+		t.Fatalf("parse fake domain: %v", err)
+	}
+	imp := &syntheticImporter{base: importer.Default(), pkgs: make(map[string]*types.Package)}
+	domPkg, err := (&types.Config{Importer: imp}).Check(domainPkgPath, fset, []*ast.File{domFile}, &types.Info{})
+	if err != nil {
+		t.Fatalf("typecheck fake domain: %v", err)
+	}
+	imp.pkgs[domainPkgPath] = domPkg
+
+	checkSrc := func(filename, pkgPath, src string) []string {
+		t.Helper()
+		file, parseErr := parser.ParseFile(fset, filename, src, 0)
+		if parseErr != nil {
+			t.Fatalf("parse %s: %v", filename, parseErr)
+		}
+		info := &types.Info{
+			Types:      make(map[ast.Expr]types.TypeAndValue),
+			Defs:       make(map[*ast.Ident]types.Object),
+			Uses:       make(map[*ast.Ident]types.Object),
+			Selections: make(map[*ast.SelectorExpr]*types.Selection),
+		}
+		if _, checkErr := (&types.Config{Importer: imp}).Check(pkgPath, fset, []*ast.File{file}, info); checkErr != nil {
+			t.Fatalf("typecheck %s: %v", filename, checkErr)
+		}
+		return auditSealedPrincipalReferences(fset, info)
+	}
+
+	bypassViolations := checkSrc("evil.go", cpModulePath+"/internal/evil", bypassSrc)
+	// Expect 6 distinct forbidden references in evil.go:
+	// 1. forge := domain.NewVerifiedPrincipal
+	// 2. (domain.ContextWithVerifiedPrincipal)(ctx, p)
+	// 3. take(domain.ContextWithVerifiedPrincipal)
+	// 4. p.WithTenantAndRoles("t1", nil)
+	// 5. rebindVal := p.WithTenantAndRoles
+	// 6. rebindExpr := domain.Principal.WithTenantAndRoles
+	if len(bypassViolations) != 6 {
+		t.Fatalf("expected 6 violations in evil.go, got %d:\n- %s", len(bypassViolations), strings.Join(bypassViolations, "\n- "))
+	}
+	joined := strings.Join(bypassViolations, "\n")
+	for _, want := range []string{
+		domainPkgPath + ".NewVerifiedPrincipal",
+		domainPkgPath + ".ContextWithVerifiedPrincipal",
+		domainPkgPath + ".Principal.WithTenantAndRoles",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("expected bypass audit to catch %q; got:\n%s", want, joined)
+		}
+	}
+	if strings.Contains(joined, "IsAuthenticated") {
+		t.Errorf("bypass audit falsely flagged IsAuthenticated:\n%s", joined)
+	}
+
+	dotViolations := checkSrc("evildot.go", cpModulePath+"/internal/evildot", dotImportSrc)
+	if len(dotViolations) != 2 {
+		t.Fatalf("expected 2 violations for dot-import bypass, got %d:\n- %s", len(dotViolations), strings.Join(dotViolations, "\n- "))
+	}
+}

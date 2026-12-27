@@ -753,6 +753,11 @@ func TestEnsureAuthenticatedRejectsUnsealedPrincipalLiteral(t *testing.T) {
 		t.Fatalf("forged unsealed principal status = %d, want 401; body=%s", rec.Code, rec.Body.String())
 	}
 
+	// Direct resolveTenantContext call MUST also reject an unsealed Principal fail-closed.
+	if _, status, code, _ := auth.resolveTenantContext(t.Context(), req, *forged, false); status != http.StatusUnauthorized || code != "unauthorized" {
+		t.Fatalf("resolveTenantContext(forged) = (%d, %q), want (401, unauthorized)", status, code)
+	}
+
 	// Contrast with a properly sealed principal injected via authtest.
 	verifiedReq := httptest.NewRequest(http.MethodGet, "/api/v1/admin", http.NoBody)
 	verifiedReq = verifiedReq.WithContext(authtest.ContextWithPrincipal(
