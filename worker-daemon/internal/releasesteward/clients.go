@@ -6,30 +6,21 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"os"
 	"strings"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 )
 
-var defaultReleaseHTTPClient = &http.Client{
-	Transport: &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   30 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          100,
-		IdleConnTimeout:       90 * time.Second,
-		TLSHandshakeTimeout:   10 * time.Second,
-		ExpectContinueTimeout: 1 * time.Second,
-	},
-}
+var defaultReleaseHTTPClient = httpx.NewOutboundClient(httpx.OutboundPolicy{
+	AllowPrivateNetworks: true,
+	RedirectMode:         httpx.RedirectReject,
+	Timeout:              -1, // per-call context.WithTimeout governs MCP and zot requests
+})
 
 // FactoryStateClient is the client contract for the factory-state MCP server.
 type FactoryStateClient interface {

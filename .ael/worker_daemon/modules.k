@@ -48,6 +48,7 @@ ext.Module("worker_deliverables") {
     runtime = "in_process_go_package"
     preserves = [ref.invariant("cirehearsal_execution_logs_captured")]
     uses = [
+        ael.Use(ref.component("pkg_httpx")) { purpose = "Enforce post-DNS SSRF filtering, redirect rejection, and TLS 1.2+ on Control Plane approval and steward HTTP calls." }
         ael.Use(ref.component("pkg_secret")) { purpose = "Store deliverable/steward credentials in secret.Secret and scrub diagnostics with the shared Redactor." }
         ael.Use(ref.component("workclass_policy")) { purpose = "Enforce canonical WorkClass gates, protected_paths, and security boundaries fail-closed." }
         ael.Use(ref.component("worker_protocol")) { purpose = "Read capability/protocol schemas and config." }

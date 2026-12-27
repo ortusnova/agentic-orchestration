@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
 	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
@@ -94,9 +95,17 @@ func NewControlPlaneApprovalStore(cfg ControlPlaneApprovalStoreConfig) (*Control
 	if maxBytes == 0 {
 		maxBytes = DefaultApprovalMaxResponseBytes
 	}
-	httpClient := cfg.HTTPClient
-	if httpClient == nil {
-		httpClient = &http.Client{Timeout: timeout}
+	var httpClient *http.Client
+	if cfg.HTTPClient != nil {
+		cloned := *cfg.HTTPClient
+		cloned.CheckRedirect = httpx.RejectRedirect
+		httpClient = &cloned
+	} else {
+		httpClient = httpx.NewOutboundClient(httpx.OutboundPolicy{
+			AllowPrivateNetworks: true,
+			RedirectMode:         httpx.RedirectReject,
+			Timeout:              timeout,
+		})
 	}
 	idHeader := strings.TrimSpace(cfg.IdentityHeader)
 	if idHeader == "" {
@@ -132,6 +141,13 @@ func (s *ControlPlaneApprovalStore) GetApproval(ctx context.Context, workstreamI
 	if sha == "" {
 		return HumanApproval{}, false, fmt.Errorf("%w: draft_sha256 is required", ErrApprovalInvalid)
 	}
+	tenantID := strings.TrimSpace(cp.TenantIDFromContext(ctx))
+	if tenantID == "" {
+		tenantID = s.tenantID
+	}
+	if tenantID == "" {
+		return HumanApproval{}, false, fmt.Errorf("%w: tenant_id is required", ErrApprovalInvalid)
+	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, s.timeout)
 	defer cancel()
@@ -147,23 +163,19 @@ func (s *ControlPlaneApprovalStore) GetApproval(ctx context.Context, workstreamI
 		return HumanApproval{}, false, fmt.Errorf("content: build approval lookup request: %w", err)
 	}
 	req.Header.Set("Accept", "application/json")
+	var scrubLiterals []string
 	if tok != "" {
+		scrubLiterals = append(scrubLiterals, tok)
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	if s.workerID != "" {
 		req.Header.Set(s.identityHeader, s.workerID)
 	}
-	tenantID := strings.TrimSpace(cp.TenantIDFromContext(ctx))
-	if tenantID == "" {
-		tenantID = s.tenantID
-	}
-	if tenantID != "" {
-		req.Header.Set("X-Tenant-ID", tenantID)
-	}
+	req.Header.Set("X-Tenant-ID", tenantID)
 
 	resp, err := s.httpClient.Do(req) // #nosec G704 -- BaseURL is validated at construction and path segments are validated/escaped.
 	if err != nil {
-		return HumanApproval{}, false, fmt.Errorf("content: control plane approval lookup failed: %s", secret.Scrub(err.Error()))
+		return HumanApproval{}, false, fmt.Errorf("content: control plane approval lookup failed: %s", secret.Scrub(err.Error(), scrubLiterals...))
 	}
 	defer func() { _ = resp.Body.Close() }()
 
@@ -180,7 +192,7 @@ func (s *ControlPlaneApprovalStore) GetApproval(ctx context.Context, workstreamI
 		return HumanApproval{}, false, fmt.Errorf("content: control plane approval response exceeded %d bytes", s.maxResponseBytes)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return HumanApproval{}, false, fmt.Errorf("content: control plane approval lookup HTTP %d: %s", resp.StatusCode, secret.Scrub(strings.TrimSpace(string(raw))))
+		return HumanApproval{}, false, fmt.Errorf("content: control plane approval lookup HTTP %d: %s", resp.StatusCode, secret.Scrub(strings.TrimSpace(string(raw)), scrubLiterals...))
 	}
 
 	dec, found, err := decodeApprovalResponse(raw)

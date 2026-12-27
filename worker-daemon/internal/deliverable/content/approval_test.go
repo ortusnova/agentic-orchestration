@@ -108,9 +108,11 @@ func TestControlPlaneApprovalStoreLookupAndFailClosed(t *testing.T) {
 		gotWorker   string
 		gotPath     string
 		gotDraftSHA string
+		hitCount    int
 	)
 	mode := "approved"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitCount++
 		gotAuth = r.Header.Get("Authorization")
 		gotTenant = r.Header.Get("X-Tenant-ID")
 		gotWorker = r.Header.Get("X-AO-Worker-Identity")
@@ -130,7 +132,9 @@ func TestControlPlaneApprovalStoreLookupAndFailClosed(t *testing.T) {
 			w.WriteHeader(http.StatusNotFound)
 		case "server_error":
 			w.WriteHeader(http.StatusInternalServerError)
-			_, _ = w.Write([]byte("upstream failed with Bearer sk-live-SUPERSECRET999"))
+			_, _ = w.Write([]byte("upstream failed with Bearer sk-live-SUPERSECRET999 and echoed tok-cp-123"))
+		case "redirect":
+			http.Redirect(w, r, "https://attacker.example/steal", http.StatusFound)
 		case "oversized":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(strings.Repeat("a", 2048)))
@@ -176,30 +180,36 @@ func TestControlPlaneApprovalStoreLookupAndFailClosed(t *testing.T) {
 		t.Fatalf("GetApproval(404) = (found=%t, err=%v), want (false, nil)", found, err)
 	}
 
-	// 3. 500 fails closed and scrubs bearer secrets from error text.
+	// 3. 500 fails closed and scrubs both canonical Bearer secrets and the resolved opaque token.
 	mode = "server_error"
 	_, _, err = store.GetApproval(ctx, "ws-content-1", "sha-abc")
 	if err == nil {
 		t.Fatal("expected HTTP 500 to fail closed")
 	}
-	if strings.Contains(err.Error(), "SUPERSECRET999") {
+	if strings.Contains(err.Error(), "SUPERSECRET999") || strings.Contains(err.Error(), "tok-cp-123") {
 		t.Fatalf("error leaked secret: %v", err)
 	}
 
-	// 4. Oversized body fails closed.
+	// 4. Redirects are rejected fail-closed even on injected HTTP clients.
+	mode = "redirect"
+	if _, _, err := store.GetApproval(ctx, "ws-content-1", "sha-abc"); err == nil {
+		t.Fatal("expected HTTP redirect to fail closed")
+	}
+
+	// 5. Oversized body fails closed.
 	mode = "oversized"
 	if _, _, err := store.GetApproval(ctx, "ws-content-1", "sha-abc"); err == nil {
 		t.Fatal("expected oversized approval response to fail closed")
 	}
 
-	// 5. Path traversal in workstream_id fails closed before any HTTP request.
+	// 6. Path traversal in workstream_id fails closed before any HTTP request.
 	if _, _, err := store.GetApproval(ctx, "../escape", "sha-abc"); !errors.Is(err, ErrApprovalInvalid) {
 		t.Fatalf("path traversal err = %v, want ErrApprovalInvalid", err)
 	}
 
-	// 6. BearerToken secret.Secret also works when TokenFile is unset.
+	// 7. Empty tenant ID (neither context nor config) fails closed before any HTTP request.
 	mode = "approved"
-	secretStore, err := NewControlPlaneApprovalStore(ControlPlaneApprovalStoreConfig{
+	noTenantStore, err := NewControlPlaneApprovalStore(ControlPlaneApprovalStoreConfig{
 		BaseURL:     srv.URL,
 		BearerToken: secret.New("sec-tok-99"),
 		HTTPClient:  srv.Client(),
@@ -207,10 +217,34 @@ func TestControlPlaneApprovalStoreLookupAndFailClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, found, err := secretStore.GetApproval(context.Background(), "ws-content-1", "sha-abc"); err != nil || !found {
+	hitsBefore := hitCount
+	if _, _, err := noTenantStore.GetApproval(context.Background(), "ws-content-1", "sha-abc"); !errors.Is(err, ErrApprovalInvalid) {
+		t.Fatalf("empty tenant err = %v, want ErrApprovalInvalid", err)
+	}
+	if hitCount != hitsBefore {
+		t.Fatalf("empty tenant lookup made %d HTTP request(s), want 0", hitCount-hitsBefore)
+	}
+
+	// 8. BearerToken secret.Secret works when tenant ID is provided via context.
+	if _, found, err := noTenantStore.GetApproval(ctx, "ws-content-1", "sha-abc"); err != nil || !found {
 		t.Fatalf("BearerToken lookup = (%t, %v)", found, err)
 	}
 	if gotAuth != "Bearer sec-tok-99" {
 		t.Fatalf("gotAuth = %q, want Bearer sec-tok-99", gotAuth)
+	}
+
+	// 9. Default (nil) HTTPClient enforces httpx redirect rejection.
+	defaultStore, err := NewControlPlaneApprovalStore(ControlPlaneApprovalStoreConfig{
+		BaseURL:  "https://cp.internal",
+		TenantID: "tenant-default",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if defaultStore.httpClient == nil || defaultStore.httpClient.CheckRedirect == nil {
+		t.Fatal("expected default HTTPClient with CheckRedirect configured")
+	}
+	if err := defaultStore.httpClient.CheckRedirect(&http.Request{}, nil); err == nil {
+		t.Fatal("expected default HTTPClient CheckRedirect to reject redirects")
 	}
 }

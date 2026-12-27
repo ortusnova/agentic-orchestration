@@ -392,3 +392,13 @@ func TestMCPFactoryStateClientUnknownPendingBuildsToolReturnsEmpty(t *testing.T)
 		t.Fatalf("expected 0 pending builds, got %+v", builds)
 	}
 }
+
+func TestDefaultReleaseHTTPClientRejectsRedirects(t *testing.T) {
+	t.Parallel()
+	if defaultReleaseHTTPClient == nil || defaultReleaseHTTPClient.CheckRedirect == nil {
+		t.Fatal("expected defaultReleaseHTTPClient to configure CheckRedirect")
+	}
+	if err := defaultReleaseHTTPClient.CheckRedirect(&http.Request{}, nil); err == nil {
+		t.Fatal("expected defaultReleaseHTTPClient CheckRedirect to reject redirects")
+	}
+}
