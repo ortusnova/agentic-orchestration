@@ -9,10 +9,12 @@ import (
 )
 
 type stubLifecycleGH struct {
-	mu      sync.Mutex
-	prs     []PullRequest
-	files   []ChangedFile
-	updated []CheckRunRequest
+	mu                    sync.Mutex
+	prs                   []PullRequest
+	files                 []ChangedFile
+	updated               []CheckRunRequest
+	blockCompletedUpdates bool
+	completedUpdateCalls  atomic.Int32
 }
 
 func (g *stubLifecycleGH) ListOpenPullRequests(context.Context, string) ([]PullRequest, error) {
@@ -27,7 +29,14 @@ func (g *stubLifecycleGH) CreateCheckRun(_ context.Context, _ string, req CheckR
 	return CheckRun{ID: 101, Name: req.Name, Status: req.Status}, nil
 }
 
-func (g *stubLifecycleGH) UpdateCheckRun(_ context.Context, _ string, id int64, req CheckRunRequest) (CheckRun, error) {
+func (g *stubLifecycleGH) UpdateCheckRun(ctx context.Context, _ string, id int64, req CheckRunRequest) (CheckRun, error) {
+	if req.Status == CheckStatusCompleted {
+		g.completedUpdateCalls.Add(1)
+		if g.blockCompletedUpdates {
+			<-ctx.Done()
+			return CheckRun{}, ctx.Err()
+		}
+	}
 	g.mu.Lock()
 	g.updated = append(g.updated, req)
 	g.mu.Unlock()
@@ -67,7 +76,8 @@ func TestPoller_AsyncWaitCancelledAndDrainedOnClose(t *testing.T) {
 	t.Parallel()
 
 	gh := &stubLifecycleGH{
-		files: []ChangedFile{{Filename: "control-plane/main.go"}},
+		files:                 []ChangedFile{{Filename: "control-plane/main.go"}},
+		blockCompletedUpdates: true,
 	}
 	waiter := &blockingWaiter{started: make(chan string, 4)}
 	p, err := NewPoller(PollerConfig{
@@ -131,6 +141,9 @@ func TestPoller_AsyncWaitCancelledAndDrainedOnClose(t *testing.T) {
 	if got := waiter.cancelled.Load(); got != 2 {
 		t.Fatalf("cancelled waiters = %d, want 2", got)
 	}
+	if got := gh.completedUpdateCalls.Load(); got != 0 {
+		t.Fatalf("Close() triggered %d completed UpdateCheckRun calls, want 0 (must leave in-flight Check Run in_progress for adoption)", got)
+	}
 
 	p.mu.Lock()
 	remainingWaits := len(p.activeWaits)
@@ -151,7 +164,8 @@ func TestPoller_AsyncWaitPanicRecovery(t *testing.T) {
 	t.Parallel()
 
 	gh := &stubLifecycleGH{
-		files: []ChangedFile{{Filename: "control-plane/main.go"}},
+		files:                 []ChangedFile{{Filename: "control-plane/main.go"}},
+		blockCompletedUpdates: true,
 	}
 	waiter := &blockingWaiter{
 		started: make(chan string, 2),

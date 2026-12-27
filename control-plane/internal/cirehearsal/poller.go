@@ -1056,6 +1056,13 @@ func (p *Poller) awaitAndComplete(
 	cancel()
 
 	if waitErr != nil {
+		// If the parent/lifecycle context was cancelled (e.g., pod shutdown or
+		// Poller.Close), return immediately without marking the GitHub Check Run
+		// failed so a restarted pod or another HA replica can adopt the still-
+		// running Hatchet rehearsal and shutdown drains promptly.
+		if ctx.Err() != nil {
+			return CheckRun{}, RehearsalOutcome{}, fmt.Errorf("cirehearsal: wait for workflow %s cancelled: %w", receipt.WorkflowRunID, ctx.Err())
+		}
 		reason := waitErr.Error()
 		title := "warm-vm rehearsal failed"
 		summary := "Hatchet ci-rehearsal failed; failing closed."
@@ -1070,7 +1077,7 @@ func (p *Poller) awaitAndComplete(
 			RunURL:      firstNonEmpty(outcome.RunURL, receipt.RunURL),
 			Error:       reason,
 		}
-		repCtx, repCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		repCtx, repCancel := context.WithTimeout(ctx, 30*time.Second)
 		completedCR, _ := p.CompleteCheckRun(repCtx, repo, checkRunID, title, outcome)
 		repCancel()
 		return completedCR, outcome, fmt.Errorf("cirehearsal: wait for workflow %s: %w", receipt.WorkflowRunID, waitErr)
