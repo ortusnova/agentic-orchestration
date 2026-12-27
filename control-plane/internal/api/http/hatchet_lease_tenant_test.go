@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
 )
 
 func TestHTTPHatchetLeaseClientStartLeaseStampsTenantID(t *testing.T) {
@@ -30,7 +32,7 @@ func TestHTTPHatchetLeaseClientStartLeaseStampsTenantID(t *testing.T) {
 	}
 	defer func() { _ = cl.Close() }()
 
-	ctx := ContextWithTenantID(context.Background(), "tenant-a")
+	ctx := authtest.ContextWithTenantID(context.Background(), "tenant-a")
 	handle, err := cl.StartLease(ctx, LeaseSpec{
 		SessionID: "sess-1",
 		Principal: "alice",

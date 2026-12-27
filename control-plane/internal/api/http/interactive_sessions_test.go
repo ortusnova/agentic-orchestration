@@ -13,6 +13,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/filespolicy"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
@@ -92,7 +93,7 @@ func newTestFilesPolicyEngine(t *testing.T, clk func() time.Time) *filespolicy.E
 }
 
 func testOperatorAlice() domain.Principal {
-	return domain.Principal{
+	return authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
 		Issuer:     ProxyIssuer,
 		Subject:    "alice-uid",
 		Username:   "alice",
@@ -102,11 +103,11 @@ func testOperatorAlice() domain.Principal {
 		Roles:      []domain.Role{domain.RoleOperator, domain.RolePlanner},
 		Groups:     []string{"eng"},
 		AuthMethod: domain.AuthMethodAuthentikProxy,
-	}
+	})
 }
 
 func testApproverAdmin() domain.Principal {
-	return domain.Principal{
+	return authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
 		Issuer:     ProxyIssuer,
 		Subject:    "admin-uid",
 		Username:   "carol",
@@ -116,11 +117,11 @@ func testApproverAdmin() domain.Principal {
 		Roles:      []domain.Role{domain.RoleOperator, domain.RolePlanner, domain.RoleApprover},
 		Groups:     []string{"eng", "platform"},
 		AuthMethod: domain.AuthMethodAuthentikProxy,
-	}
+	})
 }
 
 func testOperatorBob() domain.Principal {
-	return domain.Principal{
+	return authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
 		Issuer:     ProxyIssuer,
 		Subject:    "bob-uid",
 		Username:   "bob",
@@ -129,7 +130,7 @@ func testOperatorBob() domain.Principal {
 		Roles:      []domain.Role{domain.RoleOperator},
 		Groups:     []string{"eng"},
 		AuthMethod: domain.AuthMethodAuthentikProxy,
-	}
+	})
 }
 
 func openTestInteractiveManager(t *testing.T, clk *testSessionClock, hatchet HatchetLeaseClient) (*InteractiveSessionManager, *store.Store, *filespolicy.Engine) {
@@ -278,7 +279,7 @@ func TestInteractiveSessionLifecycleAndACLs(t *testing.T) {
 	}
 
 	// Broker callback updates worker_id, broker_url, and never stores raw viewer_token.
-	cbResp, err := mgr.HandleBrokerCallback(ContextWithTenantID(ctx, testTenantID), sid, BrokerCallbackRequest{
+	cbResp, err := mgr.HandleBrokerCallback(authtest.ContextWithTenantID(ctx, testTenantID), sid, BrokerCallbackRequest{
 		WorkerID:    "worker-node-9",
 		SandboxID:   "sb-live-9",
 		HTTPURL:     "http://127.0.0.1:9999/sessions/" + sid,
@@ -297,7 +298,7 @@ func TestInteractiveSessionLifecycleAndACLs(t *testing.T) {
 	}
 
 	// Escalation records both session event and runtime AttentionItem in store.
-	escResp, err := mgr.Escalate(ContextWithTenantID(ctx, testTenantID), sid, SessionEscalationRequest{
+	escResp, err := mgr.Escalate(authtest.ContextWithTenantID(ctx, testTenantID), sid, SessionEscalationRequest{
 		Kind:    "permission",
 		Message: "agent wants to run prod migration",
 		Source:  "acp-broker",
@@ -453,7 +454,7 @@ func TestCreatePersistsSessionBeforeStartLeaseForFastWorkerCallback(t *testing.T
 		onStart: func(ctx context.Context, spec LeaseSpec) error {
 			// Simulate a fast gVisor worker posting POST /api/v1/sessions/{id}/broker
 			// before Create() finishes returning from StartLease().
-			_, err := mgr.HandleBrokerCallback(ContextWithTenantID(ctx, testTenantID), spec.SessionID, BrokerCallbackRequest{
+			_, err := mgr.HandleBrokerCallback(authtest.ContextWithTenantID(ctx, testTenantID), spec.SessionID, BrokerCallbackRequest{
 				State:     "running",
 				WorkerID:  "agent-sandbox-worker",
 				SandboxID: "wd-int-fast-1",
@@ -567,7 +568,7 @@ func TestDisableEchoFallbackAndAuthenticatedBrokerSSEForwarding(t *testing.T) {
 	}))
 	defer brokerSrv.Close()
 
-	if _, err := mgr.HandleBrokerCallback(ContextWithTenantID(ctx, testTenantID), sid, BrokerCallbackRequest{
+	if _, err := mgr.HandleBrokerCallback(authtest.ContextWithTenantID(ctx, testTenantID), sid, BrokerCallbackRequest{
 		State:       "running",
 		BrokerURL:   brokerSrv.URL,
 		ViewerToken: "ephemeral-viewer-tok",

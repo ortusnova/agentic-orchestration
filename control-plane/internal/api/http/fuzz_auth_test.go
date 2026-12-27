@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
 )
 
 func FuzzAuthHeaderAndOriginParsing(f *testing.F) {
@@ -128,14 +129,14 @@ func FuzzAuthHeaderAndOriginParsing(f *testing.F) {
 		f.Fatalf("NewAuthenticator: %v", err)
 	}
 
-	cookieVal, err := auth.signer.issueSession(domain.Principal{
+	cookieVal, err := auth.signer.issueSession(authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
 		Issuer:     LocalIssuer,
 		Subject:    "cookie-user",
 		Username:   "cookie-user",
 		TenantID:   domain.TenantID("tenant-a"),
 		Roles:      []domain.Role{domain.RoleOperator},
 		AuthMethod: domain.AuthMethodLocalScrypt,
-	})
+	}))
 	if err != nil {
 		f.Fatalf("issueSession: %v", err)
 	}

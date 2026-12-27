@@ -226,6 +226,20 @@ EXPECTED_DEPGUARD_RULES: dict[str, dict[str, dict[str, Any]]] = {
                 }
             ),
         },
+        "no-authtest-in-prod": {
+            "keys": frozenset({"files", "deny"}),
+            "files": frozenset(
+                {
+                    "**/*.go",
+                    "!$test",
+                }
+            ),
+            "deny": frozenset(
+                {
+                    "github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest",
+                }
+            ),
+        },
     },
 }
 

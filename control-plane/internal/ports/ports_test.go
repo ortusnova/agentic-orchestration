@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
 )
 
 func TestIdentityChainFailClosedAndOrdering(t *testing.T) {
@@ -28,7 +29,7 @@ func TestIdentityChainFailClosedAndOrdering(t *testing.T) {
 				Fn: func(context.Context, *http.Request) IdentityResult {
 					return IdentityResult{
 						Matched:   true,
-						Principal: domain.Principal{Subject: "alice", Roles: []domain.Role{domain.RoleOperator}},
+						Principal: authtest.NewOperator("tenant-a", "alice"),
 					}
 				},
 			},
@@ -61,7 +62,7 @@ func TestIdentityChainFailClosedAndOrdering(t *testing.T) {
 					secondCalled = true
 					return IdentityResult{
 						Matched:   true,
-						Principal: domain.Principal{Subject: "bob", Roles: []domain.Role{domain.RoleApprover}},
+						Principal: authtest.NewApprover("tenant-a", "bob"),
 					}
 				},
 			},

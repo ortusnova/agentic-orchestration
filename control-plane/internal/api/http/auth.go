@@ -60,32 +60,51 @@ func NewAuthenticator(cfg AuthConfig) (*Authenticator, error) {
 	}, nil
 }
 
-// ContextWithPrincipal returns a derived context carrying p as the
-// authenticated principal. Useful for tests and internal adapters.
-func ContextWithPrincipal(ctx context.Context, p domain.Principal) context.Context {
+// contextWithVerifiedPrincipal returns a derived context carrying p as the
+// authenticated principal. Unverified or unauthenticated principals are
+// rejected fail-closed (returning ctx unchanged).
+func contextWithVerifiedPrincipal(ctx context.Context, p domain.Principal) context.Context {
+	if ctx == nil || !p.IsVerified() || !p.IsAuthenticated() {
+		return ctx
+	}
 	return context.WithValue(ctx, authContextKey{}, authResult{
 		evaluated: true,
 		principal: p,
 	})
 }
 
-// ContextWithTenantID returns a derived context tagged with a verified TenantID
-// for background or internal service calls that do not carry a full Principal.
+// ContextWithTenantID returns a derived context tagged with a validated
+// non-empty TenantID for internal service or background calls that do not carry
+// a full Principal. It NEVER satisfies PrincipalFromContext or HTTP
+// authentication middleware, and rejects invalid/empty TenantIDs fail-closed.
 func ContextWithTenantID(ctx context.Context, tenantID domain.TenantID) context.Context {
-	return context.WithValue(ctx, tenantContextKey{}, tenantID.Normalized())
+	if ctx == nil {
+		return ctx
+	}
+	clean := tenantID.Normalized()
+	if err := clean.Validate(); err != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, tenantContextKey{}, clean)
 }
 
-// PrincipalFromContext returns the authenticated domain.Principal stored in ctx,
-// or false if no valid authenticated principal is present (fail-closed).
+// PrincipalFromContext returns the verified, authenticated domain.Principal
+// stored in ctx, or false if no valid verified principal is present
+// (fail-closed).
 func PrincipalFromContext(ctx context.Context) (domain.Principal, bool) {
 	if ctx == nil {
 		return domain.Principal{}, false
 	}
-	res, ok := authResultFromContext(ctx)
-	if !ok || !res.principal.IsAuthenticated() {
+	if res, ok := authResultFromContext(ctx); ok {
+		if res.principal.IsVerified() && res.principal.IsAuthenticated() {
+			return res.principal, true
+		}
 		return domain.Principal{}, false
 	}
-	return res.principal, true
+	if p, ok := domain.PrincipalFromContext(ctx); ok {
+		return p, true
+	}
+	return domain.Principal{}, false
 }
 
 func tenantIDFromPrincipal(p domain.Principal) (domain.TenantID, error) {
@@ -109,6 +128,9 @@ func tenantIDFromContext(ctx context.Context) (domain.TenantID, error) {
 				return "", err
 			}
 			return clean, nil
+		}
+		if tid, ok := domain.TenantIDFromContext(ctx); ok {
+			return tid, nil
 		}
 	}
 	return "", domain.NewError(domain.ErrCodeForbidden, "tenant context is required")
@@ -250,7 +272,26 @@ func (a *Authenticator) RequireApprover(requireMFA bool) func(http.Handler) http
 
 func (a *Authenticator) ensureAuthenticated(r *http.Request) *http.Request {
 	if res, ok := authResultFromContext(r.Context()); ok && res.evaluated {
-		return r
+		if res.principal.IsVerified() && res.principal.IsAuthenticated() {
+			return r
+		}
+		if res.errStatus != 0 || res.errMsg != "" {
+			return r
+		}
+		// Fail-closed: an evaluated authResult carrying an unsealed/unverified
+		// Principal literal is never trusted and never short-circuits auth.
+		return r.WithContext(context.WithValue(r.Context(), authContextKey{}, authResult{
+			evaluated: true,
+			errStatus: http.StatusUnauthorized,
+			errCode:   "unauthorized",
+			errMsg:    "unverified principal",
+		}))
+	}
+	if p, ok := domain.PrincipalFromContext(r.Context()); ok {
+		return r.WithContext(context.WithValue(r.Context(), authContextKey{}, authResult{
+			evaluated: true,
+			principal: p,
+		}))
 	}
 	res := a.resolveRequest(r)
 	return r.WithContext(context.WithValue(r.Context(), authContextKey{}, res))
@@ -308,7 +349,7 @@ func (a *Authenticator) resolveRequest(r *http.Request) authResult {
 					errMsg:    res.ErrMessage,
 				}
 			}
-			if !res.Principal.IsAuthenticated() {
+			if !res.Principal.IsVerified() || !res.Principal.IsAuthenticated() {
 				return authResult{evaluated: true, errStatus: http.StatusUnauthorized, errCode: "unauthorized", errMsg: "invalid principal from identity provider"}
 			}
 			return a.finalizeAuthResult(r, res.Principal, res.ViaCookie)
@@ -329,6 +370,15 @@ func (a *Authenticator) resolveRequest(r *http.Request) authResult {
 }
 
 func (a *Authenticator) finalizeAuthResult(r *http.Request, p domain.Principal, viaCookie bool) authResult {
+	if !p.IsVerified() || !p.IsAuthenticated() {
+		return authResult{
+			evaluated: true,
+			viaCookie: viaCookie,
+			errStatus: http.StatusUnauthorized,
+			errCode:   "unauthorized",
+			errMsg:    "unverified principal",
+		}
+	}
 	resolved, status, code, msg := a.resolveTenantContext(r.Context(), r, p, viaCookie)
 	if status != 0 {
 		return authResult{
@@ -607,7 +657,7 @@ func (a *Authenticator) matchStaticBearerToken(candidate string) (domain.Princip
 		return domain.Principal{}, false
 	}
 	entry := a.cfg.bearerTokens[matchedIdx]
-	return domain.Principal{
+	p, err := domain.NewVerifiedPrincipal(domain.VerifiedPrincipalClaims{
 		TenantID:   entry.tenantID,
 		Issuer:     TokenIssuer,
 		Subject:    entry.subject,
@@ -617,7 +667,11 @@ func (a *Authenticator) matchStaticBearerToken(candidate string) (domain.Princip
 		UID:        entry.subject,
 		Roles:      slices.Clone(entry.roles),
 		AuthMethod: domain.AuthMethodBearerToken,
-	}, true
+	})
+	if err != nil {
+		return domain.Principal{}, false
+	}
+	return p, true
 }
 
 func (a *Authenticator) resolveProxyPrincipal(r *http.Request) (domain.Principal, bool) {
@@ -649,7 +703,7 @@ func (a *Authenticator) resolveProxyPrincipal(r *http.Request) (domain.Principal
 		tenantRaw = strings.TrimSpace(r.Header.Get(FallbackProxyTenantIDHeader))
 	}
 
-	return domain.Principal{
+	p, err := domain.NewVerifiedPrincipal(domain.VerifiedPrincipalClaims{
 		TenantID:   domain.TenantID(tenantRaw).Normalized(),
 		Issuer:     ProxyIssuer,
 		Subject:    sub,
@@ -661,7 +715,11 @@ func (a *Authenticator) resolveProxyPrincipal(r *http.Request) (domain.Principal
 		Groups:     groups,
 		AuthMethod: domain.AuthMethodAuthentikProxy,
 		AMR:        amr,
-	}, true
+	})
+	if err != nil {
+		return domain.Principal{}, false
+	}
+	return p, true
 }
 
 func parseAMRHeader(raw string) []string {

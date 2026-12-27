@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"context"
 	"slices"
 	"strings"
 )
@@ -71,9 +72,11 @@ func IsValidAuthMethod(m AuthMethod) bool {
 	}
 }
 
-// Principal is the canonical authenticated human or operator identity resolved
-// by control-plane authentication.
-type Principal struct {
+// VerifiedPrincipalClaims carries the identity attributes verified by an
+// authoritative control-plane authenticator (OIDC, trusted forward-auth proxy,
+// signed session cookie, static bearer token, or pluggable IdentityProvider)
+// before sealing into a verified domain.Principal.
+type VerifiedPrincipalClaims struct {
 	TenantID   TenantID
 	Issuer     string
 	Subject    string
@@ -88,20 +91,161 @@ type Principal struct {
 	AMR        []string
 }
 
+// Principal is the canonical authenticated human or operator identity resolved
+// by control-plane authentication. The unexported verified seal ensures raw
+// struct literals constructed outside the authentication boundary always fail
+// closed (IsVerified() == false, IsAuthenticated() == false).
+type Principal struct {
+	TenantID   TenantID
+	Issuer     string
+	Subject    string
+	Username   string
+	Email      string
+	Name       string
+	UID        string
+	OrgID      string
+	Roles      []Role
+	Groups     []string
+	AuthMethod AuthMethod
+	AMR        []string
+
+	verified bool
+}
+
+// NewVerifiedPrincipal validates verified authentication claims fail-closed
+// and returns a sealed Principal with verified=true. Callers outside the
+// authentication boundary cannot forge a verified Principal via a raw struct
+// literal.
+func NewVerifiedPrincipal(claims VerifiedPrincipalClaims) (Principal, error) {
+	if !IsValidAuthMethod(claims.AuthMethod) {
+		return Principal{}, NewError(ErrCodeUnauthorized, "unrecognized authentication method")
+	}
+	username := strings.TrimSpace(claims.Username)
+	subject := strings.TrimSpace(claims.Subject)
+	uid := strings.TrimSpace(claims.UID)
+	if username == "" && subject == "" && uid == "" {
+		return Principal{}, NewError(ErrCodeUnauthorized, "principal identity is required")
+	}
+	p := Principal{
+		TenantID:   claims.TenantID.Normalized(),
+		Issuer:     strings.TrimSpace(claims.Issuer),
+		Subject:    subject,
+		Username:   username,
+		Email:      strings.TrimSpace(claims.Email),
+		Name:       strings.TrimSpace(claims.Name),
+		UID:        uid,
+		OrgID:      strings.TrimSpace(claims.OrgID),
+		Roles:      NormalizeRoles(claims.Roles),
+		Groups:     slices.Clone(claims.Groups),
+		AuthMethod: claims.AuthMethod,
+		AMR:        slices.Clone(claims.AMR),
+		verified:   true,
+	}
+	return p, nil
+}
+
+// IsVerified reports whether p was sealed by NewVerifiedPrincipal rather than
+// constructed as an unverified raw struct literal.
+func (p Principal) IsVerified() bool {
+	return p.verified
+}
+
+// WithTenantAndRoles returns a copy of an already-verified Principal bound to
+// tenantID and (when non-empty) updated tenant-scoped RBAC roles. Fails closed
+// if p is unverified or tenantID is invalid.
+func (p Principal) WithTenantAndRoles(tenantID TenantID, roles []Role) (Principal, error) {
+	if !p.verified || !p.IsAuthenticated() {
+		return Principal{}, NewError(ErrCodeUnauthorized, "cannot bind tenant to unverified principal")
+	}
+	cleanTenant := tenantID.Normalized()
+	if err := cleanTenant.Validate(); err != nil {
+		return Principal{}, err
+	}
+	out := p
+	out.TenantID = cleanTenant
+	if len(roles) > 0 {
+		out.Roles = NormalizeRoles(roles)
+	}
+	return out, nil
+}
+
 // HasTenant reports whether the principal carries a valid non-empty TenantID.
 func (p Principal) HasTenant() bool {
 	return p.TenantID.Validate() == nil
 }
 
-// IsAuthenticated reports whether the principal carries a verified identity and
-// recognized authentication method. Fail-closed on empty/zero values.
+// IsAuthenticated reports whether the principal carries a sealed verified
+// identity and recognized authentication method. Fail-closed on unsealed
+// struct literals and empty/zero values.
 func (p Principal) IsAuthenticated() bool {
+	if !p.verified {
+		return false
+	}
 	if !IsValidAuthMethod(p.AuthMethod) {
 		return false
 	}
 	return strings.TrimSpace(p.Username) != "" ||
 		strings.TrimSpace(p.Subject) != "" ||
 		strings.TrimSpace(p.UID) != ""
+}
+
+type (
+	verifiedPrincipalContextKey struct{}
+	verifiedTenantContextKey    struct{}
+)
+
+// ContextWithVerifiedPrincipal attaches a sealed, authenticated Principal to
+// ctx. Unverified or unauthenticated principals are rejected fail-closed
+// (returning ctx unchanged). Production usage is mechanically restricted by
+// archtest to the authentication boundary and test-only authtest helpers.
+func ContextWithVerifiedPrincipal(ctx context.Context, p Principal) context.Context {
+	if ctx == nil || !p.IsVerified() || !p.IsAuthenticated() {
+		return ctx
+	}
+	return context.WithValue(ctx, verifiedPrincipalContextKey{}, p)
+}
+
+// PrincipalFromContext retrieves a sealed, authenticated Principal stored in
+// ctx, or (zero, false) fail-closed.
+func PrincipalFromContext(ctx context.Context) (Principal, bool) {
+	if ctx == nil {
+		return Principal{}, false
+	}
+	p, ok := ctx.Value(verifiedPrincipalContextKey{}).(Principal)
+	if !ok || !p.IsVerified() || !p.IsAuthenticated() {
+		return Principal{}, false
+	}
+	return p, true
+}
+
+// ContextWithTenantID attaches a validated non-empty TenantID to ctx. Invalid
+// or empty TenantIDs are rejected fail-closed (returning ctx unchanged).
+func ContextWithTenantID(ctx context.Context, tenantID TenantID) context.Context {
+	if ctx == nil {
+		return ctx
+	}
+	clean := tenantID.Normalized()
+	if err := clean.Validate(); err != nil {
+		return ctx
+	}
+	return context.WithValue(ctx, verifiedTenantContextKey{}, clean)
+}
+
+// TenantIDFromContext retrieves a validated non-empty TenantID stored in ctx,
+// or ("", false) fail-closed.
+func TenantIDFromContext(ctx context.Context) (TenantID, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	tid, ok := ctx.Value(verifiedTenantContextKey{}).(TenantID)
+	if !ok {
+		return "", false
+	}
+	clean := tid.Normalized()
+	if err := clean.Validate(); err != nil {
+		return "", false
+	}
+	return clean, true
 }
 
 // Key returns the stable issuer|subject identity key compatible with workbench

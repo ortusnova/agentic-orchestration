@@ -275,7 +275,7 @@ func (rt *AuthRouter) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	lc := rt.auth.cfg.local
-	principal := domain.Principal{
+	principal, err := domain.NewVerifiedPrincipal(domain.VerifiedPrincipalClaims{
 		TenantID:   lc.tenantID,
 		Issuer:     LocalIssuer,
 		Subject:    lc.username,
@@ -285,6 +285,10 @@ func (rt *AuthRouter) handleLogin(w http.ResponseWriter, r *http.Request) {
 		UID:        lc.username,
 		Roles:      lc.roles,
 		AuthMethod: domain.AuthMethodLocalScrypt,
+	})
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "invalid local account configuration")
+		return
 	}
 	resolved, status, code, msg := rt.auth.resolveTenantContext(r.Context(), r, principal, false)
 	if status != 0 {

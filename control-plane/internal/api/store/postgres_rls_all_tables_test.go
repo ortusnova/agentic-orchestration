@@ -17,6 +17,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/tenant"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
 )
 
 var all24TenantTables = []string{
@@ -467,11 +468,11 @@ func TestSQLiteParityImmutabilityConstraintsAndReentrancy(t *testing.T) {
 
 func seedAll24TablesForTenant(t *testing.T, ctx context.Context, st *Store, tid domain.TenantID, now time.Time) {
 	t.Helper()
-	approver := domain.Principal{
+	approver := authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
 		Issuer: "oidc", Subject: "approver@example.test", Name: "Approver",
 		TenantID: tid, Roles: []domain.Role{domain.RoleOperator, domain.RolePlanner, domain.RoleApprover},
 		AuthMethod: domain.AuthMethodOIDC, AMR: []string{"mfa"},
-	}
+	})
 
 	if err := st.WithTx(ctx, tid, func(r tenant.Repos) error {
 		// 1. deliveries

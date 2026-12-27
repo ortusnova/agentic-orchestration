@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
 )
 
 func TestCSRFOriginValidationForCookieMutationsAndWebSockets(t *testing.T) {
@@ -36,14 +37,14 @@ func TestCSRFOriginValidationForCookieMutationsAndWebSockets(t *testing.T) {
 		t.Fatalf("NewAuthenticator: %v", err)
 	}
 
-	sessToken, err := auth.signer.issueSession(domain.Principal{
+	sessToken, err := auth.signer.issueSession(authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
 		Issuer:     LocalIssuer,
 		Subject:    "operator",
 		Username:   "operator",
 		TenantID:   testTenantID,
 		Roles:      []domain.Role{domain.RoleOperator, domain.RolePlanner},
 		AuthMethod: domain.AuthMethodLocalScrypt,
-	})
+	}))
 	if err != nil {
 		t.Fatalf("issueSession: %v", err)
 	}

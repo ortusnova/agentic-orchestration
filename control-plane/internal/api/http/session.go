@@ -127,7 +127,7 @@ func (s *cookieSigner) verifySession(token string) (domain.Principal, bool) {
 	if payload.AuthMethod != domain.AuthMethodLocalScrypt && payload.AuthMethod != domain.AuthMethodOIDC {
 		return domain.Principal{}, false
 	}
-	p := domain.Principal{
+	p, err := domain.NewVerifiedPrincipal(domain.VerifiedPrincipalClaims{
 		TenantID:   payload.TenantID.Normalized(),
 		Issuer:     strings.TrimSpace(payload.Issuer),
 		Subject:    strings.TrimSpace(payload.Subject),
@@ -140,8 +140,8 @@ func (s *cookieSigner) verifySession(token string) (domain.Principal, bool) {
 		Groups:     payload.Groups,
 		AuthMethod: payload.AuthMethod,
 		AMR:        payload.AMR,
-	}
-	if !p.IsAuthenticated() {
+	})
+	if err != nil || !p.IsAuthenticated() {
 		return domain.Principal{}, false
 	}
 	return p, true

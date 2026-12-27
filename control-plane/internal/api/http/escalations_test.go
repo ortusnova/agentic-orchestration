@@ -10,6 +10,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
 )
 
 func TestEscalationEmitter_RetryBackoffAndDedup(t *testing.T) {
@@ -71,7 +72,7 @@ func TestEscalationEmitter_RetryBackoffAndDedup(t *testing.T) {
 		DedupKey: "incident:cluster-degraded",
 	}
 
-	ctx = ContextWithTenantID(ctx, testTenantID)
+	ctx = authtest.ContextWithTenantID(ctx, testTenantID)
 
 	// 1. Retries twice on 503 with exponential backoff (100ms, 200ms) and succeeds on attempt 3.
 	res := emitter.Emit(ctx, esc, "created")
@@ -230,7 +231,7 @@ func TestEscalationEmitter_ConcurrentTenantsDoNotStallOnSlowWebhook(t *testing.T
 
 	doneA := make(chan EmitResult, 1)
 	go func() {
-		doneA <- emitter.Emit(ContextWithTenantID(ctx, "tenant-a"), escA, "created")
+		doneA <- emitter.Emit(authtest.ContextWithTenantID(ctx, "tenant-a"), escA, "created")
 	}()
 
 	select {
@@ -242,7 +243,7 @@ func TestEscalationEmitter_ConcurrentTenantsDoNotStallOnSlowWebhook(t *testing.T
 	// Tenant B must complete immediately while Tenant A's webhook is still blocked.
 	doneB := make(chan EmitResult, 1)
 	go func() {
-		doneB <- emitter.Emit(ContextWithTenantID(ctx, "tenant-b"), escB, "created")
+		doneB <- emitter.Emit(authtest.ContextWithTenantID(ctx, "tenant-b"), escB, "created")
 	}()
 
 	select {
@@ -388,7 +389,7 @@ func TestEscalationEmitter_ConcurrentSameKeySingleFlightWhileOtherTenantProceeds
 
 	res1Ch := make(chan EmitResult, 1)
 	go func() {
-		res1Ch <- emitter.Emit(ContextWithTenantID(ctx, "tenant-a"), escSame, "created")
+		res1Ch <- emitter.Emit(authtest.ContextWithTenantID(ctx, "tenant-a"), escSame, "created")
 	}()
 
 	select {
@@ -401,13 +402,13 @@ func TestEscalationEmitter_ConcurrentSameKeySingleFlightWhileOtherTenantProceeds
 	// it must wait on inFlight rather than sending a duplicate webhook.
 	res2Ch := make(chan EmitResult, 1)
 	go func() {
-		res2Ch <- emitter.Emit(ContextWithTenantID(ctx, "tenant-a"), escSame, "created")
+		res2Ch <- emitter.Emit(authtest.ContextWithTenantID(ctx, "tenant-a"), escSame, "created")
 	}()
 
 	// Meanwhile, tenant-b with a different key must proceed without stalling.
 	resOtherCh := make(chan EmitResult, 1)
 	go func() {
-		resOtherCh <- emitter.Emit(ContextWithTenantID(ctx, "tenant-b"), escOther, "created")
+		resOtherCh <- emitter.Emit(authtest.ContextWithTenantID(ctx, "tenant-b"), escOther, "created")
 	}()
 	select {
 	case resOther := <-resOtherCh:

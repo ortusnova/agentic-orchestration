@@ -14,6 +14,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/tenant"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
 )
 
 func openTestStore(t *testing.T) *Store {
@@ -33,7 +34,7 @@ func openTestStore(t *testing.T) *Store {
 }
 
 func testApprover(tenantID domain.TenantID) domain.Principal {
-	return domain.Principal{
+	return authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
 		TenantID:   tenantID,
 		Issuer:     "https://auth.example.com",
 		Subject:    "approver-1",
@@ -42,7 +43,7 @@ func testApprover(tenantID domain.TenantID) domain.Principal {
 		Roles:      []domain.Role{domain.RoleOperator, domain.RolePlanner, domain.RoleApprover},
 		AuthMethod: domain.AuthMethodOIDC,
 		AMR:        []string{"mfa", "hwk"},
-	}
+	})
 }
 
 func TestMigrationsIdempotencyAndFiveVersions(t *testing.T) {

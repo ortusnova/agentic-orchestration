@@ -7,6 +7,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
 )
 
 func TestBacklogProjection_ReadyBlockedInProgressAndDeliveries(t *testing.T) {
@@ -60,7 +61,7 @@ func TestBacklogProjection_ReadyBlockedInProgressAndDeliveries(t *testing.T) {
 		t.Fatalf("seed backlog stories and delivery: %v", err)
 	}
 
-	proj, err := ComputeBacklogProjection(ContextWithTenantID(ctx, testTenantID), st, "demo", nil)
+	proj, err := ComputeBacklogProjection(authtest.ContextWithTenantID(ctx, testTenantID), st, "demo", nil)
 	if err != nil {
 		t.Fatalf("ComputeBacklogProjection: %v", err)
 	}

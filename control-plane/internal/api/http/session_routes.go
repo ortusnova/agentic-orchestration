@@ -85,14 +85,18 @@ func (v StaticCallbackTokenVerifier) VerifySessionCallbackToken(_ context.Contex
 }
 
 func callbackServicePrincipal(sessionID string, tenantID domain.TenantID) domain.Principal {
-	return domain.Principal{
+	p, err := domain.NewVerifiedPrincipal(domain.VerifiedPrincipalClaims{
 		TenantID:   tenantID.Normalized(),
 		Issuer:     TokenIssuer,
 		Subject:    "session-callback:" + sessionID,
 		Username:   "session-callback",
 		Roles:      []domain.Role{domain.RoleOperator},
 		AuthMethod: domain.AuthMethodBearerToken,
+	})
+	if err != nil {
+		return domain.Principal{}
 	}
+	return p
 }
 
 func isSessionCallbackPrincipal(principal domain.Principal, sessionID string) bool {
@@ -405,7 +409,7 @@ func (rt *InteractiveSessionRouter) handleSessionEscalate(w http.ResponseWriter,
 	if !authed {
 		return
 	}
-	ctx := ContextWithPrincipal(r.Context(), p)
+	ctx := contextWithVerifiedPrincipal(r.Context(), p)
 	// If called by a human operator (not a verified session callback), enforce owner/approver ACL.
 	if !isCallback {
 		if _, err := rt.manager.GetDomainSession(ctx, p, sid); err != nil {
@@ -437,7 +441,7 @@ func (rt *InteractiveSessionRouter) handleSessionBroker(w http.ResponseWriter, r
 	if !authed {
 		return
 	}
-	ctx := ContextWithPrincipal(r.Context(), p)
+	ctx := contextWithVerifiedPrincipal(r.Context(), p)
 	if !isCallback {
 		if _, err := rt.manager.GetDomainSession(ctx, p, sid); err != nil {
 			writeSessionErr(w, err)

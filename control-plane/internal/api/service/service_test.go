@@ -8,6 +8,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
@@ -61,13 +62,13 @@ func TestTenantService_InstallPlatformAdminAndAuthorization(t *testing.T) {
 	}
 
 	// Approver on platform admin tenant can provision a new tenant.
-	platformApprover := domain.Principal{
+	platformApprover := authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
 		TenantID:   "platform",
 		Issuer:     "https://idp.example.test",
 		Subject:    "alice",
 		AuthMethod: domain.AuthMethodOIDC,
 		Roles:      []domain.Role{domain.RoleOperator, domain.RolePlanner, domain.RoleApprover},
-	}
+	})
 	acme, err := svc.UpsertTenant(ctx, platformApprover, service.UpsertTenantRequest{
 		ID:   "acme",
 		Slug: "acme",
@@ -78,13 +79,13 @@ func TestTenantService_InstallPlatformAdminAndAuthorization(t *testing.T) {
 	}
 
 	// Tenant-scoped approver on acme CANNOT provision or modify another tenant.
-	acmeApprover := domain.Principal{
+	acmeApprover := authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
 		TenantID:   "acme",
 		Issuer:     "https://idp.example.test",
 		Subject:    "bob",
 		AuthMethod: domain.AuthMethodOIDC,
 		Roles:      []domain.Role{domain.RoleOperator, domain.RolePlanner, domain.RoleApprover},
-	}
+	})
 	if _, err := svc.UpsertTenant(ctx, acmeApprover, service.UpsertTenantRequest{
 		ID: "beta",
 	}); !domain.IsCode(err, domain.ErrCodeForbidden) {
@@ -118,11 +119,7 @@ func TestCatalogAndOnboardingServices_WorkClassValidationAndBootstrap(t *testing
 		t.Fatalf("CreateWorkClass(invalid) err = %v, want ErrCodeValidation", err)
 	}
 
-	admin := domain.Principal{
-		TenantID:   "platform",
-		AuthMethod: domain.AuthMethodOIDC,
-		Roles:      []domain.Role{domain.RoleOperator, domain.RolePlanner, domain.RoleApprover},
-	}
+	admin := authtest.NewApprover("platform", "admin")
 	res, err := onboardSvc.Bootstrap(ctx, admin, "platform", service.OnboardingBootstrapRequest{
 		Projects: []domain.ProjectRecord{
 			{Slug: "core", Name: "Core", DefaultBranch: "main"},

@@ -323,7 +323,7 @@ func (c *oidcClient) principalFromClaims(claims map[string]any, isBrowserLogin b
 		method = domain.AuthMethodOIDCDevice
 	}
 
-	return domain.Principal{
+	p, err := domain.NewVerifiedPrincipal(domain.VerifiedPrincipalClaims{
 		TenantID:   tenantID,
 		Issuer:     iss,
 		Subject:    sub,
@@ -336,7 +336,11 @@ func (c *oidcClient) principalFromClaims(claims map[string]any, isBrowserLogin b
 		Groups:     groups,
 		AuthMethod: method,
 		AMR:        amr,
+	})
+	if err != nil {
+		return domain.Principal{}
 	}
+	return p
 }
 
 func (c *oidcClient) isDeviceFlowClaims(claims map[string]any, amr []string) bool {

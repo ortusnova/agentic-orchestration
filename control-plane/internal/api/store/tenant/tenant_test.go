@@ -13,6 +13,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
 )
 
 type testRunner struct {
@@ -197,7 +198,7 @@ func splitTestSQL(t *testing.T, script string) []string {
 }
 
 func testApprover(tenantID domain.TenantID) domain.Principal {
-	return domain.Principal{
+	return authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
 		TenantID:   tenantID,
 		Issuer:     "proxy",
 		Subject:    "approver-uid-1",
@@ -207,11 +208,11 @@ func testApprover(tenantID domain.TenantID) domain.Principal {
 		Roles:      []domain.Role{domain.RolePlanner, domain.RoleApprover},
 		AuthMethod: domain.AuthMethodAuthentikProxy,
 		AMR:        []string{"pwd", "hwk"},
-	}
+	})
 }
 
 func testPlannerOnly(tenantID domain.TenantID) domain.Principal {
-	return domain.Principal{
+	return authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
 		TenantID:   tenantID,
 		Issuer:     "proxy",
 		Subject:    "planner-uid-2",
@@ -219,7 +220,7 @@ func testPlannerOnly(tenantID domain.TenantID) domain.Principal {
 		Name:       "Bob Planner",
 		Roles:      []domain.Role{domain.RolePlanner},
 		AuthMethod: domain.AuthMethodAuthentikProxy,
-	}
+	})
 }
 
 func TestRebindPostgresPlaceholders(t *testing.T) {

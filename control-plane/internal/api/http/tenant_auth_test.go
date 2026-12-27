@@ -13,6 +13,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
@@ -193,7 +194,7 @@ func TestMultiTenantAuth_RevokedMembershipInvalidatesSessionCookieImmediately(t 
 	storiesH.RegisterRoutes(mux)
 
 	// Issue a valid signed HMAC session cookie for the OIDC principal.
-	cookieVal, err := auth.signer.issueSession(domain.Principal{
+	cookieVal, err := auth.signer.issueSession(authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
 		TenantID:   "tenant-a",
 		Issuer:     issuer,
 		Subject:    subject,
@@ -201,7 +202,7 @@ func TestMultiTenantAuth_RevokedMembershipInvalidatesSessionCookieImmediately(t 
 		Name:       "Alice",
 		Roles:      []domain.Role{domain.RoleOperator, domain.RolePlanner},
 		AuthMethod: domain.AuthMethodOIDC,
-	})
+	}))
 	if err != nil {
 		t.Fatalf("issueSession: %v", err)
 	}

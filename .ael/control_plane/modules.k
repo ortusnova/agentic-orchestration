@@ -47,6 +47,23 @@ ext.Module("api_domain") {
     ]
 }
 
+ext.Module("authtest") {
+    parent = ref.component("ao_control")
+    visibility = "internal"
+    title = "Test-Only Verified Principal & Auth Context Helpers"
+    statement = "Test-only verified domain.Principal builders and context injection helpers strictly forbidden from non-test production code via depguard (no-authtest-in-prod) and archtest."
+    runtime = "in_process_go_package"
+    uses = [
+        ael.Use(ref.component("api_domain")) { purpose = "Construct sealed verified domain.Principal instances and attach verified auth/tenant contexts in tests." }
+    ]
+    forbids = [
+        ael.Forbid(ref.component("api_http")) { reason = "Test auth helpers stay below api_http to remain importable by package apihttp tests without cycles." }
+        ael.Forbid(ref.component("api_store_tenant")) { reason = "Test auth helpers never import SQL persistence." }
+        ael.Forbid(ref.component("api_store_system")) { reason = "Test auth helpers never import SQL persistence." }
+        ael.Forbid(ref.component("cnpg")) { reason = "Test auth helpers never import database/sql or SQL drivers." }
+    ]
+}
+
 ext.Module("api_store_tenant") {
     parent = ref.component("ao_control")
     visibility = "internal"
@@ -695,6 +712,10 @@ impl.Bind(ref.component("acp_gateway")) {
 
 impl.Bind(ref.component("workstream_dispatch")) {
     owns = [impl.glob("control-plane/internal/workstream/*.go")]
+}
+
+impl.Bind(ref.component("authtest")) {
+    owns = [impl.glob("control-plane/internal/authtest/*.go")]
 }
 
 impl.Bind(ref.component("romcp")) {

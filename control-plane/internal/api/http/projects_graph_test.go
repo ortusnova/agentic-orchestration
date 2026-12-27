@@ -14,6 +14,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
 	"github.com/ortusnova/agentic-orchestration/pkg/openspec"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
@@ -284,7 +285,7 @@ func TestProjectsGraph_DeclarativeReadOnlyMergedGraphRequirementsAndSSE(t *testi
 			if !triggeredUpdate {
 				triggeredUpdate = true
 				go func() {
-					_, _ = reg.Rebuild(ContextWithTenantID(context.Background(), testTenantID), "demo")
+					_, _ = reg.Rebuild(authtest.ContextWithTenantID(context.Background(), testTenantID), "demo")
 				}()
 			}
 		}

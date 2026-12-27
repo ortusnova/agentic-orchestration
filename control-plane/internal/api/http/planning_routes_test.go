@@ -15,6 +15,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
 )
 
 // stewardChangeSnapshot mirrors worker-daemon/internal/steward/sources.go ChangeSnapshot
@@ -278,7 +279,7 @@ func TestPlanningRoutes_GoalsPlanStatusInboxDeliveriesWorkstreamsTelemetry(t *te
 	}
 
 	// 6. Verify in-process GetGoals and GetPlanStatus provider methods work directly.
-	tenantCtx := ContextWithTenantID(ctx, testTenantID)
+	tenantCtx := authtest.ContextWithTenantID(ctx, testTenantID)
 	if _, err := rt.GetGoals(tenantCtx, "active", 10); err != nil {
 		t.Fatalf("in-process GetGoals: %v", err)
 	}

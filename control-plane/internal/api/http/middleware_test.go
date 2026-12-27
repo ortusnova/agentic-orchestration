@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/ports"
 )
 
@@ -65,7 +66,7 @@ func TestMiddlewareChainAndProtectPipeline(t *testing.T) {
 						}
 						return ports.IdentityResult{
 							Matched: true,
-							Principal: domain.Principal{
+							Principal: authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
 								Subject:    hdr,
 								Username:   hdr,
 								Issuer:     "pomerium",
@@ -73,7 +74,7 @@ func TestMiddlewareChainAndProtectPipeline(t *testing.T) {
 								AuthMethod: domain.AuthMethodAuthentikProxy,
 								Roles:      []domain.Role{domain.RoleApprover},
 								AMR:        []string{"hwk", "mfa"},
-							},
+							}),
 						}
 					}
 					return ports.IdentityResult{}

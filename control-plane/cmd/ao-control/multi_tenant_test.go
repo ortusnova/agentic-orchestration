@@ -14,6 +14,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/romcp"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/tokens"
@@ -165,14 +166,14 @@ func TestStoryLedgerAdapterAndTokenMinterMultiTenant(t *testing.T) {
 	// Seed an approved story in tenant-a and another in tenant-b.
 	seedApprovedStory := func(tid domain.TenantID, storyID, title string) {
 		t.Helper()
-		approver := domain.Principal{
+		approver := authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
 			TenantID:   tid,
 			Issuer:     "proxy",
 			Subject:    "approver-1",
 			Username:   "approver-1",
 			Roles:      []domain.Role{domain.RoleApprover},
 			AuthMethod: domain.AuthMethodAuthentikProxy,
-		}
+		})
 		if err := st.WithTx(ctx, tid, func(repos store.Repos) error {
 			if _, err := repos.Work.CreateStory(ctx, domain.Story{
 				ID:         storyID,

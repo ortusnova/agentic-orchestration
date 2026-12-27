@@ -1568,3 +1568,54 @@ func TestArch_HTTPRoutesAuthCoverage(t *testing.T) {
 		t.Fatalf("HTTP route auth/CSRF coverage audit failed:\n- %s", strings.Join(violations, "\n- "))
 	}
 }
+
+// TestArch_SealedPrincipalAndAuthBoundaries mechanically enforces that:
+//  1. No non-test production package imports control-plane/internal/authtest.
+//  2. Only the authentication boundary (control-plane/internal/api/http) and
+//     test-only authtest helper package may call domain.NewVerifiedPrincipal or
+//     domain.ContextWithVerifiedPrincipal in non-test code.
+func TestArch_SealedPrincipalAndAuthBoundaries(t *testing.T) {
+	pkgs := loadControlPlanePackages(t)
+	const (
+		authtestPkgPath = cpModulePath + "/internal/authtest"
+		domainPkgPath   = cpModulePath + "/internal/api/domain"
+	)
+
+	var violations []string
+	for _, pkg := range pkgs {
+		if pkg.PkgPath == authtestPkgPath {
+			continue
+		}
+		for _, impPath := range sortedKeys(pkg.Imports) {
+			if impPath == authtestPkgPath {
+				violations = append(violations, pkg.PkgPath+": production package must not import "+authtestPkgPath)
+			}
+		}
+		if pkg.PkgPath == apiHTTPPkgPath || pkg.PkgPath == domainPkgPath {
+			continue
+		}
+		for _, file := range pkg.Syntax {
+			ast.Inspect(file, func(n ast.Node) bool {
+				call, ok := n.(*ast.CallExpr)
+				if !ok {
+					return true
+				}
+				qual, ok := resolvedPackageFunc(pkg.TypesInfo, call)
+				if !ok {
+					return true
+				}
+				switch qual {
+				case domainPkgPath + ".NewVerifiedPrincipal",
+					domainPkgPath + ".ContextWithVerifiedPrincipal":
+					pos := pkg.Fset.Position(call.Pos())
+					violations = append(violations, pos.String()+": forbidden production call to "+qual+" outside internal/api/http authentication boundary")
+				}
+				return true
+			})
+		}
+	}
+
+	if len(violations) > 0 {
+		t.Fatalf("sealed principal & auth boundary audit failed:\n- %s", strings.Join(violations, "\n- "))
+	}
+}

@@ -64,6 +64,13 @@ linters:
               desc: "Only control-plane/internal/api/store/ root (store.go) may import pgx SQL drivers or pgxpool (PRODUCT.md Invariant #8)."
             - pkg: "modernc.org/sqlite"
               desc: "Only control-plane/internal/api/store/ root (store.go) may import sqlite SQL drivers (PRODUCT.md Invariant #8)."
+        no-authtest-in-prod:
+          files:
+            - "**/*.go"
+            - "!$test"
+          deny:
+            - pkg: "github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
+              desc: "Test-only verified principal & auth context helpers (internal/authtest) are strictly forbidden in non-test production code."
     errcheck:
       check-type-assertions: true
     exhaustive:

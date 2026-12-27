@@ -162,6 +162,20 @@ class CheckGolangciParityTests(unittest.TestCase):
                 any("no-sql-drivers-outside-store-root.files drifted" in e for e in errors), errors
             )
 
+    def test_bypass_depguard_no_authtest_in_prod_tampering_rejected(self) -> None:
+        base = self._real_cfg("control-plane")
+        mutated = base.replace(
+            '        no-authtest-in-prod:\n          files:\n            - "**/*.go"\n            - "!$test"\n',
+            '        no-authtest-in-prod:\n          files:\n            - "**/*.go"\n            - "!**/internal/api/http/*.go"\n            - "!$test"\n',
+            1,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._write_module_cfg(tmp, "control-plane", mutated)
+            errors = PARITY.check_module_config(root, "control-plane")
+            self.assertTrue(
+                any("no-authtest-in-prod.files drifted" in e for e in errors), errors
+            )
+
     def test_bypass_depguard_files_tampering_worker_daemon_rejected(self) -> None:
         base = self._real_cfg("worker-daemon")
         mutated = base.replace(

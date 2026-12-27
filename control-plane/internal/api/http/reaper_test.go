@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
 )
 
 type failingCheckpointHatchet struct {
@@ -79,7 +80,7 @@ func TestIdleSessionReaperLogsErrorsAndContinuesSweep(t *testing.T) {
 		t.Fatalf("NewIdleSessionReaper: %v", err)
 	}
 
-	res := reaper.SweepOnce(ContextWithTenantID(ctx, testTenantID))
+	res := reaper.SweepOnce(authtest.ContextWithTenantID(ctx, testTenantID))
 	if res.ListError != nil {
 		t.Fatalf("unexpected ListError: %v", res.ListError)
 	}
@@ -136,7 +137,7 @@ func TestIdleSessionReaperRunAndGracefulShutdown(t *testing.T) {
 		t.Fatalf("NewIdleSessionReaper: %v", err)
 	}
 
-	runCtx, cancel := context.WithCancel(ContextWithTenantID(ctx, testTenantID))
+	runCtx, cancel := context.WithCancel(authtest.ContextWithTenantID(ctx, testTenantID))
 	done := make(chan error, 1)
 	go func() {
 		done <- reaper.Run(runCtx)

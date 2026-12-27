@@ -15,6 +15,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/filespolicy"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
@@ -41,7 +42,7 @@ func TestOTLPHTTPExporter_AppendsV1TracesAndPreservesExistingSuffix(t *testing.T
 		Redactor:  NewSecretRedactor("super-secret-tok"),
 	})
 	tc := ResolveTraceContext("", "corr-1", "req-1")
-	ctx := ContextWithTenantID(context.Background(), "tenant-a")
+	ctx := authtest.ContextWithTenantID(context.Background(), "tenant-a")
 	span := SpanRecord{
 		Name:      "test.span",
 		Trace:     tc,
@@ -485,13 +486,13 @@ func TestInteractiveSession_ModeWorkstreamNoHardcodedModelNoLangfuse(t *testing.
 	}
 	defer func() { _ = mgr.Close() }()
 
-	p := domain.Principal{
+	p := authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
 		Subject:    "dev@example.com",
 		Username:   "dev",
 		TenantID:   testTenantID,
 		Roles:      []domain.Role{domain.RoleOperator},
 		AuthMethod: domain.AuthMethodBearerToken,
-	}
+	})
 	created, err := mgr.Create(context.Background(), p, CreateSessionRequest{
 		Mode:         domain.SessionModeHybrid,
 		WorkstreamID: "ws-hybrid-1",
@@ -686,14 +687,14 @@ func TestOTLPRelay_CookieCSRFFailsClosedAndSameOriginOrBearerSucceeds(t *testing
 	if err != nil {
 		t.Fatalf("NewAuthenticator: %v", err)
 	}
-	sessToken, err := auth.signer.issueSession(domain.Principal{
+	sessToken, err := auth.signer.issueSession(authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
 		TenantID:   "tenant-a",
 		Issuer:     LocalIssuer,
 		Subject:    "alice",
 		Username:   "alice",
 		Roles:      []domain.Role{domain.RoleOperator},
 		AuthMethod: domain.AuthMethodLocalScrypt,
-	})
+	}))
 	if err != nil {
 		t.Fatalf("issueSession: %v", err)
 	}

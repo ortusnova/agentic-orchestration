@@ -14,6 +14,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
@@ -241,13 +242,13 @@ func TestRemoteTaskServiceEnforcesTenantResolvedWorkClassCheckSpawn(t *testing.T
 		},
 	})
 
-	caller := domain.Principal{
+	caller := authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
 		TenantID:   "acme",
 		Username:   "alice",
 		Roles:      []domain.Role{domain.RoleOperator},
 		AuthMethod: domain.AuthMethodBearerToken,
-	}
-	tCtx := ContextWithTenantID(ctx, "acme")
+	})
+	tCtx := authtest.ContextWithTenantID(ctx, "acme")
 
 	// 1. Estimated USD (5.0) exceeds tenant-tightened max_usd (2.0) -> MUST be rejected by eval.CheckSpawn!
 	_, err = svc.DispatchTask(tCtx, map[string]any{
