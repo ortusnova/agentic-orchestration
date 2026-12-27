@@ -150,6 +150,14 @@ func (r *ApprovalRepo) InsertApprovalAudit(ctx context.Context, rec domain.Appro
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		RETURNING id
 	`)
+	rolesJSON, err := marshalJSONSlice(roleStrs)
+	if err != nil {
+		return 0, err
+	}
+	amrJSON, err := marshalJSONSlice(rec.AMR)
+	if err != nil {
+		return 0, err
+	}
 	var id int64
 	err = r.dbtx.QueryRowContext(
 		ctx,
@@ -160,9 +168,9 @@ func (r *ApprovalRepo) InsertApprovalAudit(ctx context.Context, rec domain.Appro
 		rec.Principal,
 		rec.PrincipalKey,
 		rec.PrincipalName,
-		marshalJSONSlice(roleStrs),
+		rolesJSON,
 		string(rec.AuthMethod),
-		marshalJSONSlice(rec.AMR),
+		amrJSON,
 		string(rec.Decision),
 		rec.Reason,
 		rec.StoryDigest,
@@ -224,9 +232,17 @@ func (r *ApprovalRepo) ListApprovalAudit(ctx context.Context, filter ApprovalAud
 		); scanErr != nil {
 			return nil, fmt.Errorf("scan approval_audit: %w", scanErr)
 		}
-		rec.Roles = unmarshalJSONRoleSlice(rolesRaw)
+		roles, err := unmarshalJSONRoleSlice(rolesRaw)
+		if err != nil {
+			return nil, fmt.Errorf("decode approval_audit roles: %w", err)
+		}
+		amr, err := unmarshalJSONStringSlice(amrRaw)
+		if err != nil {
+			return nil, fmt.Errorf("decode approval_audit amr: %w", err)
+		}
+		rec.Roles = roles
 		rec.AuthMethod = domain.AuthMethod(authMethod)
-		rec.AMR = unmarshalJSONStringSlice(amrRaw)
+		rec.AMR = amr
 		rec.Decision = domain.ApprovalDecision(decision)
 		rec.CreatedAt = epochToTime(createdEpoch)
 		out = append(out, rec)
@@ -264,6 +280,19 @@ func (r *ApprovalRepo) CreateHITLApproval(ctx context.Context, item domain.HITLA
 	}
 	nowEpoch := timeToEpoch(now)
 
+	targetPathsJSON, err := marshalJSONSlice(item.TargetPaths)
+	if err != nil {
+		return domain.HITLApproval{}, err
+	}
+	violationsJSON, err := marshalJSONSlice(item.Violations)
+	if err != nil {
+		return domain.HITLApproval{}, err
+	}
+	corrJSON, err := marshalJSONObj(item.Correlation)
+	if err != nil {
+		return domain.HITLApproval{}, err
+	}
+
 	_, err = r.dbtx.ExecContext(
 		ctx,
 		r.rebind(`
@@ -290,11 +319,11 @@ func (r *ApprovalRepo) CreateHITLApproval(ctx context.Context, item domain.HITLA
 		strings.TrimSpace(item.Repository),
 		collapseWhitespace(item.Title),
 		strings.TrimSpace(item.Description),
-		marshalJSONSlice(item.TargetPaths),
+		targetPathsJSON,
 		strings.TrimSpace(item.DenialReason),
 		strings.TrimSpace(item.Message),
-		marshalJSONSlice(item.Violations),
-		marshalJSONObj(item.Correlation),
+		violationsJSON,
+		corrJSON,
 		strings.TrimSpace(item.ResolvedBy),
 		strings.TrimSpace(item.Resolution),
 		strings.TrimSpace(item.ResolutionReason),
@@ -629,10 +658,22 @@ func scanHITLApproval(sc scanner) (domain.HITLApproval, error) {
 	if err != nil {
 		return domain.HITLApproval{}, err
 	}
+	targetPaths, err := unmarshalJSONStringSlice(pathsRaw)
+	if err != nil {
+		return domain.HITLApproval{}, fmt.Errorf("decode hitl_approval target_paths: %w", err)
+	}
+	violations, err := unmarshalJSONMapSlice(violsRaw)
+	if err != nil {
+		return domain.HITLApproval{}, fmt.Errorf("decode hitl_approval violations: %w", err)
+	}
+	corr, err := unmarshalJSONObj(corrRaw)
+	if err != nil {
+		return domain.HITLApproval{}, fmt.Errorf("decode hitl_approval correlation: %w", err)
+	}
 	item.Status = domain.HITLApprovalStatus(status)
-	item.TargetPaths = unmarshalJSONStringSlice(pathsRaw)
-	item.Violations = unmarshalJSONMapSlice(violsRaw)
-	item.Correlation = unmarshalJSONObj(corrRaw)
+	item.TargetPaths = targetPaths
+	item.Violations = violations
+	item.Correlation = corr
 	if auditID.Valid {
 		v := auditID.Int64
 		item.ApprovalAuditID = &v

@@ -16,12 +16,10 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"math"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -48,6 +46,15 @@ type Dialect string
 const (
 	DialectPostgres Dialect = "postgres"
 	DialectSQLite   Dialect = "sqlite"
+
+	defaultPostgresMaxOpenConns    = 25
+	defaultPostgresMaxIdleConns    = 10
+	defaultPostgresConnMaxLifetime = 30 * time.Minute
+	defaultPostgresConnMaxIdleTime = 5 * time.Minute
+
+	// postgresMigrationLockKey is a stable session-scoped PostgreSQL advisory
+	// lock key ("ao_migr1") serializing Store.Migrate across HA replicas.
+	postgresMigrationLockKey int64 = 0x616f5f6d69677231
 )
 
 // Re-exported type aliases for convenience across callers of Store.System /
@@ -107,6 +114,18 @@ type Config struct {
 	// ConnectRetryInterval sets the initial retry delay (defaults to 1s,
 	// capped at 3s).
 	ConnectRetryInterval time.Duration
+	// MaxOpenConns sets the maximum number of open PostgreSQL connections
+	// (defaults to 25 when <= 0).
+	MaxOpenConns int
+	// MaxIdleConns sets the maximum number of idle PostgreSQL connections
+	// (defaults to 10 when <= 0, clamped to MaxOpenConns).
+	MaxIdleConns int
+	// ConnMaxLifetime bounds how long a PostgreSQL connection may be reused
+	// (defaults to 30m when <= 0).
+	ConnMaxLifetime time.Duration
+	// ConnMaxIdleTime bounds how long an idle PostgreSQL connection remains
+	// open (defaults to 5m when <= 0).
+	ConnMaxIdleTime time.Duration
 }
 
 // Migration represents one embedded versioned SQL migration file.
@@ -138,11 +157,6 @@ type Store struct {
 
 	localLocksMu sync.Mutex
 	localLocks   map[int64]struct{}
-
-	// Re-entrancy guard tracking active transactions per goroutine across ALL
-	// dialects (PostgreSQL and SQLite), complemented by context-propagated
-	// WithActiveTxContext checks.
-	activeTxGoroutines sync.Map
 }
 
 var reMigrationFile = regexp.MustCompile(`^(\d+)_(.+)\.sql$`)
@@ -242,6 +256,29 @@ func Open(ctx context.Context, cfg Config) (*Store, error) {
 		if err != nil {
 			return nil, fmt.Errorf("open postgres store: %w", err)
 		}
+		maxOpen := cfg.MaxOpenConns
+		if maxOpen <= 0 {
+			maxOpen = defaultPostgresMaxOpenConns
+		}
+		maxIdle := cfg.MaxIdleConns
+		if maxIdle <= 0 {
+			maxIdle = defaultPostgresMaxIdleConns
+		}
+		if maxIdle > maxOpen {
+			maxIdle = maxOpen
+		}
+		connMaxLife := cfg.ConnMaxLifetime
+		if connMaxLife <= 0 {
+			connMaxLife = defaultPostgresConnMaxLifetime
+		}
+		connMaxIdle := cfg.ConnMaxIdleTime
+		if connMaxIdle <= 0 {
+			connMaxIdle = defaultPostgresConnMaxIdleTime
+		}
+		db.SetMaxOpenConns(maxOpen)
+		db.SetMaxIdleConns(maxIdle)
+		db.SetConnMaxLifetime(connMaxLife)
+		db.SetConnMaxIdleTime(connMaxIdle)
 	case DialectSQLite:
 		dsn := target
 		if target != ":memory:" {
@@ -327,12 +364,7 @@ func isRetryableStartupDBError(err error) bool {
 		"in recovery",
 		"cannot connect now",
 		"not yet accepting connections",
-		"does not exist",
-		"password authentication failed",
 		"sqlstate 57p03",
-		"sqlstate 3d000",
-		"sqlstate 28p01",
-		"sqlstate 28000",
 		"sqlstate 08006",
 		"sqlstate 08001",
 	} {
@@ -459,7 +491,7 @@ func (s *Store) System(ctx context.Context, fn func(system.Repos) error) (retErr
 	if fn == nil {
 		return domain.NewError(domain.ErrCodeValidation, "store system callback is nil")
 	}
-	if isActiveTx(ctx) || s.isSameGoroutineActiveTx() {
+	if isActiveTx(ctx) {
 		return domain.NewError(domain.ErrCodeValidation, "nested store transaction is not permitted")
 	}
 	txCtx := WithActiveTxContext(ctx)
@@ -467,18 +499,15 @@ func (s *Store) System(ctx context.Context, fn func(system.Repos) error) (retErr
 	if err != nil {
 		return fmt.Errorf("begin system tx: %w", err)
 	}
-	releaseOwner := s.acquireActiveTxOwner()
 	committed := false
 	defer func() {
 		if r := recover(); r != nil {
 			_ = tx.Rollback()
-			releaseOwner()
 			panic(r)
 		}
 		if !committed {
 			_ = tx.Rollback()
 		}
-		releaseOwner()
 	}()
 
 	repos := system.NewRepos(tx, system.Dialect(s.dialect), s.nowFn)
@@ -520,7 +549,7 @@ func (s *Store) runTenantTx(ctx context.Context, tenantID domain.TenantID, readO
 	if err := cleanTenant.Validate(); err != nil {
 		return err
 	}
-	if isActiveTx(ctx) || s.isSameGoroutineActiveTx() {
+	if isActiveTx(ctx) {
 		return domain.NewError(domain.ErrCodeValidation, "nested store transaction is not permitted")
 	}
 
@@ -533,18 +562,15 @@ func (s *Store) runTenantTx(ctx context.Context, tenantID domain.TenantID, readO
 	if err != nil {
 		return fmt.Errorf("begin tenant tx: %w", err)
 	}
-	releaseOwner := s.acquireActiveTxOwner()
 	committed := false
 	defer func() {
 		if r := recover(); r != nil {
 			_ = tx.Rollback()
-			releaseOwner()
 			panic(r)
 		}
 		if !committed {
 			_ = tx.Rollback()
 		}
-		releaseOwner()
 	}()
 
 	if s.dialect == DialectPostgres {
@@ -566,43 +592,6 @@ func (s *Store) runTenantTx(ctx context.Context, tenantID domain.TenantID, readO
 	}
 	committed = true
 	return nil
-}
-
-func (s *Store) isSameGoroutineActiveTx() bool {
-	gid := currentGoroutineID()
-	if gid == 0 {
-		return false
-	}
-	_, active := s.activeTxGoroutines.Load(gid)
-	return active
-}
-
-func (s *Store) acquireActiveTxOwner() func() {
-	gid := currentGoroutineID()
-	if gid == 0 {
-		return func() {}
-	}
-	s.activeTxGoroutines.Store(gid, struct{}{})
-	return func() {
-		s.activeTxGoroutines.Delete(gid)
-	}
-}
-
-func currentGoroutineID() int64 {
-	var buf [64]byte
-	n := runtime.Stack(buf[:], false)
-	// Header format: "goroutine <id> [...]"
-	line := string(buf[:n])
-	rest, ok := strings.CutPrefix(line, "goroutine ")
-	if !ok {
-		return 0
-	}
-	idStr, _, _ := strings.Cut(rest, " ")
-	id, err := strconv.ParseInt(idStr, 10, 64)
-	if err != nil {
-		return 0
-	}
-	return id
 }
 
 // WithActiveTxContext returns a derived context tagged as executing inside an
@@ -658,6 +647,28 @@ func (s *Store) Migrate(ctx context.Context) error {
 	migs, err := LoadMigrations(s.dialect)
 	if err != nil {
 		return err
+	}
+
+	// Serialize DDL migrations across HA replicas using a session-scoped
+	// PostgreSQL advisory lock on a dedicated connection.
+	if s.dialect == DialectPostgres {
+		lockConn, lockErr := s.db.Conn(ctx)
+		if lockErr != nil {
+			return fmt.Errorf("acquire migration advisory lock conn: %w", lockErr)
+		}
+		if _, lockErr = lockConn.ExecContext(ctx, "SELECT pg_advisory_lock($1)", postgresMigrationLockKey); lockErr != nil {
+			_ = lockConn.Close()
+			return fmt.Errorf("acquire migration advisory lock: %w", lockErr)
+		}
+		defer func() {
+			unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			var unlocked bool
+			if uErr := lockConn.QueryRowContext(unlockCtx, "SELECT pg_advisory_unlock($1)", postgresMigrationLockKey).Scan(&unlocked); uErr != nil || !unlocked {
+				_ = lockConn.Raw(func(_ any) error { return driver.ErrBadConn })
+			}
+			_ = lockConn.Close()
+		}()
 	}
 
 	applied := make(map[int]struct{})
@@ -910,54 +921,13 @@ func triggerStatementPrefix(prefix string) bool {
 }
 
 func (s *Store) rebind(query string) string {
-	if s.dialect != DialectPostgres {
-		return query
-	}
-	var out strings.Builder
-	out.Grow(len(query) + 16)
-	inSingle := false
-	param := 0
-	for i := 0; i < len(query); i++ {
-		ch := query[i]
-		if inSingle {
-			out.WriteByte(ch)
-			if ch == '\'' {
-				if i+1 < len(query) && query[i+1] == '\'' {
-					out.WriteByte('\'')
-					i++
-					continue
-				}
-				inSingle = false
-			}
-			continue
-		}
-		if ch == '\'' {
-			inSingle = true
-			out.WriteByte(ch)
-			continue
-		}
-		if ch == '?' {
-			param++
-			out.WriteByte('$')
-			out.WriteString(strconv.Itoa(param))
-			continue
-		}
-		out.WriteByte(ch)
-	}
-	return out.String()
+	return tenant.Rebind(tenant.Dialect(s.dialect), query)
 }
 
 func timeToEpoch(t time.Time) float64 {
-	if t.IsZero() {
-		return 0
-	}
-	return float64(t.UTC().UnixNano()) / 1e9
+	return tenant.TimeToEpoch(t)
 }
 
 func epochToTime(epoch float64) time.Time {
-	if epoch == 0 || math.IsNaN(epoch) || math.IsInf(epoch, 0) {
-		return time.Time{}
-	}
-	sec, frac := math.Modf(epoch)
-	return time.Unix(int64(sec), int64(math.Round(frac*1e9))).UTC()
+	return tenant.EpochToTime(epoch)
 }

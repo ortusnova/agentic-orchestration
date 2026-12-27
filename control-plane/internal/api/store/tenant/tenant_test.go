@@ -791,3 +791,32 @@ func TestSessionsGrantsEventsAndConnections(t *testing.T) {
 		t.Fatalf("expected 1 total provider connection, got %d", len(allConns))
 	}
 }
+
+func TestJSONHelpers_PropagateMarshalAndUnmarshalErrors(t *testing.T) {
+	if _, err := marshalJSONObj(map[string]any{"bad": make(chan int)}); !domain.IsCode(err, domain.ErrCodeValidation) {
+		t.Fatalf("marshalJSONObj(chan) err = %v, want ErrCodeValidation", err)
+	}
+	if _, err := marshalJSONSlice([]any{make(chan int)}); !domain.IsCode(err, domain.ErrCodeValidation) {
+		t.Fatalf("marshalJSONSlice(chan) err = %v, want ErrCodeValidation", err)
+	}
+	if _, err := unmarshalJSONObj("{corrupt json"); err == nil {
+		t.Fatal("unmarshalJSONObj(corrupt) = nil, want error")
+	}
+	if _, err := unmarshalJSONStringSlice("[corrupt"); err == nil {
+		t.Fatal("unmarshalJSONStringSlice(corrupt) = nil, want error")
+	}
+	if _, err := unmarshalJSONRoleSlice("[corrupt"); err == nil {
+		t.Fatal("unmarshalJSONRoleSlice(corrupt) = nil, want error")
+	}
+	if _, err := unmarshalJSONMapSlice("[corrupt"); err == nil {
+		t.Fatal("unmarshalJSONMapSlice(corrupt) = nil, want error")
+	}
+
+	// Empty / blank values still decode cleanly to initialized non-nil containers.
+	if obj, err := unmarshalJSONObj(""); err != nil || obj == nil || len(obj) != 0 {
+		t.Fatalf("unmarshalJSONObj('') = (%v, %v), want empty non-nil map", obj, err)
+	}
+	if sl, err := unmarshalJSONStringSlice(""); err != nil || sl == nil || len(sl) != 0 {
+		t.Fatalf("unmarshalJSONStringSlice('') = (%v, %v), want empty non-nil slice", sl, err)
+	}
+}

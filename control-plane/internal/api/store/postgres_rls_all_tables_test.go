@@ -911,25 +911,61 @@ func verifyCompositeTenantConstraints(t *testing.T, ctx context.Context, st *Sto
 
 func verifyReentrancyGuard(t *testing.T, ctx context.Context, st *Store, tid domain.TenantID) {
 	t.Helper()
-	if err := st.WithTx(ctx, tid, func(tenant.Repos) error {
-		return st.Read(ctx, tid, func(tenant.Repos) error { return nil })
-	}); !domain.IsCode(err, domain.ErrCodeValidation) {
-		t.Fatalf("(%s) nested Read inside WithTx = %v, want ErrCodeValidation", st.Dialect(), err)
-	}
-	if err := st.Read(ctx, tid, func(tenant.Repos) error {
-		return st.WithTx(ctx, tid, func(tenant.Repos) error { return nil })
-	}); !domain.IsCode(err, domain.ErrCodeValidation) {
-		t.Fatalf("(%s) nested WithTx inside Read = %v, want ErrCodeValidation", st.Dialect(), err)
-	}
-	if err := st.System(ctx, func(system.Repos) error {
-		return st.Read(ctx, tid, func(tenant.Repos) error { return nil })
-	}); !domain.IsCode(err, domain.ErrCodeValidation) {
-		t.Fatalf("(%s) nested Read inside System = %v, want ErrCodeValidation", st.Dialect(), err)
-	}
-	// Context-propagated guard blocks even across goroutines.
+	// Context-propagated O(1) re-entrancy guard blocks nested Read/WithTx/System
+	// across goroutines without runtime.Stack() overhead.
 	activeCtx := WithActiveTxContext(ctx)
 	if err := st.Read(activeCtx, tid, func(tenant.Repos) error { return nil }); !domain.IsCode(err, domain.ErrCodeValidation) {
 		t.Fatalf("(%s) Read with WithActiveTxContext = %v, want ErrCodeValidation", st.Dialect(), err)
+	}
+	if err := st.WithTx(activeCtx, tid, func(tenant.Repos) error { return nil }); !domain.IsCode(err, domain.ErrCodeValidation) {
+		t.Fatalf("(%s) WithTx with WithActiveTxContext = %v, want ErrCodeValidation", st.Dialect(), err)
+	}
+	if err := st.System(activeCtx, func(system.Repos) error { return nil }); !domain.IsCode(err, domain.ErrCodeValidation) {
+		t.Fatalf("(%s) System with WithActiveTxContext = %v, want ErrCodeValidation", st.Dialect(), err)
+	}
+}
+
+func TestPostgresPoolLimitsAndConcurrentHAMigrateAdvisoryLock(t *testing.T) {
+	ctx := context.Background()
+	adminURL, _ := startTestPostgres(t)
+
+	// Open with custom pool bounds and verify db.Stats().MaxOpenConnections reflects config.
+	st, err := Open(ctx, Config{
+		DatabaseURL:     adminURL,
+		MaxOpenConns:    12,
+		MaxIdleConns:    4,
+		ConnMaxLifetime: 10 * time.Minute,
+		ConnMaxIdleTime: 2 * time.Minute,
+	})
+	if err != nil {
+		t.Fatalf("Open postgres store with pool limits: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+	if got := st.db.Stats().MaxOpenConnections; got != 12 {
+		t.Fatalf("MaxOpenConnections = %d, want 12", got)
+	}
+
+	// Verify default pool limits when unset.
+	stDefault, err := Open(ctx, Config{DatabaseURL: adminURL})
+	if err != nil {
+		t.Fatalf("Open postgres store with default pool limits: %v", err)
+	}
+	defer func() { _ = stDefault.Close() }()
+	if got := stDefault.db.Stats().MaxOpenConnections; got != defaultPostgresMaxOpenConns {
+		t.Fatalf("default MaxOpenConnections = %d, want %d", got, defaultPostgresMaxOpenConns)
+	}
+
+	// Verify concurrent Store.Migrate calls serialize cleanly via pg_advisory_lock.
+	errCh := make(chan error, 4)
+	for range 4 {
+		go func() {
+			errCh <- st.Migrate(ctx)
+		}()
+	}
+	for range 4 {
+		if mErr := <-errCh; mErr != nil {
+			t.Fatalf("concurrent Migrate failed: %v", mErr)
+		}
 	}
 }
 

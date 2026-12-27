@@ -50,6 +50,14 @@ func (r *ConnectionRepo) UpsertProviderConnection(ctx context.Context, conn doma
 	existing, err := scanProviderConnection(row)
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
+		scopesJSON, mErr := marshalJSONSlice(cleanScopes)
+		if mErr != nil {
+			return domain.UserProviderConnection{}, mErr
+		}
+		metaJSON, mErr := marshalJSONObj(conn.Metadata)
+		if mErr != nil {
+			return domain.UserProviderConnection{}, mErr
+		}
 		if _, execErr := r.dbtx.ExecContext(
 			ctx,
 			r.rebind(`
@@ -58,7 +66,7 @@ func (r *ConnectionRepo) UpsertProviderConnection(ctx context.Context, conn doma
 				VALUES (?, ?, ?, ?, 'connected', ?, ?, ?, NULL, ?, ?)
 			`),
 			tid, p, prov, strings.TrimSpace(conn.Account), boolToInt(conn.OptInAutonomous),
-			marshalJSONSlice(cleanScopes), nowEpoch, nowEpoch, marshalJSONObj(conn.Metadata),
+			scopesJSON, nowEpoch, nowEpoch, metaJSON,
 		); execErr != nil {
 			return domain.UserProviderConnection{}, fmt.Errorf("insert provider connection: %w", execErr)
 		}
@@ -71,6 +79,14 @@ func (r *ConnectionRepo) UpsertProviderConnection(ctx context.Context, conn doma
 		}
 		maps.Copy(merged, conn.Metadata)
 		acct := firstNonEmptyStr(strings.TrimSpace(conn.Account), existing.Account)
+		scopesJSON, mErr := marshalJSONSlice(cleanScopes)
+		if mErr != nil {
+			return domain.UserProviderConnection{}, mErr
+		}
+		metaJSON, mErr := marshalJSONObj(merged)
+		if mErr != nil {
+			return domain.UserProviderConnection{}, mErr
+		}
 		if _, execErr := r.dbtx.ExecContext(
 			ctx,
 			r.rebind(`
@@ -79,8 +95,8 @@ func (r *ConnectionRepo) UpsertProviderConnection(ctx context.Context, conn doma
 					connected_at = ?, revoked_at = NULL, updated_at = ?, metadata_json = ?
 				WHERE tenant_id = ? AND principal = ? AND provider = ?
 			`),
-			acct, boolToInt(conn.OptInAutonomous), marshalJSONSlice(cleanScopes),
-			nowEpoch, nowEpoch, marshalJSONObj(merged), tid, p, prov,
+			acct, boolToInt(conn.OptInAutonomous), scopesJSON,
+			nowEpoch, nowEpoch, metaJSON, tid, p, prov,
 		); execErr != nil {
 			return domain.UserProviderConnection{}, fmt.Errorf("update provider connection: %w", execErr)
 		}
@@ -192,12 +208,20 @@ func scanProviderConnection(sc scanner) (domain.UserProviderConnection, error) {
 	if err != nil {
 		return domain.UserProviderConnection{}, err
 	}
+	scopes, err := unmarshalJSONStringSlice(scopesRaw)
+	if err != nil {
+		return domain.UserProviderConnection{}, fmt.Errorf("decode provider_connection scopes: %w", err)
+	}
+	meta, err := unmarshalJSONObj(metaRaw)
+	if err != nil {
+		return domain.UserProviderConnection{}, fmt.Errorf("decode provider_connection metadata: %w", err)
+	}
 	pc.Status = domain.ProviderConnectionStatus(status)
 	pc.OptInAutonomous = optIn != 0
-	pc.Scopes = unmarshalJSONStringSlice(scopesRaw)
+	pc.Scopes = scopes
 	pc.ConnectedAt = epochToTime(connEpoch)
 	pc.RevokedAt = nullFloatToTimePtr(revEpoch)
 	pc.UpdatedAt = epochToTime(updatedEpoch)
-	pc.Metadata = unmarshalJSONObj(metaRaw)
+	pc.Metadata = meta
 	return pc, nil
 }

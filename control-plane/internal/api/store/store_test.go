@@ -303,16 +303,16 @@ func TestUoWAtomicityPanicRollbackAndNonReentrancy(t *testing.T) {
 		t.Fatalf("Read after panic rollback: %v", err)
 	}
 
-	// Non-reentrancy fails fast instead of deadlocking SQLite SetMaxOpenConns(1).
-	if err := st.WithTx(ctx, domain.DefaultTenantID, func(tenant.Repos) error {
-		return st.Read(ctx, domain.DefaultTenantID, func(tenant.Repos) error { return nil })
-	}); !domain.IsCode(err, domain.ErrCodeValidation) {
-		t.Fatalf("nested Read inside WithTx = %v, want ErrCodeValidation", err)
+	// Context-propagated non-reentrancy fails fast in O(1) without stack inspection.
+	activeCtx := WithActiveTxContext(ctx)
+	if err := st.Read(activeCtx, domain.DefaultTenantID, func(tenant.Repos) error { return nil }); !domain.IsCode(err, domain.ErrCodeValidation) {
+		t.Fatalf("nested Read with WithActiveTxContext = %v, want ErrCodeValidation", err)
 	}
-	if err := st.System(ctx, func(system.Repos) error {
-		return st.System(ctx, func(system.Repos) error { return nil })
-	}); !domain.IsCode(err, domain.ErrCodeValidation) {
-		t.Fatalf("nested System inside System = %v, want ErrCodeValidation", err)
+	if err := st.WithTx(activeCtx, domain.DefaultTenantID, func(tenant.Repos) error { return nil }); !domain.IsCode(err, domain.ErrCodeValidation) {
+		t.Fatalf("nested WithTx with WithActiveTxContext = %v, want ErrCodeValidation", err)
+	}
+	if err := st.System(activeCtx, func(system.Repos) error { return nil }); !domain.IsCode(err, domain.ErrCodeValidation) {
+		t.Fatalf("nested System with WithActiveTxContext = %v, want ErrCodeValidation", err)
 	}
 }
 
@@ -352,6 +352,22 @@ func TestRetryPostgresStartup(t *testing.T) {
 	}
 	if attempts != 3 {
 		t.Fatalf("attempts = %d, want 3", attempts)
+	}
+
+	// Permanent auth/config errors MUST fail fast on attempt 1 instead of retrying.
+	for _, permErr := range []string{
+		`failed to connect: FATAL: password authentication failed for user "ao_app" (SQLSTATE 28P01)`,
+		`failed to connect: FATAL: database "ao_missing" does not exist (SQLSTATE 3D000)`,
+		`failed to connect: FATAL: no pg_hba.conf entry for host (SQLSTATE 28000)`,
+	} {
+		permAttempts := 0
+		gotErr := retryPostgresStartup(ctx, 2*time.Second, 10*time.Millisecond, func(context.Context) error {
+			permAttempts++
+			return errors.New(permErr)
+		})
+		if gotErr == nil || permAttempts != 1 {
+			t.Fatalf("permanent error %q: attempts=%d err=%v, want 1 attempt fail-fast", permErr, permAttempts, gotErr)
+		}
 	}
 }
 

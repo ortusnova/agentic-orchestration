@@ -111,6 +111,10 @@ func (r *ExecutionRepo) RecordDelivery(ctx context.Context, d domain.Delivery) (
 	}
 	nowEpoch := timeToEpoch(r.now())
 
+	metaJSON, err := marshalJSONObj(d.Metadata)
+	if err != nil {
+		return domain.Delivery{}, false, err
+	}
 	res, err := r.dbtx.ExecContext(
 		ctx,
 		r.rebind(`
@@ -124,7 +128,7 @@ func (r *ExecutionRepo) RecordDelivery(ctx context.Context, d domain.Delivery) (
 		tid, strings.TrimSpace(d.Project), planKey, changeName, storyID, string(forgeKind), repo, d.PRNumber, prRef,
 		strings.TrimSpace(d.PRURL), strings.TrimSpace(d.PRTitle), strings.TrimSpace(d.HeadBranch),
 		strings.TrimSpace(d.MergeCommitSHA), string(d.Attribution), string(d.Source),
-		strings.TrimSpace(d.DeliveryID), strings.TrimSpace(d.MergedAt), nowEpoch, marshalJSONObj(d.Metadata),
+		strings.TrimSpace(d.DeliveryID), strings.TrimSpace(d.MergedAt), nowEpoch, metaJSON,
 	)
 	if err != nil {
 		return domain.Delivery{}, false, fmt.Errorf("record delivery: %w", err)
@@ -291,6 +295,10 @@ func (r *ExecutionRepo) CreateAttentionItem(ctx context.Context, item domain.Att
 	sev := domain.NormalizeSeverity(string(item.Severity))
 	nowEpoch := timeToEpoch(r.now())
 
+	metaJSON, err := marshalJSONObj(item.Metadata)
+	if err != nil {
+		return domain.AttentionItem{}, false, err
+	}
 	res, err := r.dbtx.ExecContext(
 		ctx,
 		r.rebind(`
@@ -304,7 +312,7 @@ func (r *ExecutionRepo) CreateAttentionItem(ctx context.Context, item domain.Att
 		strings.TrimSpace(item.Summary), string(mode), strings.TrimSpace(item.DecisionCommand),
 		strings.TrimSpace(item.WorkstreamID), gid, strings.TrimSpace(item.Project),
 		strings.TrimSpace(item.Environment), strings.TrimSpace(item.URL),
-		strings.TrimSpace(item.DedupKey), marshalJSONObj(item.Metadata), nowEpoch, nowEpoch,
+		strings.TrimSpace(item.DedupKey), metaJSON, nowEpoch, nowEpoch,
 	)
 	if err != nil {
 		return domain.AttentionItem{}, false, fmt.Errorf("insert attention_item %q: %w", iid, err)
@@ -484,6 +492,10 @@ func (r *ExecutionRepo) ReconcileBacklogItems(ctx context.Context, project strin
 			src = "openspec"
 		}
 
+		metaJSON, mErr := marshalJSONObj(it.Metadata)
+		if mErr != nil {
+			return ReconcileResult{}, mErr
+		}
 		if prev, ok := existing[iid]; !ok {
 			if _, execErr := r.dbtx.ExecContext(
 				ctx,
@@ -496,7 +508,7 @@ func (r *ExecutionRepo) ReconcileBacklogItems(ctx context.Context, project strin
 				`),
 				tid, iid, string(kind), src, string(sev), title, strings.TrimSpace(it.Summary),
 				string(mode), strings.TrimSpace(it.DecisionCommand), gid, proj,
-				strings.TrimSpace(it.URL), dedup, marshalJSONObj(it.Metadata), nowEpoch, nowEpoch,
+				strings.TrimSpace(it.URL), dedup, metaJSON, nowEpoch, nowEpoch,
 			); execErr != nil {
 				return ReconcileResult{}, fmt.Errorf("insert backlog item %q: %w", iid, execErr)
 			}
@@ -517,7 +529,7 @@ func (r *ExecutionRepo) ReconcileBacklogItems(ctx context.Context, project strin
 				`),
 				string(kind), src, string(sev), title, strings.TrimSpace(it.Summary),
 				string(mode), strings.TrimSpace(it.DecisionCommand), gid,
-				strings.TrimSpace(it.URL), dedup, marshalJSONObj(it.Metadata),
+				strings.TrimSpace(it.URL), dedup, metaJSON,
 				createdAt, nowEpoch, tid, iid,
 			); execErr != nil {
 				return ReconcileResult{}, fmt.Errorf("update backlog item %q: %w", iid, execErr)
@@ -583,6 +595,10 @@ func (r *ExecutionRepo) UpsertWorkstream(ctx context.Context, ws domain.Workstre
 	existing, err := r.GetWorkstream(ctx, wid)
 	switch {
 	case domain.IsCode(err, domain.ErrCodeNotFound):
+		metaJSON, mErr := marshalJSONObj(ws.Metadata)
+		if mErr != nil {
+			return domain.Workstream{}, mErr
+		}
 		if _, execErr := r.dbtx.ExecContext(
 			ctx,
 			r.rebind(`
@@ -597,7 +613,7 @@ func (r *ExecutionRepo) UpsertWorkstream(ctx context.Context, ws domain.Workstre
 			strings.TrimSpace(ws.PRRef), strings.TrimSpace(ws.WorkerHost), strings.TrimSpace(ws.SessionID),
 			strings.TrimSpace(ws.FlowID), strings.TrimSpace(ws.ParentWorkstreamID), strings.TrimSpace(ws.CurrentStage),
 			strings.TrimSpace(ws.GoalID), strings.TrimSpace(ws.StoryID),
-			marshalJSONObj(ws.Metadata), nowEpoch, nowEpoch, completedAt,
+			metaJSON, nowEpoch, nowEpoch, completedAt,
 		); execErr != nil {
 			return domain.Workstream{}, fmt.Errorf("insert workstream %q: %w", wid, execErr)
 		}
@@ -621,6 +637,10 @@ func (r *ExecutionRepo) UpsertWorkstream(ctx context.Context, ws domain.Workstre
 		if ws.Metadata != nil {
 			meta = ws.Metadata
 		}
+		metaJSON, mErr := marshalJSONObj(meta)
+		if mErr != nil {
+			return domain.Workstream{}, mErr
+		}
 		if _, execErr := r.dbtx.ExecContext(
 			ctx,
 			r.rebind(`
@@ -633,7 +653,7 @@ func (r *ExecutionRepo) UpsertWorkstream(ctx context.Context, ws domain.Workstre
 			`),
 			project, planKey, wsKind, string(status), repo, branch, prRef, workerHost, sessionID,
 			flowID, parentWSID, currentStage, goalID, storyID,
-			marshalJSONObj(meta), nowEpoch, completedAt, tid, wid,
+			metaJSON, nowEpoch, completedAt, tid, wid,
 		); execErr != nil {
 			return domain.Workstream{}, fmt.Errorf("update workstream %q: %w", wid, execErr)
 		}
@@ -771,6 +791,10 @@ func (r *ExecutionRepo) CreateGoal(ctx context.Context, goal domain.Goal) (domai
 			cleanTags = append(cleanTags, ct)
 		}
 	}
+	tagsJSON, err := marshalJSONSlice(cleanTags)
+	if err != nil {
+		return domain.Goal{}, err
+	}
 	nowEpoch := timeToEpoch(r.now())
 	if _, err := r.dbtx.ExecContext(
 		ctx,
@@ -780,7 +804,7 @@ func (r *ExecutionRepo) CreateGoal(ctx context.Context, goal domain.Goal) (domai
 			VALUES (?, ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, '')
 		`),
 		tid, gid, title, strings.TrimSpace(goal.Description), priority, strings.TrimSpace(goal.Project),
-		marshalJSONSlice(cleanTags), strings.TrimSpace(goal.CreatedBy), nowEpoch, nowEpoch,
+		tagsJSON, strings.TrimSpace(goal.CreatedBy), nowEpoch, nowEpoch,
 	); err != nil {
 		return domain.Goal{}, fmt.Errorf("insert ao_goal %q: %w", gid, err)
 	}
@@ -902,11 +926,15 @@ func scanDelivery(sc scanner) (domain.Delivery, error) {
 	if err != nil {
 		return domain.Delivery{}, err
 	}
+	meta, err := unmarshalJSONObj(metaRaw)
+	if err != nil {
+		return domain.Delivery{}, fmt.Errorf("decode delivery metadata: %w", err)
+	}
 	d.ForgeKind = domain.ForgeKind(forgeKind)
 	d.Attribution = domain.DeliveryAttribution(attr)
 	d.Source = domain.DeliverySource(src)
 	d.RecordedAt = epochToTime(recordedEpoch)
-	d.Metadata = unmarshalJSONObj(metaRaw)
+	d.Metadata = meta
 	return d, nil
 }
 
@@ -924,12 +952,16 @@ func scanAttentionItem(sc scanner) (domain.AttentionItem, error) {
 	if err != nil {
 		return domain.AttentionItem{}, err
 	}
+	meta, err := unmarshalJSONObj(metaRaw)
+	if err != nil {
+		return domain.AttentionItem{}, fmt.Errorf("decode attention_item metadata: %w", err)
+	}
 	it.Kind = domain.AttentionKind(kind)
 	it.Category = domain.AttentionCategory(cat)
 	it.Severity = domain.AttentionSeverity(sev)
 	it.Status = domain.AttentionStatus(status)
 	it.DecisionMode = domain.DecisionMode(mode)
-	it.Metadata = unmarshalJSONObj(metaRaw)
+	it.Metadata = meta
 	it.CreatedAt = epochToTime(createdEpoch)
 	it.UpdatedAt = epochToTime(updatedEpoch)
 	it.ResolvedAt = nullFloatToTimePtr(resolvedEpoch)
@@ -949,8 +981,12 @@ func scanWorkstream(sc scanner) (domain.Workstream, error) {
 	if err != nil {
 		return domain.Workstream{}, err
 	}
+	meta, err := unmarshalJSONObj(metaRaw)
+	if err != nil {
+		return domain.Workstream{}, fmt.Errorf("decode workstream metadata: %w", err)
+	}
 	ws.Status = domain.WorkstreamStatus(status)
-	ws.Metadata = unmarshalJSONObj(metaRaw)
+	ws.Metadata = meta
 	ws.CreatedAt = epochToTime(createdEpoch)
 	ws.UpdatedAt = epochToTime(updatedEpoch)
 	ws.CompletedAt = nullFloatToTimePtr(completedEpoch)
@@ -993,6 +1029,10 @@ func (r *ExecutionRepo) CreateExecutionAttempt(ctx context.Context, att domain.E
 	} else if domain.IsTerminalExecutionAttemptStatus(status) {
 		completedAt = timeToEpoch(now)
 	}
+	metaJSON, err := marshalJSONObj(att.Metadata)
+	if err != nil {
+		return domain.ExecutionAttempt{}, err
+	}
 	if _, err := r.dbtx.ExecContext(
 		ctx,
 		r.rebind(`
@@ -1006,7 +1046,7 @@ func (r *ExecutionRepo) CreateExecutionAttempt(ctx context.Context, att domain.E
 		strings.TrimSpace(att.SessionID), attemptNum, strings.TrimSpace(att.WorkflowRunID),
 		strings.TrimSpace(att.WorkerID), strings.TrimSpace(att.SandboxRuntime),
 		strings.TrimSpace(att.WorkClass), string(status), strings.TrimSpace(att.ErrorMessage),
-		marshalJSONObj(att.Metadata), timeToEpoch(startedAt), completedAt, timeToEpoch(now),
+		metaJSON, timeToEpoch(startedAt), completedAt, timeToEpoch(now),
 	); err != nil {
 		return domain.ExecutionAttempt{}, fmt.Errorf("insert execution_attempt %q: %w", id, err)
 	}
@@ -1145,8 +1185,12 @@ func scanExecutionAttempt(sc scanner) (domain.ExecutionAttempt, error) {
 	); err != nil {
 		return domain.ExecutionAttempt{}, err
 	}
+	meta, err := unmarshalJSONObj(metaRaw)
+	if err != nil {
+		return domain.ExecutionAttempt{}, fmt.Errorf("decode execution_attempt metadata: %w", err)
+	}
 	att.Status = domain.ExecutionAttemptStatus(status)
-	att.Metadata = unmarshalJSONObj(metaRaw)
+	att.Metadata = meta
 	att.StartedAt = epochToTime(startedEpoch)
 	att.CompletedAt = nullFloatToTimePtr(completedEpoch)
 	att.UpdatedAt = epochToTime(updatedEpoch)
@@ -1164,8 +1208,12 @@ func scanGoal(sc scanner) (domain.Goal, error) {
 	if err != nil {
 		return domain.Goal{}, err
 	}
+	tags, err := unmarshalJSONStringSlice(tagsRaw)
+	if err != nil {
+		return domain.Goal{}, fmt.Errorf("decode goal tags: %w", err)
+	}
 	g.Status = domain.GoalStatus(status)
-	g.Tags = unmarshalJSONStringSlice(tagsRaw)
+	g.Tags = tags
 	g.CreatedAt = epochToTime(createdEpoch)
 	g.UpdatedAt = epochToTime(updatedEpoch)
 	return g, nil

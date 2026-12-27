@@ -78,6 +78,10 @@ func (r *MeteringRepo) RecordUsage(ctx context.Context, rec domain.UsageRecord) 
 		return domain.UsageRecord{}, fmt.Errorf("check usage conflict: %w", err)
 	}
 
+	metaJSON, err := marshalJSONObj(rec.Metadata)
+	if err != nil {
+		return domain.UsageRecord{}, err
+	}
 	if _, err := r.dbtx.ExecContext(
 		ctx,
 		r.rebind(`
@@ -99,7 +103,7 @@ func (r *MeteringRepo) RecordUsage(ctx context.Context, rec domain.UsageRecord) 
 		rec.CachedTokens,
 		rec.CostUSD,
 		timeToEpoch(recordedAt),
-		marshalJSONObj(rec.Metadata),
+		metaJSON,
 	); err != nil {
 		return domain.UsageRecord{}, fmt.Errorf("insert usage_record %q: %w", id, err)
 	}
@@ -409,8 +413,12 @@ func scanUsageRecord(sc scanner) (domain.UsageRecord, error) {
 	); err != nil {
 		return domain.UsageRecord{}, err
 	}
+	meta, err := unmarshalJSONObj(metaRaw)
+	if err != nil {
+		return domain.UsageRecord{}, fmt.Errorf("decode usage_record metadata: %w", err)
+	}
 	rec.RecordedAt = epochToTime(recordedEpoch)
-	rec.Metadata = unmarshalJSONObj(metaRaw)
+	rec.Metadata = meta
 	return rec, nil
 }
 
