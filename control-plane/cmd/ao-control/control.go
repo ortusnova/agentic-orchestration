@@ -587,13 +587,15 @@ func buildControlRuntime(
 		_ = json.NewEncoder(w).Encode(map[string]any{"provider_routes": routes})
 	})
 	apihttp.RegisterRemoteTaskRoutes(mux, auth, remoteTasks)
+	goalGateSvc := service.NewGoalGateService(st)
 	apihttp.RegisterAORoutes(mux, auth, apihttp.AORouteDeps{
 		Store:                  st,
+		GoalGateService:        goalGateSvc,
 		Relay:                  newHTTPWorkstreamRelay(st),
 		RemoteTasks:            remoteTasks,
 		RequireMFAForApprovals: cfg.RequireMFA,
 		RequireReasonOnReject:  cfg.RequireReasonOnReject,
-		OnGateResolved:         newOnGateResolvedHandler(st, log),
+		OnGateResolved:         newOnGateResolvedHandler(goalGateSvc, log),
 		Redactor:               redactor,
 		Logger:                 log,
 	})

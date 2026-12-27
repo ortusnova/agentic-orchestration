@@ -241,3 +241,220 @@ func TestGoalGateService_PrincipalTenantBindingFailsClosed(t *testing.T) {
 		t.Fatalf("verify tenantA state: %v", err)
 	}
 }
+
+func TestGoalGateService_AdvanceWorkstreamOnGateResolved_FlowHITLAndIsolation(t *testing.T) {
+	ctx := context.Background()
+	st := openServiceStore(t)
+	tenantA := domain.TenantID("tenant-a")
+	tenantB := domain.TenantID("tenant-b")
+	seedServiceTenants(t, st, tenantA, tenantB)
+	svc := service.NewGoalGateService(st)
+
+	// Invalid / empty tenant ID must fail closed even on non-approved decisions.
+	if err := svc.AdvanceWorkstreamOnGateResolved(ctx, "", store.GateResolution{
+		Decision: domain.DecisionReject,
+	}); !domain.IsCode(err, domain.ErrCodeValidation) {
+		t.Fatalf("empty tenant AdvanceWorkstreamOnGateResolved err = %v, want ErrCodeValidation", err)
+	}
+
+	// Seed a 3-stage WorkstreamFlow, an active workstream at "plan", and a
+	// deferred HITL approval in tenantA.
+	var flowA domain.WorkstreamFlow
+	if err := st.WithTx(ctx, tenantA, func(repos store.Repos) error {
+		var err error
+		flowA, err = repos.Catalog.CreateFlow(ctx, domain.WorkstreamFlow{
+			Slug:      "feature-delivery",
+			Name:      "Feature Delivery",
+			WorkClass: "autonomous-feature",
+			Enabled:   true,
+			Steps: []domain.FlowStep{
+				{ID: "plan", Name: "Plan", Kind: "agent", WorkClass: "autonomous-feature"},
+				{ID: "verify", Name: "Verify", Kind: "agent", WorkClass: "ci-rehearsal"},
+				{ID: "ship", Name: "Ship", Kind: "agent"},
+			},
+		})
+		if err != nil {
+			return err
+		}
+		if _, err := repos.Execution.UpsertWorkstream(ctx, domain.Workstream{
+			ID:           "ws-flow-multi",
+			FlowID:       flowA.ID,
+			CurrentStage: "plan",
+			Status:       domain.WorkstreamStatusRunning,
+			Project:      "core",
+		}); err != nil {
+			return err
+		}
+		if _, err := repos.Approvals.CreateHITLApproval(ctx, domain.HITLApproval{
+			ID:                 "hitl-spawn-1",
+			RequestedWorkClass: "ops-repair",
+			CallerWorkClass:    "autonomous-feature",
+			Title:              "Resume ops child",
+			Repository:         "acme/app-a",
+			ParentWorkstreamID: "ws-parent-a",
+			TargetPaths:        []string{"deploy/prod.yaml"},
+		}); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed tenantA fixtures: %v", err)
+	}
+
+	// Rejected gate decision is a no-op: stage, status, and attempts stay unchanged.
+	if err := svc.AdvanceWorkstreamOnGateResolved(ctx, tenantA, store.GateResolution{
+		GateID:      "gate-rej-1",
+		Decision:    domain.DecisionReject,
+		HITLSettled: true,
+		Item:        domain.AttentionItem{WorkstreamID: "ws-flow-multi"},
+		Approval:    domain.ApprovalRecord{Principal: "approver-a"},
+	}); err != nil {
+		t.Fatalf("AdvanceWorkstreamOnGateResolved(reject): %v", err)
+	}
+	wsAfterReject, err := svc.GetWorkstream(ctx, tenantA, "ws-flow-multi")
+	if err != nil {
+		t.Fatalf("GetWorkstream after reject: %v", err)
+	}
+	if wsAfterReject.CurrentStage != "plan" || wsAfterReject.Status != domain.WorkstreamStatusRunning {
+		t.Fatalf("rejected decision mutated workstream: %+v", wsAfterReject)
+	}
+
+	// Cross-tenant call under tenantB cannot advance tenantA's workstream.
+	if err := svc.AdvanceWorkstreamOnGateResolved(ctx, tenantB, store.GateResolution{
+		GateID:   "gate-cross-tenant",
+		Decision: domain.DecisionApprove,
+		Item:     domain.AttentionItem{WorkstreamID: "ws-flow-multi"},
+		Approval: domain.ApprovalRecord{Principal: "approver-b"},
+	}); err != nil {
+		t.Fatalf("cross-tenant flow advance err = %v, want nil (not found in tenantB)", err)
+	}
+	wsStillPlan, err := svc.GetWorkstream(ctx, tenantA, "ws-flow-multi")
+	if err != nil {
+		t.Fatalf("GetWorkstream(tenantA) after tenantB call: %v", err)
+	}
+	if wsStillPlan.CurrentStage != "plan" {
+		t.Fatalf("cross-tenant call mutated tenantA stage to %q, want plan", wsStillPlan.CurrentStage)
+	}
+
+	// Cross-tenant HITL settle under tenantB fails closed (cannot read tenantA HITL).
+	if err := svc.AdvanceWorkstreamOnGateResolved(ctx, tenantB, store.GateResolution{
+		GateID:      "hitl-spawn-1",
+		Decision:    domain.DecisionApprove,
+		HITLSettled: true,
+		Approval:    domain.ApprovalRecord{Principal: "approver-b"},
+	}); !domain.IsCode(err, domain.ErrCodeNotFound) {
+		t.Fatalf("cross-tenant HITL resume err = %v, want ErrCodeNotFound", err)
+	}
+
+	// Step 1 -> Step 2 ("plan" -> "verify") + atomic HITL child workstream resume.
+	if err := svc.AdvanceWorkstreamOnGateResolved(ctx, tenantA, store.GateResolution{
+		GateID:          "hitl-spawn-1",
+		Decision:        domain.DecisionApprove,
+		HITLSettled:     true,
+		ApprovalAuditID: 11,
+		GateAuditID:     12,
+		Item:            domain.AttentionItem{WorkstreamID: "ws-flow-multi"},
+		Approval:        domain.ApprovalRecord{Principal: "approver-a"},
+	}); err != nil {
+		t.Fatalf("AdvanceWorkstreamOnGateResolved(plan->verify + HITL): %v", err)
+	}
+
+	if err := st.Read(ctx, tenantA, func(repos store.Repos) error {
+		resumed, err := repos.Execution.GetWorkstream(ctx, "ws-resumed-hitl-spawn-1")
+		if err != nil {
+			return err
+		}
+		if resumed.Status != domain.WorkstreamStatusQueued || resumed.ParentWorkstreamID != "ws-parent-a" || resumed.CurrentStage != "execute" {
+			t.Fatalf("unexpected resumed HITL workstream: %+v", resumed)
+		}
+		resumedAttempts, err := repos.Execution.ListExecutionAttempts(ctx, store.ExecutionAttemptFilter{WorkstreamID: resumed.ID.String()})
+		if err != nil || len(resumedAttempts) != 1 || resumedAttempts[0].WorkClass != "ops-repair" {
+			t.Fatalf("unexpected resumed HITL attempts = (%+v, %v)", resumedAttempts, err)
+		}
+
+		ws, err := repos.Execution.GetWorkstream(ctx, "ws-flow-multi")
+		if err != nil {
+			return err
+		}
+		if ws.CurrentStage != "verify" || ws.Status != domain.WorkstreamStatusRunning {
+			t.Fatalf("stage 1->2 mismatch: stage=%q status=%q", ws.CurrentStage, ws.Status)
+		}
+		if ws.Metadata["last_gate_approved_id"] != "hitl-spawn-1" || ws.Metadata["last_gate_approved_by"] != "approver-a" {
+			t.Fatalf("unexpected workstream metadata: %+v", ws.Metadata)
+		}
+		attempts, err := repos.Execution.ListExecutionAttempts(ctx, store.ExecutionAttemptFilter{WorkstreamID: "ws-flow-multi"})
+		if err != nil || len(attempts) != 1 {
+			t.Fatalf("attempts after stage 1->2 = (%d, %v), want 1", len(attempts), err)
+		}
+		if attempts[0].WorkClass != "ci-rehearsal" || attempts[0].AttemptNumber != 1 {
+			t.Fatalf("stage 2 attempt mismatch: %+v", attempts[0])
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify stage 1->2: %v", err)
+	}
+
+	// Step 2 -> Step 3 ("verify" -> "ship"), inherits flow default WorkClass.
+	if err := svc.AdvanceWorkstreamOnGateResolved(ctx, tenantA, store.GateResolution{
+		GateID:   "gate-verify-ok",
+		Decision: domain.DecisionApprove,
+		Item:     domain.AttentionItem{WorkstreamID: "ws-flow-multi"},
+		Approval: domain.ApprovalRecord{Principal: "approver-a"},
+	}); err != nil {
+		t.Fatalf("AdvanceWorkstreamOnGateResolved(verify->ship): %v", err)
+	}
+	if err := st.Read(ctx, tenantA, func(repos store.Repos) error {
+		ws, err := repos.Execution.GetWorkstream(ctx, "ws-flow-multi")
+		if err != nil {
+			return err
+		}
+		if ws.CurrentStage != "ship" || ws.Status != domain.WorkstreamStatusRunning {
+			t.Fatalf("stage 2->3 mismatch: stage=%q status=%q", ws.CurrentStage, ws.Status)
+		}
+		attempts, err := repos.Execution.ListExecutionAttempts(ctx, store.ExecutionAttemptFilter{WorkstreamID: "ws-flow-multi"})
+		if err != nil || len(attempts) != 2 {
+			t.Fatalf("attempts after stage 2->3 = (%d, %v), want 2", len(attempts), err)
+		}
+		var foundSecond bool
+		for _, att := range attempts {
+			if att.AttemptNumber == 2 {
+				foundSecond = true
+				if att.WorkClass != "autonomous-feature" || att.Metadata["current_stage"] != "ship" {
+					t.Fatalf("stage 3 attempt mismatch: %+v", att)
+				}
+			}
+		}
+		if !foundSecond {
+			t.Fatalf("expected attempt_number=2 in %+v", attempts)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify stage 2->3: %v", err)
+	}
+
+	// Final stage ("ship") -> completed, sets CompletedAt, queues no extra attempt.
+	if err := svc.AdvanceWorkstreamOnGateResolved(ctx, tenantA, store.GateResolution{
+		GateID:   "gate-ship-ok",
+		Decision: domain.DecisionApprove,
+		Item:     domain.AttentionItem{WorkstreamID: "ws-flow-multi"},
+		Approval: domain.ApprovalRecord{Principal: "approver-a"},
+	}); err != nil {
+		t.Fatalf("AdvanceWorkstreamOnGateResolved(ship->completed): %v", err)
+	}
+	if err := st.Read(ctx, tenantA, func(repos store.Repos) error {
+		ws, err := repos.Execution.GetWorkstream(ctx, "ws-flow-multi")
+		if err != nil {
+			return err
+		}
+		if ws.CurrentStage != "ship" || ws.Status != domain.WorkstreamStatusCompleted || ws.CompletedAt == nil {
+			t.Fatalf("final stage completion mismatch: %+v", ws)
+		}
+		attempts, err := repos.Execution.ListExecutionAttempts(ctx, store.ExecutionAttemptFilter{WorkstreamID: "ws-flow-multi"})
+		if err != nil || len(attempts) != 2 {
+			t.Fatalf("attempts after completion = (%d, %v), want 2 (no extra attempt)", len(attempts), err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify completion: %v", err)
+	}
+}

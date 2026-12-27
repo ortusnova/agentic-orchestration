@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"strings"
+	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
@@ -214,6 +215,182 @@ func (s *GoalGateService) DecideGate(ctx context.Context, tid domain.TenantID, p
 		return GateDecisionResult{}, err
 	}
 	return out, nil
+}
+
+// AdvanceWorkstreamOnGateResolved performs post-approval workstream progression
+// atomically inside a single tenant-scoped transaction:
+//  1. When a deferred HITLApproval was settled as approved, it creates/resumes
+//     the deferred child workstream and queues its initial execution attempt.
+//  2. When the resolved gate is attached to a workstream executing a
+//     WorkstreamFlow, it advances current_stage to the next flow step (or marks
+//     the workstream completed after the final stage) and queues the next
+//     execution attempt while running.
+//
+// Non-approved decisions are a no-op after fail-closed tenant validation.
+func (s *GoalGateService) AdvanceWorkstreamOnGateResolved(
+	ctx context.Context,
+	tid domain.TenantID,
+	res store.GateResolution,
+) error {
+	if err := s.checkStore(); err != nil {
+		return err
+	}
+	cleanTID := tid.Normalized()
+	if err := cleanTID.Validate(); err != nil {
+		return err
+	}
+	if res.Decision != domain.DecisionApprove {
+		return nil
+	}
+	hasHITL := res.HITLSettled && strings.TrimSpace(res.GateID) != ""
+	wsID := res.Item.WorkstreamID.Normalized().String()
+	if !hasHITL && wsID == "" {
+		return nil
+	}
+	now := time.Now().UTC()
+
+	return s.store.WithTx(ctx, cleanTID, func(repos store.Repos) error {
+		if hasHITL {
+			if err := resumeApprovedHITLWorkstream(ctx, repos, res, now); err != nil {
+				return err
+			}
+		}
+		if wsID != "" {
+			if err := advanceWorkstreamFlowStage(ctx, repos, wsID, res, now); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func resumeApprovedHITLWorkstream(
+	ctx context.Context,
+	repos store.Repos,
+	res store.GateResolution,
+	now time.Time,
+) error {
+	hitl, err := repos.Approvals.GetHITLApproval(ctx, strings.TrimSpace(res.GateID))
+	if err != nil {
+		return err
+	}
+	childWSID := domain.WorkstreamID("ws-resumed-" + hitl.ID)
+	kind := firstNonEmptyString(hitl.RequestedWorkClass, "engineering")
+	meta := map[string]any{
+		"resumed_from_hitl_id": hitl.ID,
+		"workclass_id":         hitl.RequestedWorkClass,
+		"caller_workclass":     hitl.CallerWorkClass,
+		"title":                hitl.Title,
+		"target_paths":         hitl.TargetPaths,
+		"approved_by":          res.Approval.Principal,
+		"approval_audit_id":    res.ApprovalAuditID,
+		"gate_audit_id":        res.GateAuditID,
+	}
+	if _, err := repos.Execution.UpsertWorkstream(ctx, domain.Workstream{
+		ID:                 childWSID,
+		Kind:               kind,
+		Status:             domain.WorkstreamStatusQueued,
+		Repository:         hitl.Repository,
+		ParentWorkstreamID: hitl.ParentWorkstreamID,
+		CurrentStage:       "execute",
+		Metadata:           meta,
+	}); err != nil {
+		return err
+	}
+	_, err = repos.Execution.CreateExecutionAttempt(ctx, domain.ExecutionAttempt{
+		WorkstreamID:  childWSID,
+		AttemptNumber: 1,
+		WorkClass:     hitl.RequestedWorkClass,
+		Status:        domain.ExecutionAttemptQueued,
+		StartedAt:     now,
+		Metadata: map[string]any{
+			"resumed_from_hitl_id": hitl.ID,
+			"approved_by":          res.Approval.Principal,
+		},
+	})
+	return err
+}
+
+func advanceWorkstreamFlowStage(
+	ctx context.Context,
+	repos store.Repos,
+	wsID string,
+	res store.GateResolution,
+	now time.Time,
+) error {
+	ws, err := repos.Execution.GetWorkstream(ctx, wsID)
+	if err != nil {
+		if domain.IsCode(err, domain.ErrCodeNotFound) {
+			return nil
+		}
+		return err
+	}
+	if ws.FlowID.IsEmpty() {
+		return nil
+	}
+	flow, err := repos.Catalog.GetFlow(ctx, ws.FlowID.String())
+	if err != nil {
+		if domain.IsCode(err, domain.ErrCodeNotFound) {
+			return nil
+		}
+		return err
+	}
+	nextStage := ""
+	nextStatus := domain.WorkstreamStatusRunning
+	nextWC := flow.WorkClass
+	if len(flow.Steps) > 0 {
+		curIdx := -1
+		for i, step := range flow.Steps {
+			if step.ID == ws.CurrentStage || step.Name == ws.CurrentStage {
+				curIdx = i
+				break
+			}
+		}
+		if curIdx+1 < len(flow.Steps) {
+			step := flow.Steps[curIdx+1]
+			nextStage = step.ID
+			if step.WorkClass != "" {
+				nextWC = step.WorkClass
+			}
+		} else {
+			nextStage = ws.CurrentStage
+			nextStatus = domain.WorkstreamStatusCompleted
+		}
+	}
+	ws.CurrentStage = nextStage
+	ws.Status = nextStatus
+	if ws.Metadata == nil {
+		ws.Metadata = map[string]any{}
+	}
+	ws.Metadata["last_gate_approved_id"] = res.GateID
+	ws.Metadata["last_gate_approved_by"] = res.Approval.Principal
+	if nextStatus == domain.WorkstreamStatusCompleted {
+		ws.CompletedAt = &now
+	}
+	if _, err := repos.Execution.UpsertWorkstream(ctx, ws); err != nil {
+		return err
+	}
+	if nextStatus == domain.WorkstreamStatusRunning {
+		existing, err := repos.Execution.ListExecutionAttempts(ctx, store.ExecutionAttemptFilter{WorkstreamID: ws.ID.String()})
+		if err != nil {
+			return err
+		}
+		_, err = repos.Execution.CreateExecutionAttempt(ctx, domain.ExecutionAttempt{
+			WorkstreamID:  ws.ID,
+			StoryID:       ws.StoryID,
+			AttemptNumber: len(existing) + 1,
+			WorkClass:     nextWC,
+			Status:        domain.ExecutionAttemptQueued,
+			StartedAt:     now,
+			Metadata: map[string]any{
+				"flow_id":       ws.FlowID.String(),
+				"current_stage": nextStage,
+				"gate_id":       res.GateID,
+			},
+		})
+		return err
+	}
+	return nil
 }
 
 // GetWorkstream fetches a tenant-scoped Workstream by ID.

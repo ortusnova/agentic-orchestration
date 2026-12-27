@@ -21,6 +21,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpgateway"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	apihttp "github.com/ortusnova/agentic-orchestration/control-plane/internal/api/http"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/filespolicy"
@@ -104,13 +105,14 @@ type extendedHarness struct {
 	webhookForgeSvc *apihttp.ForgeSyncService
 	webhookSecrets  map[string]string // tenant -> HMAC secret
 
-	flowIDs         map[string]string // "tenant:slug" -> id
-	storyIDs        map[string]string // "tenant:storyKey" -> id
-	sessionIDs      map[string]string // tenant -> id
-	lastWebhookRec  *httptest.ResponseRecorder
-	lastWebhookID   string
-	lastWebhookRepo string
-	lastWebhookBody []byte
+	flowIDs            map[string]string // "tenant:slug" -> id
+	storyIDs           map[string]string // "tenant:storyKey" -> id
+	sessionIDs         map[string]string // tenant -> id
+	lastGateAdvanceErr error
+	lastWebhookRec     *httptest.ResponseRecorder
+	lastWebhookID      string
+	lastWebhookRepo    string
+	lastWebhookBody    []byte
 }
 
 func (e *extendedHarness) cleanup() {
@@ -376,6 +378,23 @@ func (h *realHarness) initExtendedComponents(ctx context.Context, auth *apihttp.
 	ext.webhookForgeSvc = whSvc
 	apihttp.RegisterForgeSyncRoutes(h.mux, auth, whSvc)
 
+	// 6. Mount real AORoutes (/api/ao/*) with GoalGateService and live
+	//    OnGateResolved -> GoalGateService.AdvanceWorkstreamOnGateResolved wiring.
+	goalGateSvc := service.NewGoalGateService(h.st)
+	apihttp.RegisterAORoutes(h.mux, auth, apihttp.AORouteDeps{
+		Store:                  h.st,
+		GoalGateService:        goalGateSvc,
+		RequireMFAForApprovals: true,
+		OnGateResolved: func(cbCtx context.Context, res store.GateResolution) {
+			p, ok := apihttp.PrincipalFromContext(cbCtx)
+			if !ok || p.TenantID.IsEmpty() {
+				ext.lastGateAdvanceErr = fmt.Errorf("missing verified principal tenant in OnGateResolved callback")
+				return
+			}
+			ext.lastGateAdvanceErr = goalGateSvc.AdvanceWorkstreamOnGateResolved(cbCtx, p.TenantID, res)
+		},
+	})
+
 	_ = ctx
 	h.ext = ext
 	return nil
@@ -533,6 +552,118 @@ func (h *realHarness) assertFlowIsolated(slug, ownerTenant, otherTenant string) 
 		ListPath:    "/api/v1/flows",
 		ListKey:     "flows",
 		VerifyOwner: true,
+	})
+}
+
+func (h *realHarness) seedFlowWorkstreamWithGate(ctx context.Context, tenant, wsID, flowSlug, stage, gateID string) error {
+	flowID := h.ext.flowIDs[tenant+":"+flowSlug]
+	if flowID == "" {
+		return fmt.Errorf("unknown flow %s for %s", flowSlug, tenant)
+	}
+	return h.st.WithTx(ctx, domain.TenantID(tenant), func(repos store.Repos) error {
+		if _, err := repos.Execution.UpsertWorkstream(ctx, domain.Workstream{
+			ID:           domain.WorkstreamID(wsID),
+			FlowID:       domain.FlowID(flowID),
+			CurrentStage: stage,
+			Status:       domain.WorkstreamStatusRunning,
+			Project:      "core",
+		}); err != nil {
+			return err
+		}
+		_, _, err := repos.Execution.CreateAttentionItem(ctx, domain.AttentionItem{
+			ID:           "att-" + gateID,
+			Kind:         domain.AttentionKindHITLGate,
+			Title:        "Gate for " + wsID,
+			DecisionMode: domain.DecisionModeRuntimeHITL,
+			GateID:       gateID,
+			WorkstreamID: domain.WorkstreamID(wsID),
+			Project:      "core",
+		})
+		return err
+	})
+}
+
+func (h *realHarness) assertGateApprovalRejected(gateID, tenant string, wantCode int) error {
+	code, doc, err := h.proxyAPICall(
+		http.MethodPost,
+		"/api/ao/gates/"+gateID+"/decision",
+		tenant,
+		"approver-"+tenant,
+		"operators,approvers",
+		"pwd,mfa",
+		map[string]any{
+			"decision": "approve",
+			"reason":   "cross-tenant probe",
+		},
+	)
+	if err != nil {
+		return err
+	}
+	if code != wantCode {
+		return fmt.Errorf("POST /api/ao/gates/%s/decision as %s returned HTTP %d, want %d (%v)", gateID, tenant, code, wantCode, doc)
+	}
+	return nil
+}
+
+func (h *realHarness) mfaApproverApprovesGate(tenant, gateID string) error {
+	h.ext.lastGateAdvanceErr = nil
+	code, doc, err := h.proxyAPICall(
+		http.MethodPost,
+		"/api/ao/gates/"+gateID+"/decision",
+		tenant,
+		"approver-"+tenant,
+		"operators,approvers",
+		"pwd,mfa",
+		map[string]any{
+			"decision": "approve",
+			"reason":   "verified stage approval",
+		},
+	)
+	if err != nil {
+		return err
+	}
+	if code != http.StatusOK {
+		return fmt.Errorf("POST /api/ao/gates/%s/decision for %s returned HTTP %d (%v)", gateID, tenant, code, doc)
+	}
+	if h.ext.lastGateAdvanceErr != nil {
+		return fmt.Errorf("OnGateResolved failed for gate %s (%s): %w", gateID, tenant, h.ext.lastGateAdvanceErr)
+	}
+	return nil
+}
+
+func (h *realHarness) assertWorkstreamStageAndAttempts(ctx context.Context, wsID, tenant, wantStage, wantStatus string, wantMinAttempts int, exactAttempts bool) error {
+	return h.st.Read(ctx, domain.TenantID(tenant), func(repos store.Repos) error {
+		ws, err := repos.Execution.GetWorkstream(ctx, wsID)
+		if err != nil {
+			return err
+		}
+		if ws.CurrentStage != wantStage || string(ws.Status) != wantStatus {
+			return fmt.Errorf("workstream %s (%s) = stage %q status %q, want stage %q status %q",
+				wsID, tenant, ws.CurrentStage, ws.Status, wantStage, wantStatus)
+		}
+		attempts, err := repos.Execution.ListExecutionAttempts(ctx, store.ExecutionAttemptFilter{WorkstreamID: wsID})
+		if err != nil {
+			return err
+		}
+		if exactAttempts {
+			if len(attempts) != wantMinAttempts {
+				return fmt.Errorf("workstream %s (%s) execution attempts = %d, want %d", wsID, tenant, len(attempts), wantMinAttempts)
+			}
+			return nil
+		}
+		if len(attempts) < wantMinAttempts {
+			return fmt.Errorf("workstream %s (%s) execution attempts = %d, want >= %d", wsID, tenant, len(attempts), wantMinAttempts)
+		}
+		latest := attempts[0]
+		for _, att := range attempts[1:] {
+			if att.AttemptNumber > latest.AttemptNumber {
+				latest = att
+			}
+		}
+		if gotStage, _ := latest.Metadata["current_stage"].(string); gotStage != wantStage {
+			return fmt.Errorf("workstream %s (%s) queued attempt current_stage = %q, want %q", wsID, tenant, gotStage, wantStage)
+		}
+		return nil
 	})
 }
 
@@ -1344,6 +1475,17 @@ func registerExtendedSteps(sc *godog.ScenarioContext, h *realHarness) {
 	sc.Step(`^tenant "([^"]*)" creates WorkstreamFlow "([^"]*)" with stages "([^"]*)" via the Control API$`, h.tenantCreatesFlow)
 	sc.Step(`^tenant "([^"]*)" updates WorkstreamFlow "([^"]*)" to stages "([^"]*)" via the Control API$`, h.tenantUpdatesFlow)
 	sc.Step(`^reading WorkstreamFlow "([^"]*)" for tenant "([^"]*)" returns stages "([^"]*)"$`, h.assertFlowStages)
+	sc.Step(`^tenant "([^"]*)" has running workstream "([^"]*)" on WorkstreamFlow "([^"]*)" at stage "([^"]*)" with pending gate "([^"]*)"$`, h.seedFlowWorkstreamWithGate)
+	sc.Step(`^approving gate "([^"]*)" as an MFA-verified approver in tenant "([^"]*)" is rejected with HTTP (\d+)$`, h.assertGateApprovalRejected)
+	sc.Step(`^an MFA-verified approver in tenant "([^"]*)" approves gate "([^"]*)" via the Control API$`, h.mfaApproverApprovesGate)
+	sc.Step(`^live workstream "([^"]*)" in tenant "([^"]*)" advances to stage "([^"]*)" with status "([^"]*)" and queues an execution attempt$`,
+		func(ctx context.Context, wsID, tenant, wantStage, wantStatus string) error {
+			return h.assertWorkstreamStageAndAttempts(ctx, wsID, tenant, wantStage, wantStatus, 1, false)
+		})
+	sc.Step(`^live workstream "([^"]*)" in tenant "([^"]*)" remains at stage "([^"]*)" with status "([^"]*)" and (\d+) execution attempts$`,
+		func(ctx context.Context, wsID, tenant, wantStage, wantStatus string, count int) error {
+			return h.assertWorkstreamStageAndAttempts(ctx, wsID, tenant, wantStage, wantStatus, count, true)
+		})
 	sc.Step(`^WorkstreamFlow "([^"]*)" owned by tenant "([^"]*)" is strictly isolated from tenant "([^"]*)"$`, h.assertFlowIsolated)
 
 	// 2. user_provider_connections (org vs personal scope)

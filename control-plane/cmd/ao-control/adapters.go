@@ -19,6 +19,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpgateway"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	apihttp "github.com/ortusnova/agentic-orchestration/control-plane/internal/api/http"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/cirehearsal"
@@ -1480,156 +1481,23 @@ func (a *canonicalCIRehearsalHatchetAdapter) WaitCIRehearsalWithProgress(
 // ---------------------------------------------------------------------------
 
 func newOnGateResolvedHandler(
-	st *store.Store,
+	svc *service.GoalGateService,
 	log *slog.Logger,
 ) func(ctx context.Context, res store.GateResolution) {
 	return func(ctx context.Context, res store.GateResolution) {
-		if st == nil || res.Decision != domain.DecisionApprove {
+		if svc == nil {
 			return
 		}
-		var tenantID domain.TenantID
-		if p, ok := apihttp.PrincipalFromContext(ctx); ok && !p.TenantID.IsEmpty() {
-			tenantID = p.TenantID.Normalized()
-		}
-		if tenantID.IsEmpty() {
+		p, ok := apihttp.PrincipalFromContext(ctx)
+		if !ok || p.TenantID.IsEmpty() {
 			return
 		}
-		now := time.Now().UTC()
-
-		// 1. If a deferred HITLApproval was settled as approved, create/resume
-		//    the deferred child workstream and record an execution attempt.
-		if res.HITLSettled && res.GateID != "" {
-			if err := st.WithTx(ctx, tenantID, func(repos store.Repos) error {
-				hitl, err := repos.Approvals.GetHITLApproval(ctx, res.GateID)
-				if err != nil {
-					return err
-				}
-				childWSID := "ws-resumed-" + hitl.ID
-				kind := firstNonEmpty(hitl.RequestedWorkClass, "engineering")
-				meta := map[string]any{
-					"resumed_from_hitl_id": hitl.ID,
-					"workclass_id":         hitl.RequestedWorkClass,
-					"caller_workclass":     hitl.CallerWorkClass,
-					"title":                hitl.Title,
-					"target_paths":         hitl.TargetPaths,
-					"approved_by":          res.Approval.Principal,
-					"approval_audit_id":    res.ApprovalAuditID,
-					"gate_audit_id":        res.GateAuditID,
-				}
-				_, err = repos.Execution.UpsertWorkstream(ctx, domain.Workstream{
-					ID:                 domain.WorkstreamID(childWSID),
-					Kind:               kind,
-					Status:             domain.WorkstreamStatusQueued,
-					Repository:         hitl.Repository,
-					ParentWorkstreamID: hitl.ParentWorkstreamID,
-					CurrentStage:       "execute",
-					Metadata:           meta,
-				})
-				if err != nil {
-					return err
-				}
-				_, err = repos.Execution.CreateExecutionAttempt(ctx, domain.ExecutionAttempt{
-					WorkstreamID:  domain.WorkstreamID(childWSID),
-					AttemptNumber: 1,
-					WorkClass:     hitl.RequestedWorkClass,
-					Status:        domain.ExecutionAttemptQueued,
-					StartedAt:     now,
-					Metadata: map[string]any{
-						"resumed_from_hitl_id": hitl.ID,
-						"approved_by":          res.Approval.Principal,
-					},
-				})
-				return err
-			}); err != nil && log != nil {
-				log.Warn("failed to resume HITL-approved workstream",
-					slog.String("tenant_id", string(tenantID)),
-					slog.String("gate_id", res.GateID),
-					slog.String("error", err.Error()),
-				)
-			}
-		}
-
-		// 2. If the gate is attached to a workstream executing a WorkstreamFlow,
-		//    advance current_stage to the next step (or mark completed).
-		wsID := res.Item.WorkstreamID.Normalized().String()
-		if wsID == "" {
-			return
-		}
-		if err := st.WithTx(ctx, tenantID, func(repos store.Repos) error {
-			ws, err := repos.Execution.GetWorkstream(ctx, wsID)
-			if err != nil {
-				if domain.IsCode(err, domain.ErrCodeNotFound) {
-					return nil
-				}
-				return err
-			}
-			if ws.FlowID.IsEmpty() {
-				return nil
-			}
-			flow, err := repos.Catalog.GetFlow(ctx, ws.FlowID.String())
-			if err != nil {
-				if domain.IsCode(err, domain.ErrCodeNotFound) {
-					return nil
-				}
-				return err
-			}
-			nextStage := ""
-			nextStatus := domain.WorkstreamStatusRunning
-			nextWC := flow.WorkClass
-			if len(flow.Steps) > 0 {
-				curIdx := -1
-				for i, step := range flow.Steps {
-					if step.ID == ws.CurrentStage || step.Name == ws.CurrentStage {
-						curIdx = i
-						break
-					}
-				}
-				if curIdx+1 < len(flow.Steps) {
-					step := flow.Steps[curIdx+1]
-					nextStage = step.ID
-					if step.WorkClass != "" {
-						nextWC = step.WorkClass
-					}
-				} else {
-					nextStage = ws.CurrentStage
-					nextStatus = domain.WorkstreamStatusCompleted
-				}
-			}
-			ws.CurrentStage = nextStage
-			ws.Status = nextStatus
-			if ws.Metadata == nil {
-				ws.Metadata = map[string]any{}
-			}
-			ws.Metadata["last_gate_approved_id"] = res.GateID
-			ws.Metadata["last_gate_approved_by"] = res.Approval.Principal
-			if nextStatus == domain.WorkstreamStatusCompleted {
-				ws.CompletedAt = &now
-			}
-			if _, err := repos.Execution.UpsertWorkstream(ctx, ws); err != nil {
-				return err
-			}
-			if nextStatus == domain.WorkstreamStatusRunning {
-				existing, _ := repos.Execution.ListExecutionAttempts(ctx, store.ExecutionAttemptFilter{WorkstreamID: ws.ID.String()})
-				_, err = repos.Execution.CreateExecutionAttempt(ctx, domain.ExecutionAttempt{
-					WorkstreamID:  ws.ID,
-					StoryID:       ws.StoryID,
-					AttemptNumber: len(existing) + 1,
-					WorkClass:     nextWC,
-					Status:        domain.ExecutionAttemptQueued,
-					StartedAt:     now,
-					Metadata: map[string]any{
-						"flow_id":       ws.FlowID.String(),
-						"current_stage": nextStage,
-						"gate_id":       res.GateID,
-					},
-				})
-				return err
-			}
-			return nil
-		}); err != nil && log != nil {
-			log.Warn("failed to advance workstream flow after gate approval",
+		tenantID := p.TenantID.Normalized()
+		if err := svc.AdvanceWorkstreamOnGateResolved(ctx, tenantID, res); err != nil && log != nil {
+			log.Warn("failed to advance workstream after gate resolution",
 				slog.String("tenant_id", string(tenantID)),
-				slog.String("workstream_id", wsID),
+				slog.String("gate_id", res.GateID),
+				slog.String("workstream_id", res.Item.WorkstreamID.Normalized().String()),
 				slog.String("error", err.Error()),
 			)
 		}

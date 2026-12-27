@@ -7,11 +7,18 @@ Feature: Write-to-Effect dataplane, governance, sessions, webhooks, and two-tena
   Background:
     Given a real multi-tenant control plane with isolated tenants "tenant-a" and "tenant-b"
 
-  Scenario: WorkstreamFlow created and updated via Control API persists stages and stays tenant-isolated
+  Scenario: WorkstreamFlow created and updated via Control API drives live gate-decision stage advancement and stays tenant-isolated
     When tenant "tenant-a" creates WorkstreamFlow "feature-delivery" with stages "plan,build" via the Control API
     Then reading WorkstreamFlow "feature-delivery" for tenant "tenant-a" returns stages "plan,build"
     When tenant "tenant-a" updates WorkstreamFlow "feature-delivery" to stages "plan,verify,ship" via the Control API
     Then reading WorkstreamFlow "feature-delivery" for tenant "tenant-a" returns stages "plan,verify,ship"
+    When tenant "tenant-b" creates WorkstreamFlow "release-flow" with stages "draft,publish" via the Control API
+    And tenant "tenant-a" has running workstream "ws-flow-a" on WorkstreamFlow "feature-delivery" at stage "plan" with pending gate "gate-flow-a"
+    And tenant "tenant-b" has running workstream "ws-flow-b" on WorkstreamFlow "release-flow" at stage "draft" with pending gate "gate-flow-b"
+    Then approving gate "gate-flow-a" as an MFA-verified approver in tenant "tenant-b" is rejected with HTTP 404
+    When an MFA-verified approver in tenant "tenant-a" approves gate "gate-flow-a" via the Control API
+    Then live workstream "ws-flow-a" in tenant "tenant-a" advances to stage "verify" with status "running" and queues an execution attempt
+    And live workstream "ws-flow-b" in tenant "tenant-b" remains at stage "draft" with status "running" and 0 execution attempts
     And WorkstreamFlow "feature-delivery" owned by tenant "tenant-a" is strictly isolated from tenant "tenant-b"
 
   Scenario: Provider connections enforce org vs personal scope isolation across users and tenants
