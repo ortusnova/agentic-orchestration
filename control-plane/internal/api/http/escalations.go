@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 )
 
@@ -351,16 +352,17 @@ func (b *PushoverEscalationBackend) Prepare(esc domain.Escalation, dedupKey stri
 
 // EscalationEmitterConfig configures EscalationEmitter.
 type EscalationEmitterConfig struct {
-	Backend     EscalationBackend
-	Store       EscalationDedupStore
-	HTTPClient  *http.Client
-	MaxRetries  int
-	BackoffBase time.Duration
-	BackoffMax  time.Duration
-	DedupTTL    time.Duration
-	Now         func() time.Time
-	Sleep       func(ctx context.Context, d time.Duration) error
-	Logger      *slog.Logger
+	Backend           EscalationBackend
+	Store             EscalationDedupStore
+	GovernanceService *service.GovernanceService
+	HTTPClient        *http.Client
+	MaxRetries        int
+	BackoffBase       time.Duration
+	BackoffMax        time.Duration
+	DedupTTL          time.Duration
+	Now               func() time.Time
+	Sleep             func(ctx context.Context, d time.Duration) error
+	Logger            *slog.Logger
 }
 
 // EscalationEmitter sends push notifications for newly created human-attention
@@ -368,7 +370,7 @@ type EscalationEmitterConfig struct {
 // store-backed deduplication.
 type EscalationEmitter struct {
 	backend     EscalationBackend
-	store       EscalationDedupStore
+	govSvc      *service.GovernanceService
 	client      *http.Client
 	maxRetries  int
 	backoffBase time.Duration
@@ -428,9 +430,13 @@ func NewEscalationEmitter(cfg EscalationEmitterConfig) (*EscalationEmitter, erro
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
+	govSvc := cfg.GovernanceService
+	if govSvc == nil && cfg.Store != nil {
+		govSvc = service.NewGovernanceService(cfg.Store)
+	}
 	return &EscalationEmitter{
 		backend:     cfg.Backend,
-		store:       cfg.Store,
+		govSvc:      govSvc,
 		client:      client,
 		maxRetries:  maxRetries,
 		backoffBase: backoffBase,
@@ -506,11 +512,11 @@ func (e *EscalationEmitter) Emit(ctx context.Context, esc domain.Escalation, eve
 		e.mu.Unlock()
 	}()
 
-	// Cross-restart deduplication backed by api_store attention_items: perform
-	// DB read WITHOUT holding e.mu so one tenant's slow store/webhook never
-	// stalls other tenants.
-	if e.store != nil && e.dedupTTL > 0 && tidErr == nil {
-		if dup := e.hasStoreDuplicate(ctx, tenantID, esc, key, now); dup {
+	// Cross-restart deduplication backed by GovernanceService attention_items:
+	// perform DB read WITHOUT holding e.mu so one tenant's slow store/webhook
+	// never stalls other tenants.
+	if e.govSvc != nil && e.dedupTTL > 0 && tidErr == nil {
+		if dup := e.govSvc.HasRecentEscalationDuplicate(ctx, tenantID, esc, key, now, e.dedupTTL); dup {
 			e.mu.Lock()
 			e.delivered[memKey] = now
 			e.mu.Unlock()
@@ -630,36 +636,6 @@ func (e *EscalationEmitter) Emit(ctx context.Context, esc domain.Escalation, eve
 		DedupKey:   key,
 		Error:      lastErr,
 	}
-}
-
-func (e *EscalationEmitter) hasStoreDuplicate(ctx context.Context, tenantID domain.TenantID, esc domain.Escalation, key string, now time.Time) bool {
-	var items []domain.AttentionItem
-	err := e.store.Read(ctx, tenantID, func(repos store.Repos) error {
-		var listErr error
-		items, listErr = repos.Execution.ListAttentionItems(ctx, store.AttentionFilter{
-			Kind:            esc.Kind,
-			Category:        domain.AttentionCategoryRuntime,
-			IncludeResolved: true,
-		})
-		return listErr
-	})
-	if err != nil {
-		return false
-	}
-	cutoff := now.Add(-e.dedupTTL)
-	for _, it := range items {
-		if it.ID == esc.ID {
-			continue
-		}
-		itKey := strings.TrimSpace(it.DedupKey)
-		if itKey == "" {
-			itKey = domain.Escalation{ID: it.ID, Kind: it.Kind, GateID: it.GateID, WorkstreamID: it.WorkstreamID, Title: it.Title}.EffectiveDedupKey()
-		}
-		if itKey == key && it.CreatedAt.After(cutoff) {
-			return true
-		}
-	}
-	return false
 }
 
 func (e *EscalationEmitter) doPost(ctx context.Context, post PreparedEscalationPost) (int, error) {

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/pkg/openspec"
 )
@@ -141,12 +142,11 @@ func ComputeBacklogProjection(
 	if err != nil {
 		return doc, err
 	}
-	err = st.Read(ctx, tenantID, func(repos store.Repos) error {
-		var projErr error
-		doc, projErr = computeBacklogProjectionFromRepos(ctx, repos, project, validationResult)
-		return projErr
-	})
-	return doc, err
+	snap, err := service.NewGovernanceService(st).LoadBacklogSnapshot(ctx, tenantID, project)
+	if err != nil {
+		return doc, err
+	}
+	return computeBacklogProjectionFromSnapshot(snap, project, validationResult), nil
 }
 
 func computeBacklogProjectionFromRepos(
@@ -155,24 +155,24 @@ func computeBacklogProjectionFromRepos(
 	project string,
 	validationResult *openspec.ValidationResult,
 ) (BacklogProjection, error) {
+	snap, err := service.LoadBacklogSnapshotFromRepos(ctx, repos, project)
+	if err != nil {
+		return EmptyBacklog(project), err
+	}
+	return computeBacklogProjectionFromSnapshot(snap, project, validationResult), nil
+}
+
+func computeBacklogProjectionFromSnapshot(
+	snap service.BacklogSnapshot,
+	project string,
+	validationResult *openspec.ValidationResult,
+) BacklogProjection {
 	doc := EmptyBacklog(project)
 
-	stories, err := repos.Work.ListStories(ctx, store.StoryFilter{Project: project, Limit: 2000})
-	if err != nil {
-		return doc, err
-	}
-	deps, err := repos.Work.ListStoryDependencies(ctx, "")
-	if err != nil {
-		return doc, err
-	}
-	deliveredKeys, err := repos.Execution.DeliveredPlanKeys(ctx, project)
-	if err != nil {
-		return doc, err
-	}
-	workstreams, err := repos.Execution.ListWorkstreams(ctx, store.WorkstreamFilter{Project: project})
-	if err != nil {
-		return doc, err
-	}
+	stories := snap.Stories
+	deps := snap.Dependencies
+	deliveredKeys := snap.DeliveredPlanKeys
+	workstreams := snap.Workstreams
 
 	doc.Offline = len(deliveredKeys) == 0
 
@@ -421,7 +421,7 @@ func computeBacklogProjectionFromRepos(
 		}
 	}
 
-	return doc, nil
+	return doc
 }
 
 func backlogItemFromStory(s domain.Story) BacklogStoryItem {
