@@ -346,3 +346,24 @@ func toGenericMap(t *testing.T, v any) map[string]any {
 	}
 	return m
 }
+
+func TestOpsWorkflowDefinitionsRequireOpenPressureGateAndPrepareRetries(t *testing.T) {
+	t.Parallel()
+	for _, def := range []struct {
+		name string
+		req  *v1.CreateWorkflowVersionRequest
+	}{
+		{WorkflowTriage, TriageWorkflowDefinition()},
+		{WorkflowRepair, RepairWorkflowDefinition()},
+	} {
+		for _, task := range def.req.GetTasks() {
+			lbl := task.GetWorkerLabels()["pressure_gate_open"]
+			if lbl == nil || lbl.GetStrValue() != "true" || !lbl.GetRequired() {
+				t.Fatalf("%s/%s must require pressure_gate_open=true, got %+v", def.name, task.GetReadableId(), lbl)
+			}
+			if task.GetReadableId() == deliverable.StepPrepareWorkspace && task.GetRetries() < 2 {
+				t.Fatalf("%s/%s retries = %d, want >= 2", def.name, task.GetReadableId(), task.GetRetries())
+			}
+		}
+	}
+}

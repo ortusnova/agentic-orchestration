@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 	v1 "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/v1"
@@ -173,19 +174,24 @@ func SpecWorkflowDefinition(opts WorkflowOptions) *v1.CreateWorkflowVersionReque
 }
 
 func desiredDeployEnvLabels(deployEnv string) map[string]*v1.DesiredWorkerLabels {
-	if deployEnv == "" {
-		return nil
-	}
-	strVal := deployEnv
 	required := true
 	comp := v1.WorkerLabelComparator_EQUAL
-	return map[string]*v1.DesiredWorkerLabels{
-		"deploy_env": {
-			StrValue:   &strVal,
+	openVal := "true"
+	labels := map[string]*v1.DesiredWorkerLabels{
+		"pressure_gate_open": {
+			StrValue:   &openVal,
 			Required:   &required,
 			Comparator: &comp,
 		},
 	}
+	if env := strings.TrimSpace(deployEnv); env != "" {
+		labels["deploy_env"] = &v1.DesiredWorkerLabels{
+			StrValue:   &env,
+			Required:   &required,
+			Comparator: &comp,
+		}
+	}
+	return labels
 }
 
 // RegisterWorkflows registers both planner-steward and spec-steward workflow

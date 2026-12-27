@@ -222,6 +222,25 @@ func (r *Runner) waitHatchetWorkflowRun(ctx context.Context, runID string) error
 		case "COMPLETED", "SUCCEEDED":
 			return true, nil
 		case "FAILED", "CANCELLED":
+			var details []string
+			if runErr := strings.TrimSpace(asString(target["errorMessage"])); runErr != "" {
+				details = append(details, "run_error="+truncateStr(runErr, 240))
+			}
+			if tasks, ok := doc["tasks"].([]any); ok {
+				for _, rawTask := range tasks {
+					tObj, ok := rawTask.(map[string]any)
+					if !ok {
+						continue
+					}
+					if tErr := strings.TrimSpace(asString(tObj["errorMessage"])); tErr != "" {
+						tName := firstNonEmptyStr(asString(tObj["actionId"]), asString(tObj["displayName"]), "task")
+						details = append(details, tName+": "+truncateStr(tErr, 240))
+					}
+				}
+			}
+			if len(details) > 0 {
+				return false, fmt.Errorf("hatchet run %s ended with status %s (%s)", runID, cur, strings.Join(details, "; "))
+			}
 			return false, fmt.Errorf("hatchet run %s ended with status %s", runID, cur)
 		}
 		return false, nil

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -18,6 +20,7 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 	dispatcher "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/dispatcher/contracts"
 	events "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/events/contracts"
@@ -571,5 +574,44 @@ goals:
 	failEv := eng.waitEvent(t, "plan-bad-goals", dispatcher.StepActionEventType_STEP_EVENT_TYPE_FAILED)
 	if !failEv.GetShouldNotRetry() {
 		t.Fatalf("invalid goals.yaml must not be retried: %+v", failEv)
+	}
+}
+
+func TestStewardWorkflowDefinitionsRequireOpenPressureGate(t *testing.T) {
+	t.Parallel()
+	for _, def := range []*v1.CreateWorkflowVersionRequest{
+		PlannerWorkflowDefinition(WorkflowOptions{DeployEnv: "prod"}),
+		SpecWorkflowDefinition(WorkflowOptions{DeployEnv: "prod"}),
+	} {
+		for _, task := range def.GetTasks() {
+			lbl := task.GetWorkerLabels()["pressure_gate_open"]
+			if lbl == nil || lbl.GetStrValue() != "true" || !lbl.GetRequired() {
+				t.Fatalf("%s/%s must require pressure_gate_open=true, got %+v", def.GetName(), task.GetReadableId(), lbl)
+			}
+			envLbl := task.GetWorkerLabels()["deploy_env"]
+			if envLbl == nil || envLbl.GetStrValue() != "prod" || !envLbl.GetRequired() {
+				t.Fatalf("%s/%s must require deploy_env=prod, got %+v", def.GetName(), task.GetReadableId(), envLbl)
+			}
+		}
+	}
+}
+
+func TestHTTPPlanningStorePropagatesTenantHeader(t *testing.T) {
+	t.Parallel()
+	var gotTenant string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotTenant = r.Header.Get(cp.HeaderTenantID)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"goals_yaml":"schema_version: 1\nnode: test\ngoals: []\n","changes":[]}`))
+	}))
+	defer srv.Close()
+
+	store := &HTTPPlanningStore{BaseURL: srv.URL, Token: "tok-1", HTTP: srv.Client()}
+	ctx := cp.WithTenantID(context.Background(), "tenant-alpha")
+	if _, err := store.ReadGoals(ctx); err != nil {
+		t.Fatalf("ReadGoals: %v", err)
+	}
+	if gotTenant != "tenant-alpha" {
+		t.Fatalf("X-Tenant-ID = %q, want %q", gotTenant, "tenant-alpha")
 	}
 }

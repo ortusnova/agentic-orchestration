@@ -19,6 +19,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	events "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/events/contracts"
 )
 
@@ -137,6 +138,9 @@ func (s *HTTPPlanningStore) fetchSnapshot(ctx context.Context) (httpPlanningStor
 	}
 	if tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	if tid := strings.TrimSpace(cp.TenantIDFromContext(ctx)); tid != "" {
+		req.Header.Set(cp.HeaderTenantID, tid)
 	}
 	client := s.HTTP
 	if client == nil {
@@ -970,6 +974,9 @@ func (c *HTTPFactoryStateClient) ReadFactoryState(ctx context.Context) (FactoryS
 	if tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
+	if tid := strings.TrimSpace(cp.TenantIDFromContext(ctx)); tid != "" {
+		req.Header.Set(cp.HeaderTenantID, tid)
+	}
 	resp, err := client.Do(req)
 	if err != nil {
 		return FactoryState{}, fmt.Errorf("steward: factory-state GET: %w", err)
@@ -1175,6 +1182,9 @@ func (c *HTTPOpenObserveClient) QueryTelemetry(ctx context.Context, window time.
 	req.Header.Set("Accept", "application/json")
 	if tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	if tid := strings.TrimSpace(cp.TenantIDFromContext(ctx)); tid != "" {
+		req.Header.Set(cp.HeaderTenantID, tid)
 	} else if c.Username != "" {
 		creds := base64.StdEncoding.EncodeToString([]byte(c.Username + ":" + c.Password))
 		req.Header.Set("Authorization", "Basic "+creds)

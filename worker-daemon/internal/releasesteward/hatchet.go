@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 	v1 "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/v1"
@@ -102,6 +103,23 @@ func WorkflowDefinition(cfg Config) (*v1.CreateWorkflowVersionRequest, error) {
 	maxRuns := int32(1)
 	strategy := v1.ConcurrencyLimitStrategy_GROUP_ROUND_ROBIN
 	concKey := fmt.Sprintf("'%s:%s'", norm.DeployEnv, norm.TargetEnvironment)
+	required := true
+	comp := v1.WorkerLabelComparator_EQUAL
+	openVal := "true"
+	workerLabels := map[string]*v1.DesiredWorkerLabels{
+		"pressure_gate_open": {
+			StrValue:   &openVal,
+			Required:   &required,
+			Comparator: &comp,
+		},
+	}
+	if env := strings.TrimSpace(norm.DeployEnv); env != "" {
+		workerLabels["deploy_env"] = &v1.DesiredWorkerLabels{
+			StrValue:   &env,
+			Required:   &required,
+			Comparator: &comp,
+		}
+	}
 
 	return &v1.CreateWorkflowVersionRequest{
 		Name:          norm.WorkflowName,
@@ -118,29 +136,33 @@ func WorkflowDefinition(cfg Config) (*v1.CreateWorkflowVersionRequest, error) {
 		},
 		Tasks: []*v1.CreateTaskOpts{
 			{
-				ReadableId: StepCollectAndVerify,
-				Action:     ActionName(StepCollectAndVerify),
-				Retries:    2,
+				ReadableId:   StepCollectAndVerify,
+				Action:       ActionName(StepCollectAndVerify),
+				Retries:      2,
+				WorkerLabels: workerLabels,
 			},
 			{
-				ReadableId: StepStagePromotion,
-				Action:     ActionName(StepStagePromotion),
-				Parents:    []string{StepCollectAndVerify},
-				Retries:    2,
+				ReadableId:   StepStagePromotion,
+				Action:       ActionName(StepStagePromotion),
+				Parents:      []string{StepCollectAndVerify},
+				Retries:      2,
+				WorkerLabels: workerLabels,
 			},
 			{
-				ReadableId: StepHumanApprovalGate,
-				Action:     ActionName(StepHumanApprovalGate),
-				Parents:    []string{StepStagePromotion},
-				IsDurable:  true,
-				Retries:    0,
+				ReadableId:   StepHumanApprovalGate,
+				Action:       ActionName(StepHumanApprovalGate),
+				Parents:      []string{StepStagePromotion},
+				IsDurable:    true,
+				Retries:      0,
+				WorkerLabels: workerLabels,
 			},
 			{
-				ReadableId: StepSoakWatch,
-				Action:     ActionName(StepSoakWatch),
-				Parents:    []string{StepHumanApprovalGate},
-				IsDurable:  true,
-				Retries:    1,
+				ReadableId:   StepSoakWatch,
+				Action:       ActionName(StepSoakWatch),
+				Parents:      []string{StepHumanApprovalGate},
+				IsDurable:    true,
+				Retries:      1,
+				WorkerLabels: workerLabels,
 			},
 		},
 	}, nil
