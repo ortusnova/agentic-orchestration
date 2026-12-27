@@ -596,3 +596,20 @@ func TestReposWorkInsideExternalTx(t *testing.T) {
 		t.Fatalf("committed token lookup failed: (%+v, %v)", got, err)
 	}
 }
+
+func TestSystemJSONRoleSlicePropagatesErrors(t *testing.T) {
+	if _, err := unmarshalJSONRoleSlice("[corrupt"); err == nil {
+		t.Fatal("unmarshalJSONRoleSlice(corrupt) = nil, want error")
+	}
+	if roles, err := unmarshalJSONRoleSlice(""); err != nil || len(roles) != 0 {
+		t.Fatalf("unmarshalJSONRoleSlice('') = (%v, %v), want empty slice", roles, err)
+	}
+	raw, err := marshalJSONRoleSlice([]domain.Role{domain.RoleOperator, domain.RoleApprover})
+	if err != nil {
+		t.Fatalf("marshalJSONRoleSlice: %v", err)
+	}
+	decoded, err := unmarshalJSONRoleSlice(raw)
+	if err != nil || len(decoded) != 2 {
+		t.Fatalf("unmarshalJSONRoleSlice(%q) = (%v, %v), want 2 roles", raw, decoded, err)
+	}
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"math"
 	"strconv"
 	"strings"
@@ -108,24 +109,27 @@ func epochToTime(epoch float64) time.Time {
 	return time.Unix(int64(sec), int64(math.Round(frac*1e9))).UTC()
 }
 
-func marshalJSONRoleSlice(roles []domain.Role) string {
+func marshalJSONRoleSlice(roles []domain.Role) (string, error) {
 	if len(roles) == 0 {
-		return "[]"
+		return "[]", nil
 	}
 	raw, err := json.Marshal(roles)
 	if err != nil {
-		return "[]"
+		return "", domain.WrapError(domain.ErrCodeValidation, "invalid roles JSON payload", err)
 	}
-	return string(raw)
+	return string(raw), nil
 }
 
-func unmarshalJSONRoleSlice(raw string) []domain.Role {
+func unmarshalJSONRoleSlice(raw string) ([]domain.Role, error) {
 	if strings.TrimSpace(raw) == "" {
-		return []domain.Role{}
+		return []domain.Role{}, nil
 	}
 	var strs []string
-	if err := json.Unmarshal([]byte(raw), &strs); err != nil || len(strs) == 0 {
-		return []domain.Role{}
+	if err := json.Unmarshal([]byte(raw), &strs); err != nil {
+		return nil, fmt.Errorf("decode persisted roles JSON: %w", err)
+	}
+	if len(strs) == 0 {
+		return []domain.Role{}, nil
 	}
 	roles := make([]domain.Role, 0, len(strs))
 	for _, s := range strs {
@@ -133,7 +137,7 @@ func unmarshalJSONRoleSlice(raw string) []domain.Role {
 	}
 	norm := domain.NormalizeRoles(roles)
 	if len(norm) == 0 {
-		return []domain.Role{}
+		return []domain.Role{}, nil
 	}
-	return norm
+	return norm, nil
 }

@@ -20,10 +20,12 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -143,8 +145,6 @@ type MigrationRecord struct {
 	AppliedAt time.Time
 }
 
-type activeTxKey struct{}
-
 // Store is the thread-safe CNPG PostgreSQL / SQLite Unit-of-Work root store.
 type Store struct {
 	dialect Dialect
@@ -157,6 +157,13 @@ type Store struct {
 
 	localLocksMu sync.Mutex
 	localLocks   map[int64]struct{}
+
+	// Re-entrancy guard preventing nested Store.WithTx/Read/System calls on the
+	// same goroutine (which would otherwise deadlock SQLite MaxOpenConns(1) and
+	// violate Unit-of-Work single-tx semantics on Postgres). activeTxCount gates
+	// the fast path when no transactions are active.
+	activeTxCount      atomic.Int64
+	activeTxGoroutines sync.Map
 }
 
 var reMigrationFile = regexp.MustCompile(`^(\d+)_(.+)\.sql$`)
@@ -491,23 +498,25 @@ func (s *Store) System(ctx context.Context, fn func(system.Repos) error) (retErr
 	if fn == nil {
 		return domain.NewError(domain.ErrCodeValidation, "store system callback is nil")
 	}
-	if isActiveTx(ctx) {
+	if s.isSameGoroutineActiveTx() {
 		return domain.NewError(domain.ErrCodeValidation, "nested store transaction is not permitted")
 	}
-	txCtx := WithActiveTxContext(ctx)
-	tx, err := s.db.BeginTx(txCtx, nil)
+	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin system tx: %w", err)
 	}
+	releaseOwner := s.acquireActiveTxOwner()
 	committed := false
 	defer func() {
 		if r := recover(); r != nil {
 			_ = tx.Rollback()
+			releaseOwner()
 			panic(r)
 		}
 		if !committed {
 			_ = tx.Rollback()
 		}
+		releaseOwner()
 	}()
 
 	repos := system.NewRepos(tx, system.Dialect(s.dialect), s.nowFn)
@@ -549,7 +558,7 @@ func (s *Store) runTenantTx(ctx context.Context, tenantID domain.TenantID, readO
 	if err := cleanTenant.Validate(); err != nil {
 		return err
 	}
-	if isActiveTx(ctx) {
+	if s.isSameGoroutineActiveTx() {
 		return domain.NewError(domain.ErrCodeValidation, "nested store transaction is not permitted")
 	}
 
@@ -557,24 +566,26 @@ func (s *Store) runTenantTx(ctx context.Context, tenantID domain.TenantID, readO
 	if readOnly {
 		opts = &sql.TxOptions{ReadOnly: true}
 	}
-	txCtx := WithActiveTxContext(ctx)
-	tx, err := s.db.BeginTx(txCtx, opts)
+	tx, err := s.db.BeginTx(ctx, opts)
 	if err != nil {
 		return fmt.Errorf("begin tenant tx: %w", err)
 	}
+	releaseOwner := s.acquireActiveTxOwner()
 	committed := false
 	defer func() {
 		if r := recover(); r != nil {
 			_ = tx.Rollback()
+			releaseOwner()
 			panic(r)
 		}
 		if !committed {
 			_ = tx.Rollback()
 		}
+		releaseOwner()
 	}()
 
 	if s.dialect == DialectPostgres {
-		if _, err := tx.ExecContext(txCtx, "SELECT set_config('app.tenant_id', $1, true)", string(cleanTenant)); err != nil {
+		if _, err := tx.ExecContext(ctx, "SELECT set_config('app.tenant_id', $1, true)", string(cleanTenant)); err != nil {
 			return fmt.Errorf("bind postgres app.tenant_id: %w", err)
 		}
 	}
@@ -594,18 +605,46 @@ func (s *Store) runTenantTx(ctx context.Context, tenantID domain.TenantID, readO
 	return nil
 }
 
-// WithActiveTxContext returns a derived context tagged as executing inside an
-// active store transaction so nested calls fail fast across all dialects.
-func WithActiveTxContext(ctx context.Context) context.Context {
-	return context.WithValue(ctx, activeTxKey{}, true)
-}
-
-func isActiveTx(ctx context.Context) bool {
-	if ctx == nil {
+func (s *Store) isSameGoroutineActiveTx() bool {
+	if s.activeTxCount.Load() == 0 {
 		return false
 	}
-	v, _ := ctx.Value(activeTxKey{}).(bool)
-	return v
+	gid := currentGoroutineID()
+	if gid == 0 {
+		return false
+	}
+	_, active := s.activeTxGoroutines.Load(gid)
+	return active
+}
+
+func (s *Store) acquireActiveTxOwner() func() {
+	gid := currentGoroutineID()
+	if gid == 0 {
+		return func() {}
+	}
+	s.activeTxGoroutines.Store(gid, struct{}{})
+	s.activeTxCount.Add(1)
+	return func() {
+		s.activeTxGoroutines.Delete(gid)
+		s.activeTxCount.Add(-1)
+	}
+}
+
+func currentGoroutineID() int64 {
+	var buf [64]byte
+	n := runtime.Stack(buf[:], false)
+	// Header format: "goroutine <id> [...]"
+	line := string(buf[:n])
+	rest, ok := strings.CutPrefix(line, "goroutine ")
+	if !ok {
+		return 0
+	}
+	idStr, _, _ := strings.Cut(rest, " ")
+	id, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return id
 }
 
 // Close closes the underlying database connection pool.
@@ -649,8 +688,17 @@ func (s *Store) Migrate(ctx context.Context) error {
 		return err
 	}
 
+	type migExecutor interface {
+		QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+		ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+		BeginTx(ctx context.Context, opts *sql.TxOptions) (*sql.Tx, error)
+	}
+	var runner migExecutor = s.db
+
 	// Serialize DDL migrations across HA replicas using a session-scoped
-	// PostgreSQL advisory lock on a dedicated connection.
+	// PostgreSQL advisory lock on a dedicated connection, and execute all
+	// migration queries/transactions on that same connection so MaxOpenConns=1
+	// cannot deadlock.
 	if s.dialect == DialectPostgres {
 		lockConn, lockErr := s.db.Conn(ctx)
 		if lockErr != nil {
@@ -660,6 +708,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 			_ = lockConn.Close()
 			return fmt.Errorf("acquire migration advisory lock: %w", lockErr)
 		}
+		runner = lockConn
 		defer func() {
 			unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -672,7 +721,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 	}
 
 	applied := make(map[int]struct{})
-	rows, qErr := s.db.QueryContext(ctx, "SELECT version FROM schema_migrations")
+	rows, qErr := runner.QueryContext(ctx, "SELECT version FROM schema_migrations")
 	if qErr != nil {
 		tsType := "REAL"
 		if s.dialect == DialectPostgres {
@@ -685,10 +734,10 @@ func (s *Store) Migrate(ctx context.Context) error {
 				applied_at %s NOT NULL
 			)
 		`, tsType)
-		if _, err := s.db.ExecContext(ctx, createTableSQL); err != nil {
+		if _, err := runner.ExecContext(ctx, createTableSQL); err != nil {
 			return fmt.Errorf("ensure schema_migrations: %w", err)
 		}
-		rows, err = s.db.QueryContext(ctx, "SELECT version FROM schema_migrations")
+		rows, err = runner.QueryContext(ctx, "SELECT version FROM schema_migrations")
 		if err != nil {
 			return fmt.Errorf("query schema_migrations: %w", err)
 		}
@@ -715,7 +764,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("split migration %s: %w", mig.Name, err)
 		}
-		tx, err := s.db.BeginTx(ctx, nil)
+		tx, err := runner.BeginTx(ctx, nil)
 		if err != nil {
 			return fmt.Errorf("begin migration %s: %w", mig.Name, err)
 		}

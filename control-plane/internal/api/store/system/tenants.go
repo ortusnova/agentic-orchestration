@@ -290,6 +290,10 @@ func (r *TenantRepo) UpsertMembership(ctx context.Context, m domain.TenantMember
 		createdAt = m.CreatedAt.UTC()
 	}
 
+	rolesJSON, err := marshalJSONRoleSlice(roles)
+	if err != nil {
+		return domain.TenantMembership{}, err
+	}
 	query := rebind(r.dialect, `
 		INSERT INTO tenant_memberships (issuer, subject, tenant_id, roles_json, created_at, updated_at)
 		VALUES (?, ?, ?, ?, ?, ?)
@@ -303,7 +307,7 @@ func (r *TenantRepo) UpsertMembership(ctx context.Context, m domain.TenantMember
 		issuer,
 		subject,
 		string(tenantID),
-		marshalJSONRoleSlice(roles),
+		rolesJSON,
 		timeToEpoch(createdAt),
 		timeToEpoch(now),
 	); err != nil {
@@ -357,11 +361,15 @@ func (r *TenantRepo) GetMembership(ctx context.Context, issuer, subject string, 
 	if err != nil {
 		return domain.TenantMembership{}, fmt.Errorf("get tenant membership (%q, %q, %q): %w", cleanIssuer, cleanSubject, cleanTenantID, err)
 	}
+	roles, err := unmarshalJSONRoleSlice(rolesRaw)
+	if err != nil {
+		return domain.TenantMembership{}, fmt.Errorf("decode tenant membership (%q, %q, %q) roles: %w", cleanIssuer, cleanSubject, cleanTenantID, err)
+	}
 	return domain.TenantMembership{
 		Issuer:    iss,
 		Subject:   sub,
 		TenantID:  domain.TenantID(tid),
-		Roles:     unmarshalJSONRoleSlice(rolesRaw),
+		Roles:     roles,
 		CreatedAt: epochToTime(createdEpoch),
 		UpdatedAt: epochToTime(updatedEpoch),
 	}, nil
@@ -471,11 +479,15 @@ func scanMemberships(rows *sql.Rows) ([]domain.TenantMembership, error) {
 		if err := rows.Scan(&iss, &sub, &tid, &rolesRaw, &createdEpoch, &updatedEpoch); err != nil {
 			return nil, fmt.Errorf("scan tenant membership: %w", err)
 		}
+		roles, err := unmarshalJSONRoleSlice(rolesRaw)
+		if err != nil {
+			return nil, fmt.Errorf("decode tenant membership roles: %w", err)
+		}
 		out = append(out, domain.TenantMembership{
 			Issuer:    iss,
 			Subject:   sub,
 			TenantID:  domain.TenantID(tid),
-			Roles:     unmarshalJSONRoleSlice(rolesRaw),
+			Roles:     roles,
 			CreatedAt: epochToTime(createdEpoch),
 			UpdatedAt: epochToTime(updatedEpoch),
 		})

@@ -223,7 +223,7 @@ func setupPostgresRuntimeRole(t *testing.T, baseURL string) (adminURL, runtimeUR
 
 func TestPostgresRLSAll24TenantTablesAndImmutability(t *testing.T) {
 	ctx := context.Background()
-	adminURL, runtimeURL := startTestPostgres(t)
+	_, runtimeURL := startTestPostgres(t)
 
 	now := time.Date(2026, 4, 20, 12, 0, 0, 0, time.UTC)
 	st, err := Open(ctx, Config{
@@ -419,10 +419,8 @@ func TestPostgresRLSAll24TenantTablesAndImmutability(t *testing.T) {
 		})
 	}
 
-	// 7. Verify ALL 5 append-only tables reject UPDATE and DELETE even by the OWNING tenant,
-	//    and verify BEFORE TRUNCATE triggers exist and block live TRUNCATE on all 5 + tenants.
+	// 7. Verify ALL 5 append-only tables reject UPDATE and DELETE even by the OWNING tenant!
 	verifyAll5AppendOnlyImmutable(t, ctx, st, tenantA)
-	verifyPostgresTruncateGuardsAndNoSecurityDefinerOracle(t, ctx, adminURL, st.db)
 
 	// 8. Verify composite (tenant_id, ...) integrity triggers/FKs on PostgreSQL.
 	verifyCompositeTenantConstraints(t, ctx, st, tenantA, tenantB)
@@ -911,23 +909,84 @@ func verifyCompositeTenantConstraints(t *testing.T, ctx context.Context, st *Sto
 
 func verifyReentrancyGuard(t *testing.T, ctx context.Context, st *Store, tid domain.TenantID) {
 	t.Helper()
-	// Context-propagated O(1) re-entrancy guard blocks nested Read/WithTx/System
-	// across goroutines without runtime.Stack() overhead.
-	activeCtx := WithActiveTxContext(ctx)
-	if err := st.Read(activeCtx, tid, func(tenant.Repos) error { return nil }); !domain.IsCode(err, domain.ErrCodeValidation) {
-		t.Fatalf("(%s) Read with WithActiveTxContext = %v, want ErrCodeValidation", st.Dialect(), err)
+	if err := st.WithTx(ctx, tid, func(tenant.Repos) error {
+		return st.Read(ctx, tid, func(tenant.Repos) error { return nil })
+	}); !domain.IsCode(err, domain.ErrCodeValidation) {
+		t.Fatalf("(%s) nested Read inside WithTx = %v, want ErrCodeValidation", st.Dialect(), err)
 	}
-	if err := st.WithTx(activeCtx, tid, func(tenant.Repos) error { return nil }); !domain.IsCode(err, domain.ErrCodeValidation) {
-		t.Fatalf("(%s) WithTx with WithActiveTxContext = %v, want ErrCodeValidation", st.Dialect(), err)
+	if err := st.Read(ctx, tid, func(tenant.Repos) error {
+		return st.WithTx(ctx, tid, func(tenant.Repos) error { return nil })
+	}); !domain.IsCode(err, domain.ErrCodeValidation) {
+		t.Fatalf("(%s) nested WithTx inside Read = %v, want ErrCodeValidation", st.Dialect(), err)
 	}
-	if err := st.System(activeCtx, func(system.Repos) error { return nil }); !domain.IsCode(err, domain.ErrCodeValidation) {
-		t.Fatalf("(%s) System with WithActiveTxContext = %v, want ErrCodeValidation", st.Dialect(), err)
+	if err := st.System(ctx, func(system.Repos) error {
+		return st.Read(ctx, tid, func(tenant.Repos) error { return nil })
+	}); !domain.IsCode(err, domain.ErrCodeValidation) {
+		t.Fatalf("(%s) nested Read inside System = %v, want ErrCodeValidation", st.Dialect(), err)
 	}
+	if err := st.System(ctx, func(system.Repos) error {
+		return st.System(ctx, func(system.Repos) error { return nil })
+	}); !domain.IsCode(err, domain.ErrCodeValidation) {
+		t.Fatalf("(%s) nested System inside System = %v, want ErrCodeValidation", st.Dialect(), err)
+	}
+}
+
+func TestPostgresMigration009SecurityAndImmutability(t *testing.T) {
+	ctx := context.Background()
+	adminURL, runtimeURL := startTestPostgres(t)
+
+	now := time.Date(2026, 4, 20, 12, 0, 0, 0, time.UTC)
+	st, err := Open(ctx, Config{
+		DatabaseURL: runtimeURL,
+		Now:         func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("Open runtime NOBYPASSRLS store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	tenantA := domain.TenantID("tenant-m009-a")
+	tenantB := domain.TenantID("tenant-m009-b")
+	if err := st.System(ctx, func(sys system.Repos) error {
+		if _, err := sys.Tenants.UpsertTenant(ctx, domain.Tenant{ID: tenantA, Slug: "m009-a", Name: "M009 A", Status: domain.TenantStatusActive}); err != nil {
+			return err
+		}
+		if _, err := sys.Tenants.UpsertTenant(ctx, domain.Tenant{ID: tenantB, Slug: "m009-b", Name: "M009 B", Status: domain.TenantStatusActive}); err != nil {
+			return err
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed tenants: %v", err)
+	}
+
+	seedAll24TablesForTenant(t, ctx, st, tenantA, now)
+	verifyPostgresTruncateGuardsAndNoSecurityDefinerOracle(t, ctx, adminURL, st.db)
+	verifyCompositeTenantConstraints(t, ctx, st, tenantA, tenantB)
 }
 
 func TestPostgresPoolLimitsAndConcurrentHAMigrateAdvisoryLock(t *testing.T) {
 	ctx := context.Background()
 	adminURL, _ := startTestPostgres(t)
+
+	// Verify MaxOpenConns=1 does not deadlock Store.Migrate because migration
+	// queries and transactions execute directly on the advisory lock connection.
+	stSingle, err := Open(ctx, Config{
+		DatabaseURL:  adminURL,
+		MaxOpenConns: 1,
+		MaxIdleConns: 1,
+	})
+	if err != nil {
+		t.Fatalf("Open postgres store with MaxOpenConns=1: %v", err)
+	}
+	if err := stSingle.Migrate(ctx); err != nil {
+		_ = stSingle.Close()
+		t.Fatalf("Migrate with MaxOpenConns=1 deadlocked/failed: %v", err)
+	}
+	if got := stSingle.db.Stats().MaxOpenConnections; got != 1 {
+		_ = stSingle.Close()
+		t.Fatalf("MaxOpenConnections = %d, want 1", got)
+	}
+	_ = stSingle.Close()
 
 	// Open with custom pool bounds and verify db.Stats().MaxOpenConnections reflects config.
 	st, err := Open(ctx, Config{

@@ -303,16 +303,26 @@ func TestUoWAtomicityPanicRollbackAndNonReentrancy(t *testing.T) {
 		t.Fatalf("Read after panic rollback: %v", err)
 	}
 
-	// Context-propagated non-reentrancy fails fast in O(1) without stack inspection.
-	activeCtx := WithActiveTxContext(ctx)
-	if err := st.Read(activeCtx, domain.DefaultTenantID, func(tenant.Repos) error { return nil }); !domain.IsCode(err, domain.ErrCodeValidation) {
-		t.Fatalf("nested Read with WithActiveTxContext = %v, want ErrCodeValidation", err)
+	// Non-reentrancy fails fast instead of deadlocking SQLite SetMaxOpenConns(1).
+	if err := st.WithTx(ctx, domain.DefaultTenantID, func(tenant.Repos) error {
+		return st.Read(ctx, domain.DefaultTenantID, func(tenant.Repos) error { return nil })
+	}); !domain.IsCode(err, domain.ErrCodeValidation) {
+		t.Fatalf("nested Read inside WithTx = %v, want ErrCodeValidation", err)
 	}
-	if err := st.WithTx(activeCtx, domain.DefaultTenantID, func(tenant.Repos) error { return nil }); !domain.IsCode(err, domain.ErrCodeValidation) {
-		t.Fatalf("nested WithTx with WithActiveTxContext = %v, want ErrCodeValidation", err)
+	if err := st.Read(ctx, domain.DefaultTenantID, func(tenant.Repos) error {
+		return st.WithTx(ctx, domain.DefaultTenantID, func(tenant.Repos) error { return nil })
+	}); !domain.IsCode(err, domain.ErrCodeValidation) {
+		t.Fatalf("nested WithTx inside Read = %v, want ErrCodeValidation", err)
 	}
-	if err := st.System(activeCtx, func(system.Repos) error { return nil }); !domain.IsCode(err, domain.ErrCodeValidation) {
-		t.Fatalf("nested System with WithActiveTxContext = %v, want ErrCodeValidation", err)
+	if err := st.System(ctx, func(system.Repos) error {
+		return st.System(ctx, func(system.Repos) error { return nil })
+	}); !domain.IsCode(err, domain.ErrCodeValidation) {
+		t.Fatalf("nested System inside System = %v, want ErrCodeValidation", err)
+	}
+	if err := st.System(ctx, func(system.Repos) error {
+		return st.Read(ctx, domain.DefaultTenantID, func(tenant.Repos) error { return nil })
+	}); !domain.IsCode(err, domain.ErrCodeValidation) {
+		t.Fatalf("nested Read inside System = %v, want ErrCodeValidation", err)
 	}
 }
 
