@@ -145,6 +145,11 @@ type UsageSnapshot struct {
 	SubscriptionQuotas  []SubscriptionQuotaStatus          `json:"subscription_quotas"`
 }
 
+type tenantSessionCounters struct {
+	completed int64
+	fallbacks int64
+}
+
 // Gateway is the centralized control-plane ACP gateway HTTP service.
 type Gateway struct {
 	policy              *PolicyStore
@@ -173,6 +178,8 @@ type Gateway struct {
 	wsUsage             map[string]*billing.SubjectUsage
 	billingModes        map[BillingMode]*BillingModeUsageSummary
 	billingModeJobs     map[BillingMode]map[string]struct{}
+	tenantSessionsMu    sync.Mutex
+	tenantSessions      map[string]*tenantSessionCounters
 	controlDigest       [sha256.Size]byte
 	workerDigest        [sha256.Size]byte
 	hasWorkerToken      bool
@@ -340,7 +347,6 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 		egressToken:         egressToken,
 		egressHTTPClient:    cfg.EgressHTTPClient,
 		credBaseDir:         strings.TrimSpace(cfg.CredentialBaseDir),
-		otlp:                newOTLPExporter(cfg.OTLPEndpoint, cfg.DeployEnv, log),
 		introspector:        introspector,
 		pricing:             pricing,
 		estimator:           estimator,
@@ -348,6 +354,7 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 		wsUsage:             map[string]*billing.SubjectUsage{},
 		billingModes:        map[BillingMode]*BillingModeUsageSummary{},
 		billingModeJobs:     map[BillingMode]map[string]struct{}{},
+		tenantSessions:      map[string]*tenantSessionCounters{},
 		controlDigest:       sha256.Sum256([]byte(controlToken)),
 		workerDigest:        workerDigest,
 		hasWorkerToken:      hasWorkerToken,
@@ -359,6 +366,7 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 		baseCtx:             baseCtx,
 		baseCancel:          baseCancel,
 	}
+	g.otlp = newOTLPExporterWithHook(cfg.OTLPEndpoint, cfg.DeployEnv, log, g.recordTenantSessionEvent)
 	g.acpSubPool = NewACPSubPool(baseCtx, workBase, g.openBaoStore, nowFn, log)
 	return g, nil
 }
@@ -745,6 +753,74 @@ func (g *Gateway) recordQuotaTripForTenant(tenantID string, resolved ResolvedPol
 	return &snap
 }
 
+func (g *Gateway) recordTenantSessionEvent(ev OTLPEvent) {
+	t := strings.TrimSpace(ev.TenantID)
+	if t == "" {
+		return
+	}
+	g.tenantSessionsMu.Lock()
+	c, ok := g.tenantSessions[t]
+	if !ok {
+		c = &tenantSessionCounters{}
+		g.tenantSessions[t] = c
+	}
+	if ev.StopCause != "breaker_open" {
+		c.completed++
+	}
+	c.fallbacks += ev.FallbackCount
+	g.tenantSessionsMu.Unlock()
+}
+
+func (g *Gateway) sandboxStatsForTenant(tenantID string) SandboxStats {
+	t := strings.TrimSpace(tenantID)
+	if t == "" {
+		return g.sandboxes.Stats()
+	}
+	g.sandboxes.mu.RLock()
+	defer g.sandboxes.mu.RUnlock()
+	var s SandboxStats
+	for _, e := range g.sandboxes.entries {
+		if e.key.TenantID != t && e.tenantID != t {
+			continue
+		}
+		s.Registered++
+		switch e.mode {
+		case SandboxModeTunnel:
+			s.TunnelCount++
+		case SandboxModeHTTP:
+			s.HTTPCount++
+		}
+		if e.claimed {
+			s.Claimed++
+		}
+	}
+	return s
+}
+
+func (g *Gateway) sessionStatsForTenant(tenantID string, sb SandboxStats) SessionStats {
+	t := strings.TrimSpace(tenantID)
+	if t == "" {
+		return SessionStats{
+			Active:    g.activeSessions.Load(),
+			Total:     g.totalSessions.Load(),
+			Fallbacks: g.fallbackSessions.Load(),
+		}
+	}
+	g.tenantSessionsMu.Lock()
+	var completed, fallbacks int64
+	if c := g.tenantSessions[t]; c != nil {
+		completed = c.completed
+		fallbacks = c.fallbacks
+	}
+	g.tenantSessionsMu.Unlock()
+	active := int64(sb.Claimed)
+	return SessionStats{
+		Active:    active,
+		Total:     active + completed,
+		Fallbacks: fallbacks,
+	}
+}
+
 func (g *Gateway) serveStatus(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		w.Header().Set("Allow", http.MethodGet)
@@ -769,23 +845,38 @@ func (g *Gateway) serveStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	pol := g.policy.Current()
 	usage := g.UsageSnapshotForTenant(tenantID)
-	var scopedBreakers map[string]BreakerStatus
+	var (
+		breaker        BreakerStatus
+		scopedBreakers map[string]BreakerStatus
+		sandboxStats   SandboxStats
+		proxyStats     ConnectProxyStats
+		sessionStats   SessionStats
+		poolStats      ACPSubPoolStats
+	)
 	if tenantID != "" {
 		scopedBreakers = g.scopedBreakers.StatusForTenant(tenantID)
+		breaker = BreakerStatus{TenantID: tenantID, State: BreakerStateClosed}
+		sandboxStats = g.sandboxStatsForTenant(tenantID)
+		// Proxy CONNECT metrics are process-global; never expose cross-tenant totals on tenant-scoped status.
+		proxyStats = ConnectProxyStats{}
+		sessionStats = g.sessionStatsForTenant(tenantID, sandboxStats)
+		poolStats = g.acpSubPool.StatsForTenant(tenantID)
+	} else {
+		breaker = g.breaker.Status()
+		sandboxStats = g.sandboxes.Stats()
+		proxyStats = g.proxy.Stats()
+		sessionStats = g.sessionStatsForTenant("", sandboxStats)
+		poolStats = g.acpSubPool.Stats()
 	}
 	writeJSON(w, http.StatusOK, StatusResponse{
-		TenantID:       tenantID,
-		Policy:         pol.Summary(),
-		Breaker:        g.breaker.Status(),
-		ScopedBreakers: scopedBreakers,
-		Sandbox:        g.sandboxes.Stats(),
-		Proxy:          g.proxy.Stats(),
-		Session: SessionStats{
-			Active:    g.activeSessions.Load(),
-			Total:     g.totalSessions.Load(),
-			Fallbacks: g.fallbackSessions.Load(),
-		},
-		Pool:               g.acpSubPool.Stats(),
+		TenantID:           tenantID,
+		Policy:             pol.Summary(),
+		Breaker:            breaker,
+		ScopedBreakers:     scopedBreakers,
+		Sandbox:            sandboxStats,
+		Proxy:              proxyStats,
+		Session:            sessionStats,
+		Pool:               poolStats,
 		Usage:              usage,
 		BillingModes:       usage.BillingModes,
 		SubscriptionQuotas: usage.SubscriptionQuotas,

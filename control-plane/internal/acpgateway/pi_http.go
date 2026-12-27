@@ -47,15 +47,21 @@ const (
 // headless RPC mode (`--mode rpc --no-tools --no-session`) bridged to ACP.
 // When AgentConfig.Binary is empty, PiHTTPDriver runs the lean in-process
 // multiplexed HTTP/MCP agent loop directly over a shared HTTP transport pool.
+type piHTTPRuntimeKey struct {
+	tenantID  string
+	agentName string
+	egressURL string
+}
+
 type PiHTTPDriver struct {
 	mu       sync.Mutex
-	runtimes map[string]*piHTTPMultiplexRuntime
+	runtimes map[piHTTPRuntimeKey]*piHTTPMultiplexRuntime
 }
 
 // NewPiHTTPDriver constructs a multiplexed pi-http driver.
 func NewPiHTTPDriver() *PiHTTPDriver {
 	return &PiHTTPDriver{
-		runtimes: make(map[string]*piHTTPMultiplexRuntime),
+		runtimes: make(map[piHTTPRuntimeKey]*piHTTPMultiplexRuntime),
 	}
 }
 
@@ -90,12 +96,17 @@ func (d *PiHTTPDriver) Start(ctx context.Context, opts DriverStartOptions) (ACPA
 	if strings.TrimSpace(opts.Agent.Binary) != "" {
 		return startPiSubprocessSession(opts, egressURL), nil
 	}
-	rt := d.runtimeFor(opts.Agent, egressURL, opts.EgressHTTPClient)
+	tenantID := strings.TrimSpace(cmp.Or(opts.Principal.TenantID, TenantIDFromContext(ctx)))
+	rt := d.runtimeFor(tenantID, opts.Agent, egressURL, opts.EgressHTTPClient)
 	return rt.openHandle(opts, egressURL)
 }
 
-func (d *PiHTTPDriver) runtimeFor(agent AgentConfig, egressURL string, customClient *http.Client) *piHTTPMultiplexRuntime {
-	key := agent.Name + "|" + egressURL
+func (d *PiHTTPDriver) runtimeFor(tenantID string, agent AgentConfig, egressURL string, customClient *http.Client) *piHTTPMultiplexRuntime {
+	key := piHTTPRuntimeKey{
+		tenantID:  strings.TrimSpace(tenantID),
+		agentName: agent.Name,
+		egressURL: egressURL,
+	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if rt, ok := d.runtimes[key]; ok {
@@ -329,9 +340,9 @@ func (s *piHTTPSession) SetModel(_ context.Context, sessionID, modelID string) e
 	return nil
 }
 
-func (s *piHTTPSession) SetConfigOption(_ context.Context, sessionID, configID, value string) ([]acpclient.ConfigOption, error) {
+func (s *piHTTPSession) SetConfigOption(ctx context.Context, sessionID, configID, value string) ([]acpclient.ConfigOption, error) {
 	if configID == "model" {
-		if err := s.SetModel(context.Background(), sessionID, value); err != nil {
+		if err := s.SetModel(ctx, sessionID, value); err != nil {
 			return nil, err
 		}
 	}
@@ -369,14 +380,26 @@ func (s *piHTTPSession) StartPrompt(ctx context.Context, req acpclient.PromptReq
 
 	done := make(chan acpclient.PromptOutcome, 1)
 	go func() {
+		var (
+			res acpclient.PromptResult
+			err error
+		)
 		defer func() {
+			if rec := recover(); rec != nil {
+				s.logger.Error("pi-http: panic recovered in prompt loop",
+					slog.String("session_id", req.SessionID),
+					slog.Any("panic", rec),
+				)
+				res = acpclient.PromptResult{}
+				err = fmt.Errorf("%w: internal panic in prompt loop", acpclient.ErrProcess)
+			}
 			cancel()
 			st.mu.Lock()
 			st.cancelTurn = nil
 			st.mu.Unlock()
+			done <- acpclient.PromptOutcome{Result: res, Err: err}
 		}()
-		res, err := s.runToolLoop(turnCtx, st, onUpdate)
-		done <- acpclient.PromptOutcome{Result: res, Err: err}
+		res, err = s.runToolLoop(turnCtx, st, onUpdate)
 	}()
 	return done, nil
 }
@@ -1517,8 +1540,16 @@ func (p *piSubprocessSession) NewSession(ctx context.Context, opts acpclient.New
 	p.mu.Unlock()
 
 	go func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				p.logger.Error("pi-http: panic recovered waiting on subprocess",
+					slog.String("session_id", sid),
+					slog.Any("panic", rec),
+				)
+			}
+			close(p.procDone)
+		}()
 		_ = cmd.Wait()
-		close(p.procDone)
 	}()
 	go p.readEvents(stdout)
 
@@ -1526,7 +1557,17 @@ func (p *piSubprocessSession) NewSession(ctx context.Context, opts acpclient.New
 }
 
 func (p *piSubprocessSession) readEvents(r io.Reader) {
-	defer close(p.readerDone)
+	defer func() {
+		if rec := recover(); rec != nil {
+			p.logger.Error("pi-http: panic recovered in rpc reader",
+				slog.Any("panic", rec),
+			)
+			p.finishActivePrompt(acpclient.PromptOutcome{
+				Err: fmt.Errorf("%w: internal panic in pi rpc reader", acpclient.ErrProcess),
+			})
+		}
+		close(p.readerDone)
+	}()
 	br := bufio.NewReader(r)
 	for {
 		line, err := readBoundedLine(br, maxPiRPCLineBytes)
@@ -1652,9 +1693,9 @@ func (p *piSubprocessSession) SetModel(_ context.Context, _, modelID string) err
 	})
 }
 
-func (p *piSubprocessSession) SetConfigOption(_ context.Context, sessionID, configID, value string) ([]acpclient.ConfigOption, error) {
+func (p *piSubprocessSession) SetConfigOption(ctx context.Context, sessionID, configID, value string) ([]acpclient.ConfigOption, error) {
 	if configID == "model" {
-		if err := p.SetModel(context.Background(), sessionID, value); err != nil {
+		if err := p.SetModel(ctx, sessionID, value); err != nil {
 			return nil, err
 		}
 	}
