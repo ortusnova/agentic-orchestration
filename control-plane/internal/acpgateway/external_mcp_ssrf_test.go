@@ -142,6 +142,44 @@ func TestExternalMCPRelaySSRFAndAllowlistFailClosed(t *testing.T) {
 	if redirectHits.Load() != 0 {
 		t.Fatalf("cross-origin redirect target received %d hits, want 0", redirectHits.Load())
 	}
+
+	// 4. EffectivePort matching: explicit :443 allowlist entry matches default-port https URL.
+	reg2.SetExternalMCPPolicy([]string{"mcp.trusted.example:443"}, false)
+	if _, err := relay2.RegisterExternal(acpclient.MCPServer{Name: "default-port-https", URL: "https://mcp.trusted.example/mcp"}); err != nil {
+		t.Fatalf("expected explicit :443 allowlist entry to match default-port HTTPS URL, got %v", err)
+	}
+
+	// 5. Dynamic policy updates apply immediately to sr.extClient's DialContext without restarting relay2.
+	var dynHits atomic.Int64
+	dynMCP := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		dynHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer dynMCP.Close()
+
+	// Revoke loopback/host dynamically after relay2 was started with AllowLoopbackExternalMCP=true:
+	// direct extClient dial MUST fail closed immediately.
+	reg2.SetExternalMCPPolicy(nil, false)
+	dynReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, dynMCP.URL, nil)
+	if resp, err := relay2.extClient.Do(dynReq); err == nil {
+		_ = resp.Body.Close()
+		t.Fatal("expected extClient dial to fail closed immediately after SetExternalMCPPolicy(nil, false)")
+	}
+	if dynHits.Load() != 0 {
+		t.Fatalf("revoked external MCP received %d hits, want 0", dynHits.Load())
+	}
+
+	// Re-allow dynamically after relay2 started: extClient dial succeeds immediately.
+	reg2.SetExternalMCPPolicy([]string{"127.0.0.1"}, true)
+	dynReq2, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, dynMCP.URL, nil)
+	resp2, err := relay2.extClient.Do(dynReq2)
+	if err != nil {
+		t.Fatalf("expected extClient dial to succeed after dynamic re-allow: %v", err)
+	}
+	_ = resp2.Body.Close()
+	if dynHits.Load() != 1 {
+		t.Fatalf("dynHits = %d, want 1", dynHits.Load())
+	}
 }
 
 func TestSessionNewRejectsDisallowedExternalMCPFailClosed(t *testing.T) {

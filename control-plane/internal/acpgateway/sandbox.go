@@ -882,15 +882,22 @@ func startSandboxRelay(ctx context.Context, lease *SandboxLease, log *slog.Logge
 		return nil, fmt.Errorf("acp-gateway relay: unknown sandbox mode %q", lease.entry.mode)
 	}
 
-	extHosts, extAllowLoopback := lease.registry.externalMCPPolicy()
-	extPolicy := httpx.OutboundPolicy{
-		AllowPrivateNetworks:  false,
-		AllowLoopback:         extAllowLoopback,
-		AllowedHosts:          extHosts,
-		RedirectMode:          httpx.RedirectReject,
-		IdleConnTimeout:       30 * time.Second,
-		ResponseHeaderTimeout: 3 * time.Minute,
-		Timeout:               -1,
+	extPolicyFn := func() httpx.OutboundPolicy {
+		extHosts, extAllowLoopback := lease.registry.externalMCPPolicy()
+		return httpx.OutboundPolicy{
+			AllowPrivateNetworks:  false,
+			AllowLoopback:         extAllowLoopback,
+			AllowedHosts:          extHosts,
+			RequireAllowedHosts:   true,
+			RedirectMode:          httpx.RedirectReject,
+			IdleConnTimeout:       30 * time.Second,
+			ResponseHeaderTimeout: 3 * time.Minute,
+			Timeout:               -1,
+		}
+	}
+	extClient := httpx.NewOutboundClient(extPolicyFn())
+	if extTr, ok := extClient.Transport.(*http.Transport); ok {
+		extTr.DialContext = httpx.SafeDialContextDynamic(extPolicyFn)
 	}
 
 	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
@@ -901,7 +908,7 @@ func startSandboxRelay(ctx context.Context, lease *SandboxLease, log *slog.Logge
 	sr := &sandboxRelay{
 		lease:      lease,
 		client:     &http.Client{Transport: tr, CheckRedirect: refuseRedirect},
-		extClient:  httpx.NewOutboundClient(extPolicy),
+		extClient:  extClient,
 		baseURL:    baseURL,
 		url:        baseURL + "/mcp",
 		log:        log,
@@ -930,7 +937,7 @@ func (sr *sandboxRelay) validateExternalMCPURL(rawURL string) error {
 	if len(extHosts) == 0 {
 		return fmt.Errorf("%w: no allowed external MCP hosts configured", ErrExternalMCPDisallowed)
 	}
-	if !httpx.HostAllowed(u.Hostname(), u.Port(), extHosts) {
+	if !httpx.HostAllowed(u.Hostname(), httpx.EffectivePort(u), extHosts) {
 		return fmt.Errorf("%w: host %q is not in external MCP allowlist", ErrExternalMCPDisallowed, u.Host)
 	}
 	if ip, err := netip.ParseAddr(u.Hostname()); err == nil {
