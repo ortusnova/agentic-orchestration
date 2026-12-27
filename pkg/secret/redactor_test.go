@@ -1,0 +1,238 @@
+package secret_test
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
+)
+
+func TestRedactorScrubLiteralsAndCanonicalPatterns(t *testing.T) {
+	r := secret.NewRedactor("my-custom-secret-999")
+	r.AddSecret(secret.New("another-exact-token-777"))
+
+	pem := "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEF\n-----END PRIVATE KEY-----"
+	jwt := "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEyMyJ9.signaturepart123456"
+
+	cases := []struct {
+		name     string
+		input    string
+		leaked   string
+		expected string
+	}{
+		{
+			name:     "exact literal",
+			input:    "upstream failed with my-custom-secret-999 in body",
+			leaked:   "my-custom-secret-999",
+			expected: "upstream failed with [REDACTED] in body",
+		},
+		{
+			name:     "added Secret literal",
+			input:    "hdr=another-exact-token-777",
+			leaked:   "another-exact-token-777",
+			expected: "hdr=[REDACTED]",
+		},
+		{
+			name:     "bearer header",
+			input:    "Authorization: Bearer tok_live_abc123456789",
+			leaked:   "tok_live_abc123456789",
+			expected: "Authorization: Bearer [REDACTED]",
+		},
+		{
+			name:     "basic header",
+			input:    "Authorization: Basic dXNlcjpwYXNzMTIzNA==",
+			leaked:   "dXNlcjpwYXNzMTIzNA==",
+			expected: "Authorization: Basic [REDACTED]",
+		},
+		{
+			name:     "github classic token",
+			input:    "git error: ghp_1234567890abcdef1234567890abcdef",
+			leaked:   "ghp_1234567890abcdef1234567890abcdef",
+			expected: "git error: [REDACTED]",
+		},
+		{
+			name:     "github fine-grained pat",
+			input:    "pat github_pat_11AAABBBCCC_0123456789abcdef",
+			leaked:   "github_pat_11AAABBBCCC_0123456789abcdef",
+			expected: "pat [REDACTED]",
+		},
+		{
+			name:     "openai / anthropic api key",
+			input:    "key sk-ant-api03-abcdefghijklmnopqrstuvwxyz",
+			leaked:   "sk-ant-api03-abcdefghijklmnopqrstuvwxyz",
+			expected: "key [REDACTED]",
+		},
+		{
+			name:     "aws access key",
+			input:    "aws AKIAIOSFODNN7EXAMPLE here",
+			leaked:   "AKIAIOSFODNN7EXAMPLE",
+			expected: "aws [REDACTED] here",
+		},
+		{
+			name:     "url userinfo",
+			input:    "dial postgres://app:superpass123@db.internal:5432/ao",
+			leaked:   "superpass123",
+			expected: "dial postgres://[REDACTED]@db.internal:5432/ao",
+		},
+		{
+			name:     "jwt",
+			input:    "jwt=" + jwt,
+			leaked:   "signaturepart123456",
+			expected: "jwt=[REDACTED]",
+		},
+		{
+			name:     "pem private key",
+			input:    "failed to parse " + pem + " end",
+			leaked:   "MIIEvQIBADANBgkqhkiG9w0BAQEF",
+			expected: "failed to parse [REDACTED] end",
+		},
+		{
+			name:     "key value assignment",
+			input:    `{"client_secret":"supersecretvalue","ok":true}`,
+			leaked:   "supersecretvalue",
+			expected: `{"client_secret":"[REDACTED]","ok":true}`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := r.Scrub(tc.input)
+			if strings.Contains(got, tc.leaked) {
+				t.Fatalf("Scrub leaked %q in %q", tc.leaked, got)
+			}
+			if got != tc.expected {
+				t.Fatalf("Scrub = %q, want %q", got, tc.expected)
+			}
+			// Idempotency: scrubbing twice produces identical output.
+			if again := r.Scrub(got); again != got {
+				t.Fatalf("Scrub not idempotent: first=%q second=%q", got, again)
+			}
+		})
+	}
+}
+
+func TestRedactorOverlappingAndTruncated(t *testing.T) {
+	r := secret.NewRedactor("abcdefgh", "efghijkl")
+	if got, want := r.Scrub("xx abcdefghijkl yy"), "xx [REDACTED] yy"; got != want {
+		t.Fatalf("overlapping Scrub = %q, want %q", got, want)
+	}
+
+	r2 := secret.NewRedactor("tok-0123456789")
+	if got, want := r2.ScrubTruncated("the key is tok-01234"), "the key is "; got != want {
+		t.Fatalf("ScrubTruncated = %q, want %q", got, want)
+	}
+	if got, want := r2.ScrubTruncated("whole tok-0123456789 then tok-0"), "whole [REDACTED] then "; got != want {
+		t.Fatalf("ScrubTruncated whole+partial = %q, want %q", got, want)
+	}
+	if got := r2.ScrubTruncated("clean words."); got != "clean words." {
+		t.Fatalf("ScrubTruncated altered clean text: %q", got)
+	}
+}
+
+func TestRedactorAddSourceAndEnvironAndWarnOnce(t *testing.T) {
+	var logs bytes.Buffer
+	r := secret.NewRedactor()
+	r.SetWarnLogger(slog.New(slog.NewTextHandler(&logs, nil)))
+
+	r.AddSource("pin", "1234")
+	r.AddSource("pin", "5678")
+	if got := r.Scrub("pin 1234"); got != "pin 1234" {
+		t.Fatalf("short env secret masked: %q", got)
+	}
+	if n := strings.Count(logs.String(), "too short to mask"); n != 1 {
+		t.Fatalf("got %d warnings, want 1:\n%s", n, logs.String())
+	}
+	r.AddSource("blank", "   ")
+	if strings.Contains(logs.String(), "name=blank") {
+		t.Fatal("blank value should not warn")
+	}
+
+	r.AddSource("header", "Bearer abcdefgh123\r\nsecond-line-value")
+	for _, s := range []string{"abcdefgh123", "second-line-value", "Bearer abcdefgh123"} {
+		if got := r.Scrub(s); got != secret.Redacted {
+			t.Errorf("Scrub(%q) = %q, want %q", s, got, secret.Redacted)
+		}
+	}
+
+	r.AddEnviron([]string{
+		"OPENROUTER_API_KEY=sk-or-0123456789",
+		"DATABASE_URL=postgres://app:hunter2hunter2@db:5432/x",
+		"HOME=/home/someone-long",
+		"NOT_AN_ENTRY",
+	})
+	for _, s := range []string{"sk-or-0123456789", "app:hunter2hunter2", "hunter2hunter2"} {
+		if got := r.Scrub(s); got != secret.Redacted {
+			t.Errorf("Scrub(%q) = %q, want %q", s, got, secret.Redacted)
+		}
+	}
+	if got := r.Scrub("/home/someone-long"); got != "/home/someone-long" {
+		t.Errorf("ordinary env path masked: %q", got)
+	}
+}
+
+func TestRedactorReplaceAttrAndScrubError(t *testing.T) {
+	r := secret.NewRedactor("viewer-token-xyz")
+	var out bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&out, &slog.HandlerOptions{ReplaceAttr: r.ReplaceAttr}))
+	log.Info("start",
+		slog.String("t", "viewer-token-xyz"),
+		slog.Any("err", errors.New("bad viewer-token-xyz")),
+		slog.Any("argv", []string{"agent", "--token", "viewer-token-xyz"}),
+		slog.Int("n", 3),
+	)
+	if strings.Contains(out.String(), "viewer-token-xyz") {
+		t.Fatalf("secret reached log: %s", out.String())
+	}
+	if !strings.Contains(out.String(), "n=3") {
+		t.Fatalf("int attribute lost: %s", out.String())
+	}
+	if got := r.ScrubError(nil); got != "" {
+		t.Fatalf("ScrubError(nil) = %q", got)
+	}
+	if got := r.ScrubError(errors.New("err viewer-token-xyz")); got != "err [REDACTED]" {
+		t.Fatalf("ScrubError = %q", got)
+	}
+}
+
+func TestRedactorConcurrency(t *testing.T) {
+	r := secret.NewRedactor("initial-secret-value")
+	var wg sync.WaitGroup
+	for i := range 16 {
+		wg.Add(2)
+		go func(id int) {
+			defer wg.Done()
+			tok := fmt.Sprintf("concurrent-secret-%02d", id)
+			r.Add(tok)
+			r.AddSecret(secret.New("sec-val-" + tok))
+		}(i)
+		go func(id int) {
+			defer wg.Done()
+			msg := fmt.Sprintf("Authorization: Bearer concurrent-token-%02d initial-secret-value", id)
+			got := r.Scrub(msg)
+			if strings.Contains(got, "initial-secret-value") || strings.Contains(got, "concurrent-token-") {
+				t.Errorf("concurrent Scrub leaked secret: %q", got)
+			}
+		}(i)
+	}
+	wg.Wait()
+}
+
+func TestStatelessScrubAndHelpers(t *testing.T) {
+	if got := secret.Scrub("token raw-one-off-secret Bearer xyz12345", "raw-one-off-secret"); got != "token [REDACTED] Bearer [REDACTED]" {
+		t.Fatalf("Scrub = %q", got)
+	}
+	if !secret.IsSecretEnvName("OPENAI_API_KEY") || !secret.IsSecretEnvName("PG_CONNECTION_STRING") || secret.IsSecretEnvName("PATH") {
+		t.Fatal("IsSecretEnvName mismatch")
+	}
+	if got := secret.URLUserinfo("postgres://u:p@host/db"); got != "u:p" {
+		t.Fatalf("URLUserinfo = %q", got)
+	}
+	if got := secret.RedactURL("https://user:secretpass@example.com/path"); strings.Contains(got, "secretpass") {
+		t.Fatalf("RedactURL leaked password: %q", got)
+	}
+}

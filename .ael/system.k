@@ -186,6 +186,7 @@ ext.Deployable("worker_daemon") {
     implements = [ref.interface("compute_fabric")]
     preserves = [ref.invariant("worker_capability_admission")]
     uses = [
+        ael.Use(ref.component("pkg_secret")) { purpose = "Hold credentials in self-redacting secret.Secret values and scrub diagnostics with the shared Redactor." }
         ael.Use(ref.component("workclass_policy")) { purpose = "Enforce canonical WorkClass gates, security boundaries, and protected_paths fail-closed across adapters and stewards." }
         ael.Use(ref.component("pomerium")) { purpose = "Authenticate outbound mTLS connections from remote worker hosts." }
         ael.Use(ref.component("hatchet")) { via = [ref.interface("hatchet_grpc")], purpose = "Register capabilities/packs/baselines and execute durable workflow steps." }
@@ -218,6 +219,9 @@ ext.Deployable("acp_broker") {
     placement = "in_sandbox"
     binary = "acp-broker"
     runtime = "go_static_binary"
+    uses = [
+        ael.Use(ref.component("pkg_secret")) { purpose = "Hold tokens in self-redacting secret.Secret values and scrub logs/transcripts/OTLP spans with the shared Redactor." }
+    ]
     forbids = [
         ael.Forbid(ref.component("ao_control")) { reason = "In-sandbox broker never imports control-plane packages." }
         ael.Forbid(ref.component("worker_daemon")) { reason = "In-sandbox broker never imports host worker-daemon packages." }
@@ -233,6 +237,9 @@ ext.Deployable("smol_builder") {
     binary = "smol-builder"
     runtime = "go_cli"
     implements = [ref.interface("sandbox_factory_target")]
+    uses = [
+        ael.Use(ref.component("pkg_secret")) { purpose = "Hold upstream API tokens in self-redacting secret.Secret values." }
+    ]
     forbids = [
         ael.Forbid(ref.component("ao_control")) { reason = "Build tool never imports control-plane packages." }
         ael.Forbid(ref.component("worker_daemon")) { reason = "Build tool never imports worker-daemon packages." }
@@ -248,6 +255,18 @@ ext.Library("pkg_httpx") {
         ael.Forbid(ref.component("worker_daemon")) { reason = "pkg/httpx is a pure leaf library and never imports worker-daemon packages." }
         ael.Forbid(ref.component("org_context")) { reason = "pkg/httpx has zero coupling to optional org-context." }
         ael.Forbid(ref.component("hatchet")) { reason = "pkg/httpx is pure HTTP stdlib hardening with no orchestrator coupling." }
+    ]
+}
+
+ext.Library("pkg_secret") {
+    title = "Self-Redacting Secret & Redactor Library (Go pkg/secret)"
+    statement = "Pure Go stdlib library providing self-redacting Secret wrappers (slog.LogValuer/Stringer/Marshaler) and a thread-safe Redactor combining literal and canonical pattern scrubbing."
+    runtime = "go_library"
+    forbids = [
+        ael.Forbid(ref.component("ao_control")) { reason = "pkg/secret is a pure leaf library and never imports control-plane packages." }
+        ael.Forbid(ref.component("worker_daemon")) { reason = "pkg/secret is a pure leaf library and never imports worker-daemon packages." }
+        ael.Forbid(ref.component("org_context")) { reason = "pkg/secret has zero coupling to optional org-context." }
+        ael.Forbid(ref.component("hatchet")) { reason = "pkg/secret is pure stdlib secret handling with no orchestrator coupling." }
     ]
 }
 
@@ -315,6 +334,7 @@ ael.Constraint("deployment_agnostic_platform") {
         ref.component("ao_control"),
         ref.component("worker_daemon"),
         ref.component("pkg_httpx"),
+        ref.component("pkg_secret"),
         ref.component("workclass_policy"),
         ref.component("openspec"),
         ref.component("acp_broker"),
@@ -332,6 +352,7 @@ ael.Constraint("ao_runtime_tool_agnostic") {
         ref.component("ao_control"),
         ref.component("worker_daemon"),
         ref.component("pkg_httpx"),
+        ref.component("pkg_secret"),
         ref.component("workclass_policy"),
     ]
 }
@@ -720,6 +741,13 @@ impl.Bind(ref.component("pkg_httpx")) {
     owns = [
         impl.glob("pkg/httpx/Makefile"),
         impl.glob("pkg/httpx/*.go"),
+    ]
+}
+
+impl.Bind(ref.component("pkg_secret")) {
+    owns = [
+        impl.glob("pkg/secret/Makefile"),
+        impl.glob("pkg/secret/*.go"),
     ]
 }
 

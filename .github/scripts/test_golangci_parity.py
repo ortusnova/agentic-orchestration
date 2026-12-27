@@ -36,7 +36,7 @@ class CheckGolangciParityTests(unittest.TestCase):
 
     def test_real_repo_passes_parity(self) -> None:
         modules = PARITY.discover_go_modules(REPO_ROOT)
-        self.assertEqual(len(modules), 11, f"unexpected modules: {modules}")
+        self.assertEqual(len(modules), 13, f"unexpected modules: {modules}")
         for mod in modules:
             errors = PARITY.check_module_config(REPO_ROOT, mod)
             self.assertEqual(errors, [], f"{mod} failed parity: {errors}")
@@ -184,6 +184,30 @@ class CheckGolangciParityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = self._write_module_cfg(tmp, "pkg/workclass", mutated)
             errors = PARITY.check_module_config(root, "pkg/workclass")
+            self.assertTrue(any("stdlib-only.files drifted" in e for e in errors), errors)
+
+    def test_bypass_depguard_files_tampering_pkg_httpx_rejected(self) -> None:
+        base = self._real_cfg("pkg/httpx")
+        mutated = base.replace(
+            '            - "**/*.go"\n',
+            '            - "**/*.go"\n            - "!**/client.go"\n',
+            1,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._write_module_cfg(tmp, "pkg/httpx", mutated)
+            errors = PARITY.check_module_config(root, "pkg/httpx")
+            self.assertTrue(any("stdlib-only.files drifted" in e for e in errors), errors)
+
+    def test_bypass_depguard_files_tampering_pkg_secret_rejected(self) -> None:
+        base = self._real_cfg("pkg/secret")
+        mutated = base.replace(
+            '            - "**/*.go"\n',
+            '            - "**/*.go"\n            - "!**/redactor.go"\n',
+            1,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._write_module_cfg(tmp, "pkg/secret", mutated)
+            errors = PARITY.check_module_config(root, "pkg/secret")
             self.assertTrue(any("stdlib-only.files drifted" in e for e in errors), errors)
 
     def test_bypass_duplicate_yaml_keys_rejected(self) -> None:

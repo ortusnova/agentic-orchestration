@@ -4,10 +4,13 @@ use (
 	./acp-broker
 	./control-plane
 	./deploy/envfile
+	./deploy/kind/fixtures/fake-git
+	./deploy/kind/fixtures/fake-llm
 	./deploy/workflow
 	./org-context
 	./pkg/httpx
 	./pkg/openspec
+	./pkg/secret
 	./pkg/workclass
 	./smol-builder
 	./worker-daemon

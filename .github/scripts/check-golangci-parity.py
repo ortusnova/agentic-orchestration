@@ -73,9 +73,35 @@ ALLOWED_BASELINE_SETTINGS_KEYS = frozenset(
 ALLOWED_FORMATTERS_KEYS = frozenset({"enable", "settings"})
 ALLOWED_ISSUES_KEYS = frozenset({"max-issues-per-linter", "max-same-issues"})
 
-DEPGUARD_MODULES = frozenset({"control-plane", "worker-daemon", "pkg/workclass"})
+DEPGUARD_MODULES = frozenset({"control-plane", "worker-daemon", "pkg/httpx", "pkg/secret", "pkg/workclass"})
 
 EXPECTED_DEPGUARD_RULES: dict[str, dict[str, dict[str, Any]]] = {
+    "pkg/httpx": {
+        "stdlib-only": {
+            "keys": frozenset({"list-mode", "files", "allow"}),
+            "list-mode": "strict",
+            "files": frozenset({"**/*.go"}),
+            "allow": frozenset(
+                {
+                    "$gostd",
+                    "github.com/ortusnova/agentic-orchestration/pkg/httpx",
+                }
+            ),
+        },
+    },
+    "pkg/secret": {
+        "stdlib-only": {
+            "keys": frozenset({"list-mode", "files", "allow"}),
+            "list-mode": "strict",
+            "files": frozenset({"**/*.go"}),
+            "allow": frozenset(
+                {
+                    "$gostd",
+                    "github.com/ortusnova/agentic-orchestration/pkg/secret",
+                }
+            ),
+        },
+    },
     "pkg/workclass": {
         "stdlib-only": {
             "keys": frozenset({"list-mode", "files", "allow"}),

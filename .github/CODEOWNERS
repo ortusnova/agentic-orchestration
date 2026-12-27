@@ -20,6 +20,7 @@
 /org-context/.golangci.yml @briancappello
 /pkg/httpx/.golangci.yml @briancappello
 /pkg/openspec/.golangci.yml @briancappello
+/pkg/secret/.golangci.yml @briancappello
 /pkg/workclass/.golangci.yml @briancappello
 /smol-builder/.golangci.yml @briancappello
 /worker-daemon/.golangci.yml @briancappello

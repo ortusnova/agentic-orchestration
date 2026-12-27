@@ -5,6 +5,7 @@ linters:
   enable:
     - bodyclose
     - copyloopvar
+    - depguard
     - errcheck
     - errorlint
     - exhaustive
@@ -21,6 +22,15 @@ linters:
     - unconvert
     - unparam
   settings:
+    depguard:
+      rules:
+        stdlib-only:
+          list-mode: strict
+          files:
+            - "**/*.go"
+          allow:
+            - $gostd
+            - github.com/ortusnova/agentic-orchestration/pkg/httpx
     errcheck:
       check-type-assertions: true
     exhaustive:
