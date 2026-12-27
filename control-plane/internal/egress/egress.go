@@ -230,6 +230,11 @@ func (gr Grant) EffectiveSessionMode() string {
 	return ""
 }
 
+type hydrateLockEntry struct {
+	mu   sync.Mutex
+	refs int
+}
+
 // Gate serves the egress route.
 type Gate struct {
 	cfg                   Config
@@ -244,7 +249,7 @@ type Gate struct {
 	log                   *slog.Logger
 	forge                 *forge
 	hydrateMu             sync.Mutex
-	hydrateLocks          map[string]*sync.Mutex
+	hydrateLocks          map[string]*hydrateLockEntry
 	meter                 *llmMeter
 	// breakers are the gateway's per-target circuit breakers.
 	breakers        *gatewayBreakers
@@ -339,7 +344,7 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 		forgeHydrateTTL:       hydrateTTL,
 		client:                &http.Client{Timeout: 10 * time.Second},
 		log:                   log,
-		hydrateLocks:          map[string]*sync.Mutex{},
+		hydrateLocks:          map[string]*hydrateLockEntry{},
 		breakers:              newGatewayBreakers(nil),
 		introspectFn:          cfg.IntrospectFunc,
 		forgeTokenFn:          cfg.ForgeTokenFunc,
@@ -916,15 +921,26 @@ func (g *Gate) introspect(ctx context.Context, token string) (*Grant, error) {
 	return g.introspectAt(ctx, g.controlPlane.JoinPath(introspectPath).String(), token)
 }
 
-func (g *Gate) hydrateLockFor(key string) *sync.Mutex {
+func (g *Gate) lockHydrateKey(key string) func() {
 	g.hydrateMu.Lock()
-	defer g.hydrateMu.Unlock()
-	m, ok := g.hydrateLocks[key]
+	entry, ok := g.hydrateLocks[key]
 	if !ok {
-		m = &sync.Mutex{}
-		g.hydrateLocks[key] = m
+		entry = &hydrateLockEntry{}
+		g.hydrateLocks[key] = entry
 	}
-	return m
+	entry.refs++
+	g.hydrateMu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		g.hydrateMu.Lock()
+		entry.refs--
+		if entry.refs == 0 && g.hydrateLocks[key] == entry {
+			delete(g.hydrateLocks, key)
+		}
+		g.hydrateMu.Unlock()
+	}
 }
 
 // ensureForgeHydrated hydrates or refreshes per-attempt scoped ForgeTokens on
@@ -946,9 +962,8 @@ func (g *Gate) ensureForgeHydrated(ctx context.Context, rawToken string, grant G
 	}
 
 	key := attemptKey(grant.TenantID, grant.Job, grant.Attempt)
-	mu := g.hydrateLockFor(key)
-	mu.Lock()
-	defer mu.Unlock()
+	unlock := g.lockHydrateKey(key)
+	defer unlock()
 
 	now = g.forge.now().UTC()
 	exists, hydrated, fresh = g.forge.hydrationState(grant.TenantID, grant.Job, grant.Attempt, now)
@@ -1117,9 +1132,23 @@ func proxyToken(r *http.Request) string {
 func pipe(client net.Conn, fromClient io.Reader, upstream net.Conn, fromUpstream io.Reader) {
 	var once sync.Once
 	done := func() { once.Do(func() { _ = client.Close(); _ = upstream.Close() }) }
-	go func() { _, _ = io.Copy(upstream, fromClient); done() }()
-	_, _ = io.Copy(client, fromUpstream)
-	done()
+	defer done()
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		defer func() {
+			_ = recover()
+			done()
+		}()
+		_, _ = io.Copy(upstream, fromClient)
+	})
+	func() {
+		defer func() {
+			_ = recover()
+			done()
+		}()
+		_, _ = io.Copy(client, fromUpstream)
+	}()
+	wg.Wait()
 }
 
 // bufConn reads what the CONNECT's reader already buffered first.

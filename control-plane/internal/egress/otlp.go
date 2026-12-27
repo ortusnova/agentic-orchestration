@@ -91,11 +91,21 @@ func (ev otlpEvent) responseModel() string {
 // served, apart from the TLS-MITM path's.
 const GatewayChannel = "gateway"
 
+const (
+	defaultOTLPRequestTimeout = 5 * time.Second
+	defaultOTLPDrainTimeout   = 2 * time.Second
+)
+
 type otlpExporter struct {
-	endpoint  string
-	deployEnv string
-	client    *http.Client
-	log       *slog.Logger
+	endpoint       string
+	deployEnv      string
+	client         *http.Client
+	log            *slog.Logger
+	requestTimeout time.Duration
+	drainTimeout   time.Duration
+
+	shutdownCtx    context.Context
+	shutdownCancel context.CancelFunc
 
 	ch     chan otlpEvent
 	wg     sync.WaitGroup
@@ -114,12 +124,17 @@ func newOTLPExporter(endpoint, deployEnv string, log *slog.Logger) *otlpExporter
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
+	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
 	e := &otlpExporter{
-		endpoint:  ep,
-		deployEnv: deployEnv,
-		client:    &http.Client{Timeout: 5 * time.Second},
-		log:       log,
-		ch:        make(chan otlpEvent, 256),
+		endpoint:       ep,
+		deployEnv:      deployEnv,
+		client:         &http.Client{Timeout: defaultOTLPRequestTimeout},
+		log:            log,
+		requestTimeout: defaultOTLPRequestTimeout,
+		drainTimeout:   defaultOTLPDrainTimeout,
+		shutdownCtx:    shutdownCtx,
+		shutdownCancel: shutdownCancel,
+		ch:             make(chan otlpEvent, 256),
 	}
 	e.wg.Add(1)
 	go e.loop()
@@ -144,7 +159,8 @@ func (e *otlpExporter) emit(ev otlpEvent) {
 	}
 }
 
-// close drains queued OTLP events and stops the background worker.
+// close drains queued OTLP events within a bounded grace window and stops the
+// background worker, cancelling in-flight exports if the collector hangs.
 func (e *otlpExporter) close() {
 	if e == nil {
 		return
@@ -155,20 +171,46 @@ func (e *otlpExporter) close() {
 		close(e.ch)
 	}
 	e.mu.Unlock()
+
+	drain := e.drainTimeout
+	if drain <= 0 {
+		drain = defaultOTLPDrainTimeout
+	}
+	timer := time.AfterFunc(drain, e.shutdownCancel)
 	e.wg.Wait()
+	timer.Stop()
+	e.shutdownCancel()
 }
 
 func (e *otlpExporter) loop() {
-	defer e.wg.Done()
+	defer func() {
+		if rec := recover(); rec != nil {
+			e.log.Error("otlp export loop panic recovered", slog.Any("panic", rec))
+		}
+		e.wg.Done()
+	}()
 	for ev := range e.ch {
+		if e.shutdownCtx.Err() != nil {
+			return
+		}
 		e.sendEvent(ev)
 	}
 }
 
 func (e *otlpExporter) sendEvent(ev otlpEvent) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if e.shutdownCtx.Err() != nil {
+		return
+	}
+	timeout := e.requestTimeout
+	if timeout <= 0 {
+		timeout = defaultOTLPRequestTimeout
+	}
+	ctx, cancel := context.WithTimeout(e.shutdownCtx, timeout)
 	defer cancel()
 	e.postJSON(ctx, e.endpoint+"/v1/metrics", e.buildMetricsPayload(ev))
+	if e.shutdownCtx.Err() != nil {
+		return
+	}
 	e.postJSON(ctx, e.endpoint+"/v1/traces", e.buildTracesPayload(ev))
 }
 

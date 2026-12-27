@@ -225,14 +225,16 @@ func (g *Gate) authenticateGateway(w http.ResponseWriter, r *http.Request) (gate
 }
 
 // serveGatewayModels serves GET /v1/llm/models: the OpenAI-compatible catalog of
-// the configured logical aliases only, in deterministic sorted order, never
-// fetching an upstream catalog or naming an upstream URL, host or vendor.
+// the configured logical aliases (including enabled tenant-scoped provider
+// routes), in deterministic sorted order, never fetching an upstream catalog
+// or naming an upstream URL, host or vendor.
 func (g *Gate) serveGatewayModels(w http.ResponseWriter, r *http.Request) {
 	if g.cfg.LLMGateway == nil {
 		http.NotFound(w, r)
 		return
 	}
-	if _, ok := g.authenticateGateway(w, r); !ok {
+	caller, ok := g.authenticateGateway(w, r)
+	if !ok {
 		return
 	}
 	if r.Method != http.MethodGet {
@@ -244,9 +246,64 @@ func (g *Gate) serveGatewayModels(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
+	list, err := g.gatewayModelsForTenant(r.Context(), caller.grant.TenantID)
+	if err != nil {
+		g.log.Warn("tenant provider_routes lookup failed on models listing; failing closed",
+			slog.String("tenant_id", caller.grant.TenantID),
+			slog.Any("err", err))
+		writeGatewayError(w, &GatewayError{
+			Status:  http.StatusServiceUnavailable,
+			Type:    "server_error",
+			Code:    "provider_routes_unavailable",
+			Message: "tenant provider route lookup unavailable",
+		})
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	_ = json.NewEncoder(w).Encode(g.cfg.LLMGateway.gatewayModels())
+	_ = json.NewEncoder(w).Encode(list)
+}
+
+func (g *Gate) gatewayModelsForTenant(ctx context.Context, tenantID string) (gatewayModelList, error) {
+	if strings.TrimSpace(tenantID) == "" {
+		return g.cfg.LLMGateway.gatewayModels(), nil
+	}
+	routes, err := g.lookupTenantProviderRoutes(ctx, tenantID, "")
+	if err != nil {
+		return gatewayModelList{}, err
+	}
+	seen := make(map[string]string)
+	for _, a := range g.cfg.LLMGateway.Aliases() {
+		name := strings.TrimSpace(a.Name)
+		if name != "" {
+			seen[strings.ToLower(name)] = name
+		}
+	}
+	for _, r := range routes {
+		if !r.Enabled {
+			continue
+		}
+		alias := strings.TrimSpace(r.Alias)
+		prov := strings.TrimSpace(r.Provider)
+		mdl := strings.TrimSpace(r.Model)
+		if alias == "" || prov == "" || mdl == "" {
+			continue
+		}
+		if _, ok := g.cfg.LLMGateway.Lookup(prov); !ok {
+			continue
+		}
+		seen[strings.ToLower(alias)] = alias
+	}
+	names := make([]string, 0, len(seen))
+	for _, name := range seen {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	list := gatewayModelList{Object: "list", Data: make([]gatewayModelRecord, 0, len(names))}
+	for _, name := range names {
+		list.Data = append(list.Data, gatewayModelRecord{ID: name, Object: "model", OwnedBy: "control-plane"})
+	}
+	return list, nil
 }
 
 // gatewayRefusal resolves a gateway request's model against the configured
@@ -287,10 +344,16 @@ func (g *Gate) gatewayRefusalForTenant(w http.ResponseWriter, r *http.Request, t
 	}
 	if strings.TrimSpace(tenantID) != "" {
 		if tAlias, tTarget, found, err := g.resolveTenantGatewayAlias(r.Context(), tenantID, model); err != nil {
-			g.log.Warn("tenant provider_routes lookup failed; falling back to static gateway alias",
+			g.log.Warn("tenant provider_routes lookup failed; failing closed",
 				slog.String("tenant_id", tenantID),
 				slog.String("alias", model),
 				slog.Any("err", err))
+			return refuse(&GatewayError{
+				Status:  http.StatusServiceUnavailable,
+				Type:    "server_error",
+				Code:    "provider_routes_unavailable",
+				Message: "tenant provider route lookup unavailable",
+			})
 		} else if found {
 			return tAlias, tTarget, true
 		}
