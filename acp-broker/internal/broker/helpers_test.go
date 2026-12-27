@@ -39,8 +39,27 @@ func startBrokerWrapped(t *testing.T, cfg broker.Config, wrap func(io.Reader) io
 	cfg.DriverIn, cfg.DriverOut, cfg.AgentIn, cfg.AgentOut = driverInR, driverOutW, agentInW, agentOut
 	b := broker.New(cfg)
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
-	go func() { _ = b.Run(ctx) }()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = b.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		_ = driverInW.Close()
+		_ = agentOutW.Close()
+		_ = driverOutR.Close()
+		_ = agentInR.Close()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
+		if cfg.Journal != nil {
+			closeCtx, closeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer closeCancel()
+			cfg.Journal.Close(closeCtx, false)
+		}
+	})
 	s := &started{b: b, driver: newEndpoint(t, driverOutR, driverInW), agent: newEndpoint(t, agentInR, agentOutW), cancel: cancel}
 	s.driver.send(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "session/new", "params": map[string]any{}})
 	s.agent.next()
