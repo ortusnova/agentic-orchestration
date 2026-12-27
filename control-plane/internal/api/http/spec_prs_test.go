@@ -88,6 +88,41 @@ func TestSpecPRs_ListAndRetiredApproveRoute(t *testing.T) {
 	}
 }
 
+func TestSpecPRs_RateLimitReturns502ForgeError(t *testing.T) {
+	fakeGH := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("X-RateLimit-Remaining", "0")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"message":"API rate limit exceeded"}`))
+	}))
+	defer fakeGH.Close()
+
+	client, err := NewHTTPSpecPRClient(domain.ForgeKindGitHub, fakeGH.URL, "", fakeGH.Client())
+	if err != nil {
+		t.Fatalf("NewHTTPSpecPRClient: %v", err)
+	}
+	auth, err := NewAuthenticator(AuthConfig{
+		BearerTokens: []BearerTokenConfig{
+			{Token: "op-token", Subject: "op", Username: "op", TenantID: testTenantID, Roles: []domain.Role{domain.RoleOperator}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	RegisterSpecPRRoutes(mux, auth, func(string) (string, string, bool) {
+		return "", "ortusnova/specs", true
+	}, client)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/spec-prs", http.NoBody)
+	req.Header.Set("Authorization", "Bearer op-token")
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("GET /api/v1/spec-prs on forge rate limit = %d, want 502; body=%s", rec.Code, rec.Body.String())
+	}
+}
+
 func TestParseRepoSlug(t *testing.T) {
 	cases := []struct {
 		in        string

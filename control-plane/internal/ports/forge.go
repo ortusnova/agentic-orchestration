@@ -77,6 +77,15 @@ type ForgeRateLimitError struct {
 	ResetAt    time.Time
 }
 
+// Unwrap exposes the embedded ForgeError so errors.AsType[*ForgeError] matches
+// rate-limit errors cleanly (preventing 500 internal_error fallthroughs).
+func (e *ForgeRateLimitError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return &e.ForgeError
+}
+
 // WebhookAuthError reports failed HMAC verification or missing webhook secret.
 type WebhookAuthError struct {
 	Code    string

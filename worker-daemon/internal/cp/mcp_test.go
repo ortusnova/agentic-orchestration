@@ -156,3 +156,26 @@ func TestMCPClientDefaultHTTPClientRejectsRedirects(t *testing.T) {
 		t.Fatal("defaultMCPHTTPClient followed HTTP redirect")
 	}
 }
+
+func TestMCPClientPropagatesTenantIDHeader(t *testing.T) {
+	var gotTenant string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotTenant = r.Header.Get(HeaderTenantID)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"structuredContent":{"ok":true}}}`))
+	}))
+	t.Cleanup(srv.Close)
+
+	client := &MCPClient{
+		Endpoint:    srv.URL,
+		BearerToken: secret.New("internal-tok"),
+		HTTP:        srv.Client(),
+	}
+	ctx := WithTenantID(context.Background(), "tenant-alpha")
+	if _, err := client.CallToolRaw(ctx, "list_prs", map[string]any{}); err != nil {
+		t.Fatalf("CallToolRaw: %v", err)
+	}
+	if gotTenant != "tenant-alpha" {
+		t.Fatalf("X-Tenant-ID = %q, want tenant-alpha", gotTenant)
+	}
+}

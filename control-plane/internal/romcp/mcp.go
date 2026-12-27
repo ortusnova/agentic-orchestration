@@ -103,10 +103,17 @@ func IdentityFromContext(ctx context.Context) (Identity, bool) {
 }
 
 func resolveTenantID(candidate string) (string, bool) {
-	if clean := strings.TrimSpace(candidate); clean != "" {
-		return clean, true
+	clean := strings.TrimSpace(candidate)
+	if clean == "" || len(clean) > 128 || clean == "." || clean == ".." {
+		return "", false
 	}
-	return "", false
+	for _, r := range clean {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' || r == '.' {
+			continue
+		}
+		return "", false
+	}
+	return clean, true
 }
 
 // Identity is the authenticated caller context asserted by Pomerium +
@@ -166,7 +173,14 @@ func (a *IntrospectAuthenticator) Authenticate(ctx context.Context, serverName s
 	}
 	token, hasToken := extractBearerToken(r.Header.Values("Authorization"))
 	if hasToken && matchInternalToken(a.InternalTokens, token) {
-		tenantID, ok := resolveTenantID(TenantIDFromContext(ctx))
+		cand := TenantIDFromContext(ctx)
+		if cand == "" && r != nil {
+			cand = strings.TrimSpace(r.Header.Get("X-Tenant-ID"))
+			if cand == "" {
+				cand = strings.TrimSpace(r.Header.Get("X-Ortus-Tenant-ID"))
+			}
+		}
+		tenantID, ok := resolveTenantID(cand)
 		if !ok {
 			return Identity{}, &AuthError{Status: http.StatusForbidden, Message: "unscoped internal token requires verified tenant context"}
 		}

@@ -98,13 +98,13 @@ func RunInstall(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		AdminRoles:   roles,
 	})
 	if err != nil {
-		if *ifNotExists && domain.IsCode(err, domain.ErrCodeConflict) {
-			existing, getErr := tenantSvc.GetPlatformAdminTenant(ctx)
-			if getErr != nil {
-				return getErr
+		if *ifNotExists {
+			if existing, getErr := tenantSvc.GetPlatformAdminTenant(ctx); getErr == nil && existing.IsPlatformAdmin {
+				res = service.InstallPlatformAdminResult{Tenant: existing}
+				err = nil
 			}
-			res = service.InstallPlatformAdminResult{Tenant: existing}
-		} else {
+		}
+		if err != nil {
 			return err
 		}
 	}

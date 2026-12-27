@@ -168,6 +168,7 @@ type Config struct {
 	ReadOnlyMCP                   *romcp.Config
 	EventIntakeEnable             bool
 	EventIntakeTokenFile          string
+	EventIntakeTokenTenant        string
 	EventIntakeCooldown           time.Duration
 	EventIntakeAllowMTLS          bool
 	EventIntakeRequireMTLS        bool
@@ -339,6 +340,7 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	var intakeMTLSIDsCSV, wsSpawnAllowedFlowsCSV string
 	fs.BoolVar(&cfg.EventIntakeEnable, "event-intake-enable", false, "enable POST /v1/events/intake on control role (env: CP_EVENT_INTAKE_ENABLE)")
 	fs.StringVar(&cfg.EventIntakeTokenFile, "event-intake-token-file", os.Getenv("CP_EVENT_INTAKE_TOKEN_FILE"), "dedicated bearer token file for POST /v1/events/intake")
+	fs.StringVar(&cfg.EventIntakeTokenTenant, "event-intake-token-tenant", os.Getenv("CP_EVENT_INTAKE_TOKEN_TENANT"), "optional tenant ID pinning static -event-intake-token-file (env: CP_EVENT_INTAKE_TOKEN_TENANT)")
 	fs.DurationVar(&cfg.EventIntakeCooldown, "event-intake-cooldown", 0, "per-(source, fingerprint) dedupe cooldown duration (default 5m)")
 	fs.BoolVar(&cfg.EventIntakeAllowMTLS, "event-intake-allow-mtls", false, "allow verified mTLS client certs on POST /v1/events/intake")
 	fs.BoolVar(&cfg.EventIntakeRequireMTLS, "event-intake-require-mtls", false, "require verified mTLS client certs on POST /v1/events/intake")

@@ -125,6 +125,9 @@ func (c *MCPClient) CallToolRaw(ctx context.Context, tool string, args any) (jso
 		}
 		req.Header.Set(idHdr, wid)
 	}
+	if tid := strings.TrimSpace(TenantIDFromContext(ctx)); tid != "" {
+		req.Header.Set(HeaderTenantID, tid)
+	}
 
 	httpClient := c.HTTP
 	if httpClient == nil {
