@@ -3,7 +3,9 @@ package daemon
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -16,6 +18,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/cirehearsal"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/engineering"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/fabric"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/fakecp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/interactive"
@@ -656,5 +659,68 @@ func TestBuildHatchetSCMDefaultEgressVsDirectForge(t *testing.T) {
 	rawTokCfg.Hatchet = &hRaw
 	if _, err := buildHatchetSCM(rawTokCfg, nil, &http.Client{}, baseCfg.StateDir, ctrlTok); err == nil {
 		t.Fatal("expected buildHatchetSCM to reject raw hatchet.forge_token_file fail-closed")
+	}
+}
+
+func TestHatchetRuntimeTransientRunErrorKeepsFabricJobsLiveUntilShutdown(t *testing.T) {
+	t.Parallel()
+
+	engine := newHatchetEngine(t)
+	cfg := parseConfig(t, hatchetConfig(engine, t.TempDir()))
+	// Point the worker at an immediately closed local port so Worker.Run fails
+	// quickly with a transient transport error while ctx is still live.
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen temp port: %v", err)
+	}
+	closedAddr := ln.Addr().String()
+	_ = ln.Close()
+	cfg.Hatchet.URL = "https://" + closedAddr
+
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	defer cancelRun()
+
+	r, err := NewHatchetRuntimeWith(cfg, EngineeringOptions{
+		WorkspaceRoot: filepath.Join(cfg.StateDir, "workspaces"),
+		Gates:         gateStub{},
+		SCM:           scmStub{},
+	}, HatchetWorkerOptions{
+		Backend:     &fakemachine.Backend{Dir: t.TempDir()},
+		Log:         quietLog(),
+		BaseContext: runCtx,
+	})
+	if err != nil {
+		t.Fatalf("NewHatchetRuntimeWith: %v", err)
+	}
+	if r.FabricJobs == nil {
+		t.Fatal("expected FabricJobs to be wired")
+	}
+
+	// First Run fails transiently while runCtx is NOT canceled; FabricJobs MUST stay live.
+	if err := r.Run(runCtx); err == nil {
+		t.Fatal("expected transient Run error against closed port")
+	}
+	rec, err := r.FabricJobs.SubmitJob(context.Background(), fabric.ComputeJobSpec{
+		WorkstreamID: "ws-after-transient",
+		PackOrImage:  "go-1.27",
+		Command:      []string{"true"},
+	})
+	if err != nil {
+		t.Fatalf("FabricJobs.SubmitJob after transient Run error failed: %v", err)
+	}
+	final := waitForTerminalStatus(t, r.FabricJobs, rec.JobID)
+	if !final.State.IsTerminal() {
+		t.Fatalf("expected terminal status after transient retry, got %+v", final)
+	}
+
+	// Canceling runCtx and exiting Run MUST drain and close FabricJobs fail-closed.
+	cancelRun()
+	_ = r.Run(runCtx)
+	if _, err := r.FabricJobs.SubmitJob(context.Background(), fabric.ComputeJobSpec{
+		WorkstreamID: "ws-after-shutdown",
+		PackOrImage:  "go-1.27",
+		Command:      []string{"true"},
+	}); !errors.Is(err, ErrInProcessClientClosed) {
+		t.Fatalf("FabricJobs.SubmitJob after canceled Run err = %v, want ErrInProcessClientClosed", err)
 	}
 }

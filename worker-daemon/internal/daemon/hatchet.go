@@ -170,6 +170,9 @@ type HatchetWorkerOptions struct {
 	FabricCache *fabric.TieredCache
 	// FabricJobs optionally supplies a pre-built Track 4 InProcessJobClient.
 	FabricJobs *InProcessJobClient
+	// BaseContext optionally binds runtime-owned fabric jobs to a parent
+	// daemon lifecycle shutdown context.
+	BaseContext context.Context
 }
 
 // HatchetRuntimeFactory builds a daemon's Hatchet runtime from its
@@ -322,7 +325,7 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	fabricCache := wopt.FabricCache
 	fabricJobs := wopt.FabricJobs
 	if fabricReg == nil || fabricCache == nil || fabricJobs == nil {
-		builtReg, builtCache, builtJobs, err := buildFabricComponents(cfg, wopt.Backend, cpHTTP, log)
+		builtReg, builtCache, builtJobs, err := buildFabricComponents(wopt.BaseContext, cfg, wopt.Backend, cpHTTP, log)
 		if err != nil {
 			return nil, err
 		}
@@ -334,6 +337,8 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 		}
 		if fabricJobs == nil {
 			fabricJobs = builtJobs
+		} else if builtJobs != nil {
+			_ = builtJobs.Close(context.Background())
 		}
 	}
 
@@ -379,15 +384,14 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 				}
 				return hatchet.WorkerLabels{}
 			},
-			Backend:        wopt.Backend,
-			FabricExecutor: fabricExec,
-			HostCommand:    slices.Clone(cfg.Hatchet.CIRehearsalCommand),
-			PackPaths:      cfg.Smolvm.Packs,
-			Cgroup:         defaultCgroupForConfig(cfg),
-			GuestUser:      cfg.Smolvm.User,
-			MinCPU:         int(cfg.SmallestJob.CPU),
-			MinMemGiB:      int(cfg.SmallestJob.MemGiB),
-			MinDiskGiB:     int(cfg.SmallestJob.DiskGiB),
+			Backend:     wopt.Backend,
+			HostCommand: slices.Clone(cfg.Hatchet.CIRehearsalCommand),
+			PackPaths:   cfg.Smolvm.Packs,
+			Cgroup:      defaultCgroupForConfig(cfg),
+			GuestUser:   cfg.Smolvm.User,
+			MinCPU:      int(cfg.SmallestJob.CPU),
+			MinMemGiB:   int(cfg.SmallestJob.MemGiB),
+			MinDiskGiB:  int(cfg.SmallestJob.DiskGiB),
 			LogSink: func(ctx context.Context, taskRunExternalID, message string) {
 				if worker == nil {
 					return
@@ -662,14 +666,32 @@ func (r *HatchetRuntime) Run(ctx context.Context) error {
 		stopGC()
 		<-gcDone
 	}
-	if r.FabricJobs != nil {
+	if ctx.Err() != nil {
 		closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-		if cerr := r.FabricJobs.Close(closeCtx); cerr != nil && r.log != nil {
-			r.log.Warn("fabric in-process job client shutdown incomplete", slog.String("error", cerr.Error()))
-		}
+		_ = r.Close(closeCtx)
 		closeCancel()
 	}
 	return err
+}
+
+// Close shuts down runtime-owned resources (such as the in-process compute
+// fabric job client), draining active jobs until ctx expires.
+func (r *HatchetRuntime) Close(ctx context.Context) error {
+	if r == nil || r.FabricJobs == nil {
+		return nil
+	}
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+	}
+	if err := r.FabricJobs.Close(ctx); err != nil {
+		if r.log != nil {
+			r.log.Warn("fabric in-process job client shutdown incomplete", slog.String("error", err.Error()))
+		}
+		return err
+	}
+	return nil
 }
 
 func (r *HatchetRuntime) registerCoreWorkflow(ctx context.Context, workflowName string, registerFn func(*hatchet.Services) error) error {
@@ -743,6 +765,10 @@ func NewDefaultHatchetRuntime(cfg config.Config, tlsConfig *tls.Config, log *slo
 // already-initialized machine.Backend when non-nil, or constructs the backend
 // configured by cfg.Backend ("smolvm" or "k8s-sandbox").
 func NewDefaultHatchetRuntimeWithBackend(cfg config.Config, backend machine.Backend, tlsConfig *tls.Config, log *slog.Logger) (*HatchetRuntime, error) {
+	return newDefaultHatchetRuntimeWithBackendAndContext(context.Background(), cfg, backend, tlsConfig, log)
+}
+
+func newDefaultHatchetRuntimeWithBackendAndContext(baseCtx context.Context, cfg config.Config, backend machine.Backend, tlsConfig *tls.Config, log *slog.Logger) (*HatchetRuntime, error) {
 	if cfg.Hatchet == nil {
 		return nil, nil
 	}
@@ -827,7 +853,7 @@ func NewDefaultHatchetRuntimeWithBackend(cfg config.Config, backend machine.Back
 		ConfiguredPacks:  cfg.Smolvm.Packs,
 		DisableBaselines: cfg.Backend == config.BackendK8sSandbox,
 	}
-	fabricReg, fabricCache, fabricJobs, err := buildFabricComponents(cfg, trackedBackend, cpHTTP, log)
+	fabricReg, fabricCache, fabricJobs, err := buildFabricComponents(baseCtx, cfg, trackedBackend, cpHTTP, log)
 	if err != nil {
 		return nil, err
 	}
@@ -848,6 +874,7 @@ func NewDefaultHatchetRuntimeWithBackend(cfg config.Config, backend machine.Back
 		FabricRegistry: fabricReg,
 		FabricCache:    fabricCache,
 		FabricJobs:     fabricJobs,
+		BaseContext:    baseCtx,
 	}
 	stewardRunner, err := LoadStewardRunner(cfg, tlsConfig, log)
 	if err != nil {
@@ -876,7 +903,7 @@ func (d *Daemon) startHatchet(ctx context.Context) error {
 	factory := d.HatchetRuntimeFactory
 	if factory == nil {
 		factory = func(cfg config.Config) (*HatchetRuntime, error) {
-			return NewDefaultHatchetRuntimeWithBackend(cfg, d.backend, d.tls, d.log)
+			return newDefaultHatchetRuntimeWithBackendAndContext(ctx, cfg, d.backend, d.tls, d.log)
 		}
 	}
 	r, err := factory(d.cfg)
@@ -888,6 +915,11 @@ func (d *Daemon) startHatchet(ctx context.Context) error {
 	}
 	d.setHatchet(r)
 	d.wg.Go(func() {
+		defer func() {
+			closeCtx, closeCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			_ = r.Close(closeCtx)
+			closeCancel()
+		}()
 		backoff := time.Second
 		for {
 			err := r.Run(ctx)
@@ -1150,7 +1182,7 @@ func (t *hatchetMachineTracker) RunningJobs(ctx context.Context) []hostinfo.Job 
 	return out
 }
 
-func buildFabricComponents(cfg config.Config, backend machine.Backend, cpHTTP *http.Client, log *slog.Logger) (*fabric.RuntimeRegistry, *fabric.TieredCache, *InProcessJobClient, error) {
+func buildFabricComponents(baseCtx context.Context, cfg config.Config, backend machine.Backend, cpHTTP *http.Client, log *slog.Logger) (*fabric.RuntimeRegistry, *fabric.TieredCache, *InProcessJobClient, error) {
 	var (
 		smolvmBackend machine.Backend
 		k8sBackend    machine.Backend
@@ -1212,8 +1244,9 @@ func buildFabricComponents(cfg config.Config, backend machine.Backend, cpHTTP *h
 	var jobClient *InProcessJobClient
 	if len(reg.Kinds()) > 0 {
 		jc, jcErr := NewInProcessJobClient(InProcessJobClientConfig{
-			Registry: reg,
-			WorkerID: cfg.WorkerID,
+			Registry:    reg,
+			WorkerID:    cfg.WorkerID,
+			BaseContext: baseCtx,
 		})
 		if jcErr != nil {
 			return nil, nil, nil, fmt.Errorf("daemon: init fabric InProcessJobClient: %w", jcErr)
