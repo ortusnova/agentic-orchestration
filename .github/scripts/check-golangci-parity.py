@@ -240,6 +240,22 @@ EXPECTED_DEPGUARD_RULES: dict[str, dict[str, dict[str, Any]]] = {
                 }
             ),
         },
+        "http-no-direct-store-repos": {
+            "keys": frozenset({"files", "deny"}),
+            "files": frozenset(
+                {
+                    "**/internal/api/http/*.go",
+                    "**/internal/api/http/**/*.go",
+                    "!$test",
+                }
+            ),
+            "deny": frozenset(
+                {
+                    "github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/tenant",
+                    "github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system",
+                }
+            ),
+        },
     },
 }
 

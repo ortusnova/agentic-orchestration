@@ -177,7 +177,7 @@ ext.Module("api_service") {
     parent = ref.component("ao_control")
     visibility = "internal"
     title = "Injectable Core Domain Services"
-    statement = "Transport-agnostic, DI-injectable core domain services (TenantService, CatalogService, OnboardingService, TenantWorkClassResolver) shared by thin api_http controllers and in-process ao_admin commands (zero net/http, zero api_http, zero raw SQL drivers)."
+    statement = "Transport-agnostic, DI-injectable core domain services (TenantService, CatalogService, OnboardingService, TenantWorkClassResolver, AuthMembershipService, StoryService, GoalGateService, GovernanceService, ProviderAuthService, InteractiveSessionService, PlanningService, RemoteTaskService, ForgeSyncService) shared by thin api_http controllers and in-process ao_admin commands (zero net/http, zero api_http, zero raw SQL drivers)."
     runtime = "in_process_go_package"
     preserves = [
         ref.invariant("injectable_core_services"),
@@ -222,8 +222,7 @@ ext.Module("api_http") {
         ael.Use(ref.component("cp_ports")) { purpose = "Depend on pluggable Orchestrator, IdentityProvider, ForgeProvider, and ObservabilityProvider interfaces." }
         ael.Use(ref.component("cp_forge")) { purpose = "Delegate GitHub/Forgejo API clients and HMAC webhook verification to internal/forge providers." }
         ael.Use(ref.component("cp_orchestrator")) { purpose = "Delegate interactive sandbox lease Hatchet REST calls to the canonical internal/orchestrator adapter." }
-        ael.Use(ref.component("api_store_tenant")) { purpose = "Persist and query tenant-scoped stories, append-only RBAC approval_audit rows, deliveries, forge sync state, attention items, workstreams, goals, HITL gates, PlanSync runs, interactive sessions, capability grants, session events, provider connections, and escalations via Store.Read/WithTx." }
-        ael.Use(ref.component("api_store_system")) { purpose = "Resolve verified tenant_memberships and tenants via Store.System." }
+        ael.Use(ref.component("api_store_system")) { purpose = "Pass root *store.Store handle through constructor adapters to api_service (zero direct Store.Read/WithTx/System calls enforced by archtest and zero store/system imports enforced by depguard)." }
         ael.Use(ref.component("openspec")) { purpose = "Validate declarative planning stores, build project graphs, and serve change requirement details." }
         ael.Use(ref.component("files_policy")) { purpose = "Validate session workspace bindings and mint/verify HMAC-SHA256 files:// WebDAV capability grants." }
         ael.Use(ref.component("workclass_policy")) { purpose = "Read declarative planning_store project config, derive capability-only interactive session placement, and evaluate canonical WorkClass admission, scope, protected_paths, and budget ceilings fail-closed before dispatch." }
@@ -232,6 +231,7 @@ ext.Module("api_http") {
         ael.Use(ref.component("idp")) { purpose = "Authenticate human principals via Authentik forward-auth headers, OIDC PKCE/JWKS, and RFC 8628 Device Flow." }
     ]
     forbids = [
+        ael.Forbid(ref.component("api_store_tenant")) { reason = "HTTP transport controllers delegate all tenant persistence and domain orchestration to api_service (PRODUCT.md Invariant #3)." }
         ael.Forbid(ref.component("cp_egress")) { reason = "HTTP API layer stays decoupled from egress proxy internals." }
         ael.Forbid(ref.component("acp_gateway")) { reason = "HTTP API layer stays decoupled from ACP gateway internals." }
         ael.Forbid(ref.component("romcp")) { reason = "HTTP API layer stays decoupled from read-only observability MCP handlers." }
@@ -756,10 +756,32 @@ security.Label(ref.component("api_store_system")) { privilege = "privileged" }
 security.Label(ref.component("attempt_tokens")) { privilege = "privileged" }
 security.Label(ref.component("cp_egress")) { privilege = "privileged" }
 security.Label(ref.component("api_http")) { privilege = "internal" }
+security.Label(ref.component("api_service")) { privilege = "internal" }
 security.Label(ref.component("api_domain")) { privilege = "internal" }
 security.Label(ref.component("files_policy")) { privilege = "internal" }
 security.Label(ref.component("story_dispatcher")) { privilege = "internal" }
 security.Label(ref.component("acp_gateway")) { privilege = "internal" }
+
+ael.Operation(ref.component("api_service"), "resolve_membership_context") {
+    title = "Resolve Verified Principal Tenant Membership"
+    statement = "Resolves verified tenant membership and active roles via AuthMembershipService before tenant-scoped persistence transactions execute."
+    calls = [ref.component("api_store_tenant").operation("with_tx")]
+    preserves = [
+        ref.invariant("injectable_core_services"),
+        ref.invariant("tenant_data_isolation"),
+    ]
+}
+
+ael.Operation(ref.component("api_service"), "record_approval_decision") {
+    title = "Orchestrate Tenant-Scoped RBAC Approval Decision"
+    statement = "Validates RBAC approval domain invariants in StoryService, GoalGateService, and GovernanceService and delegates atomic persistence to api_store_tenant."
+    calls = [ref.component("api_store_tenant").operation("persist_approval_decision")]
+    preserves = [
+        ref.invariant("injectable_core_services"),
+        ref.invariant("rbac_approvals_authoritative"),
+        ref.invariant("tenant_data_isolation"),
+    ]
+}
 
 ael.Operation(ref.component("api_store_tenant"), "persist_approval_decision") {
     title = "Persist Tenant-Scoped RBAC Approval & Audit Record"
@@ -810,9 +832,9 @@ impl.Bind(ref.component("api_http").operation("authenticate_request")) {
 
 ael.Operation(ref.component("api_http"), "resolve_tenant_context") {
     title = "Resolve Verified Tenant Context"
-    statement = "Populates Principal.TenantID exclusively from verified OIDC/Authentik claims, tenant_memberships, or introspected tokens, failing closed on empty TenantID in multi-tenant mode."
+    statement = "Populates Principal.TenantID exclusively from verified OIDC/Authentik claims, tenant_memberships, or introspected tokens via AuthMembershipService, failing closed on empty TenantID."
     interface = ref.interface("control_api")
-    calls = [ref.component("api_store_tenant").operation("with_tx")]
+    calls = [ref.component("api_service").operation("resolve_membership_context")]
     preserves = [ref.invariant("tenant_data_isolation")]
 }
 
@@ -822,8 +844,8 @@ security.Label(ref.component("api_http").operation("resolve_tenant_context")) {
 
 ael.Operation(ref.component("api_http"), "handle_story_decision") {
     title = "Handle RBAC Story Approval Decision"
-    statement = "Validates approver RBAC, MFA, and CSRF on story approval requests and persists the append-only audit decision."
-    calls = [ref.component("api_store_tenant").operation("persist_approval_decision")]
+    statement = "Validates approver RBAC, MFA, and CSRF on story approval requests and delegates append-only audit persistence to StoryService."
+    calls = [ref.component("api_service").operation("record_approval_decision")]
     preserves = [ref.invariant("rbac_approvals_authoritative")]
 }
 
@@ -837,8 +859,8 @@ impl.Bind(ref.component("api_http").operation("handle_story_decision")) {
 
 ael.Operation(ref.component("api_http"), "handle_gate_decision") {
     title = "Handle RBAC HITL Gate Approval Decision"
-    statement = "Validates approver RBAC on HITL gate decisions, persists dual audit rows, and settles the durable gate."
-    calls = [ref.component("api_store_tenant").operation("persist_approval_decision")]
+    statement = "Validates approver RBAC on HITL gate decisions and delegates dual audit persistence and durable gate settlement to GoalGateService."
+    calls = [ref.component("api_service").operation("record_approval_decision")]
     preserves = [ref.invariant("rbac_approvals_authoritative")]
 }
 
@@ -942,10 +964,10 @@ impl.Bind(ref.component("api_domain").operation("validate_boundary_proposal")) {
 
 ael.Operation(ref.component("api_http"), "handle_boundary_proposal_review") {
     title = "Serve Generic Two-Stage Boundary Proposal Review Surface"
-    statement = "Surfaces generic Stage 1 boundary proposals and waiting Stage 2 stories over authenticated control_api routes while enforcing RBAC approval custody and preserving forge CODEOWNERS merge protection."
+    statement = "Surfaces generic Stage 1 boundary proposals and waiting Stage 2 stories over authenticated control_api routes while enforcing RBAC approval custody via GovernanceService and preserving forge CODEOWNERS merge protection."
     calls = [
         ref.component("api_domain").operation("validate_boundary_proposal"),
-        ref.component("api_store_tenant").operation("persist_approval_decision"),
+        ref.component("api_service").operation("record_approval_decision"),
     ]
     preserves = [ref.invariant("rbac_approvals_authoritative")]
 }

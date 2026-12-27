@@ -176,6 +176,20 @@ class CheckGolangciParityTests(unittest.TestCase):
                 any("no-authtest-in-prod.files drifted" in e for e in errors), errors
             )
 
+    def test_bypass_depguard_http_no_direct_store_repos_tampering_rejected(self) -> None:
+        base = self._real_cfg("control-plane")
+        mutated = base.replace(
+            '            - "**/internal/api/http/**/*.go"\n            - "!$test"\n',
+            '            - "**/internal/api/http/**/*.go"\n            - "!**/internal/api/http/routes.go"\n            - "!$test"\n',
+            1,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._write_module_cfg(tmp, "control-plane", mutated)
+            errors = PARITY.check_module_config(root, "control-plane")
+            self.assertTrue(
+                any("http-no-direct-store-repos.files drifted" in e for e in errors), errors
+            )
+
     def test_bypass_depguard_files_tampering_worker_daemon_rejected(self) -> None:
         base = self._real_cfg("worker-daemon")
         mutated = base.replace(
