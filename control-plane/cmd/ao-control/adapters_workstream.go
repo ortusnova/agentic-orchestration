@@ -160,9 +160,6 @@ func (a *storeApprovalAdapter) List(ctx context.Context) []workstream.PendingApp
 		return nil
 	}
 	readCtx := ctx
-	if readCtx == nil {
-		readCtx = context.Background()
-	}
 	if _, hasDeadline := readCtx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
 		readCtx, cancel = context.WithTimeout(readCtx, 5*time.Second)
@@ -192,9 +189,6 @@ func (a *storeApprovalAdapter) Get(ctx context.Context, id string) (workstream.P
 		return workstream.PendingApproval{}, false
 	}
 	readCtx := ctx
-	if readCtx == nil {
-		readCtx = context.Background()
-	}
 	if _, hasDeadline := readCtx.Deadline(); !hasDeadline {
 		var cancel context.CancelFunc
 		readCtx, cancel = context.WithTimeout(readCtx, 5*time.Second)

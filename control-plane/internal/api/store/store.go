@@ -476,7 +476,7 @@ func (s *Store) TryAdvisoryLock(ctx context.Context, key int64) (release func(),
 	var once sync.Once
 	release = func() {
 		once.Do(func() {
-			unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
 			var unlocked bool
 			if uErr := conn.QueryRowContext(unlockCtx, "SELECT pg_advisory_unlock($1)", key).Scan(&unlocked); uErr != nil || !unlocked {
@@ -713,15 +713,15 @@ func (s *Store) Migrate(ctx context.Context) error {
 			return fmt.Errorf("acquire migration advisory lock: %w", lockErr)
 		}
 		runner = lockConn
-		defer func() {
-			unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer func(parentCtx context.Context) {
+			unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(parentCtx), 5*time.Second)
 			defer cancel()
 			var unlocked bool
 			if uErr := lockConn.QueryRowContext(unlockCtx, "SELECT pg_advisory_unlock($1)", postgresMigrationLockKey).Scan(&unlocked); uErr != nil || !unlocked {
 				_ = lockConn.Raw(func(_ any) error { return driver.ErrBadConn })
 			}
 			_ = lockConn.Close()
-		}()
+		}(ctx)
 	}
 
 	applied := make(map[int]struct{})

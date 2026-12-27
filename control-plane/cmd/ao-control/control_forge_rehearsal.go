@@ -216,7 +216,7 @@ func buildPlanSyncBackgroundTask(
 							GitToken:     gitToken,
 							PollInterval: interval,
 							OnSynced: func(_ store.PlanSyncSummary) {
-								_, _ = projReg.Rebuild(apihttp.ContextWithTenantID(context.Background(), tid), projectSlug)
+								_, _ = projReg.Rebuild(apihttp.ContextWithTenantID(bgCtx, tid), projectSlug)
 							},
 							Logger: log,
 						})

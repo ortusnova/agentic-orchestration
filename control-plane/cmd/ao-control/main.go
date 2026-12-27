@@ -203,7 +203,7 @@ func runWithForgeClient(ctx context.Context, args []string, stderr io.Writer, si
 		addrs.ACP = acpLn.Addr().String()
 	}
 
-	cleanupAll := func() {
+	cleanupAll := func(closeCtx context.Context) {
 		cancel()
 		for _, ln := range []net.Listener{ctrlLn, egressLn, acpLn} {
 			if ln != nil {
@@ -218,7 +218,7 @@ func runWithForgeClient(ctx context.Context, args []string, stderr io.Writer, si
 			egGate.Close()
 		}
 		if acpGW != nil {
-			acpGW.Close()
+			acpGW.CloseContext(closeCtx)
 		}
 		bgWG.Wait()
 	}
@@ -226,9 +226,9 @@ func runWithForgeClient(ctx context.Context, args []string, stderr io.Writer, si
 	switch cfg.Role {
 	case RoleEgress:
 		// Pure egress role: zero DB, Hatchet, OpenObserve-UI, or K8s wiring.
-		egGate, err = buildEgressGate(cfg, nil, log)
+		egGate, err = buildEgressGate(runCtx, cfg, nil, log)
 		if err != nil {
-			cleanupAll()
+			cleanupAll(runCtx)
 			return err
 		}
 		bgWG.Go(func() { runEgressBackground(runCtx, egGate) })
@@ -245,9 +245,9 @@ func runWithForgeClient(ctx context.Context, args []string, stderr io.Writer, si
 
 	case RoleACP:
 		// Isolated ACP gateway role: zero DB, Hatchet, or K8s wiring.
-		acpGW, acpHandler, err = buildACPGateway(cfg, cfg.ControlPlaneURL, resolvedControlToken, log)
+		acpGW, acpHandler, err = buildACPGateway(runCtx, cfg, cfg.ControlPlaneURL, resolvedControlToken, log)
 		if err != nil {
-			cleanupAll()
+			cleanupAll(runCtx)
 			return err
 		}
 		startACPLoops(runCtx, &bgWG, acpGW, sighupCh)
@@ -265,7 +265,7 @@ func runWithForgeClient(ctx context.Context, args []string, stderr io.Writer, si
 	case RoleControl:
 		ctrlRT, err = buildControlRuntime(runCtx, cfg, resolvedControlToken, nil, nil, forgeHTTPClient, log)
 		if err != nil {
-			cleanupAll()
+			cleanupAll(runCtx)
 			return err
 		}
 		ctrlRT.startBackground(runCtx, &bgWG)
@@ -295,9 +295,9 @@ func runWithForgeClient(ctx context.Context, args []string, stderr io.Writer, si
 			}
 			return inProcessACPProviderRouteLookup(storeRef)(iCtx, tenantID)
 		}
-		acpGW, acpHandler, err = buildACPGateway(acpCfg, controlBaseURL, resolvedControlToken, log)
+		acpGW, acpHandler, err = buildACPGateway(runCtx, acpCfg, controlBaseURL, resolvedControlToken, log)
 		if err != nil {
-			cleanupAll()
+			cleanupAll(runCtx)
 			return err
 		}
 		egCfg := cfg
@@ -306,7 +306,7 @@ func runWithForgeClient(ctx context.Context, args []string, stderr io.Writer, si
 		if strings.TrimSpace(egCfg.Egress.NonoPass.Expose()) == "" && strings.TrimSpace(egCfg.Egress.NonoPassFile) == "/run/secrets/nono-pass" {
 			// In single-box --role=all, only fall back if file exists; otherwise fail closed cleanly!
 			if _, statErr := os.Stat(egCfg.Egress.NonoPassFile); statErr != nil {
-				cleanupAll()
+				cleanupAll(runCtx)
 				return fmt.Errorf("egress gate: nono credential %q unavailable (pass -nono-pass or -nono-pass-file): %w", egCfg.Egress.NonoPassFile, statErr)
 			}
 		}
@@ -328,15 +328,15 @@ func runWithForgeClient(ctx context.Context, args []string, stderr io.Writer, si
 			}
 			return inProcessEgressProviderRouteLookup(storeRef)(iCtx, tenantID, alias)
 		}
-		egGate, err = egress.New(egCfg.Egress, log)
+		egGate, err = egress.NewContext(runCtx, egCfg.Egress, log)
 		if err != nil {
-			cleanupAll()
+			cleanupAll(runCtx)
 			return fmt.Errorf("egress gate: %w", err)
 		}
 
 		ctrlRT, err = buildControlRuntime(runCtx, cfg, resolvedControlToken, egGate, acpGW, forgeHTTPClient, log)
 		if err != nil {
-			cleanupAll()
+			cleanupAll(runCtx)
 			return err
 		}
 		tokenSvcRef = ctrlRT.tokenSvc
@@ -406,7 +406,7 @@ func runWithForgeClient(ctx context.Context, args []string, stderr io.Writer, si
 		cancel()
 	}
 
-	shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	shutCtx, shutCancel := context.WithTimeout(context.WithoutCancel(runCtx), 5*time.Second)
 	defer shutCancel()
 	for _, ls := range servers {
 		_ = ls.srv.Shutdown(shutCtx)
@@ -421,7 +421,7 @@ func runWithForgeClient(ctx context.Context, args []string, stderr io.Writer, si
 		egGate.Close()
 	}
 	if acpGW != nil {
-		acpGW.Close()
+		acpGW.CloseContext(shutCtx)
 	}
 	bgWG.Wait()
 

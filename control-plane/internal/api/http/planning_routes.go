@@ -410,8 +410,8 @@ func (rt *WorkLedgerRouter) handlePlanningStoreSnapshot(w http.ResponseWriter, r
 			writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
 			return
 		}
-		r = rt.auth.ensureAuthenticated(r)
-		res, _ := authResultFromContext(r.Context())
+		var res authResult
+		r, res = rt.auth.ensureAuthenticatedResult(r)
 		if !res.principal.IsAuthenticated() {
 			status := res.errStatus
 			if status == 0 {

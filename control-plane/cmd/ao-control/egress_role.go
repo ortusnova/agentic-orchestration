@@ -15,7 +15,7 @@ import (
 // --role=all. It NEVER opens DB, Hatchet, OpenObserve-UI, or Kubernetes
 // connections. When tokenSvc is non-nil (--role=all), introspection and
 // ForgeTokens hydration run in-process without loopback HTTP hops.
-func buildEgressGate(cfg Config, tokenSvc *tokens.Service, log *slog.Logger) (*egress.Gate, error) {
+func buildEgressGate(ctx context.Context, cfg Config, tokenSvc *tokens.Service, log *slog.Logger) (*egress.Gate, error) {
 	egCfg := cfg.Egress
 	if tokenSvc != nil {
 		egCfg.IntrospectFunc = inProcessIntrospectFn(tokenSvc)
@@ -32,7 +32,7 @@ func buildEgressGate(cfg Config, tokenSvc *tokens.Service, log *slog.Logger) (*e
 		return nil, fmt.Errorf("egress role requires -control-plane (or CP_CONTROL_PLANE_URL) for token introspection")
 	}
 
-	g, err := egress.New(egCfg, log)
+	g, err := egress.NewContext(ctx, egCfg, log)
 	if err != nil {
 		return nil, fmt.Errorf("egress gate: %w", err)
 	}

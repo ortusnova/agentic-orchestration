@@ -17,12 +17,12 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
 )
 
-func openTestStore(t *testing.T) *Store {
+func openTestStore(ctx context.Context, t *testing.T) *Store {
 	t.Helper()
 	nowFn := func() time.Time {
 		return time.Date(2026, 6, 15, 12, 0, 0, 0, time.UTC)
 	}
-	st, err := Open(context.Background(), Config{
+	st, err := Open(ctx, Config{
 		SQLitePath: filepath.Join(t.TempDir(), "ao.db"),
 		Now:        nowFn,
 	})
@@ -48,7 +48,7 @@ func testApprover(tenantID domain.TenantID) domain.Principal {
 
 func TestMigrationsIdempotencyAndFiveVersions(t *testing.T) {
 	ctx := context.Background()
-	st := openTestStore(t)
+	st := openTestStore(ctx, t)
 
 	applied, err := st.AppliedMigrations(ctx)
 	if err != nil {
@@ -246,7 +246,7 @@ func TestUpgradeFromPre005DatabaseBackfillsDefaultTenantAndPreservesTriggers(t *
 
 func TestUoWAtomicityPanicRollbackAndNonReentrancy(t *testing.T) {
 	ctx := context.Background()
-	st := openTestStore(t)
+	st := openTestStore(ctx, t)
 	const testTenant = domain.TenantID("tenant-uow")
 	if err := st.System(ctx, func(sys system.Repos) error {
 		_, err := sys.Tenants.UpsertTenant(ctx, domain.Tenant{ID: testTenant, Slug: "tenant-uow", Name: "UoW Tenant", Status: domain.TenantStatusActive})
@@ -331,7 +331,7 @@ func TestUoWAtomicityPanicRollbackAndNonReentrancy(t *testing.T) {
 
 func TestTryAdvisoryLockSQLiteMutualExclusion(t *testing.T) {
 	ctx := context.Background()
-	st := openTestStore(t)
+	st := openTestStore(ctx, t)
 
 	rel1, ok1, err := st.TryAdvisoryLock(ctx, 42)
 	if err != nil || !ok1 || rel1 == nil {
@@ -387,7 +387,7 @@ func TestRetryPostgresStartup(t *testing.T) {
 func TestCrossTenantIsolation(t *testing.T) {
 	ctx := context.Background()
 	t.Run("sqlite", func(t *testing.T) {
-		st := openTestStore(t)
+		st := openTestStore(ctx, t)
 		runCrossTenantIsolationSuite(t, ctx, st, false)
 	})
 
@@ -648,7 +648,7 @@ func TestActiveTxGuardSQLiteOnlyAndPostgresZeroOverhead(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("sqlite_nested_tx_rejected", func(t *testing.T) {
-		st := openTestStore(t)
+		st := openTestStore(ctx, t)
 		const tid domain.TenantID = "sqlite-nested"
 		if err := st.System(ctx, func(sys system.Repos) error {
 			if st.activeTxCount.Load() != 1 || !st.isSameGoroutineActiveTx() {

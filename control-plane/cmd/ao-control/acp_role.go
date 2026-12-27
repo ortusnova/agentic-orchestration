@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -16,7 +17,7 @@ import (
 // In --role=acp, -acp-gateway-config is required fail-closed; in --role=all,
 // when -acp-gateway-config is empty, an empty default policy is initialized so
 // the single-box monolith starts cleanly out of the box.
-func buildACPGateway(cfg Config, controlURL, resolvedControlToken string, log *slog.Logger) (*acpgateway.Gateway, http.Handler, error) {
+func buildACPGateway(ctx context.Context, cfg Config, controlURL, resolvedControlToken string, log *slog.Logger) (*acpgateway.Gateway, http.Handler, error) {
 	acpCfg := cfg.ACP
 	acpCfg.RequireStatusAuth = true
 	if strings.TrimSpace(acpCfg.ControlToken.Expose()) == "" && resolvedControlToken != "" {
@@ -40,7 +41,7 @@ func buildACPGateway(cfg Config, controlURL, resolvedControlToken string, log *s
 		}
 		acpCfg.PolicyStore = acpgateway.NewPolicyStore(&acpgateway.Policy{Version: 1}, nil)
 	}
-	gw, err := acpgateway.New(acpCfg, log)
+	gw, err := acpgateway.NewContext(ctx, acpCfg, log)
 	if err != nil {
 		return nil, nil, fmt.Errorf("acp gateway: %w", err)
 	}

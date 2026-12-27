@@ -174,8 +174,7 @@ func (a *Authenticator) Authenticate(next http.Handler) http.Handler {
 // domain.Principal, returning 401 Unauthorized fail-closed otherwise.
 func (a *Authenticator) RequireAuthenticated(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		r = a.ensureAuthenticated(r)
-		res, _ := authResultFromContext(r.Context())
+		r, res := a.ensureAuthenticatedResult(r)
 		if !res.principal.IsAuthenticated() {
 			status := res.errStatus
 			if status == 0 {
@@ -272,30 +271,37 @@ func (a *Authenticator) RequireApprover(requireMFA bool) func(http.Handler) http
 }
 
 func (a *Authenticator) ensureAuthenticated(r *http.Request) *http.Request {
+	req, _ := a.ensureAuthenticatedResult(r)
+	return req
+}
+
+func (a *Authenticator) ensureAuthenticatedResult(r *http.Request) (*http.Request, authResult) {
 	if res, ok := authResultFromContext(r.Context()); ok && res.evaluated {
 		if res.principal.IsVerified() && res.principal.IsAuthenticated() {
-			return r
+			return r, res
 		}
 		if res.errStatus != 0 || res.errMsg != "" {
-			return r
+			return r, res
 		}
 		// Fail-closed: an evaluated authResult carrying an unsealed/unverified
 		// Principal literal is never trusted and never short-circuits auth.
-		return r.WithContext(context.WithValue(r.Context(), authContextKey{}, authResult{
+		failRes := authResult{
 			evaluated: true,
 			errStatus: http.StatusUnauthorized,
 			errCode:   "unauthorized",
 			errMsg:    "unverified principal",
-		}))
+		}
+		return r.WithContext(context.WithValue(r.Context(), authContextKey{}, failRes)), failRes
 	}
 	if p, ok := domain.PrincipalFromContext(r.Context()); ok {
-		return r.WithContext(context.WithValue(r.Context(), authContextKey{}, authResult{
+		res := authResult{
 			evaluated: true,
 			principal: p,
-		}))
+		}
+		return r.WithContext(context.WithValue(r.Context(), authContextKey{}, res)), res
 	}
 	res := a.resolveRequest(r)
-	return r.WithContext(context.WithValue(r.Context(), authContextKey{}, res))
+	return r.WithContext(context.WithValue(r.Context(), authContextKey{}, res)), res
 }
 
 func (a *Authenticator) resolveRequest(r *http.Request) authResult {
