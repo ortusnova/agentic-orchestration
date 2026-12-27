@@ -155,7 +155,9 @@ class CodeownersParsingTests(unittest.TestCase):
             "deploy/kind/fixtures/fake-llm/.golangci.yml",
             "deploy/workflow/.golangci.yml",
             "org-context/.golangci.yml",
+            "pkg/httpx/.golangci.yml",
             "pkg/openspec/.golangci.yml",
+            "pkg/secret/.golangci.yml",
             "pkg/workclass/.golangci.yml",
             "smol-builder/.golangci.yml",
             "worker-daemon/.golangci.yml",
@@ -165,6 +167,8 @@ class CodeownersParsingTests(unittest.TestCase):
             ".github/workflows/architecture.yml",
             ".github/workflows/ci.yml",
             ".github/workflows/e2e-kind.yml",
+            ".github/scripts/check-no-retired-names.py",
+            ".github/scripts/test_no_retired_names.py",
             ".github/scripts/ratchet-guard.py",
             "pkg/workclass/policy.go",
             "control-plane/cmd/ao-control/multi_tenant_test.go",
@@ -199,6 +203,8 @@ class CodeownersParsingTests(unittest.TestCase):
             "control-plane/.golangci.yml",
             "deploy/kind/fixtures/fake-git/.golangci.yml",
             "worker-daemon/.golangci.yml",
+            ".github/scripts/check-no-retired-names.py",
+            ".github/scripts/test_no_retired_names.py",
             ".ael/ontology.k",
         ):
             self.assertTrue(

@@ -143,6 +143,11 @@ jobs:
       - name: Check deployment-agnostic personal hostname ratchet
         run: python3 .github/scripts/check-no-personal-hostnames.py
 
+      - name: Check zero retired orchestrator names across repository
+        run: |
+          python3 .github/scripts/check-no-retired-names.py
+          python3 .github/scripts/test_no_retired_names.py
+
       - name: Lint GitHub Actions workflows with actionlint
         run: |
           set -euo pipefail

@@ -35,6 +35,8 @@
 /.github/workflows/release.yml @briancappello
 /.github/workflows/dependabot-auto-merge.yml @briancappello
 /.github/scripts/ @briancappello
+/.github/scripts/check-no-retired-names.py @briancappello
+/.github/scripts/test_no_retired_names.py @briancappello
 
 # Production container images and base-image digest pins
 /control-plane/images/ @briancappello

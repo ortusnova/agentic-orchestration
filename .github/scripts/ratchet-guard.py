@@ -77,6 +77,8 @@ DEFAULT_PROTECTED_PATTERNS: tuple[str, ...] = (
     "/.github/workflows/ci.yml",
     "/.github/workflows/e2e-kind.yml",
     "/.github/scripts/",
+    "/.github/scripts/check-no-retired-names.py",
+    "/.github/scripts/test_no_retired_names.py",
 )
 
 # Metadata keys in JSON budget files that do not alter numeric enforcement.

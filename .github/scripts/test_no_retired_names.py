@@ -90,6 +90,10 @@ class CheckNoRetiredNamesTests(unittest.TestCase):
         self.assertEqual(GUARD.scan_file(REPO_ROOT, script_rel), [])
         self.assertEqual(GUARD.scan_file(REPO_ROOT, test_rel), [])
 
+    def test_real_repo_passes(self) -> None:
+        self.assertEqual(GUARD.scan_repo(REPO_ROOT), [])
+        self.assertEqual(GUARD.main(["--root", str(REPO_ROOT)]), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,6 +18,7 @@ concurrency:
 
 env:
   GOLANGCI_LINT_VERSION: v2.15.0
+  GOVULNCHECK_VERSION: v1.11.0
   OPENSPEC_VERSION: 1.13.0
 
 jobs:
@@ -99,6 +100,14 @@ jobs:
         run: make -C ${{ matrix.module }} test
       - if: ${{ fromJSON(needs.changes.outputs.plan)[matrix.module].run }}
         run: make -C ${{ matrix.module }} lint LINTER=golangci-lint
+      - name: Run govulncheck
+        if: ${{ fromJSON(needs.changes.outputs.plan)[matrix.module].run }}
+        working-directory: ${{ matrix.module }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          GOBIN="$HOME/.local/bin" GOWORK=off go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+          "$HOME/.local/bin/govulncheck" ./...
       # The worker daemon ships for linux/amd64, linux/arm64 and darwin/arm64.
       - if: ${{ fromJSON(needs.changes.outputs.plan)[matrix.module].run && matrix.module == 'worker-daemon' }}
         run: make -C worker-daemon cross
@@ -173,6 +182,14 @@ jobs:
         run: make -C control-plane test
       - if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane'].run }}
         run: make -C control-plane lint LINTER=golangci-lint
+      - name: Run govulncheck
+        if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane'].run }}
+        working-directory: control-plane
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          GOBIN="$HOME/.local/bin" GOWORK=off go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+          "$HOME/.local/bin/govulncheck" ./...
 
   workbench:
     name: Workbench
@@ -269,6 +286,14 @@ jobs:
         run: make -C org-context test
       - if: ${{ fromJSON(needs.changes.outputs.plan)['org-context'].run }}
         run: make -C org-context lint
+      - name: Run govulncheck
+        if: ${{ fromJSON(needs.changes.outputs.plan)['org-context'].run }}
+        working-directory: org-context
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          GOBIN="$HOME/.local/bin" GOWORK=off go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+          "$HOME/.local/bin/govulncheck" ./...
       - if: ${{ fromJSON(needs.changes.outputs.plan)['org-context'].run }}
         run: make -C org-context build
 
@@ -309,6 +334,16 @@ jobs:
         run: make -C deploy test
       - if: ${{ fromJSON(needs.changes.outputs.plan).deploy.run }}
         run: make -C deploy lint
+      - name: Run govulncheck
+        if: ${{ fromJSON(needs.changes.outputs.plan).deploy.run }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$HOME/.local/bin"
+          GOBIN="$HOME/.local/bin" GOWORK=off go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+          for mod in deploy/envfile deploy/workflow deploy/kind/fixtures/fake-git deploy/kind/fixtures/fake-llm; do
+            echo "== $mod: govulncheck"
+            (cd "$mod" && "$HOME/.local/bin/govulncheck" ./...)
+          done
 
   repo:
     name: Licenses and specs
@@ -335,8 +370,9 @@ jobs:
         run: npm install -g @fission-ai/openspec@${{ env.OPENSPEC_VERSION }}
       - if: ${{ fromJSON(needs.changes.outputs.plan).repo.run }}
         run: |
-          make licenses no-placeholder no-personal-hostnames specs
+          make licenses no-placeholder no-personal-hostnames no-retired-names specs
           python3 .github/scripts/test_ci_changes.py
+          python3 .github/scripts/test_no_retired_names.py
 
   # Verify base-image digest pins, run the lean Go ao-control end-to-end
   # integration tests + live nono credential-proxy proof, and build the 5 lean
