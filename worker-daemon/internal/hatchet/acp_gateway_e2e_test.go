@@ -26,7 +26,6 @@ import (
 	dispatcher "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/dispatcher/contracts"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine/fakemachine"
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 )
 
 var (
@@ -364,7 +363,6 @@ func TestHatchetACPGatewayDeliverableE2E(t *testing.T) {
 		"-control-token-file", tokFile,
 		"-control-plane", "http://127.0.0.1:1",
 		"-acp-work-dir", t.TempDir(),
-		"-identity-header", protocol.DefaultIdentityHeader,
 		"-allow-loopback-sandbox",
 	)
 	var gwOut bytes.Buffer

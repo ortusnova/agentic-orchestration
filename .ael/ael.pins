@@ -147,12 +147,12 @@
         "control-plane::internal::acpgateway::multitenant_isolation_test::TestACPSubPoolAndScopedBreakerAndSandboxKeyTenantIsolation": {
           "file": "control-plane/internal/acpgateway/multitenant_isolation_test.go",
           "signature_hash": "d4661adc4f12239bdae60f520d49ae7eaaedb719baa9aefeb4ca3345f3d13b62",
-          "body_hash": "57f887d935072365e70838d5f1768f52d73195f5fa2bfec2b81bc380d24f5b2c"
+          "body_hash": "b4163bdb6bdfb4cffc2b9b7010159a2aa622338ae8893e073ba40b0b60778421"
         },
         "control-plane::internal::acpgateway::multitenant_isolation_test::TestOpenBaoMultiTenantPathIsolationAndFailClosed": {
           "file": "control-plane/internal/acpgateway/multitenant_isolation_test.go",
           "signature_hash": "56bf9477843a4d269a542916a3469f0110d11f3f03ad5b8072251eaec092e6e3",
-          "body_hash": "9fcb9f338eb0ce7bbc7fc260399d3c27202c81f95d59c5affd62f5469a4ba661"
+          "body_hash": "7b993b439367f232d4eedb8adab8e72c8a0e1ce9e26b736d8b5062d76777daac"
         },
         "control-plane::internal::egress::security_multitenant_test::TestEgressTenantScopedProviderRoutesAndBreakerIsolation": {
           "file": "control-plane/internal/egress/security_multitenant_test.go",
@@ -192,7 +192,7 @@
     "invariant.write_to_effect_control_plane_wiring": {
       "verifier_files": {
         "control-plane/features/steps_harness_test.go": {
-          "content_hash": "bfe552892e05c0f44cb78bbaebf0d3398d69724450e36c004787763ff6b81cc3"
+          "content_hash": "552b99f7941d0d5667b18a89d178a41cb663d1e01c44aa37aac8d7e0c00184af"
         },
         "control-plane/features/write_to_effect_catalog.feature": {
           "content_hash": "680de8ba1cdf30ed54063ee31f8903215d3c9ee3ffb59feef1559aeb505682f0"
