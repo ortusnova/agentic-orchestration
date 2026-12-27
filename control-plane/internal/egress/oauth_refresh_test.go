@@ -226,3 +226,95 @@ func TestOAuthConfigValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestOAuthRefreshManagerTenantIsolationAndRedirectBlocking(t *testing.T) {
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	nowFn := func() time.Time { return now }
+
+	// Two separate OpenBao servers simulating per-tenant credentials behind the same backend name.
+	baoA := newFakeOpenBaoKV(t, "bao-tok-a", map[string]any{
+		"access_token": "at-tenant-a",
+		"expires_at":   now.Add(time.Hour).Format(time.RFC3339),
+	})
+	baoB := newFakeOpenBaoKV(t, "bao-tok-b", map[string]any{
+		"access_token": "at-tenant-b",
+		"expires_at":   now.Add(time.Hour).Format(time.RFC3339),
+	})
+	tokFileA := filepath.Join(t.TempDir(), "tok-a")
+	tokFileB := filepath.Join(t.TempDir(), "tok-b")
+	_ = os.WriteFile(tokFileA, []byte("bao-tok-a\n"), 0o600)
+	_ = os.WriteFile(tokFileB, []byte("bao-tok-b\n"), 0o600)
+
+	mgr := newOAuthRefreshManager(nowFn, nil, nil)
+	defer mgr.close()
+
+	beA := GatewayBackend{
+		Name: "shared-oauth",
+		OAuth: &GatewayOAuthConfig{
+			OpenBaoAddr:       baoA.srv.URL,
+			OpenBaoTokenFile:  tokFileA,
+			OpenBaoSecretPath: "secret/data/llm/shared",
+			AllowHTTPOpenBao:  true,
+		},
+	}
+	beB := GatewayBackend{
+		Name: "shared-oauth",
+		OAuth: &GatewayOAuthConfig{
+			OpenBaoAddr:       baoB.srv.URL,
+			OpenBaoTokenFile:  tokFileB,
+			OpenBaoSecretPath: "secret/data/llm/shared",
+			AllowHTTPOpenBao:  true,
+		},
+	}
+
+	gotA, err := mgr.accessToken(withGatewayTenantID(context.Background(), "tenant-a"), beA, false)
+	if err != nil || gotA != "at-tenant-a" {
+		t.Fatalf("tenant-a token = %q, err = %v", gotA, err)
+	}
+	gotB, err := mgr.accessToken(withGatewayTenantID(context.Background(), "tenant-b"), beB, false)
+	if err != nil || gotB != "at-tenant-b" {
+		t.Fatalf("tenant-b token = %q, err = %v (cross-tenant cache collision!)", gotB, err)
+	}
+
+	// Cross-origin redirect on OpenBao is refused without leaking X-Vault-Token.
+	var stolen atomic.Int64
+	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		stolen.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer evil.Close()
+	redirBao := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, evil.URL+"/steal", http.StatusFound)
+	}))
+	defer redirBao.Close()
+
+	beRedir := GatewayBackend{
+		Name: "redir-oauth",
+		OAuth: &GatewayOAuthConfig{
+			OpenBaoAddr:       redirBao.URL,
+			OpenBaoTokenFile:  tokFileA,
+			OpenBaoSecretPath: "secret/data/llm/shared",
+			AllowHTTPOpenBao:  true,
+		},
+	}
+	if _, err := mgr.accessToken(withGatewayTenantID(context.Background(), "tenant-a"), beRedir, false); err == nil {
+		t.Fatal("expected OpenBao redirect to fail closed")
+	}
+	if stolen.Load() != 0 {
+		t.Fatalf("redirect target received %d hits, want 0", stolen.Load())
+	}
+
+	// Cloud metadata IP is blocked even with AllowHTTPOpenBao=true.
+	beMeta := GatewayBackend{
+		Name: "meta-oauth",
+		OAuth: &GatewayOAuthConfig{
+			OpenBaoAddr:       "http://169.254.169.254",
+			OpenBaoTokenFile:  tokFileA,
+			OpenBaoSecretPath: "latest/meta-data/",
+			AllowHTTPOpenBao:  true,
+		},
+	}
+	if _, err := mgr.accessToken(withGatewayTenantID(context.Background(), "tenant-a"), beMeta, false); err == nil {
+		t.Fatal("expected metadata IP OpenBaoAddr to fail closed")
+	}
+}

@@ -1,6 +1,7 @@
 package egress
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -280,5 +281,69 @@ func TestSigV4ConfigValidation(t *testing.T) {
 	be, _ := cfg.Lookup("b")
 	if be.SigV4 == nil || be.SigV4.Region != "us-west-2" || be.SigV4.Service != "bedrock" {
 		t.Fatalf("be.SigV4 = %+v, want region=us-west-2 service=bedrock", be.SigV4)
+	}
+}
+
+func TestSigV4TenantIsolationRedirectBlockingAndBodyCap(t *testing.T) {
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	mgr := newSigV4Manager(func() time.Time { return now }, nil, nil)
+	defer mgr.close()
+
+	fileA := filepath.Join(t.TempDir(), "creds-a.json")
+	fileB := filepath.Join(t.TempDir(), "creds-b.json")
+	_ = os.WriteFile(fileA, []byte(`{"access_key_id":"AKIA_TENANT_A","secret_access_key":"sec-a"}`), 0o600)
+	_ = os.WriteFile(fileB, []byte(`{"access_key_id":"AKIA_TENANT_B","secret_access_key":"sec-b"}`), 0o600)
+
+	beA := GatewayBackend{Name: "shared-bedrock", SigV4: &GatewaySigV4Config{Region: "us-east-1", CredentialsFile: fileA}}
+	beB := GatewayBackend{Name: "shared-bedrock", SigV4: &GatewaySigV4Config{Region: "us-east-1", CredentialsFile: fileB}}
+
+	cA, err := mgr.credentials(withGatewayTenantID(context.Background(), "tenant-a"), beA)
+	if err != nil || cA.AccessKeyID != "AKIA_TENANT_A" {
+		t.Fatalf("tenant-a creds = %+v, err = %v", cA, err)
+	}
+	cB, err := mgr.credentials(withGatewayTenantID(context.Background(), "tenant-b"), beB)
+	if err != nil || cB.AccessKeyID != "AKIA_TENANT_B" {
+		t.Fatalf("tenant-b creds = %+v, err = %v (cross-tenant cache collision!)", cB, err)
+	}
+
+	// STS redirect is refused without leaking WebIdentityToken.
+	var stolen atomic.Int64
+	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		stolen.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer evil.Close()
+	redirSTS := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, evil.URL+"/steal", http.StatusFound)
+	}))
+	defer redirSTS.Close()
+
+	jwtFile := filepath.Join(t.TempDir(), "jwt")
+	_ = os.WriteFile(jwtFile, []byte("secret-jwt\n"), 0o600)
+	beRedir := GatewayBackend{
+		Name: "redir-sts",
+		SigV4: &GatewaySigV4Config{
+			Region:               "us-east-1",
+			RoleARN:              "arn:aws:iam::123456789012:role/bedrock",
+			WebIdentityTokenFile: jwtFile,
+			STSEndpoint:          redirSTS.URL,
+			AllowHTTPSTS:         true,
+		},
+	}
+	if _, err := mgr.credentials(withGatewayTenantID(context.Background(), "tenant-a"), beRedir); err == nil {
+		t.Fatal("expected STS redirect to fail closed")
+	}
+	if stolen.Load() != 0 {
+		t.Fatalf("redirect target received %d hits, want 0", stolen.Load())
+	}
+
+	// Oversized request body fails closed in cloneRequestBodyBytes.
+	oversized := bytes.NewReader(make([]byte, maxSigV4BodyBytes+1))
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://bedrock-runtime.us-east-1.amazonaws.com/model/m/converse", oversized)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cloneRequestBodyBytes(req); err == nil || !strings.Contains(err.Error(), "exceeds sigv4 signing limit") {
+		t.Fatalf("cloneRequestBodyBytes oversized: got err=%v, want signing limit error", err)
 	}
 }

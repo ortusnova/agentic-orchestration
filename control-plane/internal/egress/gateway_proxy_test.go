@@ -2297,3 +2297,73 @@ func TestGatewayRerankRoutingBillingAndOTLP(t *testing.T) {
 		}
 	}
 }
+
+func TestDirectTransportBlocksMetadataAndLoopbackByDefault(t *testing.T) {
+	t.Parallel()
+
+	g := &Gate{}
+	tr := g.directTransport()
+	defer tr.CloseIdleConnections()
+
+	if tr.TLSClientConfig == nil || tr.TLSClientConfig.MinVersion < tls.VersionTLS12 {
+		t.Fatalf("expected directTransport TLS MinVersion >= 1.2, got %#v", tr.TLSClientConfig)
+	}
+
+	for _, target := range []string{"http://169.254.169.254/latest/meta-data/", "http://127.0.0.1:8080/v1/chat/completions"} {
+		req, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, target, nil)
+		resp, err := tr.RoundTrip(req)
+		if err == nil {
+			_ = resp.Body.Close()
+			t.Fatalf("expected directTransport to block %s", target)
+		}
+	}
+}
+
+type chunkedCancelReader struct {
+	chunks int
+	cancel context.CancelFunc
+}
+
+func (r *chunkedCancelReader) Read(p []byte) (int, error) {
+	r.chunks++
+	if r.chunks == 2 && r.cancel != nil {
+		r.cancel()
+	}
+	copy(p, "data: {\"chunk\":1}\n\n")
+	return len("data: {\"chunk\":1}\n\n"), nil
+}
+
+func (r *chunkedCancelReader) Close() error { return nil }
+
+func TestStreamParseUsagePanicRecoveryAndCancelStop(t *testing.T) {
+	t.Parallel()
+
+	// 1. Panic inside parser goroutine recovers without hanging.
+	rec := httptest.NewRecorder()
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+		Body:       io.NopCloser(strings.NewReader("data: hello\n\n")),
+	}
+	_, _, n := streamParseUsageWith(context.Background(), rec, resp, slog.New(slog.DiscardHandler), func(io.Reader, string, string, int) (UsageTokens, string) {
+		panic("simulated parser panic")
+	})
+	if n == 0 {
+		t.Fatal("expected streamed bytes > 0")
+	}
+
+	// 2. Context cancellation stops draining an infinite upstream stream promptly.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cr := &chunkedCancelReader{cancel: cancel}
+	rec2 := httptest.NewRecorder()
+	resp2 := &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+		Body:       cr,
+	}
+	_, _, streamed := streamParseUsage(ctx, rec2, resp2, slog.New(slog.DiscardHandler))
+	if streamed == 0 || cr.chunks > 3 {
+		t.Fatalf("expected streamParseUsage to stop promptly on cancel, got chunks=%d streamed=%d", cr.chunks, streamed)
+	}
+}

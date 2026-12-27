@@ -23,6 +23,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
 )
 
 const (
@@ -411,19 +413,20 @@ func (m *sigv4Manager) close() {
 	}
 }
 
-func (m *sigv4Manager) entryFor(backend string) *sigv4CacheEntry {
+func (m *sigv4Manager) entryFor(tenantID, backend string) *sigv4CacheEntry {
+	key := gatewayBreakerKey(tenantID, backend)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	e, ok := m.entries[backend]
+	e, ok := m.entries[key]
 	if !ok {
 		e = &sigv4CacheEntry{}
-		m.entries[backend] = e
+		m.entries[key] = e
 	}
 	return e
 }
 
-func (m *sigv4Manager) httpClientFor(caFile string) (*http.Client, error) {
-	key := strings.TrimSpace(caFile)
+func (m *sigv4Manager) httpClientFor(caFile string, allowPrivate, allowLoopback bool) (*http.Client, error) {
+	key := fmt.Sprintf("%s|%t|%t", strings.TrimSpace(caFile), allowPrivate, allowLoopback)
 	m.mu.Lock()
 	if c, ok := m.clients[key]; ok {
 		m.mu.Unlock()
@@ -431,19 +434,19 @@ func (m *sigv4Manager) httpClientFor(caFile string) (*http.Client, error) {
 	}
 	m.mu.Unlock()
 
-	pool, err := buildCertPool(m.rootCAs, key)
+	pool, err := buildCertPool(m.rootCAs, strings.TrimSpace(caFile))
 	if err != nil {
 		return nil, err
 	}
-	c := &http.Client{
-		Timeout: 15 * time.Second,
-		Transport: &http.Transport{
-			Proxy:               nil,
-			TLSHandshakeTimeout: 10 * time.Second,
-			IdleConnTimeout:     60 * time.Second,
-			TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool},
-		},
-	}
+	c := httpx.NewOutboundClient(httpx.OutboundPolicy{
+		Timeout:              15 * time.Second,
+		AllowPrivateNetworks: allowPrivate,
+		AllowLoopback:        allowLoopback,
+		RedirectMode:         httpx.RedirectReject,
+		TLSHandshakeTimeout:  10 * time.Second,
+		IdleConnTimeout:      60 * time.Second,
+		TLSConfig:            &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool},
+	})
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if existing, ok := m.clients[key]; ok {
@@ -464,7 +467,7 @@ func (m *sigv4Manager) credentials(ctx context.Context, be GatewayBackend) (AWSC
 		leeway = DefaultCredentialRefreshLeeway
 	}
 
-	entry := m.entryFor(be.Name)
+	entry := m.entryFor(gatewayTenantIDFromContext(ctx), be.Name)
 	entry.mu.Lock()
 	defer entry.mu.Unlock()
 
@@ -572,7 +575,7 @@ func (m *sigv4Manager) fetchOpenBaoAWSCredentials(ctx context.Context, backend s
 	if err != nil {
 		return AWSCredentials{}, fmt.Errorf("openbao token file: %w", err)
 	}
-	client, err := m.httpClientFor(cfg.OpenBaoCAFile)
+	client, err := m.httpClientFor(cfg.OpenBaoCAFile, true, cfg.AllowHTTPOpenBao)
 	if err != nil {
 		return AWSCredentials{}, fmt.Errorf("openbao tls config: %w", err)
 	}
@@ -643,7 +646,7 @@ func (m *sigv4Manager) assumeRoleWithWebIdentity(ctx context.Context, backend st
 	if err != nil {
 		return AWSCredentials{}, fmt.Errorf("web identity token file: %w", err)
 	}
-	client, err := m.httpClientFor("")
+	client, err := m.httpClientFor("", cfg.AllowHTTPSTS, cfg.AllowHTTPSTS)
 	if err != nil {
 		return AWSCredentials{}, fmt.Errorf("sts tls config: %w", err)
 	}
@@ -734,6 +737,8 @@ func (awsSigV4Transport) RoundTrip(ctx context.Context, g *Gate, be GatewayBacke
 	return g.directTransport().RoundTrip(out)
 }
 
+const maxSigV4BodyBytes int64 = 16 << 20
+
 func cloneRequestBodyBytes(req *http.Request) ([]byte, error) {
 	if req.Body == nil || req.Body == http.NoBody {
 		return nil, nil
@@ -741,17 +746,23 @@ func cloneRequestBodyBytes(req *http.Request) ([]byte, error) {
 	if req.GetBody != nil {
 		rc, err := req.GetBody()
 		if err == nil {
-			b, rerr := io.ReadAll(rc)
+			b, rerr := io.ReadAll(io.LimitReader(rc, maxSigV4BodyBytes+1))
 			_ = rc.Close()
 			if rerr == nil {
+				if int64(len(b)) > maxSigV4BodyBytes {
+					return nil, fmt.Errorf("request body exceeds sigv4 signing limit (%d bytes)", maxSigV4BodyBytes)
+				}
 				return b, nil
 			}
 		}
 	}
-	b, err := io.ReadAll(req.Body)
+	b, err := io.ReadAll(io.LimitReader(req.Body, maxSigV4BodyBytes+1))
 	_ = req.Body.Close()
 	if err != nil {
 		return nil, err
+	}
+	if int64(len(b)) > maxSigV4BodyBytes {
+		return nil, fmt.Errorf("request body exceeds sigv4 signing limit (%d bytes)", maxSigV4BodyBytes)
 	}
 	req.Body = io.NopCloser(bytes.NewReader(b))
 	req.GetBody = func() (io.ReadCloser, error) {

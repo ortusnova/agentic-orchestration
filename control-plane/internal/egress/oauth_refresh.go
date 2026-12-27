@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
 )
 
 const (
@@ -110,19 +112,20 @@ func (m *oauthRefreshManager) close() {
 	}
 }
 
-func (m *oauthRefreshManager) stateFor(backend string) *oauthTokenState {
+func (m *oauthRefreshManager) stateFor(tenantID, backend string) *oauthTokenState {
+	key := gatewayBreakerKey(tenantID, backend)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	st, ok := m.states[backend]
+	st, ok := m.states[key]
 	if !ok {
 		st = &oauthTokenState{}
-		m.states[backend] = st
+		m.states[key] = st
 	}
 	return st
 }
 
-func (m *oauthRefreshManager) httpClientFor(caFile string) (*http.Client, error) {
-	key := strings.TrimSpace(caFile)
+func (m *oauthRefreshManager) httpClientFor(caFile string, allowPrivate, allowLoopback bool) (*http.Client, error) {
+	key := fmt.Sprintf("%s|%t|%t", strings.TrimSpace(caFile), allowPrivate, allowLoopback)
 	m.mu.Lock()
 	if c, ok := m.clients[key]; ok {
 		m.mu.Unlock()
@@ -130,19 +133,19 @@ func (m *oauthRefreshManager) httpClientFor(caFile string) (*http.Client, error)
 	}
 	m.mu.Unlock()
 
-	pool, err := buildCertPool(m.rootCAs, key)
+	pool, err := buildCertPool(m.rootCAs, strings.TrimSpace(caFile))
 	if err != nil {
 		return nil, err
 	}
-	c := &http.Client{
-		Timeout: 15 * time.Second,
-		Transport: &http.Transport{
-			Proxy:               nil,
-			TLSHandshakeTimeout: 10 * time.Second,
-			IdleConnTimeout:     60 * time.Second,
-			TLSClientConfig:     &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool},
-		},
-	}
+	c := httpx.NewOutboundClient(httpx.OutboundPolicy{
+		Timeout:              15 * time.Second,
+		AllowPrivateNetworks: allowPrivate,
+		AllowLoopback:        allowLoopback,
+		RedirectMode:         httpx.RedirectReject,
+		TLSHandshakeTimeout:  10 * time.Second,
+		IdleConnTimeout:      60 * time.Second,
+		TLSConfig:            &tls.Config{MinVersion: tls.VersionTLS12, RootCAs: pool},
+	})
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if existing, ok := m.clients[key]; ok {
@@ -166,7 +169,7 @@ func (m *oauthRefreshManager) accessToken(ctx context.Context, be GatewayBackend
 		leeway = DefaultCredentialRefreshLeeway
 	}
 
-	st := m.stateFor(be.Name)
+	st := m.stateFor(gatewayTenantIDFromContext(ctx), be.Name)
 	st.mu.Lock()
 	defer st.mu.Unlock()
 
@@ -181,7 +184,7 @@ func (m *oauthRefreshManager) accessToken(ctx context.Context, be GatewayBackend
 	if err != nil {
 		return "", &AuthConfigError{Backend: be.Name, Detail: fmt.Sprintf("openbao token file: %v", err)}
 	}
-	baoClient, err := m.httpClientFor(cfg.OpenBaoCAFile)
+	baoClient, err := m.httpClientFor(cfg.OpenBaoCAFile, true, cfg.AllowHTTPOpenBao)
 	if err != nil {
 		return "", &AuthConfigError{Backend: be.Name, Detail: fmt.Sprintf("openbao tls config: %v", err)}
 	}
@@ -219,7 +222,7 @@ func (m *oauthRefreshManager) accessToken(ctx context.Context, be GatewayBackend
 		return "", &AuthConfigError{Backend: be.Name, Detail: err.Error()}
 	}
 
-	tokenClient, err := m.httpClientFor("")
+	tokenClient, err := m.httpClientFor("", cfg.AllowHTTPTokenURL, cfg.AllowHTTPTokenURL)
 	if err != nil {
 		return "", &AuthConfigError{Backend: be.Name, Detail: fmt.Sprintf("oauth tls config: %v", err)}
 	}

@@ -16,6 +16,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
 )
 
 // Gateway endpoint paths: protocol-native endpoints under the fixed internal
@@ -116,6 +118,24 @@ func gatewayBreakerKey(tenantID, backend string) string {
 		return backend
 	}
 	return tid + "\x00" + backend
+}
+
+type gatewayTenantContextKey struct{}
+
+func withGatewayTenantID(ctx context.Context, tenantID string) context.Context {
+	tid := strings.TrimSpace(tenantID)
+	if tid == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, gatewayTenantContextKey{}, tid)
+}
+
+func gatewayTenantIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	tid, _ := ctx.Value(gatewayTenantContextKey{}).(string)
+	return strings.TrimSpace(tid)
 }
 
 // gatewayBreakers tracks each backend's circuit breaker isolated per tenant.
@@ -643,7 +663,8 @@ func (g *Gate) tryGatewayTargetsWithTrace(w http.ResponseWriter, r *http.Request
 		}
 		// Every path below closes resp's body: the failover paths reap it,
 		// the served path streams it to the worker.
-		resp, err := g.dialGatewayTarget(r.Context(), r, be, outURL, encoded, outboundTP) //nolint:bodyclose // every branch below closes resp.Body (failover reaps it, served path streams and closes it)
+		dialCtx := withGatewayTenantID(r.Context(), grant.TenantID)
+		resp, err := g.dialGatewayTarget(dialCtx, r, be, outURL, encoded, outboundTP) //nolint:bodyclose // every branch below closes resp.Body (failover reaps it, served path streams and closes it)
 		if err != nil {
 			if errors.Is(err, errClientCanceled) || r.Context().Err() != nil {
 				if probing {
@@ -723,7 +744,7 @@ func (g *Gate) tryGatewayTargetsWithTrace(w http.ResponseWriter, r *http.Request
 		}
 		g.breakers.success(key)
 		retryAfter := resp.Header.Get("Retry-After")
-		out := g.commitGatewayResponse(w, resp, be, driver, candidate.needs, path, candidate.body)
+		out := g.commitGatewayResponse(r.Context(), w, resp, be, driver, candidate.needs, path, candidate.body)
 		out.retryAfter = retryAfter
 		out.backend = target.Backend
 		out.requested = target.Model
@@ -1046,8 +1067,11 @@ func (g *Gate) gatewayRoundTrip(be GatewayBackend) http.RoundTripper {
 }
 
 // directTransport reaches a backend by its own name and certificate; it keeps
-// its connections for the gate's lifetime and trusts both system CAs and any
-// CA configured on LLMMetering (for internal/test TLS endpoints).
+// its connections for the gate's lifetime, enforces post-DNS IP filtering
+// (always blocking link-local/cloud metadata, unspecified, broadcast, and
+// multicast; permitting loopback only when explicitly configured for local
+// HTTP/test backends), and trusts both system CAs and any CA configured on
+// LLMMetering (for internal/test TLS endpoints).
 func (g *Gate) directTransport() *http.Transport {
 	g.directMu.Lock()
 	defer g.directMu.Unlock()
@@ -1058,15 +1082,31 @@ func (g *Gate) directTransport() *http.Transport {
 	if g.meter != nil && g.meter.rootCAs != nil {
 		tlsCfg.RootCAs = g.meter.rootCAs
 	}
-	g.directTr = &http.Transport{
-		Proxy:               nil,
-		DisableCompression:  true,
-		TLSHandshakeTimeout: 10 * time.Second,
-		IdleConnTimeout:     60 * time.Second,
-		MaxIdleConnsPerHost: 16,
-		TLSClientConfig:     tlsCfg,
-	}
+	g.directTr = httpx.NewOutboundTransport(httpx.OutboundPolicy{
+		AllowPrivateNetworks:  true,
+		AllowLoopback:         g.allowDirectLoopback(),
+		DisableCompression:    true,
+		TLSHandshakeTimeout:   10 * time.Second,
+		IdleConnTimeout:       60 * time.Second,
+		ResponseHeaderTimeout: -1, // dialGatewayTarget enforces per-backend header timeout
+		MaxIdleConnsPerHost:   16,
+		TLSConfig:             tlsCfg,
+	})
 	return g.directTr
+}
+
+func (g *Gate) allowDirectLoopback() bool {
+	if g.meter != nil && g.meter.rootCAs != nil {
+		return true
+	}
+	if g.cfg.LLMGateway != nil {
+		for _, be := range g.cfg.LLMGateway.backends {
+			if be.AllowHTTP {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 type cancelOnClose struct {
@@ -1097,7 +1137,7 @@ func reapGatewayResponse(resp *http.Response) string {
 // false) is metered by a conservative estimate over request and response bytes,
 // and a driver whose response or stream is not OpenAI's translates it into
 // canonical events first.
-func (g *Gate) commitGatewayResponse(w http.ResponseWriter, resp *http.Response, be GatewayBackend, driver OutwardDriver, needs RequestNeeds, gatewayPath string, reqBody []byte) *gatewayOutcome {
+func (g *Gate) commitGatewayResponse(ctx context.Context, w http.ResponseWriter, resp *http.Response, be GatewayBackend, driver OutwardDriver, needs RequestNeeds, gatewayPath string, reqBody []byte) *gatewayOutcome {
 	defer func() { _ = resp.Body.Close() }()
 	caps := be.DeclaredCapabilities.Normalize(driver.DefaultCapabilities())
 	flusher, canFlush := w.(http.Flusher)
@@ -1155,7 +1195,7 @@ func (g *Gate) commitGatewayResponse(w http.ResponseWriter, resp *http.Response,
 		if canFlush {
 			flusher.Flush()
 		}
-		usage, errSnippet, streamedBytes := streamParseUsage(w, resp)
+		usage, errSnippet, streamedBytes := streamParseUsage(ctx, w, resp, g.log)
 		out := &gatewayOutcome{usage: usage, errSnippet: errSnippet, status: resp.StatusCode}
 		if resp.StatusCode >= 400 {
 			out.failure = ClassifyStatus(resp.StatusCode)
@@ -1276,7 +1316,22 @@ func usageOfEvents(events []CanonicalStreamEvent) UsageTokens {
 
 // streamParseUsage streams resp's body to w unbuffered while a tee parses its
 // token usage, and returns the usage, error snippet, and total bytes streamed.
-func streamParseUsage(w http.ResponseWriter, resp *http.Response) (UsageTokens, string, int64) {
+// It stops draining upstream promptly if ctx is canceled or downstream writes
+// fail, and guards the parser goroutine against panics.
+func streamParseUsage(ctx context.Context, w http.ResponseWriter, resp *http.Response, log *slog.Logger) (UsageTokens, string, int64) {
+	return streamParseUsageWith(ctx, w, resp, log, parseResponseUsage)
+}
+
+func streamParseUsageWith(
+	ctx context.Context,
+	w http.ResponseWriter,
+	resp *http.Response,
+	log *slog.Logger,
+	parser func(io.Reader, string, string, int) (UsageTokens, string),
+) (UsageTokens, string, int64) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	flusher, canFlush := w.(http.Flusher)
 	pr, pw := io.Pipe()
 	type parseResult struct {
@@ -1285,18 +1340,30 @@ func streamParseUsage(w http.ResponseWriter, resp *http.Response) (UsageTokens, 
 	}
 	done := make(chan parseResult, 1)
 	go func() {
-		u, errSnippet := parseResponseUsage(pr, resp.Header.Get("Content-Type"), resp.Header.Get("Content-Encoding"), resp.StatusCode)
+		var res parseResult
+		defer func() {
+			if rec := recover(); rec != nil {
+				if log != nil {
+					log.Error("egress stream usage parser panicked", slog.Any("panic", rec))
+				}
+				_ = pr.Close()
+			}
+			done <- res
+		}()
+		u, errSnippet := parser(pr, resp.Header.Get("Content-Type"), resp.Header.Get("Content-Encoding"), resp.StatusCode)
 		_, _ = io.Copy(io.Discard, pr)
-		done <- parseResult{usage: u, errSnippet: errSnippet}
+		res = parseResult{usage: u, errSnippet: errSnippet}
 	}()
 
 	var streamedBytes int64
 	buf := make([]byte, 8<<10)
-	for {
+	for ctx.Err() == nil {
 		n, rerr := resp.Body.Read(buf)
 		if n > 0 {
 			streamedBytes += int64(n)
-			_, _ = w.Write(buf[:n])
+			if _, werr := w.Write(buf[:n]); werr != nil {
+				break
+			}
 			if canFlush {
 				flusher.Flush()
 			}
