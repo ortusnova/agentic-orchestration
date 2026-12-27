@@ -642,6 +642,14 @@ func (c *factoryClient) resolveForgeRepo(ctx context.Context, id Identity, args 
 	if repo == "" {
 		if len(c.tenantRepos[tid]) > 0 {
 			repo = c.tenantRepos[tid][0]
+		} else if c.forgeDefaultRepo != "" {
+			allowedDefault, checkErr := c.isTenantRepoAllowed(ctx, tid, c.forgeDefaultRepo)
+			if checkErr != nil {
+				return "", "", fmt.Errorf("verify tenant repository ownership: %w", checkErr)
+			}
+			if allowedDefault {
+				repo = c.forgeDefaultRepo
+			}
 		}
 	}
 	if repo == "" {
