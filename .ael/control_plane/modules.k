@@ -244,7 +244,7 @@ ext.Module("attempt_tokens") {
     parent = ref.component("ao_control")
     visibility = "internal"
     title = "Attempt Tokens & Scoped GitHub App Forge Minter"
-    statement = "Sortie-free attempt-token minting, revocation, introspection, and scoped GitHub App installation token minting for HA-safe on-demand egress hydration (mounted in ao-control --role=control)."
+    statement = "Self-contained attempt-token minting, revocation, introspection, and scoped GitHub App installation token minting for HA-safe on-demand egress hydration (mounted in ao-control --role=control)."
     runtime = "in_process_go_package"
     implements = [ref.interface("control_api")]
     uses = [

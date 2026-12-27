@@ -570,7 +570,7 @@ ael.Decision("lean_modular_monolith_control_plane") {
 ael.Decision("rbac_and_postgres_approval_custody") {
     title = "Split Concerns: IdP RBAC + Postgres Approval Ledger, Git for Code/Specs/CODEOWNERS"
     statement = "User identity, RBAC roles (operator/planner/approver), work/story tracking, and auditable approvals live in ao-control backed by the IdP (OIDC/forward-auth/WebAuthn) and CNPG PostgreSQL; Git holds code, architecture (.ael/), policy (pkg/workclass), prod release pins, and optional OpenSpec design docs protected natively by forge branch rulesets and CODEOWNERS."
-    rationale = "Retires ~1,800 LOC of custom SSH-signed Git history walking (plan-decisions-in-git) and duplicate forge scraping originally built as a pre-RBAC Sortie workaround, keeps workers pure compute with zero local spec-store signature verification, and makes ao-control cleanly redistributable without keys.yaml or FIDO2 SSH ceremony."
+    rationale = "Retires ~1,800 LOC of custom SSH-signed Git history walking (plan-decisions-in-git) and duplicate forge scraping originally built as a pre-RBAC legacy orchestrator workaround, keeps workers pure compute with zero local spec-store signature verification, and makes ao-control cleanly redistributable without keys.yaml or FIDO2 SSH ceremony."
     governs = [ref.component("ao_control"), ref.component("openspec"), ref.component("worker_daemon")]
     rejected_alternatives = {
         git_ssh_walk_as_rbac = "Using SSH-signed Git commits (openspec/decisions/*.yaml, keys.yaml, PLANLIB_ROOT_KEY) as a stand-in for user RBAC duplicates IdP auth, requires custom git-log/ssh-keygen crypto in control plane and workers, and does not cover non-OpenSpec workflows (ops-repair, interactive sessions, remote MCP tasks)."
@@ -579,12 +579,12 @@ ael.Decision("rbac_and_postgres_approval_custody") {
 }
 
 ael.Decision("single_orchestrator_hatchet") {
-    title = "Hatchet as Single Durable Orchestrator (Sortie Retired)"
-    statement = "All autonomous engineering stories, stewards, interactive leases, and warm-vm CI run through Hatchet; Sortie has been retired."
-    rationale = "Running Sortie and Hatchet side-by-side splits scheduling, resource accounting, and session lifecycle across two orchestrators."
+    title = "Hatchet as Single Durable Orchestrator (Legacy Orchestrator Retired)"
+    statement = "All autonomous engineering stories, stewards, interactive leases, and warm-vm CI run through Hatchet; the legacy orchestrator has been retired."
+    rationale = "Running a legacy orchestrator and Hatchet side-by-side splits scheduling, resource accounting, and session lifecycle across two orchestrators."
     governs = [ref.component("hatchet"), ref.component("worker_daemon"), ref.component("ao_control")]
     rejected_alternatives = {
-        dual_sortie_and_hatchet = "Maintaining a frozen 470-commit SQLite Sortie fork alongside Hatchet duplicates dispatch, leasing, and retry loops."
+        dual_orchestrators = "Maintaining a frozen legacy SQLite orchestrator fork alongside Hatchet duplicates dispatch, leasing, and retry loops."
     }
 }
 
@@ -842,6 +842,7 @@ impl.Bind(ref.invariant("write_to_effect_control_plane_wiring")) {
         impl.symbol("TestWorkClassConfigFlagInvalidOverlayFailsClosed"),
         impl.symbol("TestArch_WriteToEffectNoDeadEndCatalogResources", file="control-plane/internal/archtest/arch_test.go", purpose="Typed Go AST audit verifying every Control API catalog/metering/flow resource has a live non-CRUD runtime consumer"),
         impl.file("control-plane/features/write_to_effect_catalog.feature", purpose="Executable two-tenant Gherkin acceptance scenarios proving Control API catalog/workclass/quota/provider_routes writes alter live runtime behavior"),
+        impl.file("control-plane/features/write_to_effect_dataplane_and_governance.feature", purpose="Executable two-tenant Gherkin acceptance scenarios proving flows, provider connections, usage records, ACP gateway breakers, RBAC/MFA approvals, sessions, and webhooks drive live runtime behavior under PostgreSQL FORCE RLS"),
         impl.file("control-plane/features/steps_harness_test.go", purpose="Real-store, real-HTTP, real-ForgeSync, real-WorkClassEvaluator, real-Spawner, and real-EgressGate Godog step harness"),
         impl.symbol("TestControlPlaneBehavioralFeatures", file="control-plane/features/godog_test.go", purpose="Strict Godog behavioral test runner (Strict: true)"),
     ]

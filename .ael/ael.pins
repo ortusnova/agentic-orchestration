@@ -5,7 +5,7 @@
         "pkg::workclass::overlay_tenant_and_lifecycle_test::TestOpsRepairPresetSingleSourceOfTruthAndRepoToolAgnosticism": {
           "file": "pkg/workclass/overlay_tenant_and_lifecycle_test.go",
           "signature_hash": "3218b1155c08832bca781cff00fc68abee27bf500fac559ef94a041b7af314cf",
-          "body_hash": "bbfe60d65240dafb50f30e6031be5709222c4f2118826aa086b042c560e7420d"
+          "body_hash": "5ac4a8356f18dda5f7ba1782e8629078fe51be0241c93ea97dcf817832aeb74d"
         }
       }
     },
@@ -196,6 +196,9 @@
         },
         "control-plane/features/write_to_effect_catalog.feature": {
           "content_hash": "680de8ba1cdf30ed54063ee31f8903215d3c9ee3ffb59feef1559aeb505682f0"
+        },
+        "control-plane/features/write_to_effect_dataplane_and_governance.feature": {
+          "content_hash": "b4430b56d2004c7ade8c053b920eb726befa6a8eb0bc28335449eb1417f31cc7"
         }
       },
       "verifier_symbols": {
