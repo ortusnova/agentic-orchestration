@@ -8,6 +8,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/tokens"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // buildEgressGate constructs the pure egress Gate for --role=egress or
@@ -19,10 +20,10 @@ func buildEgressGate(cfg Config, tokenSvc *tokens.Service, log *slog.Logger) (*e
 	if tokenSvc != nil {
 		egCfg.IntrospectFunc = inProcessIntrospectFn(tokenSvc)
 		egCfg.ForgeTokenFunc = inProcessForgeTokenFn(tokenSvc)
-		if strings.TrimSpace(egCfg.ControlToken) == "" && strings.TrimSpace(egCfg.ControlTokenFile) == "" {
+		if strings.TrimSpace(egCfg.ControlToken.Expose()) == "" && strings.TrimSpace(egCfg.ControlTokenFile) == "" {
 			// Ensure Gate has a non-empty control secret matching control-plane.
 			if tok, err := cfg.resolveControlToken(); err == nil && tok != "" {
-				egCfg.ControlToken = tok
+				egCfg.ControlToken = secret.New(tok)
 			}
 		}
 	} else if strings.TrimSpace(egCfg.ControlPlane) == "" && strings.TrimSpace(egCfg.Sortie) == "" {

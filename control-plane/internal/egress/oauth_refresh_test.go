@@ -152,7 +152,7 @@ func TestOAuthRefreshManagerProactiveRefreshWritebackAndSingleflight(t *testing.
 				errs <- err
 				return
 			}
-			tokens <- tok
+			tokens <- tok.Expose()
 		})
 	}
 	wg.Wait()
@@ -268,11 +268,11 @@ func TestOAuthRefreshManagerTenantIsolationAndRedirectBlocking(t *testing.T) {
 	}
 
 	gotA, err := mgr.accessToken(withGatewayTenantID(context.Background(), "tenant-a"), beA, false)
-	if err != nil || gotA != "at-tenant-a" {
+	if err != nil || gotA.Expose() != "at-tenant-a" {
 		t.Fatalf("tenant-a token = %q, err = %v", gotA, err)
 	}
 	gotB, err := mgr.accessToken(withGatewayTenantID(context.Background(), "tenant-b"), beB, false)
-	if err != nil || gotB != "at-tenant-b" {
+	if err != nil || gotB.Expose() != "at-tenant-b" {
 		t.Fatalf("tenant-b token = %q, err = %v (cross-tenant cache collision!)", gotB, err)
 	}
 

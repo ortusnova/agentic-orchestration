@@ -21,6 +21,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/ports"
 	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
@@ -236,7 +237,7 @@ func CompareRFC3339(left, right string) int {
 type httpClient struct {
 	kind    domain.ForgeKind
 	baseURL string
-	token   string
+	token   secret.Secret
 	client  *http.Client
 	nowFn   func() time.Time
 }
@@ -250,7 +251,7 @@ func newHTTPClient(kind domain.ForgeKind, baseURL, token string, client *http.Cl
 	return httpClient{
 		kind:    kind,
 		baseURL: cleanURL,
-		token:   strings.TrimSpace(token),
+		token:   secret.New(strings.TrimSpace(token)),
 		client:  client,
 		nowFn:   time.Now,
 	}, nil

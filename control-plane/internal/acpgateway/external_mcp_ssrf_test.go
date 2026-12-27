@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpclient"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestExternalMCPRelaySSRFAndAllowlistFailClosed(t *testing.T) {
@@ -215,7 +216,7 @@ func TestSessionNewRejectsDisallowedExternalMCPFailClosed(t *testing.T) {
 	gw, err := New(Config{
 		PolicyStore:             NewPolicyStore(pol, DefaultDrivers()),
 		ControlPlaneURL:         "http://127.0.0.1:1",
-		ControlToken:            controlToken,
+		ControlToken:            secret.New(controlToken),
 		AllowLoopbackSandboxURL: true,
 	}, nil)
 	if err != nil {

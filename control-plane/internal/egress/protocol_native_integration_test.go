@@ -25,6 +25,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // startCATLSServer launches an HTTPS httptest server whose leaf certificate is
@@ -194,15 +196,15 @@ func TestProtocolNativeMultiProviderPassthroughAndTelemetry(t *testing.T) {
 	var bedrockSawSigV4OK atomic.Bool
 	bedrockCreds := AWSCredentials{
 		AccessKeyID:     awsAccessKey,
-		SecretAccessKey: awsSecretKey,
-		SessionToken:    awsSessionToken,
+		SecretAccessKey: secret.New(awsSecretKey),
+		SessionToken:    secret.New(awsSessionToken),
 		Expiration:      now.Add(time.Hour),
 	}
 	bedrockCredFile := filepath.Join(t.TempDir(), "bedrock-creds.json")
 	credJSON, _ := json.Marshal(map[string]string{
 		"access_key_id":     bedrockCreds.AccessKeyID,
-		"secret_access_key": bedrockCreds.SecretAccessKey,
-		"session_token":     bedrockCreds.SessionToken,
+		"secret_access_key": bedrockCreds.SecretAccessKey.Expose(),
+		"session_token":     bedrockCreds.SessionToken.Expose(),
 		"expiration":        bedrockCreds.Expiration.Format(time.RFC3339),
 	})
 	if err := os.WriteFile(bedrockCredFile, credJSON, 0o600); err != nil {

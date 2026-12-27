@@ -21,6 +21,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func generateTestRSAKeyPEM(t *testing.T, bits int, pkcs8 bool) (*rsa.PrivateKey, string) {
@@ -259,13 +260,13 @@ func TestGitHubAppMinterAndForgeHydration(t *testing.T) {
 	privKey, keyPEM := generateTestRSAKeyPEM(t, 2048, true)
 
 	// Invalid config checks fail closed.
-	if _, err := NewGitHubAppMinter(GitHubAppConfig{InstallationID: 1, PrivateKeyPEM: keyPEM}); err == nil {
+	if _, err := NewGitHubAppMinter(GitHubAppConfig{InstallationID: 1, PrivateKeyPEM: secret.New(keyPEM)}); err == nil {
 		t.Fatal("missing app_id must fail")
 	}
-	if _, err := NewGitHubAppMinter(GitHubAppConfig{AppID: "12345", PrivateKeyPEM: keyPEM}); err == nil {
+	if _, err := NewGitHubAppMinter(GitHubAppConfig{AppID: "12345", PrivateKeyPEM: secret.New(keyPEM)}); err == nil {
 		t.Fatal("missing installation_id must fail")
 	}
-	if _, err := NewGitHubAppMinter(GitHubAppConfig{AppID: "12345", InstallationID: 99, PrivateKeyPEM: "not-a-pem"}); err == nil {
+	if _, err := NewGitHubAppMinter(GitHubAppConfig{AppID: "12345", InstallationID: 99, PrivateKeyPEM: secret.New("not-a-pem")}); err == nil {
 		t.Fatal("invalid pem must fail")
 	}
 
@@ -318,7 +319,7 @@ func TestGitHubAppMinterAndForgeHydration(t *testing.T) {
 	minter, err := NewGitHubAppMinter(GitHubAppConfig{
 		AppID:          "12345",
 		InstallationID: 98765,
-		PrivateKeyPEM:  keyPEM,
+		PrivateKeyPEM:  secret.New(keyPEM),
 		BaseURL:        fakeGH.URL,
 		HTTPClient:     fakeGH.Client(),
 		Now:            func() time.Time { return now },
@@ -331,7 +332,7 @@ func TestGitHubAppMinterAndForgeHydration(t *testing.T) {
 	ssrfMinter, err := NewGitHubAppMinter(GitHubAppConfig{
 		AppID:          "12345",
 		InstallationID: 98765,
-		PrivateKeyPEM:  keyPEM,
+		PrivateKeyPEM:  secret.New(keyPEM),
 		BaseURL:        fakeGH.URL,
 		Now:            func() time.Time { return now },
 	})

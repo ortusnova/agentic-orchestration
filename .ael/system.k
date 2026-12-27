@@ -155,6 +155,7 @@ ext.Deployable("ao_control") {
     ]
     uses = [
         ael.Use(ref.component("pkg_httpx")) { purpose = "Enforce post-DNS SSRF IP filtering, redirect controls, TLS 1.2+, and hardened HTTP server/JSON decoding across control-plane modules." }
+        ael.Use(ref.component("pkg_secret")) { purpose = "Hold credentials in self-redacting secret.Secret values and consolidate text scrubbing onto pkg/secret.Redactor across control-plane modules." }
         ael.Use(ref.component("workclass_policy")) { purpose = "Evaluate canonical WorkClass admission, budget, and protected_paths policies fail-closed." }
         ael.Use(ref.component("openspec")) { purpose = "Validate and import optional Git-versioned OpenSpec plans, breakdowns, and story DAGs." }
         ael.Use(ref.component("idp")) { purpose = "Authenticate human principals, enforce RBAC roles (operator/planner/approver), and support optional MFA step-up." }

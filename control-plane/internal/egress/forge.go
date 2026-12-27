@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -24,6 +23,8 @@ import (
 	"sync"
 	"syscall"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // ForgeTokensPath is where control-plane registers an attempt's GitHub tokens:
@@ -279,7 +280,7 @@ func (g *Gate) serveForge(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "this egress gate takes no GitHub tokens", http.StatusNotFound)
 		return
 	}
-	if t := bearer(r.Header.Get("Authorization")); t == "" || subtle.ConstantTimeCompare([]byte(t), []byte(g.controlToken)) != 1 {
+	if t := bearer(r.Header.Get("Authorization")); t == "" || !g.controlToken.Equal(secret.New(t)) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="sortie-control"`)
 		http.Error(w, "the control token is required", http.StatusUnauthorized)
 		return

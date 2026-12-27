@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpgateway"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // buildACPGateway constructs the isolated ACP provider gateway for --role=acp
@@ -18,16 +19,16 @@ import (
 func buildACPGateway(cfg Config, controlURL, resolvedControlToken string, log *slog.Logger) (*acpgateway.Gateway, http.Handler, error) {
 	acpCfg := cfg.ACP
 	acpCfg.RequireStatusAuth = true
-	if strings.TrimSpace(acpCfg.ControlToken) == "" && resolvedControlToken != "" {
-		acpCfg.ControlToken = resolvedControlToken
+	if strings.TrimSpace(acpCfg.ControlToken.Expose()) == "" && resolvedControlToken != "" {
+		acpCfg.ControlToken = secret.New(resolvedControlToken)
 	}
-	if strings.TrimSpace(acpCfg.WorkerToken) == "" && strings.TrimSpace(acpCfg.WorkerTokenFile) == "" {
+	if strings.TrimSpace(acpCfg.WorkerToken.Expose()) == "" && strings.TrimSpace(acpCfg.WorkerTokenFile) == "" {
 		wtok, err := cfg.resolveWorkerToken()
 		if err != nil {
 			return nil, nil, fmt.Errorf("acp gateway worker token: %w", err)
 		}
 		if wtok != "" {
-			acpCfg.WorkerToken = wtok
+			acpCfg.WorkerToken = secret.New(wtok)
 		}
 	}
 	if strings.TrimSpace(acpCfg.ControlPlaneURL) == "" && strings.TrimSpace(controlURL) != "" {

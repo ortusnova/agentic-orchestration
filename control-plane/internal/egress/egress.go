@@ -31,6 +31,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
@@ -82,7 +83,7 @@ type Config struct {
 	Sortie string
 	// ControlToken optionally supplies the control bearer secret in memory
 	// (used in --role=all or tests). Takes precedence over ControlTokenFile.
-	ControlToken string
+	ControlToken secret.Secret
 	// ControlTokenFile holds the control token authenticating introspection
 	// and on-demand forge token hydration.
 	ControlTokenFile string
@@ -96,7 +97,7 @@ type Config struct {
 	Nono string
 	// NonoPass optionally supplies nono's proxy password in memory. Takes
 	// precedence over NonoPassFile.
-	NonoPass string
+	NonoPass secret.Secret
 	// NonoPassFile holds the credential nono's proxy takes.
 	NonoPassFile string
 	// LiveProof, when set, is the egress of live-proof jobs: the jobs
@@ -123,7 +124,7 @@ type Config struct {
 	GatewayInternalTokenFile string
 	// GatewayInternalTokens optionally supplies in-memory internal gateway bearer
 	// tokens (used by tests or callers that already loaded the secret).
-	GatewayInternalTokens []string
+	GatewayInternalTokens []secret.Secret
 	// AllowSessionTokens permits verified interactive session tokens (flow
 	// "session" with verified principal and session_id) on /v1/llm/* routes
 	// without Pomerium's worker identity header.
@@ -233,9 +234,9 @@ type Gate struct {
 	cfg                   Config
 	controlPlane          *url.URL
 	sessionIntrospect     *url.URL
-	controlToken          string
-	gatewayInternalTokens []string
-	nonoAuth              string
+	controlToken          secret.Secret
+	gatewayInternalTokens []secret.Secret
+	nonoAuth              secret.Secret
 	identityHeader        string
 	forgeHydrateTTL       time.Duration
 	client                *http.Client
@@ -290,7 +291,7 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 			return nil, errors.New("live proof: the jobs file is missing")
 		}
 	}
-	control := strings.TrimSpace(cfg.ControlToken)
+	control := strings.TrimSpace(cfg.ControlToken.Expose())
 	if control == "" {
 		var err error
 		control, err = ReadSecret(cfg.ControlTokenFile)
@@ -298,10 +299,10 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 			return nil, fmt.Errorf("control token: %w", err)
 		}
 	}
-	var internalGatewayTokens []string
+	var internalGatewayTokens []secret.Secret
 	for _, tok := range cfg.GatewayInternalTokens {
-		if trimmed := strings.TrimSpace(tok); trimmed != "" {
-			internalGatewayTokens = append(internalGatewayTokens, trimmed)
+		if trimmed := strings.TrimSpace(tok.Expose()); trimmed != "" {
+			internalGatewayTokens = append(internalGatewayTokens, secret.New(trimmed))
 		}
 	}
 	if strings.TrimSpace(cfg.GatewayInternalTokenFile) != "" {
@@ -309,9 +310,9 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 		if err != nil {
 			return nil, fmt.Errorf("gateway internal token: %w", err)
 		}
-		internalGatewayTokens = append(internalGatewayTokens, tok)
+		internalGatewayTokens = append(internalGatewayTokens, secret.New(tok))
 	}
-	pass := strings.TrimSpace(cfg.NonoPass)
+	pass := strings.TrimSpace(cfg.NonoPass.Expose())
 	if pass == "" {
 		var err error
 		pass, err = ReadSecret(cfg.NonoPassFile)
@@ -330,9 +331,9 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 		cfg:                   cfg,
 		controlPlane:          u,
 		sessionIntrospect:     sessionIntrospectURL,
-		controlToken:          control,
+		controlToken:          secret.New(control),
 		gatewayInternalTokens: internalGatewayTokens,
-		nonoAuth:              "Basic " + base64.StdEncoding.EncodeToString([]byte("nono:"+pass)),
+		nonoAuth:              secret.New("Basic " + base64.StdEncoding.EncodeToString([]byte("nono:"+pass))),
 		identityHeader:        cfg.IdentityHeader,
 		forgeHydrateTTL:       hydrateTTL,
 		client:                &http.Client{Timeout: 10 * time.Second},
@@ -536,16 +537,16 @@ func (g *Gate) normalizeGrantTenant(grant *Grant) bool {
 }
 
 // ControlToken returns the configured control bearer secret.
-func (g *Gate) ControlToken() string {
+func (g *Gate) ControlToken() secret.Secret {
 	if g == nil {
-		return ""
+		return secret.Secret{}
 	}
 	return g.controlToken
 }
 
 // GatewayInternalTokens returns a copy of configured cluster-internal bearer
 // tokens accepted on /v1/llm/*.
-func (g *Gate) GatewayInternalTokens() []string {
+func (g *Gate) GatewayInternalTokens() []secret.Secret {
 	if g == nil {
 		return nil
 	}
@@ -727,7 +728,7 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	_ = upstream.SetDeadline(time.Now().Add(30 * time.Second))
-	_, err = fmt.Fprintf(upstream, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: %s\r\n\r\n", host, host, g.nonoAuth)
+	_, err = fmt.Fprintf(upstream, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: %s\r\n\r\n", host, host, g.nonoAuth.Expose())
 	var resp *http.Response
 	br := bufio.NewReader(upstream)
 	if err == nil {
@@ -1009,7 +1010,7 @@ func (g *Gate) fetchForgeTokens(ctx context.Context, rawToken string) (reg *Forg
 	if err != nil {
 		return nil, time.Time{}, false, err
 	}
-	req.Header.Set("Authorization", "Bearer "+g.controlToken)
+	req.Header.Set("Authorization", "Bearer "+g.controlToken.Expose())
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := g.client.Do(req) // #nosec G704 -- operator-configured control-plane URL
 	if err != nil {
@@ -1062,7 +1063,7 @@ func (g *Gate) introspectAt(ctx context.Context, endpoint, token string) (*Grant
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+g.controlToken)
+	req.Header.Set("Authorization", "Bearer "+g.controlToken.Expose())
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := g.client.Do(req)
 	if err != nil {

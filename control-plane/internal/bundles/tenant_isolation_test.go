@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestLocalStoreAndS3StoreTenantPrefixIsolationAndFailClosed(t *testing.T) {
@@ -88,8 +90,8 @@ func TestLocalStoreAndS3StoreTenantPrefixIsolationAndFailClosed(t *testing.T) {
 	s3Store, err := NewS3Store(S3StoreConfig{
 		Endpoint:        s3Srv.URL,
 		Bucket:          "ao-artifacts",
-		AccessKeyID:     "ak",
-		SecretAccessKey: "sk",
+		AccessKeyID:     secret.New("ak"),
+		SecretAccessKey: secret.New("sk"),
 		HTTPClient:      s3Srv.Client(),
 	})
 	if err != nil {

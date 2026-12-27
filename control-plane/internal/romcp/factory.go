@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // ServerNameFactoryState is the canonical MCP server name for read-only factory state tools.
@@ -97,28 +99,28 @@ type FactoryStateConfig struct {
 type factoryClient struct {
 	planningProvider   PlanningStateProvider
 	planningStoreURL   *url.URL
-	planningStoreToken string
+	planningStoreToken secret.Secret
 
 	forgeURL          *url.URL
 	forgeKind         string
 	forgeDefaultRepo  string
-	forgeToken        string
+	forgeToken        secret.Secret
 	tenantRepos       map[string][]string
 	tenantRepoAllowFn TenantRepoAllowFunc
 	listPRsFn         func(ctx context.Context, owner, repo, state string, limit int) (any, error)
 
 	zotURL            *url.URL
-	zotAuth           string
+	zotAuth           secret.Secret
 	tenantZotPrefixes map[string][]string
 
 	hatchetURL        *url.URL
 	hatchetTenant     string
-	hatchetToken      string
+	hatchetToken      secret.Secret
 	tenantHatchetMap  map[string]string
 	listHatchetRunsFn func(ctx context.Context, hatchetTenant, tenantID, status, workflowID string, limit int) (any, error)
 
 	egressUsageURL            *url.URL
-	egressUsageToken          string
+	egressUsageToken          secret.Secret
 	egressUsageProvider       EgressUsageProvider
 	tenantEgressUsageProvider TenantEgressUsageProvider
 
@@ -181,18 +183,18 @@ func NewFactoryStateServer(cfg FactoryStateConfig) (*Server, error) {
 
 	fc := &factoryClient{
 		planningProvider:          cfg.PlanningProvider,
-		planningStoreToken:        planToken,
+		planningStoreToken:        secret.New(planToken),
 		forgeDefaultRepo:          strings.TrimSpace(cfg.ForgeDefaultRepo),
-		forgeToken:                forgeToken,
+		forgeToken:                secret.New(forgeToken),
 		tenantRepos:               cloneStringSliceMap(cfg.TenantRepos),
 		tenantRepoAllowFn:         cfg.TenantRepoAllowFn,
 		listPRsFn:                 cfg.ListPRsFn,
 		tenantZotPrefixes:         cloneStringSliceMap(cfg.TenantZotPrefixes),
 		hatchetTenant:             strings.TrimSpace(cfg.HatchetTenant),
-		hatchetToken:              hatchetToken,
+		hatchetToken:              secret.New(hatchetToken),
 		tenantHatchetMap:          cloneStringMap(cfg.TenantHatchetMap),
 		listHatchetRunsFn:         cfg.ListHatchetRunsFn,
-		egressUsageToken:          egressToken,
+		egressUsageToken:          secret.New(egressToken),
 		egressUsageProvider:       cfg.EgressUsageProvider,
 		tenantEgressUsageProvider: cfg.TenantEgressUsageProvider,
 	}
@@ -233,10 +235,10 @@ func NewFactoryStateServer(cfg FactoryStateConfig) (*Server, error) {
 		}
 		fc.zotURL = u
 		if zotToken != "" {
-			fc.zotAuth = "Bearer " + zotToken
+			fc.zotAuth = secret.New("Bearer " + zotToken)
 		} else if strings.TrimSpace(cfg.ZotUsername) != "" {
 			zotBasicB64 = base64.StdEncoding.EncodeToString([]byte(strings.TrimSpace(cfg.ZotUsername) + ":" + zotPass))
-			fc.zotAuth = "Basic " + zotBasicB64
+			fc.zotAuth = secret.New("Basic " + zotBasicB64)
 		}
 	}
 	if strings.TrimSpace(cfg.HatchetURL) != "" {
@@ -260,7 +262,7 @@ func NewFactoryStateServer(cfg FactoryStateConfig) (*Server, error) {
 		zotToken,
 		zotPass,
 		zotBasicB64,
-		fc.zotAuth,
+		fc.zotAuth.Expose(),
 		hatchetToken,
 		egressToken,
 	)
@@ -496,8 +498,8 @@ func (c *factoryClient) getGoals(ctx context.Context, id Identity, args map[stri
 	}
 
 	auth := ""
-	if c.planningStoreToken != "" {
-		auth = "Bearer " + c.planningStoreToken
+	if !c.planningStoreToken.IsEmpty() {
+		auth = "Bearer " + c.planningStoreToken.Expose()
 	}
 	headers := tenantHTTPHeaders(tid)
 	u := *c.planningStoreURL
@@ -567,8 +569,8 @@ func (c *factoryClient) getPlanStatus(ctx context.Context, id Identity, args map
 		result["plan"] = data
 	} else if c.planningStoreURL != nil {
 		auth := ""
-		if c.planningStoreToken != "" {
-			auth = "Bearer " + c.planningStoreToken
+		if !c.planningStoreToken.IsEmpty() {
+			auth = "Bearer " + c.planningStoreToken.Expose()
 		}
 		headers := tenantHTTPHeaders(tid)
 		u := *c.planningStoreURL
@@ -689,8 +691,8 @@ func ociRepoAllowed(repo string, prefixes []string) bool {
 func (c *factoryClient) forgeAuthAndHeaders() (string, map[string]string) {
 	if c.forgeKind == "github" {
 		auth := ""
-		if c.forgeToken != "" {
-			auth = "Bearer " + c.forgeToken
+		if !c.forgeToken.IsEmpty() {
+			auth = "Bearer " + c.forgeToken.Expose()
 		}
 		return auth, map[string]string{
 			"Accept":               "application/vnd.github+json",
@@ -698,8 +700,8 @@ func (c *factoryClient) forgeAuthAndHeaders() (string, map[string]string) {
 		}
 	}
 	auth := ""
-	if c.forgeToken != "" {
-		auth = "token " + c.forgeToken
+	if !c.forgeToken.IsEmpty() {
+		auth = "token " + c.forgeToken.Expose()
 	}
 	return auth, nil
 }
@@ -995,7 +997,7 @@ func (c *factoryClient) listZotDigests(ctx context.Context, id Identity, args ma
 		q := url.Values{}
 		q.Set("n", strconv.Itoa(limit))
 		u.RawQuery = q.Encode()
-		_, data, err := c.doGetJSON(ctx, u.String(), c.zotAuth, nil)
+		_, data, err := c.doGetJSON(ctx, u.String(), c.zotAuth.Expose(), nil)
 		if err != nil {
 			return nil, fmt.Errorf("zot catalog: %w", err)
 		}
@@ -1034,7 +1036,7 @@ func (c *factoryClient) listZotDigests(ctx context.Context, id Identity, args ma
 		q := url.Values{}
 		q.Set("n", strconv.Itoa(limit))
 		u.RawQuery = q.Encode()
-		_, data, err := c.doGetJSON(ctx, u.String(), c.zotAuth, nil)
+		_, data, err := c.doGetJSON(ctx, u.String(), c.zotAuth.Expose(), nil)
 		if err != nil {
 			return nil, fmt.Errorf("zot tags/list: %w", err)
 		}
@@ -1086,8 +1088,8 @@ func (c *factoryClient) headZotManifest(ctx context.Context, repo, tag string) (
 		return nil, err
 	}
 	req.Header.Set("Accept", ociManifestAccept)
-	if c.zotAuth != "" {
-		req.Header.Set("Authorization", c.zotAuth)
+	if !c.zotAuth.IsEmpty() {
+		req.Header.Set("Authorization", c.zotAuth.Expose())
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -1177,8 +1179,8 @@ func (c *factoryClient) listHatchetRuns(ctx context.Context, id Identity, args m
 	u.RawQuery = q.Encode()
 
 	auth := ""
-	if c.hatchetToken != "" {
-		auth = "Bearer " + c.hatchetToken
+	if !c.hatchetToken.IsEmpty() {
+		auth = "Bearer " + c.hatchetToken.Expose()
 	}
 	_, data, err := c.doGetJSON(ctx, u.String(), auth, nil)
 	if err != nil {
@@ -1329,8 +1331,8 @@ func (c *factoryClient) getEgressSpend(ctx context.Context, id Identity, args ma
 	u.RawQuery = q.Encode()
 
 	auth := ""
-	if c.egressUsageToken != "" {
-		auth = "Bearer " + c.egressUsageToken
+	if !c.egressUsageToken.IsEmpty() {
+		auth = "Bearer " + c.egressUsageToken.Expose()
 	}
 	_, data, err := c.doGetJSON(ctx, u.String(), auth, tenantHTTPHeaders(tid))
 	if err != nil {

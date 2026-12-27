@@ -21,6 +21,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/billing"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // Route paths exposed by acp-gateway.
@@ -50,13 +51,13 @@ type Config struct {
 	ControlPlaneURL string
 	// ControlToken is the shared control token authenticating /v1/acp/session,
 	// /v1/acp/breaker/reset, /v1/sandbox/register, and control-plane introspection.
-	ControlToken string
+	ControlToken secret.Secret
 	// ControlTokenFile is read when ControlToken is empty.
 	ControlTokenFile string
 	// WorkerToken optionally supplies a least-privilege worker-fabric token
 	// accepted ONLY on /v1/acp/session, /v1/sandbox/register, and /v1/sandbox/tunnel
 	// (never on /v1/acp/status, /v1/acp/breaker/reset, or provider custody routes).
-	WorkerToken string
+	WorkerToken secret.Secret
 	// WorkerTokenFile is read when WorkerToken is empty.
 	WorkerTokenFile string
 	// IdentityHeader is Pomerium's worker identity header (defaults to
@@ -100,7 +101,7 @@ type Config struct {
 	EgressURL string
 	// EgressToken is an optional bearer token used by pi-http when calling
 	// cp-egress without a caller X-Session-Token.
-	EgressToken string
+	EgressToken secret.Secret
 	// EgressTokenFile is read when EgressToken is empty.
 	EgressTokenFile string
 	// EgressHTTPClient optionally overrides the HTTP client used by pi-http to
@@ -161,7 +162,7 @@ type Gateway struct {
 	custodian           ProviderSecretCustodian
 	requireStatusAuth   bool
 	egressURL           string
-	egressToken         string
+	egressToken         secret.Secret
 	egressHTTPClient    *http.Client
 	credBaseDir         string
 	otlp                *otlpExporter
@@ -217,7 +218,7 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 		}
 	}
 
-	controlToken := strings.TrimSpace(cfg.ControlToken)
+	controlToken := strings.TrimSpace(cfg.ControlToken.Expose())
 	if controlToken == "" {
 		if strings.TrimSpace(cfg.ControlTokenFile) == "" {
 			return nil, errors.New("acp-gateway: control_token or control_token_file is required")
@@ -229,7 +230,7 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 		controlToken = tok
 	}
 
-	workerToken := strings.TrimSpace(cfg.WorkerToken)
+	workerToken := strings.TrimSpace(cfg.WorkerToken.Expose())
 	if workerToken == "" && strings.TrimSpace(cfg.WorkerTokenFile) != "" {
 		tok, err := ReadSecret(cfg.WorkerTokenFile)
 		if err != nil {
@@ -243,7 +244,7 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 		workerDigest = sha256.Sum256([]byte(workerToken))
 	}
 
-	introspector, err := NewTokenIntrospector(strings.TrimSpace(cfg.ControlPlaneURL), controlToken, cfg.AllowedTunnelFlows, cfg.ControlPlaneHTTPClient)
+	introspector, err := NewTokenIntrospector(strings.TrimSpace(cfg.ControlPlaneURL), secret.New(controlToken), cfg.AllowedTunnelFlows, cfg.ControlPlaneHTTPClient)
 	if err != nil {
 		return nil, err
 	}
@@ -287,7 +288,7 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 		workBase = os.TempDir()
 	}
 
-	egressToken := strings.TrimSpace(cfg.EgressToken)
+	egressToken := strings.TrimSpace(cfg.EgressToken.Expose())
 	if egressToken == "" && strings.TrimSpace(cfg.EgressTokenFile) != "" {
 		tok, err := ReadSecret(cfg.EgressTokenFile)
 		if err != nil {
@@ -333,7 +334,7 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 		custodian:           custodian,
 		requireStatusAuth:   cfg.RequireStatusAuth || !cfg.AllowUnauthenticatedStatus,
 		egressURL:           strings.TrimRight(strings.TrimSpace(cfg.EgressURL), "/"),
-		egressToken:         egressToken,
+		egressToken:         secret.New(egressToken),
 		egressHTTPClient:    cfg.EgressHTTPClient,
 		credBaseDir:         strings.TrimSpace(cfg.CredentialBaseDir),
 		introspector:        introspector,

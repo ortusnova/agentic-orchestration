@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpclient"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestTokenIntrospector_TenantResolutionAndFailClosed(t *testing.T) {
@@ -49,7 +50,7 @@ func TestTokenIntrospector_TenantResolutionAndFailClosed(t *testing.T) {
 
 	// Always multi-tenant: empty tenant_id fails closed with ErrMissingTenantID,
 	// and explicit tenant_id is preserved.
-	mt, err := NewTokenIntrospector(cp.URL, "cp-secret", nil, cp.Client())
+	mt, err := NewTokenIntrospector(cp.URL, secret.New("cp-secret"), nil, cp.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,7 +164,7 @@ func TestGateway_MultiTenantSandboxAndSessionPropagation(t *testing.T) {
 		PolicyStore:             NewPolicyStore(pol, drivers),
 		Drivers:                 drivers,
 		ControlPlaneURL:         introspect.URL,
-		ControlToken:            controlToken,
+		ControlToken:            secret.New(controlToken),
 		ControlPlaneHTTPClient:  introspect.Client(),
 		AllowLoopbackSandboxURL: true,
 	}, nil)
@@ -367,7 +368,7 @@ func TestPiHTTPBuildEgressRequestSetsCanonicalTenantHeader(t *testing.T) {
 	sess := &piHTTPSession{
 		egressURL: egressSrv.URL,
 		opts: DriverStartOptions{
-			EgressToken: "internal-egress-tok",
+			EgressToken: secret.New("internal-egress-tok"),
 			Principal: PrincipalContext{
 				TenantID: "tenant-a",
 			},

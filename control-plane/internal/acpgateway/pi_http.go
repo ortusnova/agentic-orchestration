@@ -590,7 +590,7 @@ func (s *piHTTPSession) buildEgressRequest(ctx context.Context, path string, bod
 	if tok := strings.TrimSpace(s.opts.Principal.SessionToken); tok != "" {
 		req.Header.Set("X-Session-Token", tok)
 		req.Header.Set("Authorization", "Bearer "+tok)
-	} else if tok := strings.TrimSpace(s.opts.EgressToken); tok != "" {
+	} else if tok := strings.TrimSpace(s.opts.EgressToken.Expose()); tok != "" {
 		req.Header.Set("Authorization", "Bearer "+tok)
 	}
 	if s.opts.Principal.TenantID != "" {
@@ -1491,7 +1491,7 @@ func (p *piSubprocessSession) NewSession(ctx context.Context, opts acpclient.New
 	}
 
 	env := buildSubprocessEnv(p.opts, false)
-	egressTok := cmp.Or(strings.TrimSpace(p.opts.Principal.SessionToken), strings.TrimSpace(p.opts.EgressToken), "cp-egress-gateway")
+	egressTok := cmp.Or(strings.TrimSpace(p.opts.Principal.SessionToken), strings.TrimSpace(p.opts.EgressToken.Expose()), "cp-egress-gateway")
 	env = append(env,
 		"PI_EGRESS_URL="+p.egressURL,
 		"OPENAI_BASE_URL="+p.egressURL,

@@ -82,7 +82,7 @@ func TestSecretRedactorScrubsPatternsAndLiterals(t *testing.T) {
 			name:      "pem private key",
 			input:     "before -----BEGIN OPENSSH PRIVATE KEY-----\nsecret-material\n-----END OPENSSH PRIVATE KEY----- after",
 			forbidden: "secret-material",
-			wantPart:  "[REDACTED_PRIVATE_KEY]",
+			wantPart:  "[REDACTED]",
 		},
 		{
 			name:      "kv password",

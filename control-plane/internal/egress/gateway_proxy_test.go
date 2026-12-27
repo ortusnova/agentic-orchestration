@@ -20,6 +20,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // gatewayStreamHandler answers one OpenAI-compatible request: an SSE stream
@@ -1973,7 +1975,7 @@ func TestGatewayInternalControlServiceAuthPreservesWorkerIsolation(t *testing.T)
 			MaxIdenticalLoops: 2,
 		}
 	})
-	env.g.gatewayInternalTokens = []string{dedicatedInternalToken}
+	env.g.gatewayInternalTokens = []secret.Secret{secret.New(dedicatedInternalToken)}
 
 	// 1. Cluster-internal caller using AO_CONTROL_TOKEN without X-Sortie-Worker-Identity
 	//    succeeds repeatedly across identical requests (org-context search/index bursts).

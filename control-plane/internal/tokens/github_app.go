@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
@@ -53,7 +54,7 @@ type GitHubAppConfig struct {
 	// InstallationID is the GitHub App installation ID targeted by access_tokens.
 	InstallationID int64
 	// PrivateKeyPEM optionally supplies the PEM-encoded RSA private key directly.
-	PrivateKeyPEM string
+	PrivateKeyPEM secret.Secret
 	// PrivateKeyFile optionally points to a PEM-encoded RSA private key file on
 	// disk (read when PrivateKeyPEM is empty).
 	PrivateKeyFile string
@@ -87,7 +88,7 @@ func NewGitHubAppMinter(cfg GitHubAppConfig) (*GitHubAppMinter, error) {
 		return nil, errors.New("tokens: github installation_id must be positive")
 	}
 
-	pemRaw := strings.TrimSpace(cfg.PrivateKeyPEM)
+	pemRaw := strings.TrimSpace(cfg.PrivateKeyPEM.Expose())
 	if pemRaw == "" {
 		if strings.TrimSpace(cfg.PrivateKeyFile) == "" {
 			return nil, errors.New("tokens: github private_key or private_key_file is required")

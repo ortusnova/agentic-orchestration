@@ -190,7 +190,7 @@ func (p *ForgejoProvider) ParsePullRequestWebhook(headers http.Header, body []by
 
 func (p *ForgejoProvider) setHeaders(req *http.Request) {
 	req.Header.Set("Accept", "application/json")
-	if p.http.token != "" {
-		req.Header.Set("Authorization", "token "+p.http.token)
+	if !p.http.token.IsEmpty() {
+		req.Header.Set("Authorization", "token "+p.http.token.Expose())
 	}
 }

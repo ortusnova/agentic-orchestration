@@ -15,19 +15,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
 func newTestGateMultiTenant(t *testing.T, cfg Config) (*Gate, *httptest.Server) {
 	t.Helper()
-	if cfg.ControlToken == "" {
-		cfg.ControlToken = "ctrl-secret"
+	if cfg.ControlToken.IsEmpty() {
+		cfg.ControlToken = secret.New("ctrl-secret")
 	}
 	if cfg.Nono == "" {
 		cfg.Nono = "127.0.0.1:1"
 	}
-	if cfg.NonoPass == "" {
-		cfg.NonoPass = "nono-secret"
+	if cfg.NonoPass.IsEmpty() {
+		cfg.NonoPass = secret.New("nono-secret")
 	}
 	g, err := New(cfg, nil)
 	if err != nil {
@@ -860,7 +861,7 @@ func TestInternalGatewayTokenEnforcesMultiTenantFailClosed(t *testing.T) {
 	}`)
 
 	_, srv := newTestGateMultiTenant(t, Config{
-		GatewayInternalTokens: []string{"internal-svc-tok"},
+		GatewayInternalTokens: []secret.Secret{secret.New("internal-svc-tok")},
 		LLMGateway:            gwCfg,
 		LLMMetering:           &LLMMetering{},
 		IntrospectFunc:        func(context.Context, string) (*Grant, error) { return nil, nil },
@@ -996,7 +997,7 @@ func TestMultiTenantInternalGatewayTenantHeaders(t *testing.T) {
 	_, srv := newTestGateMultiTenant(t, Config{
 		LLMGateway:            gwCfg,
 		LLMMetering:           &LLMMetering{},
-		GatewayInternalTokens: []string{internalTok},
+		GatewayInternalTokens: []secret.Secret{secret.New(internalTok)},
 		IntrospectFunc:        func(context.Context, string) (*Grant, error) { return nil, nil },
 	})
 

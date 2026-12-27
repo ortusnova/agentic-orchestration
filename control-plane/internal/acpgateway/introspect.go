@@ -14,6 +14,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
@@ -96,18 +98,19 @@ func (g TokenGrant) Workstream() string {
 // /api/v1/tokens/introspect endpoint using the control token.
 type TokenIntrospector struct {
 	baseURL      *url.URL
-	controlToken string
+	controlToken secret.Secret
 	client       *http.Client
 	allowedFlows []string
 }
 
 // NewTokenIntrospector builds a control-plane token introspection client.
-func NewTokenIntrospector(controlPlaneURL, controlToken string, allowedFlows []string, client *http.Client) (*TokenIntrospector, error) {
+func NewTokenIntrospector(controlPlaneURL string, controlToken secret.Secret, allowedFlows []string, client *http.Client) (*TokenIntrospector, error) {
 	u, err := url.Parse(strings.TrimSpace(controlPlaneURL))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil {
 		return nil, fmt.Errorf("acp-gateway: invalid control-plane URL %q", controlPlaneURL)
 	}
-	if strings.TrimSpace(controlToken) == "" {
+	trimmedToken := strings.TrimSpace(controlToken.Expose())
+	if trimmedToken == "" {
 		return nil, errors.New("acp-gateway: control token is required")
 	}
 	if len(allowedFlows) == 0 {
@@ -118,7 +121,7 @@ func NewTokenIntrospector(controlPlaneURL, controlToken string, allowedFlows []s
 	}
 	return &TokenIntrospector{
 		baseURL:      u,
-		controlToken: controlToken,
+		controlToken: secret.New(trimmedToken),
 		client:       client,
 		allowedFlows: slices.Clone(allowedFlows),
 	}, nil
@@ -139,7 +142,7 @@ func (s *TokenIntrospector) Introspect(ctx context.Context, token string) (*Toke
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+s.controlToken)
+	req.Header.Set("Authorization", "Bearer "+s.controlToken.Expose())
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := s.client.Do(req) // #nosec G704 -- operator-configured control-plane URL

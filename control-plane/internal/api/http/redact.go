@@ -14,77 +14,26 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
-type secretReplacement struct {
-	pattern *regexp.Regexp
-	replace string
-}
-
-var secretPatterns = []secretReplacement{
-	{
-		pattern: regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`),
-		replace: "[REDACTED_PRIVATE_KEY]",
-	},
-	{
-		pattern: regexp.MustCompile(`(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}`),
-		replace: "${1}[REDACTED]",
-	},
-	{
-		pattern: regexp.MustCompile(`(?i)\b(Basic\s+)[A-Za-z0-9+/=]{8,}`),
-		replace: "${1}[REDACTED]",
-	},
-	{
-		pattern: regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b`),
-		replace: "[REDACTED]",
-	},
-	{
-		pattern: regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{20,}\b`),
-		replace: "[REDACTED]",
-	},
-	{
-		pattern: regexp.MustCompile(`\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{16,}\b`),
-		replace: "[REDACTED]",
-	},
-	{
-		pattern: regexp.MustCompile(`\bAIza[0-9A-Za-z_-]{20,}\b`),
-		replace: "[REDACTED]",
-	},
-	{
-		pattern: regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`),
-		replace: "[REDACTED]",
-	},
-	{
-		pattern: regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`),
-		replace: "[REDACTED]",
-	},
-	{
-		pattern: regexp.MustCompile(`(?i)(\b(?:api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|viewer[_-]?token|hatchet[_-]?token|operator[_-]?token|auth[_-]?token|session[_-]?token|password|passwd|secret|token)["']?\s*[:=]\s*["']?)([^\s"',;}\]]{4,})`),
-		replace: "${1}[REDACTED]",
-	},
-}
-
 // SecretRedactor deterministically strips configured literal secrets and common
-// credential patterns (Bearer/Basic headers, GitHub tokens, OpenAI/Anthropic/
-// Google API keys, AWS access keys, JWTs, PEM private keys, and key=value
-// secret assignments) from strings and arbitrary JSON-like values.
+// credential patterns via the shared pkg/secret.Redactor from strings and
+// arbitrary JSON-like values.
 type SecretRedactor struct {
-	mu       sync.RWMutex
-	literals []string
+	inner *secret.Redactor
 }
 
 // NewSecretRedactor constructs a SecretRedactor seeded with optional literal
 // secret values (minimum 4 non-space bytes).
 func NewSecretRedactor(secrets ...string) *SecretRedactor {
-	r := &SecretRedactor{}
+	r := &SecretRedactor{inner: secret.NewRedactor()}
 	r.Add(secrets...)
 	return r
 }
@@ -94,30 +43,30 @@ func (r *SecretRedactor) Add(secrets ...string) {
 	if r == nil || len(secrets) == 0 {
 		return
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	seen := make(map[string]struct{}, len(r.literals)+len(secrets))
-	for _, s := range r.literals {
-		seen[s] = struct{}{}
+	if r.inner == nil {
+		r.inner = secret.NewRedactor()
 	}
+	clean := make([]string, 0, len(secrets))
 	for _, raw := range secrets {
-		clean := strings.TrimSpace(raw)
-		if len(clean) >= 4 {
-			seen[clean] = struct{}{}
+		if s := strings.TrimSpace(raw); len(s) >= 4 {
+			clean = append(clean, s)
 		}
 	}
-	merged := make([]string, 0, len(seen))
-	for s := range seen {
-		merged = append(merged, s)
+	r.inner.Add(clean...)
+}
+
+// AddSecrets registers self-redacting secret.Secret values to redact.
+func (r *SecretRedactor) AddSecrets(secrets ...secret.Secret) {
+	if r == nil || len(secrets) == 0 {
+		return
 	}
-	sort.Slice(merged, func(i, j int) bool {
-		if len(merged[i]) != len(merged[j]) {
-			return len(merged[i]) > len(merged[j])
+	raw := make([]string, 0, len(secrets))
+	for _, s := range secrets {
+		if !s.IsEmpty() {
+			raw = append(raw, s.Expose())
 		}
-		return merged[i] < merged[j]
-	})
-	r.literals = merged
+	}
+	r.Add(raw...)
 }
 
 // Scrub redacts all configured literal secrets and known secret patterns in text.
@@ -126,21 +75,10 @@ func (r *SecretRedactor) Scrub(text string) string {
 	if text == "" {
 		return text
 	}
-	out := text
-	if r != nil {
-		r.mu.RLock()
-		lits := slices.Clone(r.literals)
-		r.mu.RUnlock()
-		for _, lit := range lits {
-			if strings.Contains(out, lit) {
-				out = strings.ReplaceAll(out, lit, "[REDACTED]")
-			}
-		}
+	if r == nil || r.inner == nil {
+		return secret.Scrub(text)
 	}
-	for _, sr := range secretPatterns {
-		out = sr.pattern.ReplaceAllString(out, sr.replace)
-	}
-	return out
+	return r.inner.Scrub(text)
 }
 
 // ScrubValue recursively scrubs strings inside maps and slices, returning a new

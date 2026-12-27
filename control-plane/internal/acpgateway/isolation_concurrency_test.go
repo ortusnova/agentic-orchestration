@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpclient"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestPiHTTPDriver_PerTenantConcurrencySemaphore(t *testing.T) {
@@ -182,7 +183,7 @@ func TestGatewayServeStatus_TenantFilteredCounters(t *testing.T) {
 	gw, err := New(Config{
 		PolicyStore:             NewPolicyStore(pol, DefaultDrivers()),
 		ControlPlaneURL:         "http://127.0.0.1:1",
-		ControlToken:            "ctrl-status-secret",
+		ControlToken:            secret.New("ctrl-status-secret"),
 		EgressURL:               "http://127.0.0.1:1/v1/llm",
 		AllowLoopbackSandboxURL: true,
 		RequireStatusAuth:       true,

@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
@@ -82,8 +83,8 @@ type gatewaySigV4FileEntry struct {
 // AWSCredentials holds temporary STS or IAM credentials in memory inside cp-egress.
 type AWSCredentials struct {
 	AccessKeyID     string
-	SecretAccessKey string
-	SessionToken    string
+	SecretAccessKey secret.Secret
+	SessionToken    secret.Secret
 	Expiration      time.Time
 }
 
@@ -97,7 +98,7 @@ func signAWSV4(req *http.Request, body []byte, creds AWSCredentials, region, ser
 	if req == nil || req.URL == nil {
 		return errors.New("sigv4: request and URL are required")
 	}
-	if strings.TrimSpace(creds.AccessKeyID) == "" || strings.TrimSpace(creds.SecretAccessKey) == "" {
+	if strings.TrimSpace(creds.AccessKeyID) == "" || strings.TrimSpace(creds.SecretAccessKey.Expose()) == "" {
 		return errors.New("sigv4: access key id and secret access key are required")
 	}
 	if strings.TrimSpace(region) == "" {
@@ -117,8 +118,8 @@ func signAWSV4(req *http.Request, body []byte, creds AWSCredentials, region, ser
 	if setContentSHA256 {
 		req.Header.Set("X-Amz-Content-Sha256", payloadHash)
 	}
-	if creds.SessionToken != "" {
-		req.Header.Set("X-Amz-Security-Token", creds.SessionToken)
+	if !creds.SessionToken.IsEmpty() {
+		req.Header.Set("X-Amz-Security-Token", creds.SessionToken.Expose())
 	} else {
 		req.Header.Del("X-Amz-Security-Token")
 	}
@@ -144,7 +145,7 @@ func signAWSV4(req *http.Request, body []byte, creds AWSCredentials, region, ser
 		sha256Hex([]byte(canonicalRequest)),
 	}, "\n")
 
-	signingKey := sigV4SigningKey(creds.SecretAccessKey, dateStamp, region, service)
+	signingKey := sigV4SigningKey(creds.SecretAccessKey.Expose(), dateStamp, region, service)
 	signature := hex.EncodeToString(hmacSHA256(signingKey, stringToSign))
 
 	authHeader := fmt.Sprintf("AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
@@ -501,7 +502,7 @@ func (m *sigv4Manager) credentials(ctx context.Context, be GatewayBackend) (AWSC
 	if err != nil {
 		return AWSCredentials{}, &AuthConfigError{Backend: be.Name, Detail: err.Error()}
 	}
-	if creds.AccessKeyID == "" || creds.SecretAccessKey == "" {
+	if creds.AccessKeyID == "" || creds.SecretAccessKey.IsEmpty() {
 		return AWSCredentials{}, &AuthConfigError{Backend: be.Name, Detail: "loaded AWS credentials are incomplete"}
 	}
 	if !creds.Expiration.IsZero() && !now.Before(creds.Expiration) {
@@ -514,7 +515,7 @@ func (m *sigv4Manager) credentials(ctx context.Context, be GatewayBackend) (AWSC
 }
 
 func credsNeedRefresh(creds AWSCredentials, now time.Time, leeway time.Duration) bool {
-	if creds.AccessKeyID == "" || creds.SecretAccessKey == "" {
+	if creds.AccessKeyID == "" || creds.SecretAccessKey.IsEmpty() {
 		return true
 	}
 	if creds.Expiration.IsZero() {
@@ -547,8 +548,8 @@ func loadAWSCredentialsFile(file string) (AWSCredentials, time.Time, error) {
 	}
 	creds := AWSCredentials{
 		AccessKeyID:     firstNonEmpty(raw.AccessKeyID, raw.AWSAccessKeyID),
-		SecretAccessKey: firstNonEmpty(raw.SecretAccessKey, raw.AWSSecretKey),
-		SessionToken:    firstNonEmpty(raw.SessionToken, raw.AWSSessionToken),
+		SecretAccessKey: secret.New(firstNonEmpty(raw.SecretAccessKey, raw.AWSSecretKey)),
+		SessionToken:    secret.New(firstNonEmpty(raw.SessionToken, raw.AWSSessionToken)),
 	}
 	if expStr := firstNonEmpty(raw.Expiration, raw.AWSExpirationTime); expStr != "" {
 		t, err := time.Parse(time.RFC3339, expStr)
@@ -567,7 +568,7 @@ func loadAWSCredentialsEnv() (AWSCredentials, error) {
 	if ak == "" || sk == "" {
 		return AWSCredentials{}, errors.New("AWS_ACCESS_KEY_ID or AWS_SECRET_ACCESS_KEY is unset")
 	}
-	return AWSCredentials{AccessKeyID: ak, SecretAccessKey: sk, SessionToken: st}, nil
+	return AWSCredentials{AccessKeyID: ak, SecretAccessKey: secret.New(sk), SessionToken: secret.New(st)}, nil
 }
 
 func (m *sigv4Manager) fetchOpenBaoAWSCredentials(ctx context.Context, backend string, cfg *GatewaySigV4Config) (AWSCredentials, error) {
@@ -614,8 +615,8 @@ func (m *sigv4Manager) fetchOpenBaoAWSCredentials(ctx context.Context, backend s
 	}
 	creds := AWSCredentials{
 		AccessKeyID:     firstNonEmpty(strField(fields, "access_key"), strField(fields, "access_key_id"), strField(fields, "AccessKeyId")),
-		SecretAccessKey: firstNonEmpty(strField(fields, "secret_key"), strField(fields, "secret_access_key"), strField(fields, "SecretAccessKey")),
-		SessionToken:    firstNonEmpty(strField(fields, "security_token"), strField(fields, "session_token"), strField(fields, "SessionToken")),
+		SecretAccessKey: secret.New(firstNonEmpty(strField(fields, "secret_key"), strField(fields, "secret_access_key"), strField(fields, "SecretAccessKey"))),
+		SessionToken:    secret.New(firstNonEmpty(strField(fields, "security_token"), strField(fields, "session_token"), strField(fields, "SessionToken"))),
 	}
 	if expStr := firstNonEmpty(strField(fields, "expiration"), strField(fields, "Expiration")); expStr != "" {
 		if t, err := time.Parse(time.RFC3339, expStr); err == nil {
@@ -626,7 +627,7 @@ func (m *sigv4Manager) fetchOpenBaoAWSCredentials(ctx context.Context, backend s
 	}
 	m.log.Info("sigv4 credentials refreshed from openbao",
 		slog.String("backend", backend),
-		slog.Bool("has_session_token", creds.SessionToken != ""))
+		slog.Bool("has_session_token", !creds.SessionToken.IsEmpty()))
 	return creds, nil
 }
 
@@ -692,8 +693,8 @@ func (m *sigv4Manager) assumeRoleWithWebIdentity(ctx context.Context, backend st
 	c := parsed.Result.Credentials
 	creds := AWSCredentials{
 		AccessKeyID:     strings.TrimSpace(c.AccessKeyID),
-		SecretAccessKey: strings.TrimSpace(c.SecretAccessKey),
-		SessionToken:    strings.TrimSpace(c.SessionToken),
+		SecretAccessKey: secret.New(strings.TrimSpace(c.SecretAccessKey)),
+		SessionToken:    secret.New(strings.TrimSpace(c.SessionToken)),
 	}
 	if exp := strings.TrimSpace(c.Expiration); exp != "" {
 		t, err := time.Parse(time.RFC3339, exp)

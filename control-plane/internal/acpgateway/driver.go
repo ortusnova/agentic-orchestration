@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpclient"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
@@ -97,7 +98,7 @@ type DriverStartOptions struct {
 	GeminiDirOverride string
 	CredentialEnv     map[string]string
 	EgressURL         string
-	EgressToken       string
+	EgressToken       secret.Secret
 	EgressHTTPClient  *http.Client
 	Principal         PrincipalContext
 	Provider          string

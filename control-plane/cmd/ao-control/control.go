@@ -131,7 +131,7 @@ func buildControlRuntime(
 	}
 
 	// 4. Secret redactor & optional OTLP exporters.
-	redactor := apihttp.NewSecretRedactor(resolvedControlToken, resolvedWorkerToken, cfg.ForgeToken, cfg.HatchetToken, cfg.EscalationToken)
+	redactor := apihttp.NewSecretRedactor(resolvedControlToken, resolvedWorkerToken, cfg.ForgeToken.Expose(), cfg.HatchetToken.Expose(), cfg.EscalationToken.Expose())
 	var spanEmitter apihttp.SpanEmitter
 	var interactiveOTLP apihttp.OTLPSpanExporter
 	if ep := strings.TrimSpace(cfg.OTLPEndpoint); ep != "" {
@@ -737,7 +737,7 @@ func buildFilesPolicyEngine(cfg Config, catalog *workclass.Catalog, resolvedCont
 	if len(pol.SessionProfiles) == 0 {
 		pol.SessionProfiles = filespolicy.DefaultSessionProfiles()
 	}
-	secret := firstNonEmpty(cfg.FilesSigningSecret, resolvedControlToken)
+	secret := firstNonEmpty(cfg.FilesSigningSecret.Expose(), resolvedControlToken)
 	if secret == "" {
 		buf := make([]byte, 32)
 		if _, err := rand.Read(buf); err != nil {
@@ -757,9 +757,9 @@ func buildEscalationEmitter(cfg Config, log *slog.Logger) (*apihttp.EscalationEm
 	var err error
 	switch {
 	case strings.TrimSpace(cfg.EscalationWebhookURL) != "":
-		backend, err = apihttp.NewWebhookEscalationBackend(cfg.EscalationWebhookURL, cfg.EscalationToken, nil)
+		backend, err = apihttp.NewWebhookEscalationBackend(cfg.EscalationWebhookURL, cfg.EscalationToken.Expose(), nil)
 	case strings.TrimSpace(cfg.EscalationNtfyURL) != "":
-		backend, err = apihttp.NewNtfyEscalationBackend(cfg.EscalationNtfyURL, cfg.EscalationToken, nil)
+		backend, err = apihttp.NewNtfyEscalationBackend(cfg.EscalationNtfyURL, cfg.EscalationToken.Expose(), nil)
 	default:
 		return nil, nil
 	}
@@ -773,7 +773,7 @@ func buildEscalationEmitter(cfg Config, log *slog.Logger) (*apihttp.EscalationEm
 }
 
 func buildForgeServices(cfg Config, st *store.Store, forgeHTTPClient *http.Client, log *slog.Logger) (*apihttp.ForgeSyncService, apihttp.SpecPRClient, error) {
-	tok := strings.TrimSpace(cfg.ForgeToken)
+	tok := strings.TrimSpace(cfg.ForgeToken.Expose())
 	if tok == "" && strings.TrimSpace(cfg.ForgeTokenFile) != "" {
 		s, err := readTrimmedSecret(cfg.ForgeTokenFile)
 		if err != nil {
@@ -796,14 +796,14 @@ func buildForgeServices(cfg Config, st *store.Store, forgeHTTPClient *http.Clien
 		}
 		specPRClient = sc
 	}
-	if forgeClient == nil && strings.TrimSpace(cfg.ForgeWebhookSecret) == "" {
+	if forgeClient == nil && strings.TrimSpace(cfg.ForgeWebhookSecret.Expose()) == "" {
 		return nil, specPRClient, nil
 	}
 	svc, err := apihttp.NewForgeSyncService(apihttp.ForgeSyncConfig{
 		Store:            st,
 		Client:           forgeClient,
 		ForgeKind:        fk,
-		WebhookSecret:    cfg.ForgeWebhookSecret,
+		WebhookSecret:    cfg.ForgeWebhookSecret.Expose(),
 		UseTenantCatalog: true,
 		Logger:           log,
 	})
@@ -1189,7 +1189,7 @@ func buildHatchetReader(cfg Config) (apihttp.HatchetReader, error) {
 	if strings.TrimSpace(cfg.HatchetURL) == "" || strings.TrimSpace(cfg.HatchetTenant) == "" {
 		return nil, nil
 	}
-	tok := strings.TrimSpace(cfg.HatchetToken)
+	tok := strings.TrimSpace(cfg.HatchetToken.Expose())
 	if tok == "" && strings.TrimSpace(cfg.HatchetTokenFile) != "" {
 		s, err := readTrimmedSecret(cfg.HatchetTokenFile)
 		if err != nil {
@@ -1201,7 +1201,7 @@ func buildHatchetReader(cfg Config) (apihttp.HatchetReader, error) {
 }
 
 func resolveForgeToken(cfg Config) (string, error) {
-	tok := strings.TrimSpace(cfg.ForgeToken)
+	tok := strings.TrimSpace(cfg.ForgeToken.Expose())
 	if tok == "" && strings.TrimSpace(cfg.ForgeTokenFile) != "" {
 		s, err := readTrimmedSecret(cfg.ForgeTokenFile)
 		if err != nil {
@@ -1279,7 +1279,7 @@ func buildRemoteTaskDispatcher(cfg Config) (apihttp.TaskDispatcher, error) {
 	if strings.TrimSpace(cfg.HatchetURL) == "" || strings.TrimSpace(cfg.HatchetTenant) == "" {
 		return nil, nil
 	}
-	tok := strings.TrimSpace(cfg.HatchetToken)
+	tok := strings.TrimSpace(cfg.HatchetToken.Expose())
 	if tok == "" && strings.TrimSpace(cfg.HatchetTokenFile) != "" {
 		s, err := readTrimmedSecret(cfg.HatchetTokenFile)
 		if err != nil {
@@ -1294,7 +1294,7 @@ func buildHatchetLeaseClient(cfg Config) (apihttp.HatchetLeaseClient, error) {
 	if strings.TrimSpace(cfg.HatchetURL) == "" {
 		return apihttp.NewLocalHatchetLeaseClient(), nil
 	}
-	tok := strings.TrimSpace(cfg.HatchetToken)
+	tok := strings.TrimSpace(cfg.HatchetToken.Expose())
 	if tok == "" && strings.TrimSpace(cfg.HatchetTokenFile) != "" {
 		s, err := readTrimmedSecret(cfg.HatchetTokenFile)
 		if err != nil {
@@ -1471,7 +1471,7 @@ func buildStoryDispatcher(
 	hatchetTrig, err := dispatcher.NewHTTPHatchetTrigger(dispatcher.HTTPHatchetConfig{
 		BaseURL:   cfg.HatchetURL,
 		Tenant:    cfg.HatchetTenant,
-		Token:     cfg.HatchetToken,
+		Token:     cfg.HatchetToken.Expose(),
 		TokenFile: cfg.HatchetTokenFile,
 	})
 	if err != nil {
@@ -1559,7 +1559,7 @@ func buildWorkstreamHandlers(
 			BaseURL:   cfg.HatchetURL,
 			GRPCURL:   cfg.HatchetGRPCURL,
 			Tenant:    cfg.HatchetTenant,
-			Token:     cfg.HatchetToken,
+			Token:     cfg.HatchetToken.Expose(),
 			TokenFile: cfg.HatchetTokenFile,
 		})
 		if err != nil {
@@ -1751,7 +1751,7 @@ func buildROMCPRouter(
 	if roCfg.FactoryState.HatchetURL == "" && strings.TrimSpace(cfg.HatchetURL) != "" {
 		roCfg.FactoryState.HatchetURL = cfg.HatchetURL
 		roCfg.FactoryState.HatchetTenant = cfg.HatchetTenant
-		roCfg.FactoryState.HatchetToken = cfg.HatchetToken
+		roCfg.FactoryState.HatchetToken = cfg.HatchetToken.Expose()
 		roCfg.FactoryState.HatchetTokenFile = cfg.HatchetTokenFile
 	}
 	if roCfg.FactoryState.ListHatchetRunsFn == nil && strings.TrimSpace(roCfg.FactoryState.HatchetURL) != "" &&

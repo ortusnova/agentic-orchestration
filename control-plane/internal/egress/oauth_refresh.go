@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
@@ -65,12 +66,12 @@ type gatewayOAuthFileEntry struct {
 
 type oauthTokenState struct {
 	mu           sync.Mutex
-	accessToken  string
-	refreshToken string
+	accessToken  secret.Secret
+	refreshToken secret.Secret
 	expiresAt    time.Time
 	tokenURL     string
 	clientID     string
-	clientSecret string
+	clientSecret secret.Secret
 	kvV2         bool
 	rawFields    map[string]any
 }
@@ -159,9 +160,9 @@ func (m *oauthRefreshManager) httpClientFor(caFile string, allowPrivate, allowLo
 // accessToken returns a live OAuth access token for be, refreshing via the
 // OAuth 2.0 token endpoint and persisting updated tokens back to OpenBao when
 // expired, within RefreshLeeway, or when forceRefresh is true (e.g. after 401).
-func (m *oauthRefreshManager) accessToken(ctx context.Context, be GatewayBackend, forceRefresh bool) (string, error) {
+func (m *oauthRefreshManager) accessToken(ctx context.Context, be GatewayBackend, forceRefresh bool) (secret.Secret, error) {
 	if be.OAuth == nil {
-		return "", &AuthConfigError{Backend: be.Name, Detail: "oauth configuration is missing"}
+		return secret.Secret{}, &AuthConfigError{Backend: be.Name, Detail: "oauth configuration is missing"}
 	}
 	cfg := be.OAuth
 	leeway := cfg.RefreshLeeway
@@ -174,7 +175,7 @@ func (m *oauthRefreshManager) accessToken(ctx context.Context, be GatewayBackend
 	defer st.mu.Unlock()
 
 	now := m.nowFn().UTC()
-	if !forceRefresh && st.accessToken != "" && tokenIsFresh(st.expiresAt, now, leeway) {
+	if !forceRefresh && !st.accessToken.IsEmpty() && tokenIsFresh(st.expiresAt, now, leeway) {
 		return st.accessToken, nil
 	}
 
@@ -182,29 +183,31 @@ func (m *oauthRefreshManager) accessToken(ctx context.Context, be GatewayBackend
 	// tokens are observed before calling the OAuth token endpoint.
 	baoToken, err := ReadSecret(cfg.OpenBaoTokenFile)
 	if err != nil {
-		return "", &AuthConfigError{Backend: be.Name, Detail: fmt.Sprintf("openbao token file: %v", err)}
+		return secret.Secret{}, &AuthConfigError{Backend: be.Name, Detail: fmt.Sprintf("openbao token file: %v", err)}
 	}
 	baoClient, err := m.httpClientFor(cfg.OpenBaoCAFile, true, cfg.AllowHTTPOpenBao)
 	if err != nil {
-		return "", &AuthConfigError{Backend: be.Name, Detail: fmt.Sprintf("openbao tls config: %v", err)}
+		return secret.Secret{}, &AuthConfigError{Backend: be.Name, Detail: fmt.Sprintf("openbao tls config: %v", err)}
 	}
 
 	loaded, err := m.readOpenBaoSecret(ctx, baoClient, baoToken, cfg)
 	if err != nil {
-		return "", &AuthConfigError{Backend: be.Name, Detail: err.Error()}
+		return secret.Secret{}, &AuthConfigError{Backend: be.Name, Detail: err.Error()}
 	}
 	prevToken := st.accessToken
 	st.kvV2 = loaded.kvV2
 	st.rawFields = loaded.rawFields
-	st.refreshToken = firstNonEmpty(loaded.refreshToken, st.refreshToken)
+	if !loaded.refreshToken.IsEmpty() {
+		st.refreshToken = loaded.refreshToken
+	}
 	st.tokenURL = firstNonEmpty(cfg.TokenURL, loaded.tokenURL)
 	st.clientID = firstNonEmpty(cfg.ClientID, loaded.clientID)
 	st.clientSecret = loaded.clientSecret
 
 	// If OpenBao already holds a fresh access token (and we are not forcing a
 	// refresh of the same rejected token), reuse it directly.
-	if loaded.accessToken != "" && tokenIsFresh(loaded.expiresAt, now, leeway) {
-		if !forceRefresh || loaded.accessToken != prevToken {
+	if !loaded.accessToken.IsEmpty() && tokenIsFresh(loaded.expiresAt, now, leeway) {
+		if !forceRefresh || !loaded.accessToken.Equal(prevToken) {
 			st.accessToken = loaded.accessToken
 			st.expiresAt = loaded.expiresAt
 			return st.accessToken, nil
@@ -212,27 +215,27 @@ func (m *oauthRefreshManager) accessToken(ctx context.Context, be GatewayBackend
 	}
 
 	// Perform OAuth 2.0 refresh_token grant.
-	if st.refreshToken == "" {
-		return "", &AuthConfigError{Backend: be.Name, Detail: "openbao oauth secret holds no refresh_token"}
+	if st.refreshToken.IsEmpty() {
+		return secret.Secret{}, &AuthConfigError{Backend: be.Name, Detail: "openbao oauth secret holds no refresh_token"}
 	}
 	if st.tokenURL == "" {
-		return "", &AuthConfigError{Backend: be.Name, Detail: "oauth token_url is not configured"}
+		return secret.Secret{}, &AuthConfigError{Backend: be.Name, Detail: "oauth token_url is not configured"}
 	}
 	if err := validateOAuthTokenURL(st.tokenURL, cfg.AllowHTTPTokenURL); err != nil {
-		return "", &AuthConfigError{Backend: be.Name, Detail: err.Error()}
+		return secret.Secret{}, &AuthConfigError{Backend: be.Name, Detail: err.Error()}
 	}
 
 	tokenClient, err := m.httpClientFor("", cfg.AllowHTTPTokenURL, cfg.AllowHTTPTokenURL)
 	if err != nil {
-		return "", &AuthConfigError{Backend: be.Name, Detail: fmt.Sprintf("oauth tls config: %v", err)}
+		return secret.Secret{}, &AuthConfigError{Backend: be.Name, Detail: fmt.Sprintf("oauth tls config: %v", err)}
 	}
 	refreshed, err := m.exchangeRefreshToken(ctx, tokenClient, st, cfg.Scopes)
 	if err != nil {
-		return "", &AuthConfigError{Backend: be.Name, Detail: err.Error()}
+		return secret.Secret{}, &AuthConfigError{Backend: be.Name, Detail: err.Error()}
 	}
 
 	st.accessToken = refreshed.accessToken
-	if refreshed.refreshToken != "" {
+	if !refreshed.refreshToken.IsEmpty() {
 		st.refreshToken = refreshed.refreshToken
 	}
 	ttl := refreshed.expiresIn
@@ -251,7 +254,7 @@ func (m *oauthRefreshManager) accessToken(ctx context.Context, be GatewayBackend
 	m.log.Info("oauth access token refreshed",
 		slog.String("backend", be.Name),
 		slog.Bool("forced", forceRefresh),
-		slog.Bool("rotated_refresh_token", refreshed.refreshToken != ""))
+		slog.Bool("rotated_refresh_token", !refreshed.refreshToken.IsEmpty()))
 	return st.accessToken, nil
 }
 
@@ -263,12 +266,12 @@ func tokenIsFresh(expiresAt, now time.Time, leeway time.Duration) bool {
 }
 
 type openBaoOAuthSecret struct {
-	accessToken  string
-	refreshToken string
+	accessToken  secret.Secret
+	refreshToken secret.Secret
 	expiresAt    time.Time
 	tokenURL     string
 	clientID     string
-	clientSecret string
+	clientSecret secret.Secret
 	kvV2         bool
 	rawFields    map[string]any
 }
@@ -315,12 +318,12 @@ func (m *oauthRefreshManager) readOpenBaoSecret(ctx context.Context, client *htt
 	maps.Copy(cloned, fields)
 
 	return &openBaoOAuthSecret{
-		accessToken:  strField(fields, "access_token"),
-		refreshToken: strField(fields, "refresh_token"),
+		accessToken:  secret.New(strField(fields, "access_token")),
+		refreshToken: secret.New(strField(fields, "refresh_token")),
 		expiresAt:    parseFlexibleTimestamp(fields["expires_at"]),
 		tokenURL:     strField(fields, "token_url"),
 		clientID:     strField(fields, "client_id"),
-		clientSecret: strField(fields, "client_secret"),
+		clientSecret: secret.New(strField(fields, "client_secret")),
 		kvV2:         kvV2,
 		rawFields:    cloned,
 	}, nil
@@ -329,8 +332,8 @@ func (m *oauthRefreshManager) readOpenBaoSecret(ctx context.Context, client *htt
 func (m *oauthRefreshManager) writeOpenBaoSecret(ctx context.Context, client *http.Client, baoToken string, cfg *GatewayOAuthConfig, st *oauthTokenState, now time.Time) error {
 	updated := make(map[string]any, len(st.rawFields)+4)
 	maps.Copy(updated, st.rawFields)
-	updated["access_token"] = st.accessToken
-	updated["refresh_token"] = st.refreshToken
+	updated["access_token"] = st.accessToken.Expose()
+	updated["refresh_token"] = st.refreshToken.Expose()
 	updated["expires_at"] = st.expiresAt.UTC().Format(time.RFC3339)
 	updated["updated_at"] = now.UTC().Format(time.RFC3339)
 
@@ -366,20 +369,20 @@ func (m *oauthRefreshManager) writeOpenBaoSecret(ctx context.Context, client *ht
 }
 
 type oauthRefreshResult struct {
-	accessToken  string
-	refreshToken string
+	accessToken  secret.Secret
+	refreshToken secret.Secret
 	expiresIn    time.Duration
 }
 
 func (m *oauthRefreshManager) exchangeRefreshToken(ctx context.Context, client *http.Client, st *oauthTokenState, scopes []string) (oauthRefreshResult, error) {
 	form := url.Values{}
 	form.Set("grant_type", "refresh_token")
-	form.Set("refresh_token", st.refreshToken)
+	form.Set("refresh_token", st.refreshToken.Expose())
 	if st.clientID != "" {
 		form.Set("client_id", st.clientID)
 	}
-	if st.clientSecret != "" {
-		form.Set("client_secret", st.clientSecret)
+	if !st.clientSecret.IsEmpty() {
+		form.Set("client_secret", st.clientSecret.Expose())
 	}
 	if len(scopes) > 0 {
 		form.Set("scope", strings.Join(scopes, " "))
@@ -417,8 +420,8 @@ func (m *oauthRefreshManager) exchangeRefreshToken(ctx context.Context, client *
 		return oauthRefreshResult{}, errors.New("oauth token endpoint returned empty access_token")
 	}
 	return oauthRefreshResult{
-		accessToken:  strings.TrimSpace(parsed.AccessToken),
-		refreshToken: strings.TrimSpace(parsed.RefreshToken),
+		accessToken:  secret.New(strings.TrimSpace(parsed.AccessToken)),
+		refreshToken: secret.New(strings.TrimSpace(parsed.RefreshToken)),
 		expiresIn:    time.Duration(parsed.ExpiresIn) * time.Second,
 	}, nil
 }
@@ -485,7 +488,7 @@ func (oauthRefreshTransport) RoundTrip(ctx context.Context, g *Gate, be GatewayB
 	if headerPrefix == "" && strings.EqualFold(headerName, defaultOAuthHeaderName) {
 		headerPrefix = defaultOAuthHeaderPrefix
 	}
-	out.Header.Set(headerName, headerPrefix+token)
+	out.Header.Set(headerName, headerPrefix+token.Expose())
 
 	resp, err := g.directTransportFor(be).RoundTrip(out)
 	if err != nil || resp.StatusCode != http.StatusUnauthorized {
@@ -508,6 +511,6 @@ func (oauthRefreshTransport) RoundTrip(ctx context.Context, g *Gate, be GatewayB
 		}
 		out.Body = rc
 	}
-	out.Header.Set(headerName, headerPrefix+freshToken)
+	out.Header.Set(headerName, headerPrefix+freshToken.Expose())
 	return g.directTransportFor(be).RoundTrip(out)
 }

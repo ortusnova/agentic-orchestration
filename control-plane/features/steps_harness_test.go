@@ -26,6 +26,7 @@ import (
 	tenantstore "github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/tenant"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/workstream"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
@@ -282,9 +283,9 @@ func (h *realHarness) setupMultiTenantControlPlane(ctx context.Context, tA, tB s
 		return err
 	}
 	h.egressGate, err = egress.New(egress.Config{
-		ControlToken: "godog-ctrl-tok",
+		ControlToken: secret.New("godog-ctrl-tok"),
 		Nono:         "127.0.0.1:1",
-		NonoPass:     "unused-direct",
+		NonoPass:     secret.New("unused-direct"),
 		LLMGateway:   gwCfg,
 		LLMMetering:  &egress.LLMMetering{},
 		IntrospectFunc: func(_ context.Context, tok string) (*egress.Grant, error) {

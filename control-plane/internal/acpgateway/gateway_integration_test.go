@@ -26,6 +26,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const fakeGatewayAgyEnv = "ACPGATEWAY_FAKE_AGY_MODE"
@@ -612,7 +614,7 @@ func TestGatewayReverseTunnelEndToEndAndLiveModelReload(t *testing.T) {
 	gw, err := New(Config{
 		ConfigFile:      cfgFile,
 		ControlPlaneURL: introspect.URL,
-		ControlToken:    controlToken,
+		ControlToken:    secret.New(controlToken),
 		OTLPEndpoint:    otlpSrv.URL,
 		DeployEnv:       "prod",
 		ProxyDial: func(ctx context.Context, network, _ string) (net.Conn, error) {
@@ -837,7 +839,7 @@ func TestGatewayGVisorHTTPRegistrationAndDelete(t *testing.T) {
 	gw, err := New(Config{
 		ConfigFile:              cfgFile,
 		ControlPlaneURL:         introspect.URL,
-		ControlToken:            controlToken,
+		ControlToken:            secret.New(controlToken),
 		AllowLoopbackSandboxURL: true,
 		ProxyDial: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, network, allowedAddr)
@@ -959,7 +961,7 @@ func TestGatewayCentralQuotaBreakerProcessGroupTeardownAndReset(t *testing.T) {
 	gw, err := New(Config{
 		ConfigFile:              cfgFile,
 		ControlPlaneURL:         introspect.URL,
-		ControlToken:            controlToken,
+		ControlToken:            secret.New(controlToken),
 		AllowLoopbackSandboxURL: true,
 		OTLPEndpoint:            otlpSrv.URL,
 		DeployEnv:               "prod",
@@ -1263,7 +1265,7 @@ func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.
 	gw, err := New(Config{
 		ConfigFile:              cfgFile,
 		ControlPlaneURL:         introspect.URL,
-		ControlToken:            controlToken,
+		ControlToken:            secret.New(controlToken),
 		AllowLoopbackSandboxURL: true,
 	}, nil)
 	if err != nil {
@@ -1564,7 +1566,7 @@ func TestGatewayTunnelDialImmediateSessionNo404(t *testing.T) {
 	gw, err := New(Config{
 		ConfigFile:      cfgFile,
 		ControlPlaneURL: introspect.URL,
-		ControlToken:    controlToken,
+		ControlToken:    secret.New(controlToken),
 	}, nil)
 	if err != nil {
 		t.Fatalf("New: %v", err)

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
@@ -38,9 +39,9 @@ type S3StoreConfig struct {
 	// Prefix optionally scopes all objects under a key prefix inside Bucket.
 	Prefix string
 	// AccessKeyID and SecretAccessKey authenticate SigV4 requests.
-	AccessKeyID     string
-	SecretAccessKey string
-	SessionToken    string
+	AccessKeyID     secret.Secret
+	SecretAccessKey secret.Secret
+	SessionToken    secret.Secret
 	// UsePathStyle defaults to true when Endpoint is custom (MinIO/SeaweedFS).
 	// Set to false only when virtual-hosted-style bucket DNS is required.
 	UsePathStyle *bool
@@ -59,9 +60,9 @@ type S3Store struct {
 	bucket       string
 	region       string
 	prefix       string
-	accessKey    string
-	secretKey    string
-	sessionToken string
+	accessKey    secret.Secret
+	secretKey    secret.Secret
+	sessionToken secret.Secret
 	usePathStyle bool
 	maxBytes     int64
 	client       *http.Client
@@ -78,8 +79,8 @@ func NewS3Store(cfg S3StoreConfig) (*S3Store, error) {
 	if bucket == "" || strings.ContainsAny(bucket, "/\\ \t\r\n") {
 		return nil, fmt.Errorf("bundles: invalid s3 bucket %q", cfg.Bucket)
 	}
-	ak := strings.TrimSpace(cfg.AccessKeyID)
-	sk := strings.TrimSpace(cfg.SecretAccessKey)
+	ak := strings.TrimSpace(cfg.AccessKeyID.Expose())
+	sk := strings.TrimSpace(cfg.SecretAccessKey.Expose())
 	if ak == "" || sk == "" {
 		return nil, errors.New("bundles: s3 access_key_id and secret_access_key are required")
 	}
@@ -125,9 +126,9 @@ func NewS3Store(cfg S3StoreConfig) (*S3Store, error) {
 		bucket:       bucket,
 		region:       region,
 		prefix:       prefix,
-		accessKey:    ak,
-		secretKey:    sk,
-		sessionToken: strings.TrimSpace(cfg.SessionToken),
+		accessKey:    secret.New(ak),
+		secretKey:    secret.New(sk),
+		sessionToken: secret.New(strings.TrimSpace(cfg.SessionToken.Expose())),
 		usePathStyle: usePathStyle,
 		maxBytes:     maxBytes,
 		client:       client,
@@ -348,8 +349,8 @@ func (s *S3Store) signRequest(req *http.Request, payloadHash string) {
 	req.Header.Del("Authorization")
 	req.Header.Set("X-Amz-Date", amzDate)
 	req.Header.Set("X-Amz-Content-Sha256", payloadHash)
-	if s.sessionToken != "" {
-		req.Header.Set("X-Amz-Security-Token", s.sessionToken)
+	if !s.sessionToken.IsEmpty() {
+		req.Header.Set("X-Amz-Security-Token", s.sessionToken.Expose())
 	}
 
 	canonicalURI := s3CanonicalURI(req.URL)
@@ -372,7 +373,7 @@ func (s *S3Store) signRequest(req *http.Request, payloadHash string) {
 		hex.EncodeToString(crHash[:]),
 	}, "\n")
 
-	kDate := s3HMAC([]byte("AWS4"+s.secretKey), dateStamp)
+	kDate := s3HMAC([]byte("AWS4"+s.secretKey.Expose()), dateStamp)
 	kRegion := s3HMAC(kDate, s.region)
 	kService := s3HMAC(kRegion, s3ServiceName)
 	kSigning := s3HMAC(kService, "aws4_request")
@@ -380,7 +381,7 @@ func (s *S3Store) signRequest(req *http.Request, payloadHash string) {
 
 	req.Header.Set("Authorization", fmt.Sprintf(
 		"AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s",
-		s.accessKey, scope, signedHeaders, sig,
+		s.accessKey.Expose(), scope, signedHeaders, sig,
 	))
 }
 

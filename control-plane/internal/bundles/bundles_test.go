@@ -16,6 +16,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func sha256Of(data []byte) string {
@@ -214,8 +216,8 @@ func TestS3StoreSigV4PutGetHeadDelete(t *testing.T) {
 		Endpoint:        fakeS3.URL,
 		Bucket:          "factory-artifacts",
 		Prefix:          "env-prod",
-		AccessKeyID:     "AKIAFAKE",
-		SecretAccessKey: "SECRETFAKE",
+		AccessKeyID:     secret.New("AKIAFAKE"),
+		SecretAccessKey: secret.New("SECRETFAKE"),
 		MaxBytes:        1024,
 		HTTPClient:      fakeS3.Client(),
 		Now:             func() time.Time { return now },
@@ -228,8 +230,8 @@ func TestS3StoreSigV4PutGetHeadDelete(t *testing.T) {
 	ssrfStore, err := NewS3Store(S3StoreConfig{
 		Endpoint:        fakeS3.URL,
 		Bucket:          "factory-artifacts",
-		AccessKeyID:     "AKIAFAKE",
-		SecretAccessKey: "SECRETFAKE",
+		AccessKeyID:     secret.New("AKIAFAKE"),
+		SecretAccessKey: secret.New("SECRETFAKE"),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -240,8 +242,8 @@ func TestS3StoreSigV4PutGetHeadDelete(t *testing.T) {
 	metaStore, err := NewS3Store(S3StoreConfig{
 		Endpoint:        "http://169.254.169.254",
 		Bucket:          "latest",
-		AccessKeyID:     "AKIAFAKE",
-		SecretAccessKey: "SECRETFAKE",
+		AccessKeyID:     secret.New("AKIAFAKE"),
+		SecretAccessKey: secret.New("SECRETFAKE"),
 	})
 	if err != nil {
 		t.Fatal(err)

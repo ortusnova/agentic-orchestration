@@ -25,6 +25,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const (
@@ -60,7 +62,7 @@ var (
 type OpenBaoConfig struct {
 	Addr             string
 	TokenFile        string
-	Token            string // tests only; never parsed from JSON config
+	Token            secret.Secret // tests only; never parsed from JSON config
 	Mount            string
 	PathPrefix       string
 	Namespace        string
@@ -90,7 +92,7 @@ func (c OpenBaoConfig) Validate() error {
 	default:
 		return fmt.Errorf("acp-gateway openbao: unsupported scheme %q in %q", u.Scheme, c.Addr)
 	}
-	if strings.TrimSpace(c.Token) == "" && strings.TrimSpace(c.TokenFile) == "" {
+	if strings.TrimSpace(c.Token.Expose()) == "" && strings.TrimSpace(c.TokenFile) == "" {
 		return errors.New("acp-gateway openbao: openbao_token_file is required when openbao_addr is set")
 	}
 	return nil
@@ -321,11 +323,15 @@ func (s *OpenBaoCredentialStore) listMetadataEndpointForTenant(tenantID, uid str
 	return fmt.Sprintf("%s/v1/%s/metadata/%s?list=true", s.cfg.Addr, s.cfg.Mount, rel), nil
 }
 
-func (s *OpenBaoCredentialStore) token() (string, error) {
-	if tok := strings.TrimSpace(s.cfg.Token); tok != "" {
-		return tok, nil
+func (s *OpenBaoCredentialStore) token() (secret.Secret, error) {
+	if tok := strings.TrimSpace(s.cfg.Token.Expose()); tok != "" {
+		return secret.New(tok), nil
 	}
-	return ReadSecret(s.cfg.TokenFile)
+	raw, err := ReadSecret(s.cfg.TokenFile)
+	if err != nil {
+		return secret.Secret{}, err
+	}
+	return secret.New(raw), nil
 }
 
 type openBaoSecretRecord struct {
@@ -349,7 +355,7 @@ func (s *OpenBaoCredentialStore) readSecret(ctx context.Context, tenantID, uid, 
 	if err != nil {
 		return nil, fmt.Errorf("acp-gateway openbao: build request: %w", err)
 	}
-	req.Header.Set("X-Vault-Token", tok)
+	req.Header.Set("X-Vault-Token", tok.Expose())
 	if s.cfg.Namespace != "" {
 		req.Header.Set("X-Vault-Namespace", s.cfg.Namespace)
 	}
@@ -455,7 +461,7 @@ func (s *OpenBaoCredentialStore) ListUserProvidersForTenant(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("X-Vault-Token", tok)
+	req.Header.Set("X-Vault-Token", tok.Expose())
 	if s.cfg.Namespace != "" {
 		req.Header.Set("X-Vault-Namespace", s.cfg.Namespace)
 	}
@@ -626,7 +632,7 @@ func (s *OpenBaoCredentialStore) SyncWriteBack(ctx context.Context, cred *Hydrat
 	if err != nil {
 		return false, fmt.Errorf("acp-gateway openbao: build writeback request: %w", err)
 	}
-	req.Header.Set("X-Vault-Token", tok)
+	req.Header.Set("X-Vault-Token", tok.Expose())
 	req.Header.Set("Content-Type", "application/json")
 	if s.cfg.Namespace != "" {
 		req.Header.Set("X-Vault-Namespace", s.cfg.Namespace)
@@ -786,7 +792,7 @@ func (s *OpenBaoCredentialStore) StoreProviderCredential(ctx context.Context, re
 	if err != nil {
 		return ProviderCredentialReceipt{}, errors.New("acp-gateway openbao: build store request failed")
 	}
-	req.Header.Set("X-Vault-Token", tok)
+	req.Header.Set("X-Vault-Token", tok.Expose())
 	req.Header.Set("Content-Type", "application/json")
 	if s.cfg.Namespace != "" {
 		req.Header.Set("X-Vault-Namespace", s.cfg.Namespace)
@@ -860,7 +866,7 @@ func (s *OpenBaoCredentialStore) RevokeProviderCredentialForTenant(ctx context.C
 	if err != nil {
 		return errors.New("acp-gateway openbao: build revoke request failed")
 	}
-	req.Header.Set("X-Vault-Token", tok)
+	req.Header.Set("X-Vault-Token", tok.Expose())
 	if s.cfg.Namespace != "" {
 		req.Header.Set("X-Vault-Namespace", s.cfg.Namespace)
 	}

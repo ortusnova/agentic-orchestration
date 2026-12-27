@@ -37,7 +37,7 @@ func TestRedactor_HeadersPatternsAndNestedSecrets(t *testing.T) {
 
 	// 2. PEM private key, URL userinfo, GitHub PAT, AWS key, JWT, and nested k8s annotation JSON.
 	pemText := "before -----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQE...\n-----END RSA PRIVATE KEY----- after"
-	if out := r.String(pemText); strings.Contains(out, "MIIEow") || !strings.Contains(out, "[REDACTED_PRIVATE_KEY]") {
+	if out := r.String(pemText); strings.Contains(out, "MIIEow") || !strings.Contains(out, redactedValue) {
 		t.Errorf("PEM not redacted: %q", out)
 	}
 	if out := r.String("https://admin:superpass@zot.internal/v2/"); strings.Contains(out, "superpass") {

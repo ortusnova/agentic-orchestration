@@ -120,6 +120,7 @@ ext.Module("cp_forge") {
     implements = [ref.interface("forge_provider")]
     uses = [
         ael.Use(ref.component("pkg_httpx")) { purpose = "Enforce post-DNS SSRF IP filtering, redirect guards, and TLS 1.2+ on outbound Git forge HTTP calls." }
+        ael.Use(ref.component("pkg_secret")) { purpose = "Hold Git forge API bearer tokens in self-redacting secret.Secret values." }
         ael.Use(ref.component("api_domain")) { purpose = "Use canonical domain.ForgeKind identifiers." }
         ael.Use(ref.component("cp_ports")) { purpose = "Implement ports.ForgeProvider, ports.ForgeClient, and normalized ForgePR/WebhookPREvent contracts." }
         ael.Use(ref.component("forge_and_specs")) { purpose = "Query GitHub and Forgejo REST APIs for closed PRs and merge commit messages." }
@@ -199,6 +200,7 @@ ext.Module("api_http") {
     uses = [
         ael.Use(ref.component("api_domain")) { purpose = "Resolve canonical Principal identities, TenantID, normalize RBAC roles, and enforce fail-closed role and MFA checks." }
         ael.Use(ref.component("pkg_httpx")) { purpose = "Enforce canonical post-DNS SSRF filtering, TLS 1.2+, and redirect rejection on OIDC and escalation webhook clients." }
+        ael.Use(ref.component("pkg_secret")) { purpose = "Consolidate control-plane HTTP error/log secret scrubbing onto pkg/secret.Redactor." }
         ael.Use(ref.component("api_service")) { purpose = "Delegate tenant, catalog, WorkClass policy, and onboarding business logic to DI-injectable core domain services." }
         ael.Use(ref.component("cp_ports")) { purpose = "Depend on pluggable Orchestrator, IdentityProvider, ForgeProvider, and ObservabilityProvider interfaces." }
         ael.Use(ref.component("cp_forge")) { purpose = "Delegate GitHub/Forgejo API clients and HMAC webhook verification to internal/forge providers." }
@@ -230,6 +232,7 @@ ext.Module("attempt_tokens") {
     implements = [ref.interface("control_api")]
     uses = [
         ael.Use(ref.component("pkg_httpx")) { purpose = "Enforce post-DNS SSRF IP filtering, redirect rejection, and TLS 1.2+ on outbound GitHub App token requests." }
+        ael.Use(ref.component("pkg_secret")) { purpose = "Hold GitHub App PEM private keys in self-redacting secret.Secret values." }
         ael.Use(ref.component("api_domain")) { purpose = "Validate canonical TenantID values for tenant-scoped attempt and session tokens." }
         ael.Use(ref.component("forge_and_specs")) { purpose = "Mint repository-scoped GitHub App installation access tokens." }
         ael.Use(ref.component("api_store_system")) { purpose = "Persist, introspect, and tenant-scoped revoke control_tokens via SystemRepos." }
@@ -254,6 +257,7 @@ ext.Module("bundle_store") {
     implements = [ref.interface("control_api")]
     uses = [
         ael.Use(ref.component("pkg_httpx")) { purpose = "Enforce post-DNS SSRF IP filtering, redirect rejection, and TLS 1.2+ on outbound S3/MinIO object store calls." }
+        ael.Use(ref.component("pkg_secret")) { purpose = "Hold S3/MinIO access key, secret key, and session token in self-redacting secret.Secret values." }
     ]
     forbids = [
         ael.Forbid(ref.component("cp_egress")) { reason = "Bundle store stays decoupled from egress proxy internals." }
@@ -368,6 +372,7 @@ ext.Module("cp_egress") {
     ]
     uses = [
         ael.Use(ref.component("pkg_httpx")) { purpose = "Enforce post-DNS SSRF IP filtering, redirect rejection, and TLS 1.2+ on direct LLM, OAuth, and SigV4 outbound transports." }
+        ael.Use(ref.component("pkg_secret")) { purpose = "Hold egress control tokens, nono credentials, SigV4 keys, and OAuth refresh/access tokens in self-redacting secret.Secret values." }
         ael.Use(ref.component("billing")) { purpose = "Share canonical billing modes, pricing, usage DTOs, and subscription quota calibration." }
         ael.Use(ref.component("attempt_tokens")) { via = [ref.interface("control_api")], purpose = "Introspect attempt tokens and hydrate scoped ForgeTokens on demand." }
         ael.Use(ref.component("workclass_policy")) { purpose = "Apply workclass egress and quota policy." }
@@ -399,6 +404,7 @@ ext.Module("acp_gateway") {
     ]
     uses = [
         ael.Use(ref.component("pkg_httpx")) { purpose = "Enforce post-DNS SSRF IP filtering, host allowlists, redirect rejection, and hardened HTTP server defaults on external MCP relay and CONNECT proxy." }
+        ael.Use(ref.component("pkg_secret")) { purpose = "Hold ACP gateway control, egress, and OpenBao tokens in self-redacting secret.Secret values." }
         ael.Use(ref.component("billing")) { purpose = "Share canonical billing modes, pricing, usage DTOs, and subscription quota calibration without importing egress." }
         ael.Use(ref.component("attempt_tokens")) { via = [ref.interface("control_api")], purpose = "Introspect worker attempt tokens for sandbox tunnels." }
         ael.Use(ref.component("cp_egress")) { via = [ref.interface("egress_proxy")], purpose = "Route metered LLM traffic through egress." }
@@ -426,6 +432,7 @@ ext.Module("workstream_dispatch") {
     implements = [ref.interface("control_api")]
     preserves = [ref.invariant("workclass_fail_closed")]
     uses = [
+        ael.Use(ref.component("pkg_secret")) { purpose = "Hold Hatchet bearer tokens in self-redacting secret.Secret values." }
         ael.Use(ref.component("workclass_policy")) { purpose = "Enforce fail-closed workclass admission before dispatching." }
         ael.Use(ref.component("cp_ports")) { purpose = "Depend on ports.Orchestrator contracts for workstream submission." }
         ael.Use(ref.component("cp_orchestrator")) { purpose = "Delegate Hatchet REST workflow submission and event emission to the canonical internal/orchestrator adapter." }
@@ -446,6 +453,7 @@ ext.Module("romcp") {
     runtime = "in_process_go_package"
     uses = [
         ael.Use(ref.component("pkg_httpx")) { purpose = "Enforce post-DNS SSRF IP filtering, same-origin redirect guards, and TLS 1.2+ on read-only observability and cluster MCP transports." }
+        ael.Use(ref.component("pkg_secret")) { purpose = "Hold read-only MCP upstream bearer credentials in self-redacting secret.Secret values and consolidate text scrubbing onto pkg/secret.Redactor." }
         ael.Use(ref.component("openobserve")) { purpose = "Execute bounded read-only telemetry queries." }
     ]
     forbids = [
@@ -485,6 +493,7 @@ ext.Module("ao_cli") {
     runtime = "go_cli"
     preserves = [ref.invariant("always_multitenant_single_config_plane")]
     uses = [
+        ael.Use(ref.component("pkg_secret")) { purpose = "Use canonical secret redaction placeholders when formatting or logging CLI credentials." }
         ael.Use(ref.component("idp")) { purpose = "Authenticate human operators via RFC 8628 OIDC Device Authorization Grant or PKCE." }
     ]
     forbids = [
@@ -545,6 +554,7 @@ ext.Module("ao_control_cli") {
     ]
     uses = [
         ael.Use(ref.component("pkg_httpx")) { purpose = "Construct hardened control, egress, and ACP HTTP listeners with IdleTimeout and MaxHeaderBytes." }
+        ael.Use(ref.component("pkg_secret")) { purpose = "Hold ao-control secrets and tokens in self-redacting secret.Secret values across role wiring." }
         ael.Use(ref.component("api_domain")) { purpose = "Compose canonical domain types and RBAC role definitions across control-plane handlers and adapters." }
         ael.Use(ref.component("api_service")) { purpose = "Compose injectable core domain services across HTTP controllers and in-process admin commands." }
         ael.Use(ref.component("ao_admin")) { purpose = "Dispatch pre-HTTP `ao-control install` and verify platform-admin bootstrap before serving HTTP." }

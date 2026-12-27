@@ -10,25 +10,12 @@ package romcp
 import (
 	"encoding/json"
 	"net/http"
-	"regexp"
 	"strings"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
-const redactedValue = "[REDACTED]"
-
-var (
-	// Pattern-based secret redaction for free-form strings, logs, and errors.
-	reAuthScheme   = regexp.MustCompile(`(?i)\b(bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{6,}`)
-	reGitHubToken  = regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9_]{8,}\b`)
-	reGitHubPAT    = regexp.MustCompile(`\bgithub_pat_[A-Za-z0-9_]{8,}\b`)
-	reAPIKeyPrefix = regexp.MustCompile(`\bsk-(?:ant-)?[A-Za-z0-9_-]{8,}\b`)
-	reSlackToken   = regexp.MustCompile(`\bxox[baprs]-[A-Za-z0-9-]{8,}\b`)
-	reAWSKey       = regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)
-	reJWT          = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)
-	rePEMKey       = regexp.MustCompile(`(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
-	reKVSecret     = regexp.MustCompile(`(?i)\b(password|passwd|secret|token|api[_-]?key|access[_-]?token|refresh[_-]?token|client[_-]?secret|private[_-]?key|authorization)(["']?\s*[:=]\s*["']?)([^\s"',;&}\]]+)`)
-	reURLUserInfo  = regexp.MustCompile(`(https?://)([^/\s:@]+):([^/\s@]+)@`)
-)
+const redactedValue = secret.Redacted
 
 // nonSecretMetricKeys are known numeric/counter keys that contain "token" or
 // "secret" in their names but carry usage metrics rather than credentials.
@@ -50,60 +37,35 @@ var nonSecretMetricKeys = map[string]bool{
 }
 
 // Redactor scrubs configured upstream credentials, sensitive headers, sensitive
-// JSON field values, and common secret patterns from all outbound MCP payloads.
+// JSON field values, and canonical secret patterns from all outbound MCP
+// payloads via the shared pkg/secret.Redactor.
 type Redactor struct {
-	literals []string
+	inner *secret.Redactor
 }
 
 // NewRedactor creates a Redactor that scrubs every non-empty literal secret
 // (length >= 4) in addition to standard sensitive header/key/pattern rules.
 func NewRedactor(secrets ...string) *Redactor {
-	seen := make(map[string]struct{}, len(secrets))
-	var literals []string
+	inner := secret.NewRedactor()
+	clean := make([]string, 0, len(secrets))
 	for _, s := range secrets {
-		s = strings.TrimSpace(s)
-		if len(s) < 4 {
-			continue
+		if trimmed := strings.TrimSpace(s); len(trimmed) >= 4 {
+			clean = append(clean, trimmed)
 		}
-		if _, ok := seen[s]; ok {
-			continue
-		}
-		seen[s] = struct{}{}
-		literals = append(literals, s)
 	}
-	return &Redactor{literals: literals}
+	inner.Add(clean...)
+	return &Redactor{inner: inner}
 }
 
-// String redacts configured upstream secrets and credential patterns from s.
+// String redacts configured upstream secrets and canonical credential patterns from s.
 func (r *Redactor) String(s string) string {
 	if s == "" {
 		return ""
 	}
-	out := s
-	if r != nil {
-		for _, lit := range r.literals {
-			if strings.Contains(out, lit) {
-				out = strings.ReplaceAll(out, lit, redactedValue)
-			}
-		}
+	if r == nil || r.inner == nil {
+		return secret.Scrub(s)
 	}
-	out = rePEMKey.ReplaceAllString(out, "[REDACTED_PRIVATE_KEY]")
-	out = reURLUserInfo.ReplaceAllString(out, "${1}"+redactedValue+"@")
-	out = reAuthScheme.ReplaceAllString(out, "${1} "+redactedValue)
-	out = reGitHubToken.ReplaceAllString(out, redactedValue)
-	out = reGitHubPAT.ReplaceAllString(out, redactedValue)
-	out = reAPIKeyPrefix.ReplaceAllString(out, redactedValue)
-	out = reSlackToken.ReplaceAllString(out, redactedValue)
-	out = reAWSKey.ReplaceAllString(out, redactedValue)
-	out = reJWT.ReplaceAllString(out, redactedValue)
-	out = reKVSecret.ReplaceAllStringFunc(out, func(match string) string {
-		sub := reKVSecret.FindStringSubmatch(match)
-		if len(sub) < 4 || sub[3] == redactedValue || strings.HasPrefix(sub[3], "[REDACTED") {
-			return match
-		}
-		return sub[1] + sub[2] + redactedValue
-	})
-	return out
+	return r.inner.Scrub(s)
 }
 
 // IsSensitiveHeader reports whether header name carries authentication or

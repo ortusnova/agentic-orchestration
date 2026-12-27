@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // ServerNameOpenObserve is the canonical MCP server name for OpenObserve read-only tools.
@@ -51,7 +53,7 @@ type openObserveClient struct {
 	tenantStreams       map[string][]string
 	tenantLabelField    string
 	enforceTenantFilter bool
-	authHeader          string
+	authHeader          secret.Secret
 	httpClient          *http.Client
 	redactor            *Redactor
 	maxReadBytes        int64
@@ -299,7 +301,7 @@ func NewOpenObserveServer(cfg OpenObserveConfig) (*Server, error) {
 		tenantStreams:       cloneStringSliceMap(cfg.TenantStreams),
 		tenantLabelField:    tenantLabelField,
 		enforceTenantFilter: cfg.EnforceTenantFilter,
-		authHeader:          authHeader,
+		authHeader:          secret.New(authHeader),
 		httpClient:          httpClient,
 		redactor:            redactor,
 		maxReadBytes:        maxRead,
@@ -1015,8 +1017,8 @@ func (c *openObserveClient) doJSON(ctx context.Context, method, fullURL string, 
 	if reqBody != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
-	if c.authHeader != "" {
-		req.Header.Set("Authorization", c.authHeader)
+	if !c.authHeader.IsEmpty() {
+		req.Header.Set("Authorization", c.authHeader.Expose())
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {

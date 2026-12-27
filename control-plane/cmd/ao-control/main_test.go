@@ -27,6 +27,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
@@ -899,7 +900,7 @@ func TestSpecStoreGitTokenHostScoping(t *testing.T) {
 	ghCfg := Config{
 		ForgeKind:  "github",
 		ForgeURL:   "https://api.github.com",
-		ForgeToken: "ghp_secret_for_github",
+		ForgeToken: secret.New("ghp_secret_for_github"),
 	}
 	if got, err := specStoreGitToken(ghCfg, "https://github.com/example-org/specs.git"); err != nil || got != "ghp_secret_for_github" {
 		t.Fatalf("github spec store token = %q, %v; want ghp_secret_for_github", got, err)
@@ -913,7 +914,7 @@ func TestSpecStoreGitTokenHostScoping(t *testing.T) {
 	forgejoCfg := Config{
 		ForgeKind:  "forgejo",
 		ForgeURL:   "https://git.example.test",
-		ForgeToken: "fj_secret_for_forgejo",
+		ForgeToken: secret.New("fj_secret_for_forgejo"),
 	}
 	if got, err := specStoreGitToken(forgejoCfg, "https://git.example.test/org/specs.git"); err != nil || got != "fj_secret_for_forgejo" {
 		t.Fatalf("matching forgejo host token = %q, %v; want fj_secret_for_forgejo", got, err)

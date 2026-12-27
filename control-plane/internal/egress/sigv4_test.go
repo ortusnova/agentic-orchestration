@@ -14,6 +14,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // TestSignAWSV4OfficialGoldenVector verifies our Go-stdlib AWS SigV4 signer
@@ -29,7 +31,7 @@ func TestSignAWSV4OfficialGoldenVector(t *testing.T) {
 	now := time.Date(2015, 8, 30, 12, 36, 0, 0, time.UTC)
 	creds := AWSCredentials{
 		AccessKeyID:     "AKIDEXAMPLE",
-		SecretAccessKey: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
+		SecretAccessKey: secret.New("wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"),
 	}
 	if err := signAWSV4(req, nil, creds, "us-east-1", "iam", now, false); err != nil {
 		t.Fatalf("signAWSV4: %v", err)
@@ -64,8 +66,8 @@ func TestSignAWSV4BedrockModelWithColonsAndSTS(t *testing.T) {
 	now := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
 	creds := AWSCredentials{
 		AccessKeyID:     "ASIATESTKEYID",
-		SecretAccessKey: "test-secret-access-key-value",
-		SessionToken:    "IQoJb3JpZ2luX2VjEC0test-sts-token",
+		SecretAccessKey: secret.New("test-secret-access-key-value"),
+		SessionToken:    secret.New("IQoJb3JpZ2luX2VjEC0test-sts-token"),
 	}
 	if err := SignAWSV4(req, body, creds, "us-east-1", "bedrock", now); err != nil {
 		t.Fatalf("SignAWSV4: %v", err)
@@ -89,7 +91,7 @@ func TestSignAWSV4BedrockModelWithColonsAndSTS(t *testing.T) {
 	if got := req.Header.Get("X-Amz-Content-Sha256"); got != sha256Hex(body) {
 		t.Fatalf("X-Amz-Content-Sha256 = %q, want %q", got, sha256Hex(body))
 	}
-	if got := req.Header.Get("X-Amz-Security-Token"); got != creds.SessionToken {
+	if got := req.Header.Get("X-Amz-Security-Token"); got != creds.SessionToken.Expose() {
 		t.Fatalf("X-Amz-Security-Token = %q, want %q", got, creds.SessionToken)
 	}
 }
@@ -119,7 +121,7 @@ func TestSigV4CredentialProviders(t *testing.T) {
 			SigV4: &GatewaySigV4Config{Region: "us-east-1", Service: "bedrock", CredentialsFile: credFile},
 		}
 		c1, err := mgr.credentials(context.Background(), be)
-		if err != nil || c1.AccessKeyID != "AKIA1" || c1.SessionToken != "TOK1" {
+		if err != nil || c1.AccessKeyID != "AKIA1" || c1.SessionToken.Expose() != "TOK1" {
 			t.Fatalf("first creds = %+v, err = %v", c1, err)
 		}
 
@@ -130,7 +132,7 @@ func TestSigV4CredentialProviders(t *testing.T) {
 			t.Fatal(err)
 		}
 		c2, err := mgr.credentials(context.Background(), be)
-		if err != nil || c2.AccessKeyID != "AKIA2" || c2.SessionToken != "TOK2" {
+		if err != nil || c2.AccessKeyID != "AKIA2" || c2.SessionToken.Expose() != "TOK2" {
 			t.Fatalf("reloaded creds = %+v, err = %v", c2, err)
 		}
 	})
@@ -234,7 +236,7 @@ func TestSigV4CredentialProviders(t *testing.T) {
 		if err != nil {
 			t.Fatalf("assumeRoleWithWebIdentity: %v", err)
 		}
-		if c.AccessKeyID != "ASIAWEBID" || c.SessionToken != "webid-session" || sawToken != "eyJhbGciOiJSUzI1NiJ9.test.sig" {
+		if c.AccessKeyID != "ASIAWEBID" || c.SessionToken.Expose() != "webid-session" || sawToken != "eyJhbGciOiJSUzI1NiJ9.test.sig" {
 			t.Fatalf("unexpected creds=%+v sawToken=%q", c, sawToken)
 		}
 	})

@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func newCustodyTestGateway(t *testing.T, bao *fakeOpenBaoServer, logBuf *bytes.Buffer, requireStatusAuth bool) (*Gateway, *httptest.Server, string) {
@@ -49,7 +51,7 @@ func newCustodyTestGateway(t *testing.T, bao *fakeOpenBaoServer, logBuf *bytes.B
 	if bao != nil {
 		openBaoCfg = OpenBaoConfig{
 			Addr:             bao.srv.URL,
-			Token:            bao.token,
+			Token:            secret.New(bao.token),
 			AllowHTTP:        true,
 			HydrationBaseDir: filepath.Join(t.TempDir(), "hydrated"),
 		}
@@ -61,7 +63,7 @@ func newCustodyTestGateway(t *testing.T, bao *fakeOpenBaoServer, logBuf *bytes.B
 		PolicyStore:             NewPolicyStore(pol, drivers),
 		Drivers:                 drivers,
 		ControlPlaneURL:         "http://127.0.0.1:1",
-		ControlToken:            ctrlToken,
+		ControlToken:            secret.New(ctrlToken),
 		OpenBao:                 openBaoCfg,
 		RequireStatusAuth:       requireStatusAuth,
 		AllowLoopbackSandboxURL: true,

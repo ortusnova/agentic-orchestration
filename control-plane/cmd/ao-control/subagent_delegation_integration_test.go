@@ -16,6 +16,7 @@ import (
 	apihttp "github.com/ortusnova/agentic-orchestration/control-plane/internal/api/http"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
@@ -121,11 +122,11 @@ func TestSubagentDelegationMultiTenantAndPerUserIsolation(t *testing.T) {
 	}
 	acpGW, err := acpgateway.New(acpgateway.Config{
 		ControlPlaneURL: "http://127.0.0.1:8793",
-		ControlToken:    "ctrl-secret",
+		ControlToken:    secret.New("ctrl-secret"),
 		PolicyStore:     acpgateway.NewPolicyStore(pol, nil),
 		OpenBao: acpgateway.OpenBaoConfig{
 			Addr:             baoSrv.URL,
-			Token:            "test-bao-token",
+			Token:            secret.New("test-bao-token"),
 			AllowHTTP:        true,
 			HydrationBaseDir: t.TempDir(),
 		},

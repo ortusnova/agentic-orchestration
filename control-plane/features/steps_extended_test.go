@@ -24,6 +24,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/filespolicy"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
@@ -240,14 +241,14 @@ func (h *realHarness) initExtendedComponents(ctx context.Context, auth *apihttp.
 		PolicyStore:             acpgateway.NewPolicyStore(pol, acpgateway.DefaultDrivers()),
 		ControlPlaneURL:         ext.ctrlSrv.URL,
 		ControlPlaneHTTPClient:  ext.ctrlSrv.Client(),
-		ControlToken:            "godog-acp-ctrl-tok",
+		ControlToken:            secret.New("godog-acp-ctrl-tok"),
 		AllowLoopbackSandboxURL: true,
 		EgressURL:               ext.acpEgressSrv.URL + "/v1/llm",
-		EgressToken:             "godog-acp-egress-tok",
+		EgressToken:             secret.New("godog-acp-egress-tok"),
 		EgressHTTPClient:        ext.acpEgressSrv.Client(),
 		OpenBao: acpgateway.OpenBaoConfig{
 			Addr:             ext.openBao.srv.URL,
-			Token:            "godog-bao-tok",
+			Token:            secret.New("godog-bao-tok"),
 			AllowHTTP:        true,
 			HydrationBaseDir: filepath.Join(h.tmpDir, "hydrated-creds"),
 		},

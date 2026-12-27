@@ -268,7 +268,7 @@ func (s *onDemandBundleSeeder) repoAllowed(ctx context.Context, tenantID domain.
 }
 
 func (s *onDemandBundleSeeder) resolveForgeToken() string {
-	if tok := strings.TrimSpace(s.cfg.ForgeToken); tok != "" {
+	if tok := strings.TrimSpace(s.cfg.ForgeToken.Expose()); tok != "" {
 		return tok
 	}
 	if path := strings.TrimSpace(s.cfg.ForgeTokenFile); path != "" {

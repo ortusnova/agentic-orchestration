@@ -16,6 +16,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/orchestrator"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/ports"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
@@ -187,7 +188,7 @@ type HTTPHatchetConfig struct {
 type HTTPHatchetClient struct {
 	orch       *orchestrator.HatchetClient
 	grpcURL    *url.URL
-	token      string
+	token      secret.Secret
 	grpcClient *http.Client
 	redactor   *secretRedactor
 }
@@ -240,7 +241,7 @@ func NewHTTPHatchetClient(cfg HTTPHatchetConfig) (*HTTPHatchetClient, error) {
 	return &HTTPHatchetClient{
 		orch:       orch,
 		grpcURL:    grpcU,
-		token:      tok,
+		token:      secret.New(tok),
 		grpcClient: grpcClient,
 		redactor:   newSecretRedactor(tok),
 	}, nil
@@ -339,7 +340,7 @@ func (c *HTTPHatchetClient) emitEventGRPC(
 	}
 	req.Header.Set("Content-Type", "application/grpc")
 	req.Header.Set("TE", "trailers")
-	req.Header.Set("Authorization", "Bearer "+c.token)
+	req.Header.Set("Authorization", "Bearer "+c.token.Expose())
 
 	resp, err := c.grpcClient.Do(req)
 	if err != nil {

@@ -17,6 +17,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpclient"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/billing"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 type stubQuotaDriver struct {
@@ -204,7 +205,7 @@ func TestGatewayStatusUncalibratedSeedAndUnseededNullPct(t *testing.T) {
 		PolicyStore:             NewPolicyStore(pol, drivers),
 		Drivers:                 drivers,
 		ControlPlaneURL:         "http://127.0.0.1:1",
-		ControlToken:            controlToken,
+		ControlToken:            secret.New(controlToken),
 		RequireStatusAuth:       true,
 		AllowLoopbackSandboxURL: true,
 	}, nil)
@@ -335,7 +336,7 @@ func TestGatewayMultiWindow429CalibrationRestartPersistenceAndBillingSummary(t *
 			PolicyStore:             NewPolicyStore(pol, drivers),
 			Drivers:                 drivers,
 			ControlPlaneURL:         "http://127.0.0.1:1",
-			ControlToken:            controlToken,
+			ControlToken:            secret.New(controlToken),
 			RequireStatusAuth:       true,
 			AllowLoopbackSandboxURL: true,
 			Pricing:                 billing.DefaultPricing(),
@@ -511,7 +512,7 @@ func TestGatewayConcurrentQuotaRecordingAndStatusRace(t *testing.T) {
 		PolicyStore:             NewPolicyStore(pol, drivers),
 		Drivers:                 drivers,
 		ControlPlaneURL:         "http://127.0.0.1:1",
-		ControlToken:            "ctrl-race",
+		ControlToken:            secret.New("ctrl-race"),
 		RequireStatusAuth:       true,
 		AllowLoopbackSandboxURL: true,
 		QuotaStateFile:          filepath.Join(t.TempDir(), "race.json"),

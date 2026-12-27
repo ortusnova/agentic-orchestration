@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // Credentials represents persisted OIDC or bearer credentials stored at
@@ -32,6 +35,96 @@ type Credentials struct {
 	ExpiresAt       float64  `json:"expires_at"`
 	SavedAt         float64  `json:"saved_at"`
 	ControlPlaneURL string   `json:"url,omitempty"`
+}
+
+// credentialsWire is the explicit on-disk JSON representation used strictly by
+// SaveCredentials and LoadCredentials so accidental json.Marshal/fmt/slog on
+// Credentials never leaks raw OIDC tokens.
+type credentialsWire struct {
+	Flow            string   `json:"flow"`
+	Issuer          string   `json:"issuer"`
+	ClientID        string   `json:"client_id"`
+	TokenEndpoint   string   `json:"token_endpoint,omitempty"`
+	JWKSURI         string   `json:"jwks_uri,omitempty"`
+	IDToken         string   `json:"id_token"`
+	AccessToken     string   `json:"access_token"`
+	RefreshToken    string   `json:"refresh_token"`
+	TokenType       string   `json:"token_type"`
+	Sub             string   `json:"sub"`
+	Username        string   `json:"username"`
+	Email           string   `json:"email"`
+	OrgID           string   `json:"org_id,omitempty"`
+	Groups          []string `json:"groups"`
+	ExpiresAt       float64  `json:"expires_at"`
+	SavedAt         float64  `json:"saved_at"`
+	ControlPlaneURL string   `json:"url,omitempty"`
+}
+
+func (c Credentials) toWire() credentialsWire {
+	w := credentialsWire(c)
+	if w.Groups == nil {
+		w.Groups = []string{}
+	}
+	return w
+}
+
+func (w credentialsWire) toCredentials() Credentials {
+	return Credentials(w)
+}
+
+func redactTokenPresence(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	return secret.Redacted
+}
+
+// String implements fmt.Stringer returning a redacted summary that never leaks
+// ID, access, or refresh tokens.
+func (c Credentials) String() string {
+	return fmt.Sprintf(
+		"Credentials{flow:%q issuer:%q username:%q sub:%q org_id:%q id_token:%s access_token:%s refresh_token:%s}",
+		c.Flow,
+		c.Issuer,
+		c.Username,
+		c.Sub,
+		c.OrgID,
+		redactTokenPresence(c.IDToken),
+		redactTokenPresence(c.AccessToken),
+		redactTokenPresence(c.RefreshToken),
+	)
+}
+
+// GoString implements fmt.GoStringer returning the same redacted summary so
+// %#v formatting never leaks raw tokens.
+func (c Credentials) GoString() string {
+	return c.String()
+}
+
+// LogValue implements slog.LogValuer returning structured non-secret metadata
+// with all token fields redacted.
+func (c Credentials) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("flow", c.Flow),
+		slog.String("issuer", c.Issuer),
+		slog.String("username", c.Username),
+		slog.String("sub", c.Sub),
+		slog.String("org_id", c.OrgID),
+		slog.String("id_token", redactTokenPresence(c.IDToken)),
+		slog.String("access_token", redactTokenPresence(c.AccessToken)),
+		slog.String("refresh_token", redactTokenPresence(c.RefreshToken)),
+	)
+}
+
+// MarshalJSON redacts token fields if Credentials is accidentally marshaled
+// directly; SaveCredentials uses an explicit disk wire DTO.
+func (c Credentials) MarshalJSON() ([]byte, error) {
+	redacted := c.toWire()
+	redacted.IDToken = redactTokenPresence(redacted.IDToken)
+	redacted.AccessToken = redactTokenPresence(redacted.AccessToken)
+	redacted.RefreshToken = redactTokenPresence(redacted.RefreshToken)
+	// #nosec G117 -- all token fields are explicitly replaced with [REDACTED] above
+	return json.Marshal(redacted)
 }
 
 // IsExpired reports whether the stored credential has an explicit expiry at or
@@ -142,11 +235,8 @@ func SaveCredentials(path string, creds Credentials) error {
 	// #nosec G302 -- directory requires execute bit (0700) for owner traversal
 	_ = os.Chmod(dir, 0o700)
 
-	if creds.Groups == nil {
-		creds.Groups = []string{}
-	}
-	// #nosec G117 -- persisting operator OIDC credentials to an owner-only 0600 file
-	raw, err := json.MarshalIndent(creds, "", "  ")
+	// #nosec G117 -- persisting operator OIDC credentials to an owner-only 0600 file via dedicated wire DTO
+	raw, err := json.MarshalIndent(creds.toWire(), "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal credentials: %w", err)
 	}
@@ -198,11 +288,11 @@ func LoadCredentials(path string) (Credentials, bool) {
 	if err != nil {
 		return Credentials{}, false
 	}
-	var creds Credentials
-	if err := json.Unmarshal(data, &creds); err != nil {
+	var wire credentialsWire
+	if err := json.Unmarshal(data, &wire); err != nil {
 		return Credentials{}, false
 	}
-	return creds, true
+	return wire.toCredentials(), true
 }
 
 // RemoveCredentials deletes stored credentials at path (idempotent if missing).

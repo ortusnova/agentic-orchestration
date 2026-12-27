@@ -15,6 +15,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpclient"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/billing"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 type stubCustomDriver struct {
@@ -413,7 +414,7 @@ func TestGatewayBillingModesOTLPAndUsageTelemetry(t *testing.T) {
 		PolicyStore:             NewPolicyStore(pol, drivers),
 		Drivers:                 drivers,
 		ControlPlaneURL:         "http://127.0.0.1:1",
-		ControlToken:            controlToken,
+		ControlToken:            secret.New(controlToken),
 		RequireStatusAuth:       true,
 		AllowLoopbackSandboxURL: true,
 		OTLPEndpoint:            otlpSrv.URL,
@@ -609,7 +610,7 @@ func TestGatewaySubscriptionRollingWindowAccumulationAndReset(t *testing.T) {
 		PolicyStore:             NewPolicyStore(pol, drivers),
 		Drivers:                 drivers,
 		ControlPlaneURL:         "http://127.0.0.1:1",
-		ControlToken:            controlToken,
+		ControlToken:            secret.New(controlToken),
 		AllowLoopbackSandboxURL: true,
 		Now:                     nowFn,
 	}, nil)

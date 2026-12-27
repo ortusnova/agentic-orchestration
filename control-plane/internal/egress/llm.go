@@ -9,7 +9,6 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -27,6 +26,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // maxLLMRequestBody caps the request body buffered for prompt-hash loop
@@ -278,7 +279,7 @@ func (g *Gate) llmTransportFor(nonoAddr string) *http.Transport {
 				deadline = d
 			}
 			_ = raw.SetDeadline(deadline)
-			_, err = fmt.Fprintf(raw, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: %s\r\n\r\n", addr, addr, g.nonoAuth)
+			_, err = fmt.Fprintf(raw, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: %s\r\n\r\n", addr, addr, g.nonoAuth.Expose())
 			br := bufio.NewReader(raw)
 			var resp *http.Response
 			if err == nil {
@@ -858,7 +859,7 @@ func isHopByHop(k string) bool {
 // requireControlAuth checks Authorization: Bearer <AO_CONTROL_TOKEN> in
 // constant time; answers 401 when missing or mismatched.
 func (g *Gate) requireControlAuth(w http.ResponseWriter, r *http.Request) bool {
-	if t := bearer(r.Header.Get("Authorization")); t == "" || subtle.ConstantTimeCompare([]byte(t), []byte(g.controlToken)) != 1 {
+	if t := bearer(r.Header.Get("Authorization")); t == "" || !g.controlToken.Equal(secret.New(t)) {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="sortie-control"`)
 		http.Error(w, "the control token is required", http.StatusUnauthorized)
 		return false

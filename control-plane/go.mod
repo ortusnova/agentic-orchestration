@@ -7,6 +7,7 @@ require (
 	github.com/jackc/pgx/v5 v5.13.0
 	github.com/ortusnova/agentic-orchestration/pkg/httpx v0.0.0
 	github.com/ortusnova/agentic-orchestration/pkg/openspec v0.0.0
+	github.com/ortusnova/agentic-orchestration/pkg/secret v0.0.0
 	github.com/ortusnova/agentic-orchestration/pkg/workclass v0.0.0
 	go.yaml.in/yaml/v4 v4.0.0
 	golang.org/x/crypto v0.61.0
@@ -42,5 +43,6 @@ require (
 replace (
 	github.com/ortusnova/agentic-orchestration/pkg/httpx => ../pkg/httpx
 	github.com/ortusnova/agentic-orchestration/pkg/openspec => ../pkg/openspec
+	github.com/ortusnova/agentic-orchestration/pkg/secret => ../pkg/secret
 	github.com/ortusnova/agentic-orchestration/pkg/workclass => ../pkg/workclass
 )

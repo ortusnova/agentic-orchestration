@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +13,8 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 const internalProviderRoutesPath = "/api/v1/internal/provider-routes"
@@ -67,9 +68,10 @@ func (g *Gate) matchesInternalGatewayToken(token string) bool {
 	if token == "" {
 		return false
 	}
-	matched := subtle.ConstantTimeCompare([]byte(token), []byte(g.controlToken)) == 1
+	cand := secret.New(token)
+	matched := !g.controlToken.IsEmpty() && g.controlToken.Equal(cand)
 	for _, expected := range g.gatewayInternalTokens {
-		if subtle.ConstantTimeCompare([]byte(token), []byte(expected)) == 1 {
+		if !expected.IsEmpty() && expected.Equal(cand) {
 			matched = true
 		}
 	}
@@ -377,7 +379,7 @@ func (g *Gate) lookupTenantProviderRoutes(ctx context.Context, tenantID, alias s
 	if g.cfg.ProviderRouteLookupFunc != nil {
 		return g.cfg.ProviderRouteLookupFunc(ctx, tid, alias)
 	}
-	if g.controlPlane == nil || g.controlToken == "" {
+	if g.controlPlane == nil || g.controlToken.IsEmpty() {
 		return nil, nil
 	}
 	endpoint := g.controlPlane.JoinPath(internalProviderRoutesPath)
@@ -391,7 +393,7 @@ func (g *Gate) lookupTenantProviderRoutes(ctx context.Context, tenantID, alias s
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Authorization", "Bearer "+g.controlToken)
+	req.Header.Set("Authorization", "Bearer "+g.controlToken.Expose())
 	resp, err := g.client.Do(req)
 	if err != nil {
 		return nil, err

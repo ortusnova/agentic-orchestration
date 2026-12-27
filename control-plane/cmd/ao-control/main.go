@@ -34,6 +34,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/egress"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/tokens"
 	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // readyAddrs reports bound listener addresses once all role servers are ready.
@@ -137,9 +138,9 @@ func runWithForgeClient(ctx context.Context, args []string, stderr io.Writer, si
 			return fmt.Errorf("generate internal control token: %w", rErr)
 		}
 		resolvedControlToken = hex.EncodeToString(buf)
-		cfg.ControlToken = resolvedControlToken
-		cfg.Egress.ControlToken = resolvedControlToken
-		cfg.ACP.ControlToken = resolvedControlToken
+		cfg.ControlToken = secret.New(resolvedControlToken)
+		cfg.Egress.ControlToken = cfg.ControlToken
+		cfg.ACP.ControlToken = cfg.ControlToken
 	}
 
 	type listenerServer struct {
@@ -301,8 +302,8 @@ func runWithForgeClient(ctx context.Context, args []string, stderr io.Writer, si
 		}
 		egCfg := cfg
 		egCfg.Egress.ControlPlane = controlBaseURL
-		egCfg.Egress.ControlToken = resolvedControlToken
-		if strings.TrimSpace(egCfg.Egress.NonoPass) == "" && strings.TrimSpace(egCfg.Egress.NonoPassFile) == "/run/secrets/nono-pass" {
+		egCfg.Egress.ControlToken = secret.New(resolvedControlToken)
+		if strings.TrimSpace(egCfg.Egress.NonoPass.Expose()) == "" && strings.TrimSpace(egCfg.Egress.NonoPassFile) == "/run/secrets/nono-pass" {
 			// In single-box --role=all, only fall back if file exists; otherwise fail closed cleanly!
 			if _, statErr := os.Stat(egCfg.Egress.NonoPassFile); statErr != nil {
 				cleanupAll()

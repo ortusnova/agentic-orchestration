@@ -575,7 +575,7 @@ func (g *Gate) forgeTransportFor(nonoAddr string, rootCAs *x509.CertPool) *http.
 				deadline = d
 			}
 			_ = raw.SetDeadline(deadline)
-			_, err = fmt.Fprintf(raw, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: %s\r\n\r\n", addr, addr, g.nonoAuth)
+			_, err = fmt.Fprintf(raw, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nProxy-Authorization: %s\r\n\r\n", addr, addr, g.nonoAuth.Expose())
 			br := bufio.NewReader(raw)
 			var resp *http.Response
 			if err == nil {

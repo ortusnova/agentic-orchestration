@@ -1227,7 +1227,7 @@ func newCanonicalCIRehearsalHatchetAdapter(cfg Config) (*canonicalCIRehearsalHat
 	bridge, err := apihttp.NewOrchestratorBridge(apihttp.HatchetClientConfig{
 		BaseURL:   cfg.HatchetURL,
 		Tenant:    cfg.HatchetTenant,
-		Token:     cfg.HatchetToken,
+		Token:     cfg.HatchetToken.Expose(),
 		TokenFile: cfg.HatchetTokenFile,
 	})
 	if err != nil {

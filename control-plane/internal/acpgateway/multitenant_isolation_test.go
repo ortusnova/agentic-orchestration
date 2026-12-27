@@ -21,6 +21,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpclient"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/billing"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func isZombiePID(pid int) bool {
@@ -106,7 +107,7 @@ func TestOpenBaoMultiTenantPathIsolationAndFailClosed(t *testing.T) {
 	bao := newMockTenantOpenBaoServer(t)
 	store, err := NewOpenBaoCredentialStore(OpenBaoConfig{
 		Addr:             bao.srv.URL,
-		Token:            "bao-tok",
+		Token:            secret.New("bao-tok"),
 		AllowHTTP:        true,
 		HydrationBaseDir: filepath.Join(t.TempDir(), "hydrated"),
 	}, nil)
@@ -249,7 +250,7 @@ func TestACPSubPoolAndScopedBreakerAndSandboxKeyTenantIsolation(t *testing.T) {
 	bao := newMockTenantOpenBaoServer(t)
 	store, err := NewOpenBaoCredentialStore(OpenBaoConfig{
 		Addr:             bao.srv.URL,
-		Token:            "bao-tok",
+		Token:            secret.New("bao-tok"),
 		AllowHTTP:        true,
 		HydrationBaseDir: filepath.Join(t.TempDir(), "pool-creds"),
 	}, nil)
@@ -354,7 +355,7 @@ func TestGatewayStatusFailClosedByDefaultAndTenantUsageIsolation(t *testing.T) {
 	gw, err := New(Config{
 		PolicyStore:            NewPolicyStore(pol, DefaultDrivers()),
 		ControlPlaneURL:        introspect.URL,
-		ControlToken:           "ctrl-secret",
+		ControlToken:           secret.New("ctrl-secret"),
 		ControlPlaneHTTPClient: introspect.Client(),
 	}, nil)
 	if err != nil {
@@ -579,7 +580,7 @@ func TestMultiTenantSandboxTunnelCloseCleansRegistryAndToken(t *testing.T) {
 		},
 	}
 	gw, err := New(Config{
-		ControlToken:    "ctrl-secret",
+		ControlToken:    secret.New("ctrl-secret"),
 		PolicyStore:     NewPolicyStore(pol, DefaultDrivers()),
 		ControlPlaneURL: "http://127.0.0.1:1",
 		IdentityHeader:  "X-Pomerium-Claim-Email",
@@ -694,7 +695,7 @@ func TestMultiTenantSandboxDeleteFailClosedAndHeaderConsistency(t *testing.T) {
 		},
 	}
 	gw, err := New(Config{
-		ControlToken:    "ctrl-secret",
+		ControlToken:    secret.New("ctrl-secret"),
 		PolicyStore:     NewPolicyStore(pol, DefaultDrivers()),
 		ControlPlaneURL: "http://127.0.0.1:1",
 	}, nil)
@@ -770,12 +771,12 @@ func TestAuthorizeSessionAccessMapsMissingTenantIDTo403(t *testing.T) {
 		},
 	}
 	gw, err := New(Config{
-		ControlToken:    "ctrl-secret",
+		ControlToken:    secret.New("ctrl-secret"),
 		PolicyStore:     NewPolicyStore(pol, DefaultDrivers()),
 		ControlPlaneURL: "http://127.0.0.1:1",
 		OpenBao: OpenBaoConfig{
 			Addr:      mockBao.srv.URL,
-			Token:     "bao-tok",
+			Token:     secret.New("bao-tok"),
 			AllowHTTP: true,
 		},
 	}, nil)

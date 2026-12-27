@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpclient"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // fakeOpenBaoServer implements OpenBao KV v2 GET/POST (with CAS) and LIST for
@@ -320,7 +321,7 @@ func TestOpenBaoHydrationAndVersionedCASWriteBack(t *testing.T) {
 	credBase := filepath.Join(t.TempDir(), "emptydir-creds")
 	store, err := NewOpenBaoCredentialStore(OpenBaoConfig{
 		Addr:             bao.srv.URL,
-		Token:            "s.bao-test-token",
+		Token:            secret.New("s.bao-test-token"),
 		AllowHTTP:        true,
 		HydrationBaseDir: credBase,
 	}, nil)
@@ -408,7 +409,7 @@ func TestACPSubMultiplexedPoolIsolationIdleReapAndRecycling(t *testing.T) {
 
 	store, err := NewOpenBaoCredentialStore(OpenBaoConfig{
 		Addr:             bao.srv.URL,
-		Token:            "s.bao-pool-tok",
+		Token:            secret.New("s.bao-pool-tok"),
 		AllowHTTP:        true,
 		HydrationBaseDir: filepath.Join(t.TempDir(), "creds"),
 	}, nil)
@@ -654,13 +655,13 @@ func TestUnifiedCatalogMultiUserIsolationAndDelegatedAutonomousOTLP(t *testing.T
 		PolicyStore:             NewPolicyStore(pol, drivers),
 		Drivers:                 drivers,
 		ControlPlaneURL:         "http://127.0.0.1:1",
-		ControlToken:            controlToken,
+		ControlToken:            secret.New(controlToken),
 		AllowLoopbackSandboxURL: true,
 		OTLPEndpoint:            otlpSrv.URL,
 		DeployEnv:               "dev",
 		OpenBao: OpenBaoConfig{
 			Addr:             bao.srv.URL,
-			Token:            "s.bao-multiuser",
+			Token:            secret.New("s.bao-multiuser"),
 			AllowHTTP:        true,
 			HydrationBaseDir: filepath.Join(t.TempDir(), "creds"),
 		},
@@ -1093,7 +1094,7 @@ func TestMultiplexedPiHTTPWithFakeCPEgressAndSandboxMCP(t *testing.T) {
 	gw, err := New(Config{
 		PolicyStore:             NewPolicyStore(pol, DefaultDrivers()),
 		ControlPlaneURL:         "http://127.0.0.1:1",
-		ControlToken:            controlToken,
+		ControlToken:            secret.New(controlToken),
 		AllowLoopbackSandboxURL: true,
 	}, nil)
 	if err != nil {
@@ -1348,11 +1349,11 @@ func TestLiveSandboxMidSessionFallbackAcrossAdaptersWithCompactHandoff(t *testin
 		PolicyStore:             NewPolicyStore(pol, drivers),
 		Drivers:                 drivers,
 		ControlPlaneURL:         "http://127.0.0.1:1",
-		ControlToken:            controlToken,
+		ControlToken:            secret.New(controlToken),
 		AllowLoopbackSandboxURL: true,
 		OpenBao: OpenBaoConfig{
 			Addr:             bao.srv.URL,
-			Token:            "s.bao-handoff",
+			Token:            secret.New("s.bao-handoff"),
 			AllowHTTP:        true,
 			HydrationBaseDir: filepath.Join(t.TempDir(), "creds"),
 		},
@@ -1567,7 +1568,7 @@ done
 		},
 		WorkDir:     workDir,
 		EgressURL:   "http://cp-egress.internal:8443/v1/llm",
-		EgressToken: "ephemeral-egress-tok",
+		EgressToken: secret.New("ephemeral-egress-tok"),
 		Principal:   PrincipalContext{Principal: "user:alice"},
 		Provider:    "anthropic",
 		Model:       "claude-sonnet-4",
@@ -1774,7 +1775,7 @@ func TestPiHTTPOpenAIResponsesAndAnthropicMultiToolCoalescing(t *testing.T) {
 	gw, err := New(Config{
 		PolicyStore:             NewPolicyStore(pol, DefaultDrivers()),
 		ControlPlaneURL:         "http://127.0.0.1:1",
-		ControlToken:            "ctrl-proto",
+		ControlToken:            secret.New("ctrl-proto"),
 		AllowLoopbackSandboxURL: true,
 	}, nil)
 	if err != nil {
@@ -1914,11 +1915,11 @@ func TestPooledACPSubEvictsDeadProcessAndClosesLeakedSessionOnDisconnect(t *test
 		PolicyStore:             NewPolicyStore(pol, drivers),
 		Drivers:                 drivers,
 		ControlPlaneURL:         "http://127.0.0.1:1",
-		ControlToken:            "ctrl-evict",
+		ControlToken:            secret.New("ctrl-evict"),
 		AllowLoopbackSandboxURL: true,
 		OpenBao: OpenBaoConfig{
 			Addr:             bao.srv.URL,
-			Token:            "s.bao-evict",
+			Token:            secret.New("s.bao-evict"),
 			AllowHTTP:        true,
 			HydrationBaseDir: filepath.Join(t.TempDir(), "creds"),
 		},
@@ -2118,7 +2119,7 @@ func TestPiHTTPStreamingSSEWithToolCallsAndUsage(t *testing.T) {
 		Agent:       AgentConfig{Name: "pi-stream", Driver: DriverNamePiHTTP, Protocol: piProtocolOpenAIChat},
 		Model:       "stream-alias",
 		EgressURL:   egressSrv.URL + "/v1/llm",
-		EgressToken: "eg-tok",
+		EgressToken: secret.New("eg-tok"),
 	})
 	if err != nil {
 		t.Fatalf("PiHTTPDriver.Start: %v", err)
@@ -2246,7 +2247,7 @@ func TestPiHTTP429And401FailoverClassification(t *testing.T) {
 		Agent:       AgentConfig{Name: "pi-429", Driver: DriverNamePiHTTP, Protocol: piProtocolOpenAIChat},
 		Model:       "fault-primary",
 		EgressURL:   srv429.URL + "/v1/llm",
-		EgressToken: "eg-tok",
+		EgressToken: secret.New("eg-tok"),
 	})
 	if err != nil {
 		t.Fatalf("Start: %v", err)

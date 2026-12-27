@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // ServerNameCluster is the canonical MCP server name for read-only Kubernetes cluster tools.
@@ -43,7 +44,7 @@ type clusterClient struct {
 	baseURL          *url.URL
 	defaultNamespace string
 	tenantNamespaces map[string][]string
-	bearerToken      string
+	bearerToken      secret.Secret
 	httpClient       *http.Client
 	redactor         *Redactor
 	maxReadBytes     int64
@@ -270,7 +271,7 @@ func NewClusterServer(cfg ClusterConfig) (*Server, error) {
 		baseURL:          baseURL,
 		defaultNamespace: strings.TrimSpace(cfg.DefaultNamespace),
 		tenantNamespaces: cloneStringSliceMap(cfg.TenantNamespaces),
-		bearerToken:      token,
+		bearerToken:      secret.New(token),
 		httpClient:       httpClient,
 		redactor:         redactor,
 		maxReadBytes:     maxRead,
@@ -436,8 +437,8 @@ func (c *clusterClient) doGetRaw(ctx context.Context, apiPath string, query url.
 		return nil, false, err
 	}
 	req.Header.Set("Accept", "application/json, text/plain")
-	if c.bearerToken != "" {
-		req.Header.Set("Authorization", "Bearer "+c.bearerToken)
+	if !c.bearerToken.IsEmpty() {
+		req.Header.Set("Authorization", "Bearer "+c.bearerToken.Expose())
 	}
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
