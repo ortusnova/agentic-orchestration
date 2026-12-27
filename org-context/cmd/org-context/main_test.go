@@ -163,17 +163,17 @@ func TestCLIIndexSubcommandAndConfigValidation(t *testing.T) {
 		t.Fatalf("expected exit 2 refusing proxy without secret, got %d (%s)", code, errBuf.String())
 	}
 
-	// Serve fails closed (exit 2) on invalid --default-tenant-id.
+	// Serve fails closed (exit 2) when --operator-token is unbound (no tenant binding).
 	out.Reset()
 	errBuf.Reset()
 	code = run(context.Background(), []string{
 		"serve",
 		"--sqlite-path", dbPath,
 		"--no-embed",
-		"--default-tenant-id", "../evil",
+		"--operator-token", "bare-unbound-token",
 	}, map[string]string{}, &out, &errBuf)
-	if code != 2 {
-		t.Fatalf("expected exit 2 on invalid default-tenant-id, got %d (%s)", code, errBuf.String())
+	if code != 2 || !strings.Contains(errBuf.String(), "explicit tenant") {
+		t.Fatalf("expected exit 2 refusing unbound operator token, got %d (%s)", code, errBuf.String())
 	}
 
 	// Serve & index fail closed (exit 2) when --otlp-endpoint embeds userinfo credentials.
@@ -194,6 +194,7 @@ func TestCLIIndexSubcommandAndConfigValidation(t *testing.T) {
 		"index",
 		"--sqlite-path", dbPath,
 		"--workdir", workdir,
+		"--tenant-id", "acme",
 		"--source", "demo=" + repoDir,
 		"--no-embed",
 		"--otlp-endpoint", "https://user:secret@otlp.example:4318",
@@ -315,7 +316,7 @@ func TestCLIServeOneShotAndBackgroundIndex(t *testing.T) {
 			"--webdav-config", davCfg,
 			"--index-interval", "0",
 			"--no-embed",
-			"--operator-token", "op-tok",
+			"--operator-token", "tenant-a:op-tok",
 		}, map[string]string{}, &sOut, &sErr)
 	}()
 
@@ -359,8 +360,8 @@ func TestCLIServeBindsHealthzImmediately(t *testing.T) {
 			"--port", strconv.Itoa(port),
 			"--sqlite-path", filepath.Join(t.TempDir(), "serve.sqlite"),
 			"--no-embed",
-			"--multi-tenant",
 			"--operator-token", "test-op-tok",
+			"--operator-token-tenant", "tenant-a",
 			"--trust-operator-proxy",
 			"--operator-proxy-secret", "test-proxy-secret",
 		}, map[string]string{}, &out, &errBuf)

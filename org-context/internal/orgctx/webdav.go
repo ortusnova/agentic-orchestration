@@ -84,7 +84,7 @@ func LoadWebDAVSpacesConfig(cfgPath string) ([]WebDAVSpaceConfig, error) {
 }
 
 func normalizeWebDAVSpace(sp *WebDAVSpaceConfig) error {
-	tid, err := ValidateTenantID(defaultStr(sp.TenantID, DefaultTenantID))
+	tid, err := ValidateTenantID(sp.TenantID)
 	if err != nil {
 		return &IndexerConfigError{Message: fmt.Sprintf("space %q: %v", sp.SpaceID, err)}
 	}

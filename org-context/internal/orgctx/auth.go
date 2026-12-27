@@ -85,13 +85,19 @@ type AuthenticatedCaller struct {
 
 // AuthConfig configures the org-context Authenticator.
 type AuthConfig struct {
-	ControlPlaneURL      string
-	ControlPlaneToken    string
-	SortieURL            string // Deprecated alias for ControlPlaneURL
-	SortieControlToken   string // Deprecated alias for ControlPlaneToken
-	IdentityHeader       string
-	AllowedFlows         []string
-	OperatorTokens       []string
+	ControlPlaneURL    string
+	ControlPlaneToken  string
+	SortieURL          string // Deprecated alias for ControlPlaneURL
+	SortieControlToken string // Deprecated alias for ControlPlaneToken
+	IdentityHeader     string
+	AllowedFlows       []string
+	// OperatorTokens accepts tenant-pinned operator bearer token specs in
+	// "<tenant_id>:<token>" format. Bare tokens without a tenant binding are
+	// rejected fail-closed so an operator token can never spoof another tenant.
+	OperatorTokens []string
+	// OperatorTokenTenants maps raw operator bearer tokens to their pinned
+	// tenant_id. Every entry must specify a valid non-empty tenant_id.
+	OperatorTokenTenants map[string]string
 	TrustOperatorProxy   bool
 	TrustUserProxy       bool
 	OperatorUserHeader   string
@@ -99,9 +105,55 @@ type AuthConfig struct {
 	OperatorProxyGroups  []string
 	OperatorProxySecret  string
 	TenantHeader         string
-	MultiTenant          bool
-	DefaultTenantID      string
 	HTTPClient           *http.Client
+}
+
+type pinnedOperatorToken struct {
+	digest   [32]byte
+	tenantID string
+}
+
+func parseOperatorTokenBindings(cfg AuthConfig) ([]pinnedOperatorToken, []string, error) {
+	var (
+		bindings []pinnedOperatorToken
+		secrets  []string
+	)
+	for _, entry := range cfg.OperatorTokens {
+		raw := strings.TrimSpace(entry)
+		if raw == "" {
+			continue
+		}
+		tenantRaw, tok, ok := strings.Cut(raw, ":")
+		tok = strings.TrimSpace(tok)
+		if !ok || tok == "" {
+			return nil, nil, &ACLError{Message: "operator token must be bound to an explicit tenant (expected <tenant_id>:<token> or OperatorTokenTenants)"}
+		}
+		tid, err := ValidateTenantID(tenantRaw)
+		if err != nil {
+			return nil, nil, &ACLError{Message: fmt.Sprintf("operator token tenant binding: %v", err)}
+		}
+		bindings = append(bindings, pinnedOperatorToken{
+			digest:   sha256.Sum256([]byte(tok)),
+			tenantID: tid,
+		})
+		secrets = append(secrets, tok, raw)
+	}
+	for tokRaw, tenantRaw := range cfg.OperatorTokenTenants {
+		tok := strings.TrimSpace(tokRaw)
+		if tok == "" {
+			return nil, nil, &ACLError{Message: "operator token map contains empty token"}
+		}
+		tid, err := ValidateTenantID(tenantRaw)
+		if err != nil {
+			return nil, nil, &ACLError{Message: fmt.Sprintf("operator token tenant binding: %v", err)}
+		}
+		bindings = append(bindings, pinnedOperatorToken{
+			digest:   sha256.Sum256([]byte(tok)),
+			tenantID: tid,
+		})
+		secrets = append(secrets, tok)
+	}
+	return bindings, secrets, nil
 }
 
 // Validate enforces fail-closed security invariants on AuthConfig at startup.
@@ -109,10 +161,8 @@ func (cfg AuthConfig) Validate() error {
 	if (cfg.TrustOperatorProxy || cfg.TrustUserProxy) && strings.TrimSpace(cfg.OperatorProxySecret) == "" {
 		return &ACLError{Message: "proxy authentication enabled without operator-proxy-secret: refusing to trust unverified forward-auth headers"}
 	}
-	if strings.TrimSpace(cfg.DefaultTenantID) != "" {
-		if _, err := ValidateTenantID(cfg.DefaultTenantID); err != nil {
-			return err
-		}
+	if _, _, err := parseOperatorTokenBindings(cfg); err != nil {
+		return err
 	}
 	return nil
 }
@@ -124,7 +174,7 @@ type Authenticator struct {
 	controlPlaneToken    string
 	identityHeader       string
 	allowedFlows         []string
-	operatorTokenDigests [][32]byte
+	operatorTokens       []pinnedOperatorToken
 	trustOperatorProxy   bool
 	trustUserProxy       bool
 	operatorUserHeader   string
@@ -133,15 +183,13 @@ type Authenticator struct {
 	proxySecretDigest    [32]byte
 	hasProxySecret       bool
 	tenantHeader         string
-	multiTenant          bool
-	defaultTenantID      string
 	httpClient           *http.Client
 	secrets              []string
 }
 
 // NewAuthenticator constructs an Authenticator from cfg. Callers should also
 // invoke cfg.Validate() at startup; runtime Authenticate() additionally fails
-// closed on misconfigured proxy or multi-tenant settings.
+// closed on misconfigured proxy or operator token tenant bindings.
 func NewAuthenticator(cfg AuthConfig) *Authenticator {
 	cpURL := defaultStr(cfg.ControlPlaneURL, cfg.SortieURL)
 	cpTok := defaultStr(cfg.ControlPlaneToken, cfg.SortieControlToken)
@@ -155,15 +203,24 @@ func NewAuthenticator(cfg AuthConfig) *Authenticator {
 		flows = []string{"mcp", "egress"}
 	}
 
-	var opDigests [][32]byte
+	var opBindings []pinnedOperatorToken
 	var secrets []string
-	for _, tok := range cfg.OperatorTokens {
-		t := strings.TrimSpace(tok)
-		if t == "" {
-			continue
+	if parsed, parsedSecrets, err := parseOperatorTokenBindings(cfg); err == nil {
+		opBindings = parsed
+		secrets = append(secrets, parsedSecrets...)
+	} else {
+		// Fail closed if constructed directly without Validate(): still register
+		// raw tokens for redaction, but accept zero operator tokens.
+		for _, tok := range cfg.OperatorTokens {
+			if t := strings.TrimSpace(tok); t != "" {
+				secrets = append(secrets, t)
+			}
 		}
-		opDigests = append(opDigests, sha256.Sum256([]byte(t)))
-		secrets = append(secrets, t)
+		for tok := range cfg.OperatorTokenTenants {
+			if t := strings.TrimSpace(tok); t != "" {
+				secrets = append(secrets, t)
+			}
+		}
 	}
 	ctrlTok := strings.TrimSpace(cpTok)
 	if ctrlTok != "" {
@@ -183,16 +240,6 @@ func NewAuthenticator(cfg AuthConfig) *Authenticator {
 		if trimmed := strings.TrimSpace(g); trimmed != "" && !slices.Contains(opGroups, trimmed) {
 			opGroups = append(opGroups, trimmed)
 		}
-	}
-
-	defTenant := strings.TrimSpace(cfg.DefaultTenantID)
-	if defTenant == "" {
-		defTenant = DefaultTenantID
-	} else if valid, err := ValidateTenantID(defTenant); err == nil {
-		defTenant = valid
-	} else {
-		// Fail closed if misconfigured directly without Validate().
-		defTenant = ""
 	}
 
 	hc := cfg.HTTPClient
@@ -216,7 +263,7 @@ func NewAuthenticator(cfg AuthConfig) *Authenticator {
 		controlPlaneToken:    ctrlTok,
 		identityHeader:       idHdr,
 		allowedFlows:         flows,
-		operatorTokenDigests: opDigests,
+		operatorTokens:       opBindings,
 		trustOperatorProxy:   cfg.TrustOperatorProxy,
 		trustUserProxy:       cfg.TrustUserProxy,
 		operatorUserHeader:   userHdr,
@@ -225,8 +272,6 @@ func NewAuthenticator(cfg AuthConfig) *Authenticator {
 		proxySecretDigest:    proxyDigest,
 		hasProxySecret:       hasProxySecret,
 		tenantHeader:         tenantHdr,
-		multiTenant:          cfg.MultiTenant,
-		defaultTenantID:      defTenant,
 		httpClient:           hc,
 		secrets:              secrets,
 	}
@@ -242,20 +287,14 @@ func (a *Authenticator) Secrets() []string {
 
 func (a *Authenticator) resolveTenantID(candidate string) (string, error) {
 	raw := strings.TrimSpace(candidate)
-	if raw != "" {
-		tid, err := ValidateTenantID(raw)
-		if err != nil {
-			return "", &AuthError{HTTPStatus: http.StatusForbidden, RPCCode: -32003, Message: err.Error()}
-		}
-		return tid, nil
+	if raw == "" {
+		return "", &AuthError{HTTPStatus: http.StatusUnauthorized, RPCCode: -32001, Message: "missing tenant_id"}
 	}
-	if a.multiTenant {
-		return "", &AuthError{HTTPStatus: http.StatusUnauthorized, RPCCode: -32001, Message: "missing tenant_id in multi-tenant mode"}
+	tid, err := ValidateTenantID(raw)
+	if err != nil {
+		return "", &AuthError{HTTPStatus: http.StatusForbidden, RPCCode: -32003, Message: err.Error()}
 	}
-	if a.defaultTenantID == "" {
-		return "", &AuthError{HTTPStatus: http.StatusUnauthorized, RPCCode: -32001, Message: "invalid default_tenant_id configuration"}
-	}
-	return a.defaultTenantID, nil
+	return tid, nil
 }
 
 func (a *Authenticator) readHeaderWithFallback(r *http.Request, primary, defaultName, legacyName string) string {
@@ -284,19 +323,28 @@ func (a *Authenticator) Authenticate(ctx context.Context, r *http.Request) (Auth
 		return a.authenticateWorkerToken(ctx, workerID, tok, strings.TrimSpace(r.Header.Get(a.tenantHeader)))
 	}
 
-	// Path 2: Operator Bearer token (when Authorization header is present).
+	// Path 2: Tenant-pinned Operator Bearer token (when Authorization header is present).
 	if len(r.Header.Values("Authorization")) > 0 {
 		tok, err := parseSingleBearer(r)
 		if err != nil {
 			return AuthenticatedCaller{}, err
 		}
-		if !a.matchOperatorToken(tok) {
+		boundTenantID, ok := a.matchOperatorToken(tok)
+		if !ok || boundTenantID == "" {
 			return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusUnauthorized, RPCCode: -32001, Message: "invalid operator bearer token"}
 		}
-		tenantID, err := a.resolveTenantID(r.Header.Get(a.tenantHeader))
-		if err != nil {
-			return AuthenticatedCaller{}, err
+		// Never allow a caller-supplied tenant header to override or spoof the
+		// operator token's pinned tenant binding.
+		if claimed := strings.TrimSpace(r.Header.Get(a.tenantHeader)); claimed != "" {
+			claimedTID, cerr := ValidateTenantID(claimed)
+			if cerr != nil {
+				return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusForbidden, RPCCode: -32003, Message: cerr.Error()}
+			}
+			if claimedTID != boundTenantID {
+				return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusForbidden, RPCCode: -32003, Message: "tenant header does not match operator token tenant binding"}
+			}
 		}
+		tenantID := boundTenantID
 		wsIDs, err := parseWorkstreamsHeader(r.Header.Get(WorkstreamsHeader))
 		if err != nil {
 			return AuthenticatedCaller{}, &AuthError{HTTPStatus: http.StatusBadRequest, RPCCode: -32602, Message: err.Error()}
@@ -517,16 +565,23 @@ func (a *Authenticator) authenticateWorkerToken(ctx context.Context, workerID, t
 	}, nil
 }
 
-func (a *Authenticator) matchOperatorToken(tok string) bool {
-	if len(a.operatorTokenDigests) == 0 || tok == "" {
-		return false
+func (a *Authenticator) matchOperatorToken(tok string) (string, bool) {
+	if len(a.operatorTokens) == 0 || tok == "" {
+		return "", false
 	}
 	cand := sha256.Sum256([]byte(tok))
 	matched := 0
-	for _, exp := range a.operatorTokenDigests {
-		matched |= subtle.ConstantTimeCompare(cand[:], exp[:])
+	var tenantID string
+	for _, entry := range a.operatorTokens {
+		if subtle.ConstantTimeCompare(cand[:], entry.digest[:]) == 1 {
+			matched = 1
+			tenantID = entry.tenantID
+		}
 	}
-	return matched == 1
+	if matched != 1 || tenantID == "" {
+		return "", false
+	}
+	return tenantID, true
 }
 
 func parseSingleBearer(r *http.Request) (string, error) {

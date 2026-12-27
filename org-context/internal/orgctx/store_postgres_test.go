@@ -625,8 +625,9 @@ func TestSQLiteLegacyUpgradeAndMultiTenantIsolation(t *testing.T) {
 	defer func() { _ = st.Close() }()
 
 	defACL, _ := CallerACLForPublic("", nil)
+	defACL, _ = defACL.WithTenant("default")
 	hitsDef, err := st.FTSSearch(ctx, "legacy deployment", defACL, nil, 5)
-	if err != nil || len(hitsDef) != 1 || hitsDef[0].Chunk.TenantID != DefaultTenantID {
+	if err != nil || len(hitsDef) != 1 || hitsDef[0].Chunk.TenantID != "default" {
 		t.Fatalf("expected legacy row under default tenant, got %+v err=%v", hitsDef, err)
 	}
 	otherACL, _ := defACL.WithTenant("tenant-other")
@@ -639,12 +640,12 @@ func TestSQLiteLegacyUpgradeAndMultiTenantIsolation(t *testing.T) {
 	// (a) updating the migrated 'default' rows via ON CONFLICT(tenant_id, id) DO UPDATE
 	// (b) inserting colliding IDs for 'tenant-b' without PK collision!
 	if err := st.UpsertSource(ctx, ContextSource{
-		TenantID: DefaultTenantID, ID: "legacy", Name: "Legacy Updated", SourceType: "git", ACLScope: ScopePublic, Namespace: "default",
+		TenantID: "default", ID: "legacy", Name: "Legacy Updated", SourceType: "git", ACLScope: ScopePublic, Namespace: "default",
 	}); err != nil {
 		t.Fatalf("UpsertSource update migrated default row failed: %v", err)
 	}
 	if err := st.UpsertDocumentWithChunks(ctx, ContextDocument{
-		TenantID: DefaultTenantID, ID: "legacy:doc.md", SourceID: "legacy", ExternalID: "doc.md", Title: "Legacy Doc Updated", ACLScope: ScopePublic, Namespace: "default",
+		TenantID: "default", ID: "legacy:doc.md", SourceID: "legacy", ExternalID: "doc.md", Title: "Legacy Doc Updated", ACLScope: ScopePublic, Namespace: "default",
 	}, []ContextChunk{{
 		ID: "legacy:doc.md::chunk-0", ChunkIndex: 0, Content: "legacy deployment guide updated default", Embedding: []float64{1, 0, 0},
 	}}); err != nil {
@@ -843,15 +844,16 @@ func TestPostgresPre003UpgradeToForceRLS(t *testing.T) {
 	defer func() { _ = rtStore.Close() }()
 
 	defACL, _ := CallerACLForPublic("", nil)
+	defACL, _ = defACL.WithTenant("default")
 	tbACL, _ := defACL.WithTenant("tenant-b")
 
 	// Migrated pre-003 rows work under 'default' and are hidden from 'tenant-b'.
 	srcDef, err := rtStore.GetSource(ctx, "pre003", defACL)
-	if err != nil || srcDef == nil || srcDef.TenantID != DefaultTenantID || srcDef.Name != "Pre-003 Source" {
+	if err != nil || srcDef == nil || srcDef.TenantID != "default" || srcDef.Name != "Pre-003 Source" {
 		t.Fatalf("GetSource(default, pre003) = %+v, err=%v", srcDef, err)
 	}
 	hitsDef, err := rtStore.FTSSearch(ctx, "upgraded deployment runbook", defACL, nil, 10)
-	if err != nil || len(hitsDef) != 1 || hitsDef[0].Chunk.TenantID != DefaultTenantID {
+	if err != nil || len(hitsDef) != 1 || hitsDef[0].Chunk.TenantID != "default" {
 		t.Fatalf("FTSSearch(default) = %+v, err=%v", hitsDef, err)
 	}
 	hitsTBEmpty, err := rtStore.FTSSearch(ctx, "upgraded deployment runbook", tbACL, nil, 10)
@@ -879,7 +881,7 @@ func TestPostgresPre003UpgradeToForceRLS(t *testing.T) {
 	}
 	// Updating migrated 'default' row via ON CONFLICT(tenant_id, id) works cleanly too.
 	if err := rtStore.UpsertSource(ctx, ContextSource{
-		TenantID: DefaultTenantID, ID: "pre003", Name: "Pre-003 Source Updated", SourceType: "git", ACLScope: ScopePublic, Namespace: "default",
+		TenantID: "default", ID: "pre003", Name: "Pre-003 Source Updated", SourceType: "git", ACLScope: ScopePublic, Namespace: "default",
 	}); err != nil {
 		t.Fatalf("UpsertSource(default update): %v", err)
 	}

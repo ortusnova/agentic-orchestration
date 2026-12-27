@@ -284,7 +284,7 @@ func (s *SQLiteContextStore) Migrate(ctx context.Context) ([]string, error) {
 
 	// Safely rebuild any pre-003 SQLite tables lacking composite (tenant_id, id)
 	// primary/foreign/unique keys inside a single transaction while preserving
-	// all existing rows under DefaultTenantID.
+	// all existing rows under the legacy 'default' tenant backfill.
 	srcHasTenant, srcCompositePK, err := s.tableInfoColumns(ctx, "context_sources")
 	if err != nil {
 		return nil, &StoreError{Message: "inspect sqlite table context_sources", Err: err}

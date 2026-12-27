@@ -23,29 +23,38 @@ func TestACLValidationAndCallerAccess(t *testing.T) {
 		t.Fatalf("expected space without owner or groups to fail closed")
 	}
 
+	const testTenant = "tenant-a"
 	wsACL, err := CallerACLForWorkstream("ws-1", true, "alice", []string{"eng"})
 	if err != nil {
 		t.Fatalf("CallerACLForWorkstream: %v", err)
 	}
-	if !wsACL.AllowsRow(DefaultTenantID, "public", "default", "", "", nil) {
+	// Unbound CallerACL must fail closed until bound to an explicit TenantID.
+	if wsACL.AllowsRow(testTenant, "public", "default", "", "", nil) {
+		t.Fatalf("expected unbound CallerACL to fail closed")
+	}
+	wsACL, err = wsACL.WithTenant(testTenant)
+	if err != nil {
+		t.Fatalf("WithTenant: %v", err)
+	}
+	if !wsACL.AllowsRow(testTenant, "public", "default", "", "", nil) {
 		t.Fatalf("expected public row allowed")
 	}
-	if !wsACL.AllowsRow(DefaultTenantID, "workstream:ws-1", "default", "", "", nil) {
+	if !wsACL.AllowsRow(testTenant, "workstream:ws-1", "default", "", "", nil) {
 		t.Fatalf("expected matching workstream row allowed")
 	}
-	if wsACL.AllowsRow(DefaultTenantID, "workstream:ws-2", "default", "", "", nil) {
+	if wsACL.AllowsRow(testTenant, "workstream:ws-2", "default", "", "", nil) {
 		t.Fatalf("expected cross-workstream row denied")
 	}
-	if wsACL.AllowsRow(DefaultTenantID, "operator-private", "default", "", "", nil) {
+	if wsACL.AllowsRow(testTenant, "operator-private", "default", "", "", nil) {
 		t.Fatalf("expected operator-private denied to worker")
 	}
-	if !wsACL.AllowsRow(DefaultTenantID, "space:alpha", "files", "alpha", "user:alice", nil) {
+	if !wsACL.AllowsRow(testTenant, "space:alpha", "files", "alpha", "user:alice", nil) {
 		t.Fatalf("expected owner principal allowed on space")
 	}
-	if !wsACL.AllowsRow(DefaultTenantID, "space:beta", "files", "beta", "user:bob", []string{"eng"}) {
+	if !wsACL.AllowsRow(testTenant, "space:beta", "files", "beta", "user:bob", []string{"eng"}) {
 		t.Fatalf("expected group member allowed on space")
 	}
-	if wsACL.AllowsRow(DefaultTenantID, "space:gamma", "files", "gamma", "user:bob", []string{"finance"}) {
+	if wsACL.AllowsRow(testTenant, "space:gamma", "files", "gamma", "user:bob", []string{"finance"}) {
 		t.Fatalf("expected unrelated space denied")
 	}
 	if wsACL.AllowsRow("tenant-b", "public", "default", "", "", nil) {

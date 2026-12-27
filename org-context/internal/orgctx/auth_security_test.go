@@ -25,10 +25,16 @@ func TestProxyAuthFailClosedWithoutSecretAndEmptyGroups(t *testing.T) {
 	if err := (AuthConfig{TrustUserProxy: true}).Validate(); err == nil {
 		t.Fatal("expected Validate() to reject TrustUserProxy without OperatorProxySecret")
 	}
-	if err := (AuthConfig{DefaultTenantID: "bad/../tenant"}).Validate(); err == nil {
-		t.Fatal("expected Validate() to reject invalid DefaultTenantID")
+	if err := (AuthConfig{OperatorTokens: []string{"unbound-bare-token"}}).Validate(); err == nil {
+		t.Fatal("expected Validate() to reject unbound operator token without tenant binding")
 	}
-	if err := (AuthConfig{TrustOperatorProxy: true, OperatorProxySecret: "shared-secret", DefaultTenantID: "acme"}).Validate(); err != nil {
+	if err := (AuthConfig{OperatorTokens: []string{"bad/../tenant:tok"}}).Validate(); err == nil {
+		t.Fatal("expected Validate() to reject operator token with invalid tenant_id")
+	}
+	if err := (AuthConfig{OperatorTokenTenants: map[string]string{"tok": "../bad"}}).Validate(); err == nil {
+		t.Fatal("expected Validate() to reject OperatorTokenTenants with invalid tenant_id")
+	}
+	if err := (AuthConfig{TrustOperatorProxy: true, OperatorProxySecret: "shared-secret", OperatorTokens: []string{"acme:op-tok"}}).Validate(); err != nil {
 		t.Fatalf("unexpected Validate() error: %v", err)
 	}
 
@@ -72,6 +78,7 @@ func TestProxyAuthFailClosedWithoutSecretAndEmptyGroups(t *testing.T) {
 	reqUser.Header.Set(DefaultProxySecretHeader, "top-secret-proxy-key")
 	reqUser.Header.Set(DefaultOperatorUserHeader, "bob")
 	reqUser.Header.Set(DefaultOperatorGroupsHeader, "everyone,operators")
+	reqUser.Header.Set(DefaultTenantHeader, "tenant-a")
 	if _, err := emptyGroupsOpOnly.Authenticate(context.Background(), reqUser); err == nil {
 		t.Fatal("expected empty OperatorProxyGroups to refuse operator_proxy promotion")
 	}
@@ -90,7 +97,7 @@ func TestProxyAuthFailClosedWithoutSecretAndEmptyGroups(t *testing.T) {
 	if caller.AuthKind != "user_proxy" || caller.IsOperator {
 		t.Fatalf("expected non-operator user_proxy, got %+v", caller)
 	}
-	if caller.ACL.AllowsRow(DefaultTenantID, ScopeOperatorPrivate, "default", "", "", nil) {
+	if caller.ACL.AllowsRow("tenant-a", ScopeOperatorPrivate, "default", "", "", nil) {
 		t.Fatal("user_proxy must not have operator-private access")
 	}
 
@@ -99,6 +106,7 @@ func TestProxyAuthFailClosedWithoutSecretAndEmptyGroups(t *testing.T) {
 	reqValidNeutral.Header.Set(DefaultProxySecretHeader, "top-secret-proxy-key")
 	reqValidNeutral.Header.Set(DefaultOperatorUserHeader, "alice")
 	reqValidNeutral.Header.Set(DefaultOperatorGroupsHeader, "eng|operators")
+	reqValidNeutral.Header.Set(DefaultTenantHeader, "tenant-a")
 	reqValidNeutral.Header.Set(WorkstreamsHeader, "ws-42")
 	callerOp, err := opWithSecret.Authenticate(context.Background(), reqValidNeutral)
 	if err != nil || !callerOp.IsOperator || callerOp.AuthKind != "operator_proxy" || callerOp.Subject != "alice" {
@@ -109,6 +117,7 @@ func TestProxyAuthFailClosedWithoutSecretAndEmptyGroups(t *testing.T) {
 	reqValidLegacy.Header.Set(DefaultProxySecretHeader, "top-secret-proxy-key")
 	reqValidLegacy.Header.Set(LegacyOperatorUserHeader, "carol")
 	reqValidLegacy.Header.Set(LegacyOperatorGroupsHeader, "operators")
+	reqValidLegacy.Header.Set(DefaultTenantHeader, "tenant-a")
 	callerLegacy, err := opWithSecret.Authenticate(context.Background(), reqValidLegacy)
 	if err != nil || !callerLegacy.IsOperator || callerLegacy.Subject != "carol" {
 		t.Fatalf("expected operator_proxy via legacy fallback headers, got %+v err=%v", callerLegacy, err)
@@ -127,6 +136,7 @@ func TestProxyAuthFailClosedWithoutSecretAndEmptyGroups(t *testing.T) {
 	reqSpoofLegacyGroups.Header.Set(DefaultOperatorUserHeader, "bob")
 	reqSpoofLegacyGroups.Header.Set(DefaultOperatorGroupsHeader, "")
 	reqSpoofLegacyGroups.Header.Set(LegacyOperatorGroupsHeader, "operators")
+	reqSpoofLegacyGroups.Header.Set(DefaultTenantHeader, "tenant-a")
 	spoofedCaller, err := bothProxyModes.Authenticate(context.Background(), reqSpoofLegacyGroups)
 	if err != nil {
 		t.Fatalf("expected user_proxy fallback for bob, got err=%v", err)
@@ -145,6 +155,7 @@ func TestProxyAuthFailClosedWithoutSecretAndEmptyGroups(t *testing.T) {
 	reqSpoofNeutralGroups.Header.Set(LegacyOperatorUserHeader, "bob")
 	reqSpoofNeutralGroups.Header.Set(LegacyOperatorGroupsHeader, "")
 	reqSpoofNeutralGroups.Header.Set(DefaultOperatorGroupsHeader, "operators")
+	reqSpoofNeutralGroups.Header.Set(DefaultTenantHeader, "tenant-a")
 	spoofedReverse, err := bothProxyModes.Authenticate(context.Background(), reqSpoofNeutralGroups)
 	if err != nil {
 		t.Fatalf("expected user_proxy fallback for legacy bob, got err=%v", err)
@@ -242,15 +253,15 @@ func TestMultiTenantAuthAndCrossTenantMCPIsolation(t *testing.T) {
 	defer introspectSrv.Close()
 
 	auth := NewAuthenticator(AuthConfig{
-		ControlPlaneURL:     introspectSrv.URL,
-		ControlPlaneToken:   "cp-secret",
-		OperatorTokens:      []string{"op-tok"},
-		TrustOperatorProxy:  true,
-		TrustUserProxy:      true,
-		OperatorProxyGroups: []string{"operators"},
-		OperatorProxySecret: "proxy-secret",
-		MultiTenant:         true,
-		HTTPClient:          introspectSrv.Client(),
+		ControlPlaneURL:      introspectSrv.URL,
+		ControlPlaneToken:    "cp-secret",
+		OperatorTokens:       []string{"tenant-a:op-tok-a"},
+		OperatorTokenTenants: map[string]string{"op-tok-b": "tenant-b"},
+		TrustOperatorProxy:   true,
+		TrustUserProxy:       true,
+		OperatorProxyGroups:  []string{"operators"},
+		OperatorProxySecret:  "proxy-secret",
+		HTTPClient:           introspectSrv.Client(),
 	})
 	srv := NewMCPServer(ServerConfig{
 		Store:         store,
@@ -270,16 +281,23 @@ func TestMultiTenantAuthAndCrossTenantMCPIsolation(t *testing.T) {
 		return rec
 	}
 
-	// 1. Multi-tenant fail-closed when tenant_id is missing on worker token, operator token, or proxy auth.
+	// 1. Always-multi-tenant fail-closed when tenant_id is missing on worker token or proxy auth,
+	// and unbound operator tokens constructed without Validate() also fail closed.
 	for name, hdrs := range map[string]map[string]string{
-		"worker_missing_tenant":   {DefaultIdentityHeader: "w1", "Authorization": "Bearer tok-no-tenant"},
-		"operator_missing_tenant": {"Authorization": "Bearer op-tok"},
-		"proxy_missing_tenant":    {DefaultProxySecretHeader: "proxy-secret", DefaultOperatorUserHeader: "alice", DefaultOperatorGroupsHeader: "operators"},
+		"worker_missing_tenant": {DefaultIdentityHeader: "w1", "Authorization": "Bearer tok-no-tenant"},
+		"proxy_missing_tenant":  {DefaultProxySecretHeader: "proxy-secret", DefaultOperatorUserHeader: "alice", DefaultOperatorGroupsHeader: "operators"},
 	} {
 		rec := postRPC(hdrs, map[string]any{"jsonrpc": "2.0", "id": 1, "method": "ping"})
 		if rec.Code != http.StatusUnauthorized {
 			t.Fatalf("%s: status = %d, want 401 (%s)", name, rec.Code, rec.Body.String())
 		}
+	}
+	unboundAuth := NewAuthenticator(AuthConfig{OperatorTokens: []string{"bare-unbound-op-tok"}})
+	unboundReq := httptest.NewRequest(http.MethodPost, "/mcp/org-context", http.NoBody)
+	unboundReq.Header.Set("Authorization", "Bearer bare-unbound-op-tok")
+	unboundReq.Header.Set(DefaultTenantHeader, "tenant-a")
+	if _, err := unboundAuth.Authenticate(context.Background(), unboundReq); err == nil {
+		t.Fatal("unbound operator token must fail closed in Authenticate()")
 	}
 
 	// 2. Worker token cannot override tenant via X-Tenant-ID header.
@@ -347,9 +365,10 @@ func TestMultiTenantAuthAndCrossTenantMCPIsolation(t *testing.T) {
 		}
 	}
 
-	// 5. Tenant A operator sees tenant-a public + operator-private, NEVER tenant-b public or operator-private!
+	// 5. Tenant A's pinned operator token sees tenant-a public + operator-private,
+	// NEVER tenant-b, and CANNOT read tenant-b by spoofing X-Tenant-ID!
 	opAHdrs := map[string]string{
-		"Authorization":     "Bearer op-tok",
+		"Authorization":     "Bearer op-tok-a",
 		DefaultTenantHeader: "tenant-a",
 	}
 	opSearch := postRPC(opAHdrs, map[string]any{
@@ -359,6 +378,34 @@ func TestMultiTenantAuthAndCrossTenantMCPIsolation(t *testing.T) {
 	body := opSearch.Body.String()
 	if opSearch.Code != http.StatusOK || !strings.Contains(body, "Private Runbook tenant-a") || !strings.Contains(body, "Public Guide tenant-a") || strings.Contains(body, "tenant-b") {
 		t.Fatalf("operator tenant-a isolation failed: %d %s", opSearch.Code, body)
+	}
+	// Regression: Tenant A's operator token spoofing X-Tenant-ID: tenant-b MUST fail closed 403!
+	opASpoofB := postRPC(map[string]string{
+		"Authorization":     "Bearer op-tok-a",
+		DefaultTenantHeader: "tenant-b",
+	}, map[string]any{
+		"jsonrpc": "2.0", "id": 41, "method": "tools/call",
+		"params": map[string]any{"name": "search_org_context", "arguments": map[string]any{"query": "Shared phrase alpha"}},
+	})
+	if opASpoofB.Code != http.StatusForbidden {
+		t.Fatalf("tenant-a operator token spoofing X-Tenant-ID=tenant-b returned %d %s, want 403", opASpoofB.Code, opASpoofB.Body.String())
+	}
+	// Tenant B's OperatorTokenTenants-pinned token sees ONLY tenant-b (even without X-Tenant-ID) and cannot spoof tenant-a.
+	opBSearch := postRPC(map[string]string{
+		"Authorization": "Bearer op-tok-b",
+	}, map[string]any{
+		"jsonrpc": "2.0", "id": 42, "method": "tools/call",
+		"params": map[string]any{"name": "search_org_context", "arguments": map[string]any{"query": "Shared phrase alpha"}},
+	})
+	if opBSearch.Code != http.StatusOK || !strings.Contains(opBSearch.Body.String(), "Private Runbook tenant-b") || strings.Contains(opBSearch.Body.String(), "tenant-a") {
+		t.Fatalf("operator tenant-b isolation failed: %d %s", opBSearch.Code, opBSearch.Body.String())
+	}
+	opBSpoofA := postRPC(map[string]string{
+		"Authorization":     "Bearer op-tok-b",
+		DefaultTenantHeader: "tenant-a",
+	}, map[string]any{"jsonrpc": "2.0", "id": 43, "method": "ping"})
+	if opBSpoofA.Code != http.StatusForbidden {
+		t.Fatalf("tenant-b operator token spoofing X-Tenant-ID=tenant-a returned %d %s, want 403", opBSpoofA.Code, opBSpoofA.Body.String())
 	}
 
 	// Tenant B verified proxy user sees ONLY tenant-b public doc, NEVER tenant-a.
@@ -482,7 +529,6 @@ func TestW3CTraceparentPropagationAndOTLPExport(t *testing.T) {
 	auth := NewAuthenticator(AuthConfig{
 		ControlPlaneURL:   introspectSrv.URL,
 		ControlPlaneToken: "cp-tok",
-		MultiTenant:       true,
 		HTTPClient:        introspectSrv.Client(),
 	})
 	srv := NewMCPServer(ServerConfig{
@@ -614,7 +660,7 @@ func TestTelemetrySecurityScrubbingBoundedShutdownAndIndexerCorrelation(t *testi
 		Redactor:   red,
 		HTTPClient: otlpSrv.Client(),
 	})
-	auth := NewAuthenticator(AuthConfig{OperatorTokens: []string{"op-tok"}})
+	auth := NewAuthenticator(AuthConfig{OperatorTokens: []string{"tenant-a:op-tok"}})
 	srv := NewMCPServer(ServerConfig{
 		Store: &failingSearchStore{
 			ContextStore: baseStore,

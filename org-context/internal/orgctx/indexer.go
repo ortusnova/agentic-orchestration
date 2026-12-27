@@ -155,7 +155,7 @@ func NormalizeGitSource(src *GitSourceConfig) error {
 }
 
 func normalizeGitSource(src *GitSourceConfig) error {
-	tid, err := ValidateTenantID(defaultStr(src.TenantID, DefaultTenantID))
+	tid, err := ValidateTenantID(src.TenantID)
 	if err != nil {
 		return &IndexerConfigError{Message: fmt.Sprintf("source %q: %v", src.ID, err)}
 	}

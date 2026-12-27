@@ -150,7 +150,6 @@ func TestOrgCtxOutboundClientsBlockRedirectsAndMetadata(t *testing.T) {
 	auth := NewAuthenticator(AuthConfig{
 		ControlPlaneURL:   redir.URL,
 		ControlPlaneToken: "cp-secret",
-		MultiTenant:       true,
 	})
 	req := httptest.NewRequest(http.MethodPost, "/mcp/org-context", nil)
 	req.Header.Set("Authorization", "Bearer worker-tok")
@@ -160,6 +159,7 @@ func TestOrgCtxOutboundClientsBlockRedirectsAndMetadata(t *testing.T) {
 	}
 
 	// 2. EgressEmbeddingClient refuses redirect and cloud metadata SSRF.
+	embedCtx := WithCorrelation(context.Background(), CorrelationAttrs{TenantID: "tenant-a"})
 	embRedir, err := NewEgressEmbeddingClient(EmbeddingConfig{
 		EgressURL: redir.URL,
 		Token:     "egress-secret",
@@ -167,7 +167,7 @@ func TestOrgCtxOutboundClientsBlockRedirectsAndMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewEgressEmbeddingClient: %v", err)
 	}
-	if _, err := embRedir.Embed(context.Background(), []string{"hello"}); err == nil {
+	if _, err := embRedir.Embed(embedCtx, []string{"hello"}); err == nil {
 		t.Fatal("expected EgressEmbeddingClient to reject redirect")
 	}
 	embMeta, err := NewEgressEmbeddingClient(EmbeddingConfig{
@@ -177,7 +177,7 @@ func TestOrgCtxOutboundClientsBlockRedirectsAndMetadata(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewEgressEmbeddingClient metadata: %v", err)
 	}
-	if _, err := embMeta.Embed(context.Background(), []string{"hello"}); err == nil {
+	if _, err := embMeta.Embed(embedCtx, []string{"hello"}); err == nil {
 		t.Fatal("expected EgressEmbeddingClient to block cloud metadata SSRF")
 	}
 

@@ -13,7 +13,6 @@ const (
 	WorkstreamPrefix     = "workstream:"
 	SpacePrefix          = "space:"
 	DefaultNamespace     = "default"
-	DefaultTenantID      = "default"
 )
 
 var (
@@ -184,7 +183,9 @@ func (a CallerACL) WithTenant(tenantID string) (CallerACL, error) {
 	return a, nil
 }
 
-// NewCallerACL constructs a validated CallerACL bound to DefaultTenantID.
+// NewCallerACL constructs a validated CallerACL. Callers MUST bind an explicit
+// verified TenantID via WithTenant before evaluating rows or querying stores;
+// an unbound CallerACL (empty TenantID) fails closed.
 func NewCallerACL(scopes, namespaces []string, principal string, groups, spaceIDs []string) (CallerACL, error) {
 	normScopes := make([]string, 0, len(scopes))
 	for _, sc := range scopes {
@@ -231,7 +232,6 @@ func NewCallerACL(scopes, namespaces []string, principal string, groups, spaceID
 		}
 	}
 	return CallerACL{
-		TenantID:   DefaultTenantID,
 		Scopes:     normScopes,
 		Namespaces: normNS,
 		Principal:  normPrincipal,

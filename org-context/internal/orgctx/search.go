@@ -58,7 +58,13 @@ func HybridSearch(
 
 	var vecResults []ScoredChunk
 	if embedder != nil {
-		vecs, err := embedder.Embed(ctx, []string{q})
+		embedCtx := ctx
+		if strings.TrimSpace(CorrelationFromContext(ctx).TenantID) == "" && strings.TrimSpace(acl.TenantID) != "" {
+			corr := CorrelationFromContext(ctx)
+			corr.TenantID = acl.TenantID
+			embedCtx = WithCorrelation(ctx, corr)
+		}
+		vecs, err := embedder.Embed(embedCtx, []string{q})
 		if err != nil {
 			if logger != nil {
 				logger.Warn("query embedding failed; falling back to FTS-only search", slog.String("error", err.Error()))

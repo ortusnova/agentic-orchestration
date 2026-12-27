@@ -60,7 +60,8 @@ func TestEmbeddingsGuardrailsAndClient(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewEgressEmbeddingClient: %v", err)
 	}
-	vecs, err := client.Embed(context.Background(), []string{"hello", "world"})
+	embedCtx := WithCorrelation(context.Background(), CorrelationAttrs{TenantID: "tenant-a"})
+	vecs, err := client.Embed(embedCtx, []string{"hello", "world"})
 	if err != nil || len(vecs) != 2 || len(vecs[0]) != 3 {
 		t.Fatalf("Embed = %v, %v", vecs, err)
 	}
@@ -120,7 +121,11 @@ func TestGitIndexerDefaultExcludesAndSHAReuse(t *testing.T) {
 
 	emb := &fakeEmbedder{dim: 3}
 	idx := NewGitContextIndexer(store, emb, filepath.Join(tmp, "workdir"), nil, nil, nil)
-	src := GitSourceConfig{ID: "sample", RepoURL: originDir, Branch: "main", ACLScope: "public"}
+	// Missing tenant_id must fail closed on Git source indexing.
+	if _, err := idx.IndexSource(ctx, GitSourceConfig{ID: "sample", RepoURL: originDir, Branch: "main", ACLScope: "public"}); err == nil {
+		t.Fatal("expected IndexSource without tenant_id to fail closed")
+	}
+	src := GitSourceConfig{TenantID: "tenant-main", ID: "sample", RepoURL: originDir, Branch: "main", ACLScope: "public"}
 
 	rep1, err := idx.IndexSource(ctx, src)
 	if err != nil {
@@ -159,6 +164,7 @@ func TestGitIndexerDefaultExcludesAndSHAReuse(t *testing.T) {
 	runGit(shallowOrigin, "commit", "-m", "c2")
 
 	shallowSrc := GitSourceConfig{
+		TenantID: "tenant-main",
 		ID:       "shallow-sample",
 		RepoURL:  "file://" + shallowOrigin,
 		Branch:   "main",
@@ -167,7 +173,7 @@ func TestGitIndexerDefaultExcludesAndSHAReuse(t *testing.T) {
 	if _, err := idx.IndexSource(ctx, shallowSrc); err != nil {
 		t.Fatalf("shallow IndexSource #1: %v", err)
 	}
-	clonedDir := filepath.Join(tmp, "workdir", DefaultTenantID, "shallow-sample")
+	clonedDir := filepath.Join(tmp, "workdir", "tenant-main", "shallow-sample")
 	countOut, err := exec.Command("git", "-C", clonedDir, "rev-list", "--count", "HEAD").CombinedOutput()
 	if err != nil {
 		t.Fatalf("rev-list #1: %v (%s)", err, countOut)
@@ -279,7 +285,16 @@ func TestWebDAVIndexerWalkSyncAndPruning(t *testing.T) {
 	_, _ = store.Migrate(ctx)
 
 	idx := NewWebDAVSpaceIndexer(store, &fakeEmbedder{dim: 3}, nil, nil, srv.Client(), nil)
+	if _, err := idx.IndexSpace(ctx, WebDAVSpaceConfig{
+		SpaceID:        "team",
+		WebDAVURL:      srv.URL + "/dav/team",
+		OwnerPrincipal: "alice",
+		AllowedGroups:  []string{"eng"},
+	}); err == nil {
+		t.Fatal("expected IndexSpace without tenant_id to fail closed")
+	}
 	sp := WebDAVSpaceConfig{
+		TenantID:       "tenant-team",
 		SpaceID:        "team",
 		WebDAVURL:      srv.URL + "/dav/team",
 		OwnerPrincipal: "alice",

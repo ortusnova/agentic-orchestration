@@ -41,22 +41,23 @@ func TestMCPServerExtendedProtocolACLNarrowingAndGetSource(t *testing.T) {
 	defer func() { _ = baseStore.Close() }()
 	_, _ = baseStore.Migrate(ctx)
 
-	_ = baseStore.UpsertSource(ctx, ContextSource{TenantID: DefaultTenantID, ID: "docs", Name: "Engineering Docs", SourceType: "git", ACLScope: ScopePublic, Namespace: "eng"})
-	_ = baseStore.UpsertSource(ctx, ContextSource{TenantID: DefaultTenantID, ID: "space:team-a", Name: "Team A Files", SourceType: "webdav", ACLScope: "space:team-a", Namespace: "files", SpaceID: "team-a", OwnerPrincipal: "user:alice", AllowedGroups: []string{"eng"}})
+	const testTenant = "tenant-ext"
+	_ = baseStore.UpsertSource(ctx, ContextSource{TenantID: testTenant, ID: "docs", Name: "Engineering Docs", SourceType: "git", ACLScope: ScopePublic, Namespace: "eng"})
+	_ = baseStore.UpsertSource(ctx, ContextSource{TenantID: testTenant, ID: "space:team-a", Name: "Team A Files", SourceType: "webdav", ACLScope: "space:team-a", Namespace: "files", SpaceID: "team-a", OwnerPrincipal: "user:alice", AllowedGroups: []string{"eng"}})
 	_ = baseStore.UpsertDocumentWithChunks(ctx, ContextDocument{
-		TenantID: DefaultTenantID, ID: "docs:arch/design.md", SourceID: "docs", ExternalID: "arch/design.md", Title: "Design Doc", ACLScope: ScopePublic, Namespace: "eng",
+		TenantID: testTenant, ID: "docs:arch/design.md", SourceID: "docs", ExternalID: "arch/design.md", Title: "Design Doc", ACLScope: ScopePublic, Namespace: "eng",
 	}, []ContextChunk{{
 		ID: "docs:arch/design.md::chunk-0", ChunkIndex: 0, Content: "Microservice boundary architecture design", Embedding: []float64{1, 0, 0},
 	}})
 	_ = baseStore.UpsertDocumentWithChunks(ctx, ContextDocument{
-		TenantID: DefaultTenantID, ID: "space:team-a::plan.md", SourceID: "space:team-a", ExternalID: "plan.md", Title: "Team A Plan", ACLScope: "space:team-a", Namespace: "files", SpaceID: "team-a", OwnerPrincipal: "user:alice", AllowedGroups: []string{"eng"},
+		TenantID: testTenant, ID: "space:team-a::plan.md", SourceID: "space:team-a", ExternalID: "plan.md", Title: "Team A Plan", ACLScope: "space:team-a", Namespace: "files", SpaceID: "team-a", OwnerPrincipal: "user:alice", AllowedGroups: []string{"eng"},
 	}, []ContextChunk{{
 		ID: "space:team-a::plan.md::chunk-0", ChunkIndex: 0, Content: "Team A architecture plan", Embedding: []float64{0.9, 0.1, 0},
 	}})
 
 	spy := &spyContextStore{ContextStore: baseStore}
 	auth := NewAuthenticator(AuthConfig{
-		OperatorTokens:      []string{"op-tok"},
+		OperatorTokens:      []string{testTenant + ":op-tok"},
 		TrustOperatorProxy:  true,
 		TrustUserProxy:      true,
 		OperatorProxyGroups: []string{"operators"},
@@ -190,6 +191,7 @@ func TestMCPServerExtendedProtocolACLNarrowingAndGetSource(t *testing.T) {
 		DefaultProxySecretHeader:    "proxy-sec",
 		DefaultOperatorUserHeader:   "alice",
 		DefaultOperatorGroupsHeader: "eng",
+		DefaultTenantHeader:         testTenant,
 	}
 	// Narrowing to space_id=team-a returns Team A Plan.
 	recSpace := sendRaw(http.MethodPost, aliceHdrs, []byte(`{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"search_org_context","arguments":{"query":"architecture","space_id":"team-a"}}}`))
@@ -238,13 +240,13 @@ func TestMCPServerExtendedProtocolACLNarrowingAndGetSource(t *testing.T) {
 	for i := range 210 {
 		sid := fmt.Sprintf("src-%03d", i)
 		if err := baseStore.UpsertSource(ctx, ContextSource{
-			TenantID: DefaultTenantID, ID: sid, Name: fmt.Sprintf("Source Name %03d", i), SourceType: "git", ACLScope: ScopePublic, Namespace: "default",
+			TenantID: testTenant, ID: sid, Name: fmt.Sprintf("Source Name %03d", i), SourceType: "git", ACLScope: ScopePublic, Namespace: "default",
 		}); err != nil {
 			t.Fatal(err)
 		}
 	}
 	if err := baseStore.UpsertDocumentWithChunks(ctx, ContextDocument{
-		TenantID: DefaultTenantID, ID: "src-205:guide.md", SourceID: "src-205", ExternalID: "guide.md", Title: "Guide 205", ACLScope: ScopePublic, Namespace: "default",
+		TenantID: testTenant, ID: "src-205:guide.md", SourceID: "src-205", ExternalID: "guide.md", Title: "Guide 205", ACLScope: ScopePublic, Namespace: "default",
 	}, []ContextChunk{{
 		ID: "src-205:guide.md::chunk-0", ChunkIndex: 0, Content: "Guide beyond 200 sources",
 	}}); err != nil {
@@ -264,12 +266,12 @@ func TestMCPServerExtendedProtocolACLNarrowingAndGetSource(t *testing.T) {
 	// non-operator user_proxy still retrieves the public doc and source_name safely
 	// falls back to doc.SourceID without leaking the private source's name.
 	if err := baseStore.UpsertSource(ctx, ContextSource{
-		TenantID: DefaultTenantID, ID: "priv-parent", Name: "Secret Internal Source Name", SourceType: "git", ACLScope: ScopeOperatorPrivate, Namespace: "default",
+		TenantID: testTenant, ID: "priv-parent", Name: "Secret Internal Source Name", SourceType: "git", ACLScope: ScopeOperatorPrivate, Namespace: "default",
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := baseStore.UpsertDocumentWithChunks(ctx, ContextDocument{
-		TenantID: DefaultTenantID, ID: "priv-parent:public-doc.md", SourceID: "priv-parent", ExternalID: "public-doc.md", Title: "Public Subdoc", ACLScope: ScopePublic, Namespace: "default",
+		TenantID: testTenant, ID: "priv-parent:public-doc.md", SourceID: "priv-parent", ExternalID: "public-doc.md", Title: "Public Subdoc", ACLScope: ScopePublic, Namespace: "default",
 	}, []ContextChunk{{
 		ID: "priv-parent:public-doc.md::chunk-0", ChunkIndex: 0, Content: "Publicly readable excerpt",
 	}}); err != nil {
@@ -402,16 +404,17 @@ func TestArbitraryEmbedAliasesAndEmbeddingEdgeCases(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if vecs, err := c.Embed(context.Background(), nil); err != nil || vecs != nil {
+	embedCtx := WithCorrelation(context.Background(), CorrelationAttrs{TenantID: "tenant-ext"})
+	if vecs, err := c.Embed(embedCtx, nil); err != nil || vecs != nil {
 		t.Fatalf("empty Embed = %v, %v", vecs, err)
 	}
-	vecs, err := c.Embed(context.Background(), []string{"a", "b", "c"})
+	vecs, err := c.Embed(embedCtx, []string{"a", "b", "c"})
 	if err != nil || len(vecs) != 3 || batches != 2 {
 		t.Fatalf("batched Embed = len %d batches=%d err=%v", len(vecs), batches, err)
 	}
 	for _, m := range []string{"500", "badjson", "wrongcount", "wrongdim"} {
 		mode = m
-		if _, err := c.Embed(context.Background(), []string{"a"}); err == nil {
+		if _, err := c.Embed(embedCtx, []string{"a"}); err == nil {
 			t.Fatalf("expected error in mode %s", m)
 		}
 	}
@@ -472,9 +475,14 @@ func TestIndexerChunkingConfigAndPGACLClauseBranches(t *testing.T) {
 		t.Fatalf("LoadWebDAVSpacesConfig = %+v, %v", davSpaces, err)
 	}
 	badDavPath := filepath.Join(tmp, "bad_dav.json")
-	_ = os.WriteFile(badDavPath, []byte(`[{"space_id":"s1","webdav_url":"https://dav.example/s1","owner_principal":"alice","subpath":"../escape"}]`), 0o600)
+	_ = os.WriteFile(badDavPath, []byte(`[{"tenant_id":"acme","space_id":"s1","webdav_url":"https://dav.example/s1","owner_principal":"alice","subpath":"../escape"}]`), 0o600)
 	if _, err := LoadWebDAVSpacesConfig(badDavPath); err == nil {
 		t.Fatal("expected traversal subpath rejected")
+	}
+	noTenantDavPath := filepath.Join(tmp, "no_tenant_dav.json")
+	_ = os.WriteFile(noTenantDavPath, []byte(`[{"space_id":"s1","webdav_url":"https://dav.example/s1","owner_principal":"alice"}]`), 0o600)
+	if _, err := LoadWebDAVSpacesConfig(noTenantDavPath); err == nil {
+		t.Fatal("expected missing tenant_id in WebDAV space config rejected")
 	}
 
 	// VectorLiteral edge cases & parseVectorLiteral.
