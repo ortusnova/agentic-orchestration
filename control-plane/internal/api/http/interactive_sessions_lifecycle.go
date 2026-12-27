@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/filespolicy"
 )
@@ -149,31 +150,26 @@ func (m *InteractiveSessionManager) Create(ctx context.Context, principal domain
 	// Persist the session row BEFORE triggering Hatchet interactive:sandbox-lease
 	// so fast worker callbacks (POST /api/v1/sessions/{id}/broker) never race
 	// ahead of the initial INSERT and hit 404 session_not_found.
-	var created domain.Session
-	err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-		var txErr error
-		created, txErr = repos.Sessions.CreateSession(ctx, domain.Session{
-			ID:                 domain.SessionID(sid),
-			Mode:               effMode,
-			WorkstreamID:       domain.WorkstreamID(wsID),
-			OwnerPrincipal:     principal.CanonicalID(),
-			OwnerKey:           principal.Key(),
-			OwnerGroups:        slices.Clone(principal.Groups),
-			Profile:            validated.Profile,
-			WorkClass:          validated.WorkClass,
-			Status:             domain.SessionStatusCreating,
-			WorkspaceURI:       primaryURI,
-			WorkspaceBindings:  bindingsMaps,
-			Model:              effModel,
-			Provider:           effProvider,
-			Nested:             placement.Nested,
-			Backend:            placement.Backend,
-			ACPSessionID:       sid,
-			CapabilityGrant:    grantSummary,
-			IdleTimeoutSeconds: effIdle,
-			Metadata:           meta,
-		})
-		return txErr
+	created, err := m.svc.CreateSession(ctx, tenantID, domain.Session{
+		ID:                 domain.SessionID(sid),
+		Mode:               effMode,
+		WorkstreamID:       domain.WorkstreamID(wsID),
+		OwnerPrincipal:     principal.CanonicalID(),
+		OwnerKey:           principal.Key(),
+		OwnerGroups:        slices.Clone(principal.Groups),
+		Profile:            validated.Profile,
+		WorkClass:          validated.WorkClass,
+		Status:             domain.SessionStatusCreating,
+		WorkspaceURI:       primaryURI,
+		WorkspaceBindings:  bindingsMaps,
+		Model:              effModel,
+		Provider:           effProvider,
+		Nested:             placement.Nested,
+		Backend:            placement.Backend,
+		ACPSessionID:       sid,
+		CapabilityGrant:    grantSummary,
+		IdleTimeoutSeconds: effIdle,
+		Metadata:           meta,
 	})
 	if err != nil {
 		return CreateSessionResponse{}, mapPolicyOrStoreErr(err)
@@ -183,10 +179,7 @@ func (m *InteractiveSessionManager) Create(ctx context.Context, principal domain
 	if err != nil {
 		delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		if delErr := m.store.WithTx(delCtx, tenantID, func(repos store.Repos) error {
-			_, derr := repos.Sessions.DeleteSession(delCtx, sid)
-			return derr
-		}); delErr != nil {
+		if _, delErr := m.svc.DeleteSession(delCtx, tenantID, sid); delErr != nil {
 			m.log.Warn("interactive session cleanup failed after StartLease error",
 				slog.String("session_id", sid),
 				slog.String("error", delErr.Error()),
@@ -197,59 +190,16 @@ func (m *InteractiveSessionManager) Create(ctx context.Context, principal domain
 
 	// Atomically merge lease handle fields without clobbering BrokerURL/SandboxID/WorkerID
 	// already registered by an in-flight worker callback, and emit the initial state event.
-	var stateEv domain.SessionEvent
-	err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-		cur, curErr := repos.Sessions.GetSession(ctx, sid)
-		mergedMeta := make(map[string]any, len(meta)+1)
-		maps.Copy(mergedMeta, meta)
-		if curErr == nil && len(cur.Metadata) > 0 {
-			maps.Copy(mergedMeta, cur.Metadata)
-		}
-		mergedMeta["warm_pool"] = handle.WarmPool
-
-		runningStatus := domain.SessionStatusRunning
-		patch := store.InteractiveSessionUpdate{
-			Status:   &runningStatus,
-			Metadata: mergedMeta,
-		}
-		if handle.Backend != "" && (curErr != nil || cur.Backend == "") {
-			b := handle.Backend
-			patch.Backend = &b
-		}
-		if handle.WorkerID != "" && (curErr != nil || cur.WorkerID == "") {
-			w := handle.WorkerID
-			patch.WorkerID = &w
-		}
-		if handle.HatchetRunID != "" {
-			r := handle.HatchetRunID
-			patch.HatchetRunID = &r
-		}
-		if handle.SandboxID != "" && (curErr != nil || cur.SandboxID == "") {
-			sb := handle.SandboxID
-			patch.SandboxID = &sb
-		}
-		if handle.BrokerURL != "" && (curErr != nil || cur.BrokerURL == "") {
-			bu := handle.BrokerURL
-			patch.BrokerURL = &bu
-		}
-		if acpID := strings.TrimSpace(handle.ACPSessionID); acpID != "" {
-			patch.ACPSessionID = &acpID
-		}
-		var updErr error
-		created, updErr = repos.Sessions.UpdateSession(ctx, sid, patch)
-		if updErr != nil {
-			return updErr
-		}
-		stateEv, _ = repos.Sessions.AppendSessionEvent(ctx, sid, "state", map[string]any{
-			"type":        "state",
-			"floor":       "human",
-			"sessionId":   created.ACPSessionID,
-			"sessionMode": SessionModeInteractive,
-			"status":      string(created.Status),
-			"backend":     created.Backend,
-			"workerId":    created.WorkerID,
-		})
-		return nil
+	created, stateEv, err := m.svc.FinalizeSessionStart(ctx, tenantID, sid, service.SessionStartFinalizeInput{
+		BaseMetadata: meta,
+		WarmPool:     handle.WarmPool,
+		Backend:      handle.Backend,
+		WorkerID:     handle.WorkerID,
+		HatchetRunID: handle.HatchetRunID,
+		SandboxID:    handle.SandboxID,
+		BrokerURL:    handle.BrokerURL,
+		ACPSessionID: handle.ACPSessionID,
+		SessionMode:  SessionModeInteractive,
 	})
 	if err != nil {
 		// Best-effort cleanup of the started Hatchet lease and row so no orphan sandbox leaks.
@@ -262,10 +212,12 @@ func (m *InteractiveSessionManager) Create(ctx context.Context, principal domain
 				slog.String("error", stopErr.Error()),
 			)
 		}
-		_ = m.store.WithTx(stopCtx, tenantID, func(repos store.Repos) error {
-			_, derr := repos.Sessions.DeleteSession(stopCtx, sid)
-			return derr
-		})
+		if _, delErr := m.svc.DeleteSession(stopCtx, tenantID, sid); delErr != nil {
+			m.log.Warn("interactive session row cleanup failed after finalize error",
+				slog.String("session_id", sid),
+				slog.String("error", delErr.Error()),
+			)
+		}
 		return CreateSessionResponse{}, mapPolicyOrStoreErr(err)
 	}
 	if stateEv.Seq > 0 {
@@ -329,12 +281,7 @@ func (m *InteractiveSessionManager) List(ctx context.Context, principal domain.P
 		}
 		filter.Status = ds
 	}
-	var rows []domain.Session
-	err = m.store.Read(ctx, tenantID, func(repos store.Repos) error {
-		var listErr error
-		rows, listErr = repos.Sessions.ListSessions(ctx, filter)
-		return listErr
-	})
+	rows, err := m.svc.ListSessions(ctx, tenantID, filter)
 	if err != nil {
 		return nil, mapPolicyOrStoreErr(err)
 	}
@@ -351,12 +298,7 @@ func (m *InteractiveSessionManager) Get(ctx context.Context, principal domain.Pr
 	if err != nil {
 		return SessionDTO{}, err
 	}
-	var grants []domain.SessionGrant
-	err = m.store.Read(ctx, tenantID, func(repos store.Repos) error {
-		var listErr error
-		grants, listErr = repos.Sessions.ListSessionGrants(ctx, sess.ID.String(), true, m.clock().UTC())
-		return listErr
-	})
+	grants, err := m.svc.ListActiveGrants(ctx, tenantID, sess.ID.String(), m.clock().UTC())
 	if err != nil {
 		return SessionDTO{}, mapPolicyOrStoreErr(err)
 	}
@@ -380,10 +322,7 @@ func (m *InteractiveSessionManager) Delete(ctx context.Context, principal domain
 			return DeleteSessionResponse{}, mapPolicyOrStoreErr(err)
 		}
 	}
-	if err := m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-		_, derr := repos.Sessions.DeleteSession(ctx, sess.ID.String())
-		return derr
-	}); err != nil {
+	if _, err := m.svc.DeleteSession(ctx, tenantID, sess.ID.String()); err != nil {
 		return DeleteSessionResponse{}, mapPolicyOrStoreErr(err)
 	}
 	m.cancelActiveTurn(sess.ID.String())
@@ -411,35 +350,13 @@ func (m *InteractiveSessionManager) Checkpoint(ctx context.Context, principal do
 	if hibernate || res.Hibernated {
 		nextStatus = domain.SessionStatusHibernated
 	}
-	patch := store.InteractiveSessionUpdate{
-		Status:        &nextStatus,
-		CheckpointRef: &res.CheckpointRef,
-		TouchActivity: !hibernate,
-	}
 	if nextStatus == domain.SessionStatusHibernated {
 		m.deleteBrokerToken(sess.ID.String())
-		empty := ""
-		patch.SandboxID = &empty
-		patch.BrokerURL = &empty
 	}
-	var (
-		updated domain.Session
-		ckptEv  domain.SessionEvent
-	)
-	err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-		var txErr error
-		updated, txErr = repos.Sessions.UpdateSession(ctx, sess.ID.String(), patch)
-		if txErr != nil {
-			return txErr
-		}
-		ckptEv, _ = repos.Sessions.AppendSessionEvent(ctx, sess.ID.String(), "checkpoint", map[string]any{
-			"type":          "checkpoint",
-			"sessionId":     updated.ACPSessionID,
-			"checkpointRef": res.CheckpointRef,
-			"hibernated":    nextStatus == domain.SessionStatusHibernated,
-			"status":        string(nextStatus),
-		})
-		return nil
+	updated, ckptEv, err := m.svc.RecordCheckpoint(ctx, tenantID, sess.ID.String(), service.SessionCheckpointInput{
+		NextStatus:    nextStatus,
+		CheckpointRef: res.CheckpointRef,
+		Hibernate:     hibernate,
 	})
 	if err != nil {
 		return CheckpointSessionResponse{}, mapPolicyOrStoreErr(err)
@@ -492,11 +409,7 @@ func (m *InteractiveSessionManager) Resume(ctx context.Context, principal domain
 	}
 
 	startTime := m.clock().UTC()
-	resumingStatus := domain.SessionStatusResuming
-	if err := m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-		_, updErr := repos.Sessions.UpdateSession(ctx, sess.ID.String(), store.InteractiveSessionUpdate{Status: &resumingStatus})
-		return updErr
-	}); err != nil {
+	if err := m.svc.MarkSessionResuming(ctx, tenantID, sess.ID.String()); err != nil {
 		return domain.Session{}, false, mapPolicyOrStoreErr(err)
 	}
 
@@ -529,44 +442,23 @@ func (m *InteractiveSessionManager) Resume(ctx context.Context, principal domain
 	if err != nil {
 		// Revert to hibernated on lease failure if previously hibernated.
 		if sess.Status == domain.SessionStatusHibernated {
-			hib := domain.SessionStatusHibernated
-			_ = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-				_, updErr := repos.Sessions.UpdateSession(ctx, sess.ID.String(), store.InteractiveSessionUpdate{Status: &hib})
-				return updErr
-			})
+			if revErr := m.svc.RevertSessionHibernated(ctx, tenantID, sess.ID.String()); revErr != nil {
+				m.log.Warn("interactive session failed to revert to hibernated after ResumeLease error",
+					slog.String("session_id", sess.ID.String()),
+					slog.String("error", revErr.Error()),
+				)
+			}
 		}
 		return domain.Session{}, false, mapPolicyOrStoreErr(err)
 	}
 
-	runningStatus := domain.SessionStatusRunning
-	var (
-		updated  domain.Session
-		resumeEv domain.SessionEvent
-	)
-	err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-		var txErr error
-		updated, txErr = repos.Sessions.UpdateSession(ctx, sess.ID.String(), store.InteractiveSessionUpdate{
-			Status:        &runningStatus,
-			Backend:       &handle.Backend,
-			WorkerID:      &handle.WorkerID,
-			HatchetRunID:  &handle.HatchetRunID,
-			SandboxID:     &handle.SandboxID,
-			BrokerURL:     &handle.BrokerURL,
-			TouchActivity: true,
-			Metadata:      map[string]any{"resumed_from": sess.CheckpointRef},
-		})
-		if txErr != nil {
-			return txErr
-		}
-		resumeEv, _ = repos.Sessions.AppendSessionEvent(ctx, sess.ID.String(), "resumed", map[string]any{
-			"type":          "resumed",
-			"sessionId":     updated.ACPSessionID,
-			"checkpointRef": sess.CheckpointRef,
-			"backend":       updated.Backend,
-			"workerId":      updated.WorkerID,
-			"status":        string(updated.Status),
-		})
-		return nil
+	updated, resumeEv, err := m.svc.RecordSessionResumed(ctx, tenantID, sess.ID.String(), service.SessionResumeInput{
+		Backend:       handle.Backend,
+		WorkerID:      handle.WorkerID,
+		HatchetRunID:  handle.HatchetRunID,
+		SandboxID:     handle.SandboxID,
+		BrokerURL:     handle.BrokerURL,
+		CheckpointRef: sess.CheckpointRef,
 	})
 	if err != nil {
 		return domain.Session{}, false, mapPolicyOrStoreErr(err)
@@ -612,33 +504,7 @@ func (m *InteractiveSessionManager) Stop(ctx context.Context, principal domain.P
 	}
 	m.cancelActiveTurn(sess.ID.String())
 	m.deleteBrokerToken(sess.ID.String())
-	stoppedStatus := domain.SessionStatusStopped
-	empty := ""
-	var (
-		updated domain.Session
-		endedEv domain.SessionEvent
-	)
-	err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-		var txErr error
-		updated, txErr = repos.Sessions.UpdateSession(ctx, sess.ID.String(), store.InteractiveSessionUpdate{
-			Status:        &stoppedStatus,
-			CheckpointRef: &ckptRef,
-			SandboxID:     &empty,
-			BrokerURL:     &empty,
-			Metadata:      map[string]any{"stop_reason": cleanReason},
-		})
-		if txErr != nil {
-			return txErr
-		}
-		endedEv, _ = repos.Sessions.AppendSessionEvent(ctx, sess.ID.String(), "ended", map[string]any{
-			"type":          "ended",
-			"sessionId":     updated.ACPSessionID,
-			"status":        string(updated.Status),
-			"checkpointRef": ckptRef,
-			"reason":        cleanReason,
-		})
-		return nil
-	})
+	updated, endedEv, err := m.svc.RecordSessionStopped(ctx, tenantID, sess.ID.String(), ckptRef, cleanReason)
 	if err != nil {
 		return StopSessionResponse{}, mapPolicyOrStoreErr(err)
 	}

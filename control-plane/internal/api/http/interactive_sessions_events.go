@@ -2,13 +2,12 @@ package apihttp
 
 import (
 	"context"
-	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
-	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
 )
 
 // Escalate records a runtime escalation from acp-broker, worker-daemon, or an
@@ -44,115 +43,27 @@ func (m *InteractiveSessionManager) Escalate(ctx context.Context, sessionID stri
 		decisionMode = domain.DecisionModeRuntimeHITL
 	}
 
-	var (
-		sess    domain.Session
-		ev      domain.SessionEvent
-		resp    SessionEscalationResponse
-		sameEsc = m.escalations != nil && any(m.escalations) == any(m.store)
-	)
-	err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-		var txErr error
-		sess, txErr = repos.Sessions.GetSession(ctx, sid)
-		if txErr != nil {
-			return txErr
-		}
-		ev, txErr = repos.Sessions.AppendSessionEvent(ctx, sess.ID.String(), "escalation", map[string]any{
-			"type":          "escalation",
-			"sessionId":     sess.ACPSessionID,
-			"kind":          kind,
-			"source":        source,
-			"severity":      string(severity),
-			"title":         title,
-			"message":       msg,
-			"url":           strings.TrimSpace(req.URL),
-			"decision_mode": string(decisionMode),
-		})
-		if txErr != nil {
-			return txErr
-		}
-		resp = SessionEscalationResponse{
-			Escalated: true,
-			SessionID: sess.ID.String(),
-			EventSeq:  ev.Seq,
-		}
-		if sameEsc {
-			attID := fmt.Sprintf("esc-%s-%d", sess.ID, ev.Seq)
-			item, created, aerr := repos.Execution.CreateAttentionItem(ctx, domain.AttentionItem{
-				ID:           attID,
-				Kind:         domain.AttentionKindEscalation,
-				Category:     domain.AttentionCategoryRuntime,
-				Source:       source,
-				Severity:     severity,
-				Title:        title,
-				Summary:      msg,
-				Status:       domain.AttentionStatusPending,
-				DecisionMode: decisionMode,
-				WorkstreamID: domain.WorkstreamID(firstNonEmpty(req.WorkstreamID, sess.ID.String())),
-				URL:          strings.TrimSpace(req.URL),
-				Metadata: map[string]any{
-					"session_id": sess.ID.String(),
-					"kind":       kind,
-					"url":        strings.TrimSpace(req.URL),
-					"principal":  sess.OwnerPrincipal,
-				},
-			})
-			if aerr != nil {
-				m.log.Warn("interactive session escalation failed to persist attention item",
-					slog.String("session_id", sess.ID.String()),
-					slog.String("error", aerr.Error()),
-				)
-			} else {
-				resp.AttentionItemID = item.ID
-				resp.Deduplicated = !created
-			}
-		}
-		return nil
+	outcome, err := m.svc.RecordEscalation(ctx, tenantID, sid, service.SessionEscalationInput{
+		WorkstreamID: req.WorkstreamID,
+		Kind:         kind,
+		Source:       source,
+		Severity:     severity,
+		Title:        title,
+		Message:      msg,
+		URL:          req.URL,
+		DecisionMode: decisionMode,
 	})
 	if err != nil {
 		return SessionEscalationResponse{}, mapPolicyOrStoreErr(err)
 	}
-	m.broadcastEvent(sess.ID.String(), ev)
-
-	if m.escalations != nil && !sameEsc {
-		attID := fmt.Sprintf("esc-%s-%d", sess.ID, ev.Seq)
-		var (
-			item    domain.AttentionItem
-			created bool
-		)
-		aerr := m.escalations.WithTx(ctx, tenantID, func(repos store.Repos) error {
-			var txErr error
-			item, created, txErr = repos.Execution.CreateAttentionItem(ctx, domain.AttentionItem{
-				ID:           attID,
-				Kind:         domain.AttentionKindEscalation,
-				Category:     domain.AttentionCategoryRuntime,
-				Source:       source,
-				Severity:     severity,
-				Title:        title,
-				Summary:      msg,
-				Status:       domain.AttentionStatusPending,
-				DecisionMode: decisionMode,
-				WorkstreamID: domain.WorkstreamID(firstNonEmpty(req.WorkstreamID, sess.ID.String())),
-				URL:          strings.TrimSpace(req.URL),
-				Metadata: map[string]any{
-					"session_id": sess.ID.String(),
-					"kind":       kind,
-					"url":        strings.TrimSpace(req.URL),
-					"principal":  sess.OwnerPrincipal,
-				},
-			})
-			return txErr
-		})
-		if aerr != nil {
-			m.log.Warn("interactive session escalation failed to persist attention item",
-				slog.String("session_id", sess.ID.String()),
-				slog.String("error", aerr.Error()),
-			)
-		} else {
-			resp.AttentionItemID = item.ID
-			resp.Deduplicated = !created
-		}
-	}
-	return resp, nil
+	m.broadcastEvent(outcome.Session.ID.String(), outcome.Event)
+	return SessionEscalationResponse{
+		Escalated:       true,
+		SessionID:       outcome.Session.ID.String(),
+		EventSeq:        outcome.Event.Seq,
+		AttentionItemID: outcome.AttentionItemID,
+		Deduplicated:    outcome.Deduplicated,
+	}, nil
 }
 
 // SubscribeEvents replays session events with seq > afterSeq and (when follow
@@ -175,12 +86,7 @@ func (m *InteractiveSessionManager) SubscribeEvents(
 		m.addSubscriber(sess.ID.String(), liveCh)
 	}
 
-	var history []domain.SessionEvent
-	err = m.store.Read(ctx, tenantID, func(repos store.Repos) error {
-		var listErr error
-		history, listErr = repos.Sessions.ListSessionEvents(ctx, sess.ID.String(), afterSeq, 2000)
-		return listErr
-	})
+	history, err := m.svc.ListSessionEvents(ctx, tenantID, sess.ID.String(), afterSeq, 2000)
 	if err != nil {
 		if liveCh != nil {
 			m.removeSubscriber(sess.ID.String(), liveCh)
@@ -242,22 +148,11 @@ func (m *InteractiveSessionManager) ListHistoryEvents(ctx context.Context, princ
 	if err != nil {
 		return nil, err
 	}
-	var events []domain.SessionEvent
-	err = m.store.Read(ctx, tenantID, func(repos store.Repos) error {
-		var listErr error
-		events, listErr = repos.Sessions.ListSessionEvents(ctx, sess.ID.String(), afterSeq, 2000)
-		return listErr
-	})
-	return events, err
+	return m.svc.ListSessionEvents(ctx, tenantID, sess.ID.String(), afterSeq, 2000)
 }
 
 func (m *InteractiveSessionManager) emitEvent(ctx context.Context, tenantID domain.TenantID, sessionID, eventType string, payload map[string]any) {
-	var ev domain.SessionEvent
-	err := m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-		var txErr error
-		ev, txErr = repos.Sessions.AppendSessionEvent(ctx, sessionID, eventType, payload)
-		return txErr
-	})
+	ev, err := m.svc.AppendSessionEvent(ctx, tenantID, sessionID, eventType, payload)
 	if err != nil {
 		m.log.Warn("interactive session failed to append event",
 			slog.String("session_id", sessionID),

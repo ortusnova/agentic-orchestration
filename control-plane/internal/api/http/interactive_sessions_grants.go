@@ -13,7 +13,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
-	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/filespolicy"
 )
 
@@ -78,42 +78,26 @@ func (m *InteractiveSessionManager) Grant(ctx context.Context, principal domain.
 	}
 
 	now := m.clock().UTC()
-	var (
-		rec     domain.SessionGrant
-		active  []domain.SessionGrant
-		grantEv domain.SessionEvent
-	)
-	err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-		var txErr error
-		rec, txErr = repos.Sessions.RecordSessionGrant(ctx, domain.SessionGrant{
-			SessionID: sess.ID,
-			GrantKind: storeKind,
-			Target:    strings.TrimSpace(req.Target),
-			GrantedBy: principal.Key(),
-			Reason:    strings.TrimSpace(req.Reason),
-			ExpiresAt: now.Add(time.Duration(ttl) * time.Second),
-		})
-		if txErr != nil {
-			return txErr
-		}
-		active, txErr = repos.Sessions.ListSessionGrants(ctx, sess.ID.String(), true, now)
-		if txErr != nil {
-			return txErr
-		}
-		grantEv, _ = repos.Sessions.AppendSessionEvent(ctx, sess.ID.String(), "grant", map[string]any{
-			"type":      "grant",
-			"sessionId": sess.ACPSessionID,
-			"grant":     grantToDTO(rec),
-		})
-		return nil
+	outcome, err := m.svc.RecordGrant(ctx, tenantID, service.RecordSessionGrantInput{
+		SessionID:    sess.ID,
+		ACPSessionID: sess.ACPSessionID,
+		GrantKind:    storeKind,
+		Target:       strings.TrimSpace(req.Target),
+		GrantedBy:    principal.Key(),
+		Reason:       strings.TrimSpace(req.Reason),
+		Now:          now,
+		ExpiresAt:    now.Add(time.Duration(ttl) * time.Second),
+		FormatGrantEvent: func(g domain.SessionGrant) any {
+			return grantToDTO(g)
+		},
 	})
 	if err != nil {
 		return GrantSessionResponse{}, mapPolicyOrStoreErr(err)
 	}
-	grantDTO := grantToDTO(rec)
-	activeDTOs := grantsToDTOs(active)
-	if grantEv.Seq > 0 {
-		m.broadcastEvent(sess.ID.String(), grantEv)
+	grantDTO := grantToDTO(outcome.Grant)
+	activeDTOs := grantsToDTOs(outcome.ActiveGrants)
+	if outcome.Event.Seq > 0 {
+		m.broadcastEvent(sess.ID.String(), outcome.Event)
 	}
 	return GrantSessionResponse{
 		Grant:           grantDTO,
@@ -131,12 +115,7 @@ func (m *InteractiveSessionManager) CheckCapability(ctx context.Context, sess do
 		return false, "tenant context is required"
 	}
 	now := m.clock().UTC()
-	var grants []domain.SessionGrant
-	err = m.store.Read(ctx, tenantID, func(repos store.Repos) error {
-		var listErr error
-		grants, listErr = repos.Sessions.ListSessionGrants(ctx, sess.ID.String(), true, now)
-		return listErr
-	})
+	grants, err := m.svc.ListActiveGrants(ctx, tenantID, sess.ID.String(), now)
 	if err != nil {
 		return false, "failed to load active session grants"
 	}
@@ -199,16 +178,7 @@ func (m *InteractiveSessionManager) SetConfigOption(
 		if p, _, ok := strings.Cut(modelVal, "/"); ok {
 			prov = p
 		}
-		var updated domain.Session
-		err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-			var txErr error
-			updated, txErr = repos.Sessions.UpdateSession(ctx, sess.ID.String(), store.InteractiveSessionUpdate{
-				Model:         &modelVal,
-				Provider:      &prov,
-				TouchActivity: true,
-			})
-			return txErr
-		})
+		updated, err := m.svc.UpdateSessionModel(ctx, tenantID, sess.ID.String(), modelVal, prov)
 		if err != nil {
 			return nil, mapPolicyOrStoreErr(err)
 		}
@@ -227,15 +197,7 @@ func (m *InteractiveSessionManager) SetConfigOption(
 		if !ok || secs <= 0 {
 			return nil, newSessionError(http.StatusBadRequest, "invalid_idle_timeout", "idle_timeout_seconds must be a positive integer")
 		}
-		var updated domain.Session
-		err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-			var txErr error
-			updated, txErr = repos.Sessions.UpdateSession(ctx, sess.ID.String(), store.InteractiveSessionUpdate{
-				IdleTimeoutSeconds: &secs,
-				TouchActivity:      true,
-			})
-			return txErr
-		})
+		updated, err := m.svc.UpdateSessionIdleTimeout(ctx, tenantID, sess.ID.String(), secs)
 		if err != nil {
 			return nil, mapPolicyOrStoreErr(err)
 		}

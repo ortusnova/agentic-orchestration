@@ -6,8 +6,6 @@ import (
 	"log/slog"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
-	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
-	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
 )
 
 // ReapIdleSessions checkpoints and hibernates all running sessions past their
@@ -25,22 +23,14 @@ func (m *InteractiveSessionManager) ReapIdleSessions(ctx context.Context) Reaper
 	var tenantIDs []domain.TenantID
 	if pinned, err := tenantIDFromContext(ctx); err == nil {
 		tenantIDs = []domain.TenantID{pinned}
-	} else if sys, ok := m.store.(SystemStore); ok {
-		var tenants []domain.Tenant
-		if err := sys.System(ctx, func(sysRepos system.Repos) error {
-			var listErr error
-			tenants, listErr = sysRepos.Tenants.ListTenants(ctx)
-			return listErr
-		}); err != nil {
+	} else if m.svc.HasSystemStore() {
+		ids, err := m.svc.ListActiveTenantIDs(ctx)
+		if err != nil {
 			m.log.Error("interactive session reaper: failed to list tenants", slog.String("error", err.Error()))
 			res.ListError = err
 			return res
 		}
-		for _, t := range tenants {
-			if t.Status == domain.TenantStatusActive {
-				tenantIDs = append(tenantIDs, t.ID)
-			}
-		}
+		tenantIDs = ids
 	} else {
 		tid, tidErr := tenantIDFromContext(ctx)
 		if tidErr != nil {
@@ -55,12 +45,7 @@ func (m *InteractiveSessionManager) ReapIdleSessions(ctx context.Context) Reaper
 			res.ListError = ctx.Err()
 			return res
 		}
-		var idleRows []domain.Session
-		err := m.store.Read(ctx, tenantID, func(repos store.Repos) error {
-			var listErr error
-			idleRows, listErr = repos.Sessions.ListIdleSessions(ctx, now)
-			return listErr
-		})
+		idleRows, err := m.svc.ListIdleSessions(ctx, tenantID, now)
 		if err != nil {
 			m.log.Error("interactive session reaper: failed to list idle sessions",
 				slog.String("tenant_id", string(tenantID)),
@@ -97,32 +82,7 @@ func (m *InteractiveSessionManager) hibernateOneIdleSession(ctx context.Context,
 	if err != nil {
 		return fmt.Errorf("checkpoint lease: %w", err)
 	}
-	hibStatus := domain.SessionStatusHibernated
-	empty := ""
-	var (
-		updated domain.Session
-		hibEv   domain.SessionEvent
-	)
-	err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-		var txErr error
-		updated, txErr = repos.Sessions.UpdateSession(ctx, sid, store.InteractiveSessionUpdate{
-			Status:        &hibStatus,
-			CheckpointRef: &ckpt.CheckpointRef,
-			SandboxID:     &empty,
-			BrokerURL:     &empty,
-			Metadata:      map[string]any{"hibernation_reason": "idle_timeout"},
-		})
-		if txErr != nil {
-			return txErr
-		}
-		hibEv, _ = repos.Sessions.AppendSessionEvent(ctx, sid, "hibernated", map[string]any{
-			"type":          "hibernated",
-			"sessionId":     updated.ACPSessionID,
-			"checkpointRef": ckpt.CheckpointRef,
-			"reason":        "idle_timeout",
-		})
-		return nil
-	})
+	updated, hibEv, err := m.svc.RecordIdleHibernated(ctx, tenantID, sid, ckpt.CheckpointRef)
 	if err != nil {
 		return fmt.Errorf("update hibernated session: %w", err)
 	}

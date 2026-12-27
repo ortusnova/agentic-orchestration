@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
-	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
 )
 
 // RecordCommand handles human-first acp-broker commands (state, prompt, steer,
@@ -67,17 +67,17 @@ func (m *InteractiveSessionManager) RecordCommand(ctx context.Context, principal
 		if err != nil {
 			return nil, err
 		}
-		var steerEv domain.SessionEvent
-		_ = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-			_, _ = repos.Sessions.UpdateSession(ctx, sess.ID.String(), store.InteractiveSessionUpdate{TouchActivity: true})
-			steerEv, _ = repos.Sessions.AppendSessionEvent(ctx, sess.ID.String(), "steer", map[string]any{
-				"type":      "steer",
-				"sessionId": sess.ACPSessionID,
-				"text":      text,
-			})
-			return nil
+		steerEv, evErr := m.svc.TouchActivityAndAppendEvent(ctx, tenantID, sess.ID.String(), "steer", map[string]any{
+			"type":      "steer",
+			"sessionId": sess.ACPSessionID,
+			"text":      text,
 		})
-		if steerEv.Seq > 0 {
+		if evErr != nil {
+			m.log.Warn("interactive session failed to record steer event",
+				slog.String("session_id", sess.ID.String()),
+				slog.String("error", evErr.Error()),
+			)
+		} else if steerEv.Seq > 0 {
 			m.broadcastEvent(sess.ID.String(), steerEv)
 		}
 		return map[string]any{
@@ -113,18 +113,18 @@ func (m *InteractiveSessionManager) RecordCommand(ctx context.Context, principal
 		if reqID == "" || opt == "" {
 			return nil, newSessionError(http.StatusBadRequest, "invalid_command", "permit requires id and option")
 		}
-		var permEv domain.SessionEvent
-		_ = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-			_, _ = repos.Sessions.UpdateSession(ctx, sess.ID.String(), store.InteractiveSessionUpdate{TouchActivity: true})
-			permEv, _ = repos.Sessions.AppendSessionEvent(ctx, sess.ID.String(), "permission_resolved", map[string]any{
-				"type":       "permission_resolved",
-				"id":         reqID,
-				"option":     opt,
-				"resolvedBy": principal.CanonicalID(),
-			})
-			return nil
+		permEv, evErr := m.svc.TouchActivityAndAppendEvent(ctx, tenantID, sess.ID.String(), "permission_resolved", map[string]any{
+			"type":       "permission_resolved",
+			"id":         reqID,
+			"option":     opt,
+			"resolvedBy": principal.CanonicalID(),
 		})
-		if permEv.Seq > 0 {
+		if evErr != nil {
+			m.log.Warn("interactive session failed to record permission event",
+				slog.String("session_id", sess.ID.String()),
+				slog.String("error", evErr.Error()),
+			)
+		} else if permEv.Seq > 0 {
 			m.broadcastEvent(sess.ID.String(), permEv)
 		}
 		return map[string]any{
@@ -162,11 +162,7 @@ func (m *InteractiveSessionManager) ExecutePrompt(
 	if err != nil {
 		return nil, err
 	}
-	err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-		var txErr error
-		sess, txErr = repos.Sessions.UpdateSession(ctx, sess.ID.String(), store.InteractiveSessionUpdate{TouchActivity: true})
-		return txErr
-	})
+	sess, err = m.svc.TouchActivity(ctx, tenantID, sess.ID.String())
 	if err != nil {
 		return nil, mapPolicyOrStoreErr(err)
 	}
@@ -311,18 +307,18 @@ func (m *InteractiveSessionManager) ExecutePrompt(
 		result["stopReason"] = "cancelled"
 	}
 
-	var resultEv domain.SessionEvent
-	_ = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-		_, _ = repos.Sessions.UpdateSession(ctx, sess.ID.String(), store.InteractiveSessionUpdate{TouchActivity: true})
-		resultEv, _ = repos.Sessions.AppendSessionEvent(ctx, sess.ID.String(), "result", map[string]any{
-			"type":      "result",
-			"op":        "prompt",
-			"sessionId": sess.ACPSessionID,
-			"result":    result,
-		})
-		return nil
+	resultEv, evErr := m.svc.TouchActivityAndAppendEvent(ctx, tenantID, sess.ID.String(), "result", map[string]any{
+		"type":      "result",
+		"op":        "prompt",
+		"sessionId": sess.ACPSessionID,
+		"result":    result,
 	})
-	if resultEv.Seq > 0 {
+	if evErr != nil {
+		m.log.Warn("interactive session failed to record prompt result event",
+			slog.String("session_id", sess.ID.String()),
+			slog.String("error", evErr.Error()),
+		)
+	} else if resultEv.Seq > 0 {
 		m.broadcastEvent(sess.ID.String(), resultEv)
 	}
 	m.emitSpan(ctx, OTLPSpan{
@@ -385,90 +381,30 @@ func (m *InteractiveSessionManager) HandleBrokerCallback(ctx context.Context, se
 	}
 
 	state := strings.ToLower(strings.TrimSpace(cb.State))
-	var (
-		updated  domain.Session
-		brokerEv domain.SessionEvent
-		clearTok bool
-		setTok   string
-	)
-	err = m.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
-		sess, getErr := repos.Sessions.GetSession(ctx, sid)
-		if getErr != nil {
-			return getErr
-		}
-		patch := store.InteractiveSessionUpdate{
-			TouchActivity: true,
-			Metadata:      map[string]any{},
-		}
-		if brokerURL != "" {
-			patch.BrokerURL = &brokerURL
-		}
-		if w := strings.TrimSpace(cb.WorkerID); w != "" {
-			patch.WorkerID = &w
-		}
-		if sb := strings.TrimSpace(cb.SandboxID); sb != "" {
-			patch.SandboxID = &sb
-		}
-		if b := strings.TrimSpace(cb.Backend); b != "" {
-			patch.Backend = &b
-		}
-		if ckpt := strings.TrimSpace(cb.CheckpointRef); ckpt != "" {
-			patch.CheckpointRef = &ckpt
-		}
-		if wsID := strings.TrimSpace(cb.WorkstreamID); wsID != "" {
-			patch.Metadata["workstream_id"] = wsID
-		}
-		if tok := strings.TrimSpace(cb.ViewerToken); tok != "" {
-			// Record only presence in Postgres metadata; keep ephemeral viewer token strictly in memory.
-			patch.Metadata["viewer_token_configured"] = true
-			setTok = tok
-		}
-		if reason := strings.TrimSpace(cb.Reason); reason != "" {
-			patch.Metadata["lease_reason"] = reason
-		}
-		switch state {
-		case "running", "hibernated", "stopped", "failed":
-			target := domain.SessionStatus(state)
-			if domain.CanTransitionSessionStatus(sess.Status, target) {
-				patch.Status = &target
-				if target == domain.SessionStatusHibernated || target == domain.SessionStatusStopped || target == domain.SessionStatusFailed {
-					clearTok = true
-					if target != domain.SessionStatusFailed {
-						empty := ""
-						patch.SandboxID = &empty
-						patch.BrokerURL = &empty
-					}
-				}
-			}
-		}
-		var updErr error
-		updated, updErr = repos.Sessions.UpdateSession(ctx, sess.ID.String(), patch)
-		if updErr != nil {
-			return updErr
-		}
-		brokerEv, _ = repos.Sessions.AppendSessionEvent(ctx, sess.ID.String(), "broker", map[string]any{
-			"type":          "broker",
-			"sessionId":     updated.ACPSessionID,
-			"workerId":      updated.WorkerID,
-			"sandboxId":     updated.SandboxID,
-			"backend":       updated.Backend,
-			"brokerUrl":     updated.BrokerURL,
-			"checkpointRef": updated.CheckpointRef,
-			"state":         firstNonEmpty(state, string(updated.Status)),
-		})
-		return nil
+	setTok := strings.TrimSpace(cb.ViewerToken)
+	outcome, err := m.svc.RecordBrokerCallback(ctx, tenantID, sid, service.BrokerCallbackInput{
+		BrokerURL:      brokerURL,
+		WorkerID:       cb.WorkerID,
+		SandboxID:      cb.SandboxID,
+		Backend:        cb.Backend,
+		CheckpointRef:  cb.CheckpointRef,
+		WorkstreamID:   cb.WorkstreamID,
+		Reason:         cb.Reason,
+		State:          state,
+		HasViewerToken: setTok != "",
 	})
 	if err != nil {
 		return BrokerCallbackResponse{}, mapPolicyOrStoreErr(err)
 	}
+	updated := outcome.Session
 	if setTok != "" {
 		m.setBrokerToken(updated.ID.String(), setTok)
 	}
-	if clearTok {
+	if outcome.ClearViewerToken {
 		m.deleteBrokerToken(updated.ID.String())
 	}
-	if brokerEv.Seq > 0 {
-		m.broadcastEvent(updated.ID.String(), brokerEv)
+	if outcome.Event.Seq > 0 {
+		m.broadcastEvent(updated.ID.String(), outcome.Event)
 	}
 	m.log.Info("interactive session broker callback recorded",
 		slog.String("session_id", updated.ID.String()),
