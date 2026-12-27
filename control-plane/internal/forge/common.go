@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"regexp"
 	"strconv"
@@ -246,7 +247,7 @@ func newHTTPClient(kind domain.ForgeKind, baseURL, token string, client *http.Cl
 	if err != nil {
 		return httpClient{}, err
 	}
-	client = wrapForgeHTTPClient(client, parsed.Hostname())
+	client = wrapForgeHTTPClient(client, parsed)
 	return httpClient{
 		kind:    kind,
 		baseURL: cleanURL,
@@ -256,12 +257,32 @@ func newHTTPClient(kind domain.ForgeKind, baseURL, token string, client *http.Cl
 	}, nil
 }
 
-func wrapForgeHTTPClient(client *http.Client, host string) *http.Client {
+func isExplicitLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	if h == "localhost" {
+		return true
+	}
+	if ip, err := netip.ParseAddr(h); err == nil {
+		return ip.Unmap().IsLoopback()
+	}
+	return false
+}
+
+func wrapForgeHTTPClient(client *http.Client, baseURL *url.URL) *http.Client {
 	if client == nil {
+		host := ""
+		var allowedHosts []string
+		if baseURL != nil {
+			host = baseURL.Hostname()
+			if baseURL.Host != "" {
+				allowedHosts = []string{baseURL.Host}
+			}
+		}
 		return httpx.NewOutboundClient(httpx.OutboundPolicy{
 			Timeout:              DefaultHTTPTimeout,
 			AllowPrivateNetworks: httpx.IsClusterInternalHost(host),
-			AllowLoopback:        false,
+			AllowLoopback:        isExplicitLoopbackHost(host),
+			AllowedHosts:         allowedHosts,
 			RedirectMode:         httpx.RedirectSameOrigin,
 		})
 	}
@@ -317,7 +338,7 @@ func (c *httpClient) doGet(ctx context.Context, endpoint string, setHeaders func
 	}
 	client := c.client
 	if client == nil {
-		client = wrapForgeHTTPClient(nil, baseParsed.Hostname())
+		client = wrapForgeHTTPClient(nil, baseParsed)
 	}
 	resp, err := client.Do(req) // #nosec G704 -- target validated same-origin with operator-configured forge baseURL
 	if err != nil {

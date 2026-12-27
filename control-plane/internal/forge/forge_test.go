@@ -51,14 +51,7 @@ func TestForgeSSRFAndCrossOriginRedirectBlocked(t *testing.T) {
 	}))
 	defer evil.Close()
 
-	// 1. Default client (nil) rejects loopback and metadata SSRF destinations fail-closed.
-	ghLoop, err := NewGitHubProvider(evil.URL, "gh-tok", nil)
-	if err != nil {
-		t.Fatalf("NewGitHubProvider loopback URL: %v", err)
-	}
-	if _, err := ghLoop.PullsSince(context.Background(), "acme/app", ""); err == nil {
-		t.Fatal("expected default GitHubProvider to block loopback SSRF")
-	}
+	// 1. Default client (nil) rejects cloud metadata and non-cluster private IPs fail-closed.
 	ghMeta, err := NewGitHubProvider("http://169.254.169.254", "gh-tok", nil)
 	if err != nil {
 		t.Fatalf("NewGitHubProvider metadata URL: %v", err)
@@ -66,8 +59,27 @@ func TestForgeSSRFAndCrossOriginRedirectBlocked(t *testing.T) {
 	if _, err := ghMeta.PullsSince(context.Background(), "acme/app", ""); err == nil {
 		t.Fatal("expected default GitHubProvider to block metadata SSRF")
 	}
+	ghPriv, err := NewGitHubProvider("http://10.0.0.1", "gh-tok", nil)
+	if err != nil {
+		t.Fatalf("NewGitHubProvider private IP URL: %v", err)
+	}
+	if _, err := ghPriv.PullsSince(context.Background(), "acme/app", ""); err == nil {
+		t.Fatal("expected default GitHubProvider to block RFC1918 private IP SSRF")
+	}
 
-	// 2. Cross-origin redirect is blocked even when caller provides an httptest client.
+	// 2. Non-loopback default client blocks dialing loopback IPs (DNS rebinding protection).
+	ghDefault, err := NewGitHubProvider("", "gh-tok", nil)
+	if err != nil {
+		t.Fatalf("NewGitHubProvider default: %v", err)
+	}
+	if tr, ok := ghDefault.http.client.Transport.(*http.Transport); !ok || tr.DialContext == nil {
+		t.Fatal("expected default GitHubProvider to wire httpx DialContext")
+	} else if conn, dialErr := tr.DialContext(context.Background(), "tcp", "127.0.0.1:80"); dialErr == nil {
+		_ = conn.Close()
+		t.Fatal("expected default GitHubProvider DialContext to block loopback IP")
+	}
+
+	// 3. Cross-origin redirect is blocked even when caller provides an httptest client.
 	redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, evil.URL+"/steal", http.StatusFound)
 	}))
