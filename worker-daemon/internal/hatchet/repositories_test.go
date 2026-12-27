@@ -34,21 +34,6 @@ func TestStepEnvelopeRepositoriesRoundTripAndValidation(t *testing.T) {
 	if req.Repositories[1].Repo != "ortusnova/homelab" || req.Repositories[1].Access != protocol.RepoAccessRead || req.Repositories[1].Env != "HOMELAB_DIR" {
 		t.Fatalf("decoded sibling repo = %+v", req.Repositories[1])
 	}
-
-	// StepInputPayload propagates top-level envelope repositories into ws.Input when omitted inside input.
-	p := StepInputPayload(StepInput{
-		Requirements: req,
-		Payload:      map[string]any{"input": map[string]any{"story_id": "multi-1", "repository": "example-org/estate", "branch": "sortie/multi-1"}},
-	})
-	var decodedInput struct {
-		Repositories []protocol.RunRepository `json:"repositories"`
-	}
-	if err := json.Unmarshal(p.Input, &decodedInput); err != nil {
-		t.Fatalf("unmarshal propagated input: %v", err)
-	}
-	if len(decodedInput.Repositories) != 2 {
-		t.Fatalf("propagated repositories = %+v, want 2", decodedInput.Repositories)
-	}
 }
 
 func TestStepPayloadRepositoriesRejectsTraversalAndConflicts(t *testing.T) {

@@ -1,4 +1,4 @@
-package hatchet
+package hatchet_test
 
 import (
 	"context"
@@ -14,6 +14,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/engineering"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 	dispatcher "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/dispatcher/contracts"
 )
 
@@ -24,9 +25,9 @@ import (
 // prepare_workspace, execute_session, verify_gate and ship_deliverable and
 // opens the pull request.
 func TestEngineeringDeliverableRunsEndToEndThroughTheRealAdapter(t *testing.T) {
-	f, e := newFixtures(t, "worker-prod")
-	e.deployEn = "prod"
-	cfg := f.config(e)
+	f, e := hatchet.ExportNewFixtures(t, "worker-prod")
+	e.SetDeployEnv("prod")
+	cfg := f.Config(e)
 
 	scm := &realSCM{}
 	adapter := &engineering.Adapter{
@@ -39,47 +40,47 @@ func TestEngineeringDeliverableRunsEndToEndThroughTheRealAdapter(t *testing.T) {
 	if err := deliverables.Register(adapter); err != nil {
 		t.Fatal(err)
 	}
-	steps, err := EngineerSteps(deliverables)
+	steps, err := engineering.Steps(deliverables)
 	if err != nil {
 		t.Fatal(err)
 	}
-	w, err := NewWorker(Options{
-		Config: cfg, Registry: mustRegistry(t, steps...), Deliverables: deliverables,
-		Probe: staticProbe{snap}, Log: discardLogger(), TLS: f.tlsConfig(t), DialOptions: dialFor(t, f),
+	w, err := hatchet.NewWorker(hatchet.Options{
+		Config: cfg, Registry: hatchet.ExportMustRegistry(t, steps...),
+		Probe: hatchet.ExportStaticProbe(hatchet.ExportDefaultSnap()), Log: hatchet.ExportDiscardLogger(), TLS: f.TLSConfig(t), DialOptions: f.DialFor(t),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	backoffShort(t)
-	stop := runWorker(t, w)
-	waitFor(t, "registration", func() bool { return w.WorkerID() != "" })
+	hatchet.ExportBackoffShort(t)
+	stop := hatchet.ExportRunWorker(t, w)
+	hatchet.ExportWaitFor(t, "registration", func() bool { return w.WorkerID() != "" })
 
 	input := `{"story_id":"ONS-501","repository":"ortusnova/agentic-orchestration","base_branch":"main","branch":"sortie/ONS-501","title":"Ship it","require_ci":true,"auto_merge":true,"approval":{"approved_by":"reviewer@example.com","roles":["approver"],"auth_method":"oidc","audit_id":"audit-501","status":"approved"}}`
 
 	// The durable wrapper threads each step's output into the next step.
-	e.step(assignedStep(Action(EngKind, deliverable.StepPrepareWorkspace), envelopeF(t, input)))
-	waitFor(t, "prepare_workspace", func() bool { return len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 1 })
-	space := e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)[0].GetEventPayload()
+	e.Step(hatchet.ExportAssignedStep(hatchet.Action(engineering.Kind, deliverable.StepPrepareWorkspace), envelopeF(t, input)))
+	hatchet.ExportWaitFor(t, "prepare_workspace", func() bool { return len(e.EventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 1 })
+	space := e.EventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)[0].GetEventPayload()
 	assertWorkspace(t, space)
 
-	e.step(assignedStep(Action(EngKind, deliverable.StepExecuteSession), envelopeF(t, withKey(input, "workspace", space))))
-	waitFor(t, "execute_session", func() bool { return len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 2 })
-	session := e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)[1].GetEventPayload()
+	e.Step(hatchet.ExportAssignedStep(hatchet.Action(engineering.Kind, deliverable.StepExecuteSession), envelopeF(t, withKey(input, "workspace", space))))
+	hatchet.ExportWaitFor(t, "execute_session", func() bool { return len(e.EventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 2 })
+	session := e.EventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)[1].GetEventPayload()
 	if !strings.Contains(session, `"head_sha"`) {
 		t.Fatalf("the session committed a head: %s", session)
 	}
 
-	e.step(assignedStep(Action(EngKind, deliverable.StepVerifyGate), envelopeF(t, withKey(withKey(input, "workspace", space), "session", session))))
-	waitFor(t, "verify_gate", func() bool { return len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 3 })
-	gate := e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)[2].GetEventPayload()
+	e.Step(hatchet.ExportAssignedStep(hatchet.Action(engineering.Kind, deliverable.StepVerifyGate), envelopeF(t, withKey(withKey(input, "workspace", space), "session", session))))
+	hatchet.ExportWaitFor(t, "verify_gate", func() bool { return len(e.EventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 3 })
+	gate := e.EventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)[2].GetEventPayload()
 
-	e.step(assignedStep(Action(EngKind, deliverable.StepShipDeliverable), envelopeF(t, withKey(withKey(withKey(input, "workspace", space), "session", session), "gate", gate))))
-	waitFor(t, "ship_deliverable", func() bool { return len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 4 })
+	e.Step(hatchet.ExportAssignedStep(hatchet.Action(engineering.Kind, deliverable.StepShipDeliverable), envelopeF(t, withKey(withKey(withKey(input, "workspace", space), "session", session), "gate", gate))))
+	hatchet.ExportWaitFor(t, "ship_deliverable", func() bool { return len(e.EventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 4 })
 
-	if failed := e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_FAILED); len(failed) != 0 {
+	if failed := e.EventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_FAILED); len(failed) != 0 {
 		t.Fatalf("no step failed: %+v", failed)
 	}
-	shipped := e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)[3].GetEventPayload()
+	shipped := e.EventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)[3].GetEventPayload()
 	if !strings.Contains(shipped, `"shipped":true`) || !strings.Contains(shipped, `"merged":"true"`) {
 		t.Fatalf("the adapter shipped and merged: %s", shipped)
 	}
@@ -97,9 +98,9 @@ func TestEngineeringDeliverableRunsEndToEndThroughTheRealAdapter(t *testing.T) {
 // with Hatchet v1's actual V1StepRunData wire payload format ({"input":...,
 // "parents":{"prepare_workspace":..., "execute_session":..., "verify_gate":...}}).
 func TestEngineeringDeliverableV1StepRunDataDAG(t *testing.T) {
-	f, e := newFixtures(t, "worker-prod")
-	e.deployEn = "prod"
-	cfg := f.config(e)
+	f, e := hatchet.ExportNewFixtures(t, "worker-prod")
+	e.SetDeployEnv("prod")
+	cfg := f.Config(e)
 
 	scm := &realSCM{}
 	adapter := &engineering.Adapter{
@@ -112,48 +113,48 @@ func TestEngineeringDeliverableV1StepRunDataDAG(t *testing.T) {
 	if err := deliverables.Register(adapter); err != nil {
 		t.Fatal(err)
 	}
-	steps, err := EngineerSteps(deliverables)
+	steps, err := engineering.Steps(deliverables)
 	if err != nil {
 		t.Fatal(err)
 	}
-	w, err := NewWorker(Options{
-		Config: cfg, Registry: mustRegistry(t, steps...), Deliverables: deliverables,
-		Probe: staticProbe{snap}, Log: discardLogger(), TLS: f.tlsConfig(t), DialOptions: dialFor(t, f),
+	w, err := hatchet.NewWorker(hatchet.Options{
+		Config: cfg, Registry: hatchet.ExportMustRegistry(t, steps...),
+		Probe: hatchet.ExportStaticProbe(hatchet.ExportDefaultSnap()), Log: hatchet.ExportDiscardLogger(), TLS: f.TLSConfig(t), DialOptions: f.DialFor(t),
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	backoffShort(t)
-	stop := runWorker(t, w)
-	waitFor(t, "registration", func() bool { return w.WorkerID() != "" })
+	hatchet.ExportBackoffShort(t)
+	stop := hatchet.ExportRunWorker(t, w)
+	hatchet.ExportWaitFor(t, "registration", func() bool { return w.WorkerID() != "" })
 
 	baseInput := `{"deploy_env":"prod","workstream_id":"ws-dag-1","story_id":"ONS-501","repository":"ortusnova/agentic-orchestration","base_branch":"main","branch":"sortie/ONS-501","title":"Ship via V1StepRunData","require_ci":true,"auto_merge":true,"approval":{"approved_by":"reviewer@example.com","roles":["approver"],"auth_method":"oidc","audit_id":"audit-501","status":"approved"}}`
 
 	// Step 1: prepare_workspace receives {"input": <workflow input>, "parents": {}}.
 	p1 := `{"input":` + baseInput + `,"parents":{}}`
-	e.step(assignedStep(Action(EngKind, deliverable.StepPrepareWorkspace), p1))
-	waitFor(t, "prepare_workspace", func() bool { return len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 1 })
-	space := e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)[0].GetEventPayload()
+	e.Step(hatchet.ExportAssignedStep(hatchet.Action(engineering.Kind, deliverable.StepPrepareWorkspace), p1))
+	hatchet.ExportWaitFor(t, "prepare_workspace", func() bool { return len(e.EventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 1 })
+	space := e.EventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)[0].GetEventPayload()
 	assertWorkspace(t, space)
 
 	// Step 2: execute_session receives workspace under parents.prepare_workspace.
 	p2 := `{"input":` + baseInput + `,"parents":{"prepare_workspace":` + space + `}}`
-	e.step(assignedStep(Action(EngKind, deliverable.StepExecuteSession), p2))
-	waitFor(t, "execute_session", func() bool { return len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 2 })
-	session := e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)[1].GetEventPayload()
+	e.Step(hatchet.ExportAssignedStep(hatchet.Action(engineering.Kind, deliverable.StepExecuteSession), p2))
+	hatchet.ExportWaitFor(t, "execute_session", func() bool { return len(e.EventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 2 })
+	session := e.EventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)[1].GetEventPayload()
 
 	// Step 3: verify_gate receives workspace and session under parents.
 	p3 := `{"input":` + baseInput + `,"parents":{"prepare_workspace":` + space + `,"execute_session":` + session + `}}`
-	e.step(assignedStep(Action(EngKind, deliverable.StepVerifyGate), p3))
-	waitFor(t, "verify_gate", func() bool { return len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 3 })
-	gate := e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)[2].GetEventPayload()
+	e.Step(hatchet.ExportAssignedStep(hatchet.Action(engineering.Kind, deliverable.StepVerifyGate), p3))
+	hatchet.ExportWaitFor(t, "verify_gate", func() bool { return len(e.EventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 3 })
+	gate := e.EventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)[2].GetEventPayload()
 
 	// Step 4: ship_deliverable receives all three parent outputs under parents.
 	p4 := `{"input":` + baseInput + `,"parents":{"prepare_workspace":` + space + `,"execute_session":` + session + `,"verify_gate":` + gate + `}}`
-	e.step(assignedStep(Action(EngKind, deliverable.StepShipDeliverable), p4))
-	waitFor(t, "ship_deliverable", func() bool { return len(e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 4 })
+	e.Step(hatchet.ExportAssignedStep(hatchet.Action(engineering.Kind, deliverable.StepShipDeliverable), p4))
+	hatchet.ExportWaitFor(t, "ship_deliverable", func() bool { return len(e.EventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)) == 4 })
 
-	if failed := e.eventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_FAILED); len(failed) != 0 {
+	if failed := e.EventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_FAILED); len(failed) != 0 {
 		t.Fatalf("no step failed: %+v", failed)
 	}
 	scm.mu.Lock()

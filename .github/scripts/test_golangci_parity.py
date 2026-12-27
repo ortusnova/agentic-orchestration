@@ -174,6 +174,34 @@ class CheckGolangciParityTests(unittest.TestCase):
             errors = PARITY.check_module_config(root, "worker-daemon")
             self.assertTrue(any("machine-no-workclass.files drifted" in e for e in errors), errors)
 
+    def test_bypass_depguard_hatchet_protocol_encapsulation_tampering_rejected(self) -> None:
+        base = self._real_cfg("worker-daemon")
+        mutated = base.replace(
+            '            - "!**/internal/hatchetprotocol/**/*.go"\n',
+            '            - "!**/internal/hatchetprotocol/**/*.go"\n            - "!**/internal/steward/*.go"\n',
+            1,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._write_module_cfg(tmp, "worker-daemon", mutated)
+            errors = PARITY.check_module_config(root, "worker-daemon")
+            self.assertTrue(
+                any("hatchet-protocol-encapsulation.files drifted" in e for e in errors), errors
+            )
+
+    def test_bypass_depguard_hatchet_no_deliverable_tampering_rejected(self) -> None:
+        base = self._real_cfg("worker-daemon")
+        mutated = base.replace(
+            '            - "**/internal/hatchet/**/*.go"\n            - "!$test"\n',
+            '            - "**/internal/hatchet/**/*.go"\n            - "!**/internal/hatchet/actions.go"\n            - "!$test"\n',
+            1,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._write_module_cfg(tmp, "worker-daemon", mutated)
+            errors = PARITY.check_module_config(root, "worker-daemon")
+            self.assertTrue(
+                any("hatchet-no-deliverable.files drifted" in e for e in errors), errors
+            )
+
     def test_bypass_depguard_files_tampering_pkg_workclass_rejected(self) -> None:
         base = self._real_cfg("pkg/workclass")
         mutated = base.replace(

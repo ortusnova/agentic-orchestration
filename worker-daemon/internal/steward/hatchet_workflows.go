@@ -7,7 +7,6 @@ import (
 	"fmt"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
-	v1 "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/v1"
 )
 
 // Workflow and event names registered with Hatchet v1.
@@ -56,10 +55,10 @@ type WorkflowOptions struct {
 	Version     string
 }
 
-// PlannerWorkflowDefinition builds the Hatchet v1 CreateWorkflowVersionRequest
-// for planner-steward: triggered by goal updates, milestone completions, and
+// PlannerWorkflowDefinition builds the Hatchet WorkflowSpec for
+// planner-steward: triggered by goal updates, milestone completions, and
 // periodic schedules, with single-flight concurrency per planning store.
-func PlannerWorkflowDefinition(opts WorkflowOptions) *v1.CreateWorkflowVersionRequest {
+func PlannerWorkflowDefinition(opts WorkflowOptions) hatchet.WorkflowSpec {
 	cron := opts.PlannerCron
 	if cron == "" {
 		cron = DefaultPlannerCron
@@ -68,34 +67,32 @@ func PlannerWorkflowDefinition(opts WorkflowOptions) *v1.CreateWorkflowVersionRe
 	if version == "" {
 		version = "1"
 	}
-	maxRuns := int32(1)
-	strategy := v1.ConcurrencyLimitStrategy_GROUP_ROUND_ROBIN
-	workerLabels := desiredDeployEnvLabels(opts.DeployEnv)
+	workerLabels := hatchet.DeployEnvLabels(opts.DeployEnv)
 
-	return &v1.CreateWorkflowVersionRequest{
+	return hatchet.WorkflowSpec{
 		Name:          WorkflowPlannerSteward,
 		Description:   "Rung-4 planner-steward: reads goals.yaml, factory-state, and openobserve-ro to decompose active goals into deduplicated bounded child workstreams and batch arch-boundary proposals.",
 		Version:       version,
 		EventTriggers: []string{EventGoalUpdated, EventMilestoneCompleted},
 		CronTriggers:  []string{cron},
 		CronInput:     hatchet.CronInput(opts.DeployEnv),
-		ConcurrencyArr: []*v1.Concurrency{
+		Concurrency: []hatchet.ConcurrencySpec{
 			{
 				Expression:    "'planner-steward'",
-				MaxRuns:       &maxRuns,
-				LimitStrategy: &strategy,
+				MaxRuns:       1,
+				LimitStrategy: hatchet.ConcurrencyGroupRoundRobin,
 			},
 		},
-		Tasks: []*v1.CreateTaskOpts{
+		Tasks: []hatchet.TaskSpec{
 			{
-				ReadableId:   StepPlannerLoadContext,
+				ReadableID:   StepPlannerLoadContext,
 				Action:       ActionPlannerLoadContext,
 				Timeout:      "60s",
 				Retries:      2,
 				WorkerLabels: workerLabels,
 			},
 			{
-				ReadableId:   StepPlannerPlanSlices,
+				ReadableID:   StepPlannerPlanSlices,
 				Action:       ActionPlannerPlanSlices,
 				Timeout:      "60s",
 				Retries:      1,
@@ -103,7 +100,7 @@ func PlannerWorkflowDefinition(opts WorkflowOptions) *v1.CreateWorkflowVersionRe
 				WorkerLabels: workerLabels,
 			},
 			{
-				ReadableId:   StepPlannerDispatch,
+				ReadableID:   StepPlannerDispatch,
 				Action:       ActionPlannerDispatch,
 				Timeout:      "120s",
 				Retries:      1,
@@ -114,10 +111,10 @@ func PlannerWorkflowDefinition(opts WorkflowOptions) *v1.CreateWorkflowVersionRe
 	}
 }
 
-// SpecWorkflowDefinition builds the Hatchet v1 CreateWorkflowVersionRequest for
-// spec-steward: triggered by pr.merged, release.promoted, and periodic hygiene
-// schedules, with single-flight concurrency to prevent racing hygiene PRs.
-func SpecWorkflowDefinition(opts WorkflowOptions) *v1.CreateWorkflowVersionRequest {
+// SpecWorkflowDefinition builds the Hatchet WorkflowSpec for spec-steward:
+// triggered by pr.merged, release.promoted, and periodic hygiene schedules,
+// with single-flight concurrency to prevent racing hygiene PRs.
+func SpecWorkflowDefinition(opts WorkflowOptions) hatchet.WorkflowSpec {
 	cron := opts.SpecCron
 	if cron == "" {
 		cron = DefaultSpecCron
@@ -126,34 +123,32 @@ func SpecWorkflowDefinition(opts WorkflowOptions) *v1.CreateWorkflowVersionReque
 	if version == "" {
 		version = "1"
 	}
-	maxRuns := int32(1)
-	strategy := v1.ConcurrencyLimitStrategy_GROUP_ROUND_ROBIN
-	workerLabels := desiredDeployEnvLabels(opts.DeployEnv)
+	workerLabels := hatchet.DeployEnvLabels(opts.DeployEnv)
 
-	return &v1.CreateWorkflowVersionRequest{
+	return hatchet.WorkflowSpec{
 		Name:          WorkflowSpecSteward,
 		Description:   "Rung-4 spec-steward: reacts to pr.merged, release.promoted, and hygiene schedules to tick verified tasks.md checkboxes, archive delivered changes, and triage stale/superseded specs without mutating decisions or keys.yaml.",
 		Version:       version,
 		EventTriggers: []string{EventPRMerged, EventReleasePromoted},
 		CronTriggers:  []string{cron},
 		CronInput:     hatchet.CronInput(opts.DeployEnv),
-		ConcurrencyArr: []*v1.Concurrency{
+		Concurrency: []hatchet.ConcurrencySpec{
 			{
 				Expression:    "'spec-steward'",
-				MaxRuns:       &maxRuns,
-				LimitStrategy: &strategy,
+				MaxRuns:       1,
+				LimitStrategy: hatchet.ConcurrencyGroupRoundRobin,
 			},
 		},
-		Tasks: []*v1.CreateTaskOpts{
+		Tasks: []hatchet.TaskSpec{
 			{
-				ReadableId:   StepSpecInspectStore,
+				ReadableID:   StepSpecInspectStore,
 				Action:       ActionSpecInspectStore,
 				Timeout:      "60s",
 				Retries:      2,
 				WorkerLabels: workerLabels,
 			},
 			{
-				ReadableId:   StepSpecComputeHygiene,
+				ReadableID:   StepSpecComputeHygiene,
 				Action:       ActionSpecComputeHygiene,
 				Timeout:      "60s",
 				Retries:      1,
@@ -161,7 +156,7 @@ func SpecWorkflowDefinition(opts WorkflowOptions) *v1.CreateWorkflowVersionReque
 				WorkerLabels: workerLabels,
 			},
 			{
-				ReadableId:   StepSpecOpenHygienePR,
+				ReadableID:   StepSpecOpenHygienePR,
 				Action:       ActionSpecOpenHygienePR,
 				Timeout:      "120s",
 				Retries:      1,
@@ -172,36 +167,16 @@ func SpecWorkflowDefinition(opts WorkflowOptions) *v1.CreateWorkflowVersionReque
 	}
 }
 
-func desiredDeployEnvLabels(deployEnv string) map[string]*v1.DesiredWorkerLabels {
-	if deployEnv == "" {
-		return nil
-	}
-	strVal := deployEnv
-	required := true
-	comp := v1.WorkerLabelComparator_EQUAL
-	return map[string]*v1.DesiredWorkerLabels{
-		"deploy_env": {
-			StrValue:   &strVal,
-			Required:   &required,
-			Comparator: &comp,
-		},
-	}
-}
-
 // RegisterWorkflows registers both planner-steward and spec-steward workflow
-// versions with the Hatchet engine via v1.AdminService.PutWorkflow.
-func RegisterWorkflows(ctx context.Context, svc *hatchet.Services, opts WorkflowOptions) error {
-	if svc == nil {
-		return errors.New("steward: hatchet services is nil")
+// versions with the Hatchet engine via reg.PutWorkflow.
+func RegisterWorkflows(ctx context.Context, reg hatchet.WorkflowRegistrar, opts WorkflowOptions) error {
+	if reg == nil {
+		return errors.New("steward: hatchet workflow registrar is nil")
 	}
-	admin, err := svc.AdminService()
-	if err != nil {
-		return err
-	}
-	if _, err := admin.PutWorkflow(ctx, PlannerWorkflowDefinition(opts)); err != nil {
+	if _, err := reg.PutWorkflow(ctx, PlannerWorkflowDefinition(opts)); err != nil {
 		return fmt.Errorf("steward: register %s workflow: %w", WorkflowPlannerSteward, err)
 	}
-	if _, err := admin.PutWorkflow(ctx, SpecWorkflowDefinition(opts)); err != nil {
+	if _, err := reg.PutWorkflow(ctx, SpecWorkflowDefinition(opts)); err != nil {
 		return fmt.Errorf("steward: register %s workflow: %w", WorkflowSpecSteward, err)
 	}
 	return nil

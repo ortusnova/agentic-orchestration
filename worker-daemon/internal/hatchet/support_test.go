@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"testing"
 	"time"
@@ -15,6 +16,35 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
 )
+
+const (
+	EngKind                  = "engineering"
+	testStepPrepareWorkspace = "prepare_workspace"
+)
+
+var StepActions = []string{
+	"prepare_workspace",
+	"execute_session",
+	"verify_gate",
+	"ship_deliverable",
+}
+
+func discardLogger() *slog.Logger {
+	return slog.New(slog.DiscardHandler)
+}
+
+func envelopeF(t testing.TB, input string) string {
+	t.Helper()
+	s, err := EncodeEnvelope(StepEnvelope{
+		WorkstreamID: "ws-eng-99",
+		DeployEnv:    "prod",
+		Input:        json.RawMessage(input),
+	})
+	if err != nil {
+		t.Fatalf("EncodeEnvelope: %v", err)
+	}
+	return s
+}
 
 func snapOn(cpus int, memGiB float64) hostinfo.Snapshot {
 	return hostinfo.Snapshot{OS: "linux", Arch: "amd64", CPUs: float64(cpus), MemTotalGiB: memGiB, MemAvailableGiB: memGiB / 2, DiskAvailableGiB: 100}

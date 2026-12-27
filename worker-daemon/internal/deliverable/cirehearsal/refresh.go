@@ -14,7 +14,6 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
-	v1 "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/v1"
 )
 
 const (
@@ -417,14 +416,14 @@ func RefreshSteps(runner *RefreshRunner) ([]hatchet.Step, error) {
 	}, nil
 }
 
-// RefreshWorkflowDefinition constructs the Hatchet v1 workflow declaration for
+// RefreshWorkflowDefinition constructs the Hatchet workflow declaration for
 // "warm-baseline-refresh" with server-side single-flight concurrency per
 // (deploy_env, worker_id, target_os_layer_hash) so HA ao-control replicas and
 // manual triggers never stack duplicate refreshes on the same worker.
-func RefreshWorkflowDefinition(deployEnv string) (*v1.CreateWorkflowVersionRequest, error) {
+func RefreshWorkflowDefinition(deployEnv string) (hatchet.WorkflowSpec, error) {
 	env := strings.TrimSpace(deployEnv)
 	if env == "" {
-		return nil, fmt.Errorf("%w: deploy_env is required for refresh workflow definition", ErrInvalidInput)
+		return hatchet.WorkflowSpec{}, fmt.Errorf("%w: deploy_env is required for refresh workflow definition", ErrInvalidInput)
 	}
 	req := hatchet.StepRequirements{
 		DeployEnv: env,
@@ -432,57 +431,46 @@ func RefreshWorkflowDefinition(deployEnv string) (*v1.CreateWorkflowVersionReque
 		Backend:   hatchet.BackendSmolvm,
 	}
 	if err := req.Validate(); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrInvalidInput, err)
+		return hatchet.WorkflowSpec{}, fmt.Errorf("%w: %w", ErrInvalidInput, err)
 	}
-	// Remove pressure_gate_open=true hard requirement? Keep it so Hatchet does
-	// not schedule heavy 28 GiB baseline rebuilds onto a critically stalled host.
-	maxRuns := int32(1)
-	cancelNewest := v1.ConcurrencyLimitStrategy_CANCEL_NEWEST
 	concKey := fmt.Sprintf("'%s:' + input.worker_id + ':' + input.target_os_layer_hash", env)
-	scheduleTimeout := DefaultScheduleTimeout
-	backoffFactor := DefaultBackoffFactor
-	backoffMaxSeconds := DefaultBackoffMaxSeconds
 
-	return &v1.CreateWorkflowVersionRequest{
+	return hatchet.WorkflowSpec{
 		Name:          RefreshWorkflowName,
 		Description:   "Slot-bounded worker-coordinated warm nested-VM baseline refresh with server-side single-flight deduplication.",
 		EventTriggers: []string{"ci.baseline.refresh.requested"},
-		ConcurrencyArr: []*v1.Concurrency{
+		Concurrency: []hatchet.ConcurrencySpec{
 			{
 				Expression:    concKey,
-				MaxRuns:       &maxRuns,
-				LimitStrategy: &cancelNewest,
+				MaxRuns:       1,
+				LimitStrategy: hatchet.ConcurrencyCancelNewest,
 			},
 		},
-		Tasks: []*v1.CreateTaskOpts{
+		Tasks: []hatchet.TaskSpec{
 			{
-				ReadableId:        StepRefreshBaseline,
+				ReadableID:        StepRefreshBaseline,
 				Action:            RefreshActionName(StepRefreshBaseline),
 				Timeout:           "90m",
-				ScheduleTimeout:   &scheduleTimeout,
+				ScheduleTimeout:   DefaultScheduleTimeout,
 				Retries:           2,
-				BackoffFactor:     &backoffFactor,
-				BackoffMaxSeconds: &backoffMaxSeconds,
-				WorkerLabels:      req.DesiredWorkerLabels(),
+				BackoffFactor:     DefaultBackoffFactor,
+				BackoffMaxSeconds: DefaultBackoffMaxSeconds,
+				WorkerLabels:      req.DesiredLabels(),
 			},
 		},
 	}, nil
 }
 
-// RegisterRefreshWorkflow publishes warm-baseline-refresh via v1.AdminService.PutWorkflow.
-func RegisterRefreshWorkflow(ctx context.Context, svc *hatchet.Services, deployEnv string) (*v1.CreateWorkflowVersionResponse, error) {
-	if svc == nil {
-		return nil, errors.New("cirehearsal: hatchet services is required")
+// RegisterRefreshWorkflow publishes warm-baseline-refresh via reg.PutWorkflow.
+func RegisterRefreshWorkflow(ctx context.Context, reg hatchet.WorkflowRegistrar, deployEnv string) (hatchet.WorkflowVersion, error) {
+	if reg == nil {
+		return hatchet.WorkflowVersion{}, errors.New("cirehearsal: hatchet workflow registrar is required")
 	}
 	def, err := RefreshWorkflowDefinition(deployEnv)
 	if err != nil {
-		return nil, err
+		return hatchet.WorkflowVersion{}, err
 	}
-	admin, err := svc.AdminService()
-	if err != nil {
-		return nil, err
-	}
-	return admin.PutWorkflow(ctx, def)
+	return reg.PutWorkflow(ctx, def)
 }
 
 func decodeRefreshInput(in hatchet.StepInput, defaultDeployEnv, defaultBaseline string) (RefreshInput, error) {

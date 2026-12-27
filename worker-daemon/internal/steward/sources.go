@@ -21,7 +21,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
-	events "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/events/contracts"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 )
 
 // ChangeSnapshot describes an active or archived OpenSpec change in a
@@ -1277,11 +1277,9 @@ func (m *MemoryOperatorInbox) SubmitProposalBatch(_ context.Context, batch Inbox
 	}, nil
 }
 
-// EventPusher is the subset of *hatchet.Services needed to publish Hatchet
-// events.
-type EventPusher interface {
-	PushEvent(ctx context.Context, key string, payload any) (*events.Event, error)
-}
+// EventPusher is the protobuf-free subset of *hatchet.Services needed to
+// publish Hatchet events.
+type EventPusher = hatchet.EventEmitter
 
 // EventOperatorInbox publishes arch-boundary proposal batches to Hatchet's
 // EventsService under EventKey (default: "operator.inbox.proposal_batch").
@@ -1299,7 +1297,7 @@ func (e *EventOperatorInbox) SubmitProposalBatch(ctx context.Context, batch Inbo
 	if key == "" {
 		key = "operator.inbox.proposal_batch"
 	}
-	if _, err := e.Events.PushEvent(ctx, key, batch); err != nil {
+	if _, err := e.Events.EmitEvent(ctx, key, batch); err != nil {
 		return InboxBatchReceipt{}, err
 	}
 	return InboxBatchReceipt{

@@ -16,16 +16,12 @@ import (
 	"sync"
 	"time"
 
-	"google.golang.org/grpc"
-
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/ops"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
-	events "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/events/contracts"
-	v1 "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/v1"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/releasesteward"
@@ -374,7 +370,7 @@ func LoadRunnerConfigFiles(workflowsPath, releaseStewardPath, workClassesPath st
 type RunnerDependencies struct {
 	HTTPClient     *http.Client
 	TLS            *tls.Config
-	DialOptions    []grpc.DialOption
+	Transport      *hatchet.DialConfig
 	Probe          hostinfo.Probe
 	Log            *slog.Logger
 	Clock          func() time.Time
@@ -862,13 +858,12 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 	if !deps.SkipWorkerInit && wfCfg.Hatchet.URL != "" && wfCfg.Hatchet.TokenFile != "" {
 		wCfg := buildWorkerConfig(wfCfg)
 		w, err := hatchet.NewWorker(hatchet.Options{
-			Config:       wCfg,
-			Registry:     hatchetReg,
-			Deliverables: deliverables,
-			Probe:        deps.Probe,
-			Log:          log,
-			TLS:          tlsCfg,
-			DialOptions:  deps.DialOptions,
+			Config:    wCfg,
+			Registry:  hatchetReg,
+			Probe:     deps.Probe,
+			Log:       log,
+			TLS:       tlsCfg,
+			Transport: deps.Transport,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("steward: build Hatchet worker: %w", err)
@@ -958,12 +953,12 @@ func (s *workerHatchetServices) TriggerWorkflow(ctx context.Context, name string
 	return svc.TriggerWorkflow(ctx, name, input)
 }
 
-func (s *workerHatchetServices) PushEvent(ctx context.Context, key string, payload any) (*events.Event, error) {
+func (s *workerHatchetServices) EmitEvent(ctx context.Context, key string, payload any) (hatchet.EmittedEvent, error) {
 	svc, err := s.services()
 	if err != nil {
-		return nil, err
+		return hatchet.EmittedEvent{}, err
 	}
-	return svc.PushEvent(ctx, key, payload)
+	return svc.EmitEvent(ctx, key, payload)
 }
 
 // Workflows returns the ordered list of enabled steward workflow names.
@@ -1007,10 +1002,10 @@ func (r *Runner) DryRun(workflow string) bool {
 
 // RegisterWorkflows publishes all enabled steward workflow definitions
 // (ops-triage, ops-repair, release-steward, spec-steward, planner-steward) to
-// Hatchet via v1.AdminService.PutWorkflow.
-func (r *Runner) RegisterWorkflows(ctx context.Context, admin v1.AdminServiceClient) ([]string, error) {
-	if admin == nil {
-		return nil, errors.New("steward: hatchet admin client is required")
+// Hatchet via reg.PutWorkflow.
+func (r *Runner) RegisterWorkflows(ctx context.Context, reg hatchet.WorkflowRegistrar) ([]string, error) {
+	if reg == nil {
+		return nil, errors.New("steward: hatchet workflow registrar is required")
 	}
 	wfOpts := WorkflowOptions{
 		DeployEnv:   r.cfg.Workflows.DeployEnv,
@@ -1021,7 +1016,7 @@ func (r *Runner) RegisterWorkflows(ctx context.Context, admin v1.AdminServiceCli
 	var registered []string
 	for _, wfName := range r.workflows {
 		var (
-			def *v1.CreateWorkflowVersionRequest
+			def hatchet.WorkflowSpec
 			err error
 		)
 		switch wfName {
@@ -1050,7 +1045,7 @@ func (r *Runner) RegisterWorkflows(ctx context.Context, admin v1.AdminServiceCli
 		default:
 			return registered, fmt.Errorf("steward: unknown workflow %q", wfName)
 		}
-		if _, err := admin.PutWorkflow(ctx, def); err != nil {
+		if _, err := reg.PutWorkflow(ctx, def); err != nil {
 			return registered, fmt.Errorf("steward: register %s workflow: %w", wfName, err)
 		}
 		registered = append(registered, wfName)
@@ -1065,26 +1060,19 @@ func (r *Runner) RegisterOnStart() bool {
 }
 
 // RegisterWorkflowsOnWorker connects w if needed and publishes all enabled
-// steward workflow definitions via Hatchet v1.AdminService.
+// steward workflow definitions via Hatchet WorkflowRegistrar.
 func (r *Runner) RegisterWorkflowsOnWorker(ctx context.Context, w *hatchet.Worker) ([]string, error) {
 	if w == nil {
 		return nil, errors.New("steward: hatchet worker is required")
 	}
 	connectedHere := false
-	if w.Conn() == nil {
+	if !w.Connected() {
 		if err := w.Connect(ctx); err != nil {
 			return nil, err
 		}
 		connectedHere = true
 	}
-	admin, err := w.Services().AdminService()
-	if err != nil {
-		if connectedHere {
-			_ = w.CloseConn()
-		}
-		return nil, fmt.Errorf("steward: acquire hatchet admin service: %w", err)
-	}
-	regNames, err := r.RegisterWorkflows(ctx, admin)
+	regNames, err := r.RegisterWorkflows(ctx, w.Services())
 	if err != nil {
 		if connectedHere {
 			_ = w.CloseConn()

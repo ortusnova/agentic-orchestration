@@ -113,6 +113,7 @@ impl.Bind(ref.component("worker_deliverables")) {
         impl.glob("worker-daemon/internal/deliverable/ops/*.go"),
         impl.glob("worker-daemon/internal/deliverable/support/*.go"),
         impl.glob("worker-daemon/internal/hatchet/*.go"),
+        impl.glob("worker-daemon/internal/hatchet/hatchettest/*.go"),
         impl.glob("worker-daemon/internal/hatchetprotocol/*.go"),
         impl.glob("worker-daemon/internal/hatchetprotocol/engine/dispatcher/contracts/*.go"),
         impl.glob("worker-daemon/internal/hatchetprotocol/engine/events/contracts/*.go"),

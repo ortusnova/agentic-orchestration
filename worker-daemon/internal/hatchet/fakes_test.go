@@ -1,16 +1,16 @@
-package hatchet
+package hatchet_test
 
 import (
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"strings"
 	"sync"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/engineering"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 )
 
 // engineeringSpec and engineeringPullRequest alias the engineering adapter's
@@ -74,15 +74,6 @@ func (a *engineeringAdapterForTest) done(i int) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return len(a.order) > i
-}
-
-func (a *engineeringAdapterForTest) output(i int) string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	if i >= len(a.outputs) {
-		return ""
-	}
-	return a.outputs[i]
 }
 
 // spec reads the step input a test sent.
@@ -160,7 +151,7 @@ type testT interface {
 
 func envelopeF(t testT, input string) string {
 	t.Helper()
-	s, err := EncodeEnvelope(StepEnvelope{
+	s, err := hatchet.EncodeEnvelope(hatchet.StepEnvelope{
 		WorkstreamID: "ws-eng-99",
 		DeployEnv:    "prod",
 		Input:        json.RawMessage(input),
@@ -192,8 +183,4 @@ func withKey(input, key string, value any) string {
 	return string(b)
 }
 
-func deliverableSteps() []string { return StepActions }
-
-func discardLogger() *slog.Logger {
-	return slog.New(slog.DiscardHandler)
-}
+func deliverableSteps() []string { return deliverable.StepActions }

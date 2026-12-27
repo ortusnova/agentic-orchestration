@@ -13,7 +13,6 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
-	v1 "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/v1"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine"
 )
 
@@ -229,30 +228,30 @@ func TestWorkerLackingPackOrBaselineIsRefusedFailClosed(t *testing.T) {
 			t.Fatalf("unexpected workflow definition: %+v", def)
 		}
 		lbls := def.Tasks[0].WorkerLabels
-		check := func(key, wantVal string, wantComp v1.WorkerLabelComparator) {
+		check := func(key, wantVal string, wantComp hatchet.LabelComparator) {
 			t.Helper()
 			got, ok := lbls[key]
-			if !ok || !got.GetRequired() || got.GetStrValue() != wantVal || got.GetComparator() != wantComp {
+			if !ok || !got.Required || got.StringVal() != wantVal || got.Comparator != wantComp {
 				t.Fatalf("WorkerLabels[%q] = %+v, want required str=%q comp=%v", key, got, wantVal, wantComp)
 			}
 		}
-		check("deploy_env", "prod", v1.WorkerLabelComparator_EQUAL)
-		check("nested", "true", v1.WorkerLabelComparator_EQUAL)
-		check("backend", hatchet.BackendSmolvm, v1.WorkerLabelComparator_EQUAL)
-		check("pack_sandbox_smolmachine", "true", v1.WorkerLabelComparator_EQUAL)
-		check("baseline_ci_base", "compat-v2", v1.WorkerLabelComparator_EQUAL)
-		check("baseline_ci_base_state", hatchet.BaselineStateFresh, v1.WorkerLabelComparator_EQUAL)
-		check("pressure_gate_open", "true", v1.WorkerLabelComparator_EQUAL)
-		if def.Tasks[0].GetScheduleTimeout() != "30m" {
-			t.Fatalf("ScheduleTimeout = %q, want 30m", def.Tasks[0].GetScheduleTimeout())
+		check("deploy_env", "prod", hatchet.LabelEqual)
+		check("nested", "true", hatchet.LabelEqual)
+		check("backend", hatchet.BackendSmolvm, hatchet.LabelEqual)
+		check("pack_sandbox_smolmachine", "true", hatchet.LabelEqual)
+		check("baseline_ci_base", "compat-v2", hatchet.LabelEqual)
+		check("baseline_ci_base_state", hatchet.BaselineStateFresh, hatchet.LabelEqual)
+		check("pressure_gate_open", "true", hatchet.LabelEqual)
+		if def.Tasks[0].ScheduleTimeout != "30m" {
+			t.Fatalf("ScheduleTimeout = %q, want 30m", def.Tasks[0].ScheduleTimeout)
 		}
 
 		checkSoftInt := func(key string, wantVal, wantWeight int32) {
 			t.Helper()
 			got, ok := lbls[key]
-			if !ok || got.Required == nil || *got.Required || got.IntValue == nil || *got.IntValue != wantVal ||
-				got.GetComparator() != v1.WorkerLabelComparator_GREATER_THAN_OR_EQUAL ||
-				got.Weight == nil || *got.Weight != wantWeight {
+			if !ok || got.Required || got.IntValue == nil || *got.IntValue != wantVal ||
+				got.Comparator != hatchet.LabelGreaterThanOrEqual ||
+				got.Weight != wantWeight {
 				t.Fatalf("WorkerLabels[%q] = %+v, want soft required=false int=%d comp=GTE weight=%d", key, got, wantVal, wantWeight)
 			}
 		}
@@ -267,23 +266,23 @@ func TestWorkerLackingPackOrBaselineIsRefusedFailClosed(t *testing.T) {
 		if res := hatchet.Match(smallWorker, StepRequirements("prod", DefaultPack, DefaultBaseline, "compat-v2")); !res.Allowed {
 			t.Fatalf("smaller nested worker must remain eligible for overflow: %+v", res)
 		}
-		if def.Tasks[0].GetTimeout() != "75m" {
-			t.Fatalf("Timeout = %q, want 75m", def.Tasks[0].GetTimeout())
+		if def.Tasks[0].Timeout != "75m" {
+			t.Fatalf("Timeout = %q, want 75m", def.Tasks[0].Timeout)
 		}
-		if def.Tasks[0].GetScheduleTimeout() != DefaultScheduleTimeout {
-			t.Fatalf("ScheduleTimeout = %q, want %s", def.Tasks[0].GetScheduleTimeout(), DefaultScheduleTimeout)
+		if def.Tasks[0].ScheduleTimeout != DefaultScheduleTimeout {
+			t.Fatalf("ScheduleTimeout = %q, want %s", def.Tasks[0].ScheduleTimeout, DefaultScheduleTimeout)
 		}
-		if def.Tasks[0].GetRetries() != DefaultRetries {
-			t.Fatalf("Retries = %d, want %d", def.Tasks[0].GetRetries(), DefaultRetries)
+		if def.Tasks[0].Retries != DefaultRetries {
+			t.Fatalf("Retries = %d, want %d", def.Tasks[0].Retries, DefaultRetries)
 		}
-		if def.Tasks[0].GetBackoffFactor() != DefaultBackoffFactor || def.Tasks[0].GetBackoffMaxSeconds() != DefaultBackoffMaxSeconds {
+		if def.Tasks[0].BackoffFactor != DefaultBackoffFactor || def.Tasks[0].BackoffMaxSeconds != DefaultBackoffMaxSeconds {
 			t.Fatalf("Backoff = (%v, %d), want (%v, %d)",
-				def.Tasks[0].GetBackoffFactor(), def.Tasks[0].GetBackoffMaxSeconds(),
+				def.Tasks[0].BackoffFactor, def.Tasks[0].BackoffMaxSeconds,
 				DefaultBackoffFactor, DefaultBackoffMaxSeconds)
 		}
-		if len(def.ConcurrencyArr) != 1 || def.ConcurrencyArr[0].GetExpression() != "'prod:' + input.repository + ':' + input.head_sha" ||
-			def.ConcurrencyArr[0].GetLimitStrategy() != v1.ConcurrencyLimitStrategy_CANCEL_NEWEST {
-			t.Fatalf("unexpected ConcurrencyArr: %+v", def.ConcurrencyArr)
+		if len(def.Concurrency) != 1 || def.Concurrency[0].Expression != "'prod:' + input.repository + ':' + input.head_sha" ||
+			def.Concurrency[0].LimitStrategy != hatchet.ConcurrencyCancelNewest {
+			t.Fatalf("unexpected Concurrency: %+v", def.Concurrency)
 		}
 	})
 }

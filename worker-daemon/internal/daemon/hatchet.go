@@ -19,10 +19,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
-
 	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
@@ -126,8 +122,8 @@ type EngineeringOptions struct {
 type HatchetWorkerOptions struct {
 	// Probe reads the host; nil reads the real one.
 	Probe hostinfo.Probe
-	// DialOptions replace the worker's dial options, for an in-process test.
-	DialOptions []grpc.DialOption
+	// Transport replaces the worker's transport options, for an in-process test.
+	Transport *hatchet.DialConfig
 	// TLS is the Pomerium client TLS; nil builds it from the configuration.
 	TLS *tls.Config
 	// Log receives the runtime's diagnostics.
@@ -244,7 +240,7 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	if err := deliverables.Register(adapter); err != nil {
 		return nil, err
 	}
-	steps, err := hatchet.EngineerSteps(deliverables)
+	steps, err := engineering.Steps(deliverables)
 	if err != nil {
 		return nil, err
 	}
@@ -477,11 +473,10 @@ func NewHatchetRuntimeWith(cfg config.Config, opt EngineeringOptions, wopt Hatch
 	worker, err = hatchet.NewWorker(hatchet.Options{
 		Config:          cfg,
 		Registry:        registry,
-		Deliverables:    deliverables,
 		Probe:           wopt.Probe,
 		Log:             log,
 		TLS:             tlsConfig,
-		DialOptions:     wopt.DialOptions,
+		Transport:       wopt.Transport,
 		RunningJobs:     wopt.RunningJobs,
 		PressureGate:    wopt.PressureGate,
 		OnPressureYield: onPressureYield,
@@ -534,31 +529,31 @@ func (r *HatchetRuntime) Run(ctx context.Context) error {
 	}
 	if r.deployEnv != "" {
 		if r.Engineering != nil {
-			if err := r.registerCoreWorkflow(ctx, hatchet.EngineeringWorkflowName, func(svc *hatchet.Services) error {
-				_, err := hatchet.RegisterEngineeringWorkflow(ctx, svc, r.deployEnv)
+			if err := r.registerCoreWorkflow(ctx, engineering.WorkflowName, func(svc *hatchet.Services) error {
+				_, err := engineering.RegisterWorkflow(ctx, svc, r.deployEnv)
 				return err
 			}); err != nil {
 				return err
 			}
 			if r.backend != "" {
-				wfName := hatchet.EngineeringWorkflowNameForBackend(r.backend)
+				wfName := engineering.WorkflowNameForBackend(r.backend)
 				if err := r.registerCoreWorkflow(ctx, wfName, func(svc *hatchet.Services) error {
-					_, err := hatchet.RegisterEngineeringWorkflowForBackend(ctx, svc, r.deployEnv, r.backend)
+					_, err := engineering.RegisterWorkflowForBackend(ctx, svc, r.deployEnv, r.backend)
 					return err
 				}); err != nil {
 					return err
 				}
 			}
-			if err := r.registerCoreWorkflow(ctx, hatchet.ResearchWorkflowName, func(svc *hatchet.Services) error {
-				_, err := hatchet.RegisterResearchWorkflow(ctx, svc, r.deployEnv)
+			if err := r.registerCoreWorkflow(ctx, engineering.ResearchWorkflowName, func(svc *hatchet.Services) error {
+				_, err := engineering.RegisterResearchWorkflow(ctx, svc, r.deployEnv)
 				return err
 			}); err != nil {
 				return err
 			}
 			if r.backend != "" {
-				wfName := hatchet.ResearchWorkflowNameForBackend(r.backend)
+				wfName := engineering.ResearchWorkflowNameForBackend(r.backend)
 				if err := r.registerCoreWorkflow(ctx, wfName, func(svc *hatchet.Services) error {
-					_, err := hatchet.RegisterResearchWorkflowForBackend(ctx, svc, r.deployEnv, r.backend)
+					_, err := engineering.RegisterResearchWorkflowForBackend(ctx, svc, r.deployEnv, r.backend)
 					return err
 				}); err != nil {
 					return err
@@ -567,33 +562,21 @@ func (r *HatchetRuntime) Run(ctx context.Context) error {
 		}
 		if r.Content != nil {
 			if err := r.registerCoreWorkflow(ctx, content.WorkflowName, func(svc *hatchet.Services) error {
-				admin, err := svc.AdminService()
-				if err != nil {
-					return err
-				}
-				return content.RegisterWorkflow(ctx, admin)
+				return content.RegisterWorkflow(ctx, svc)
 			}); err != nil {
 				return err
 			}
 		}
 		if r.Support != nil {
 			if err := r.registerCoreWorkflow(ctx, support.WorkflowSupport, func(svc *hatchet.Services) error {
-				admin, err := svc.AdminService()
-				if err != nil {
-					return err
-				}
-				return support.RegisterWorkflows(ctx, admin)
+				return support.RegisterWorkflows(ctx, svc)
 			}); err != nil {
 				return err
 			}
 		}
 		if r.Ops != nil && r.Steward == nil {
 			if err := r.registerCoreWorkflow(ctx, ops.WorkflowTriage, func(svc *hatchet.Services) error {
-				admin, err := svc.AdminService()
-				if err != nil {
-					return err
-				}
-				return ops.RegisterWorkflows(ctx, admin)
+				return ops.RegisterWorkflows(ctx, svc)
 			}); err != nil {
 				return err
 			}
@@ -652,13 +635,13 @@ func (r *HatchetRuntime) Run(ctx context.Context) error {
 }
 
 func (r *HatchetRuntime) registerCoreWorkflow(ctx context.Context, workflowName string, registerFn func(*hatchet.Services) error) error {
-	if r.Worker.Conn() == nil {
+	if !r.Worker.Connected() {
 		if err := r.Worker.Connect(ctx); err != nil {
 			return err
 		}
 	}
 	if err := registerFn(r.Worker.Services()); err != nil {
-		if status.Code(err) == codes.Unimplemented {
+		if hatchet.IsUnimplemented(err) {
 			if r.log != nil {
 				r.log.Warn("hatchet engine does not implement AdminService.PutWorkflow; skipping workflow registration",
 					slog.String("workflow", workflowName))

@@ -12,19 +12,11 @@ import (
 	"testing"
 	"time"
 
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/credentials"
-	"google.golang.org/grpc/metadata"
-	"google.golang.org/grpc/peer"
-	"google.golang.org/grpc/status"
-
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/cirehearsal"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/engineering"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/fakecp"
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
-	dispatcher "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/dispatcher/contracts"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/interactive"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/machine/fakemachine"
@@ -32,67 +24,6 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/releasesteward"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/steward"
 )
-
-func (e *hatchetEngine) Register(ctx context.Context, req *dispatcher.WorkerRegisterRequest) (*dispatcher.WorkerRegisterResponse, error) {
-	if err := e.auth(ctx); err != nil {
-		return nil, err
-	}
-	e.mu.Lock()
-	e.registers++
-	e.mu.Unlock()
-	return &dispatcher.WorkerRegisterResponse{TenantId: "tenant-prod", WorkerId: "w-" + req.GetWorkerName()}, nil
-}
-
-func (e *hatchetEngine) ListenV2(req *dispatcher.WorkerListenRequest, stream dispatcher.Dispatcher_ListenV2Server) error {
-	if err := e.auth(stream.Context()); err != nil {
-		return err
-	}
-	if req.GetWorkerId() == "" {
-		return status.Error(codes.InvalidArgument, "invalid worker ID format: empty")
-	}
-	<-stream.Context().Done()
-	return nil
-}
-
-func (e *hatchetEngine) Heartbeat(ctx context.Context, _ *dispatcher.HeartbeatRequest) (*dispatcher.HeartbeatResponse, error) {
-	if err := e.auth(ctx); err != nil {
-		return nil, err
-	}
-	e.mu.Lock()
-	e.beats++
-	e.mu.Unlock()
-	return &dispatcher.HeartbeatResponse{}, nil
-}
-
-func (e *hatchetEngine) Unsubscribe(context.Context, *dispatcher.WorkerUnsubscribeRequest) (*dispatcher.WorkerUnsubscribeResponse, error) {
-	return &dispatcher.WorkerUnsubscribeResponse{}, nil
-}
-
-// auth requires the Pomerium client certificate and the tenant's token.
-func (e *hatchetEngine) auth(ctx context.Context) error {
-	p, ok := peer.FromContext(ctx)
-	if !ok {
-		return status.Error(codes.Unauthenticated, "no peer")
-	}
-	info, ok := p.AuthInfo.(credentials.TLSInfo)
-	if !ok || len(info.State.VerifiedChains) == 0 {
-		return status.Error(codes.Unauthenticated, "a client certificate is required")
-	}
-	md, _ := metadata.FromIncomingContext(ctx)
-	if got := md.Get("authorization"); len(got) != 1 || got[0] != "Bearer "+e.token {
-		return status.Error(codes.Unauthenticated, "the token is required")
-	}
-	e.mu.Lock()
-	e.sans = append(e.sans, info.State.PeerCertificates[0].Subject.CommonName)
-	e.mu.Unlock()
-	return nil
-}
-
-func (e *hatchetEngine) counts() (int, int) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	return e.registers, e.beats
-}
 
 // parseConfig parses a test's configuration document.
 func parseConfig(t *testing.T, doc map[string]any) config.Config {
@@ -200,10 +131,8 @@ func TestDaemonRunsHatchetWorkerWhenConfigured(t *testing.T) {
 	if r.Worker.WorkerID() != "w-worker-gpu-1" {
 		t.Fatalf("the worker is registered: %q", r.Worker.WorkerID())
 	}
-	engine.mu.Lock()
-	defer engine.mu.Unlock()
-	if len(engine.sans) == 0 || engine.sans[0] != "worker-gpu-1" {
-		t.Fatalf("every RPC carries the client certificate: %v", engine.sans)
+	if sans := engine.peerCommonNames(); len(sans) == 0 || sans[0] != "worker-gpu-1" {
+		t.Fatalf("every RPC carries the client certificate: %v", sans)
 	}
 }
 
@@ -594,8 +523,8 @@ func TestNewDefaultHatchetRuntimeRegistersCIRehearsalSteps(t *testing.T) {
 	go func() { done <- r.Run(ctx) }()
 
 	wantWorkflows := []string{
-		hatchet.EngineeringWorkflowName,
-		hatchet.ResearchWorkflowName,
+		engineering.WorkflowName,
+		engineering.ResearchWorkflowName,
 		interactive.WorkflowNamespace,
 		cirehearsal.WorkflowName,
 	}
@@ -626,13 +555,11 @@ func TestNewDefaultHatchetRuntimeRegistersCIRehearsalSteps(t *testing.T) {
 	// Contract: every action advertised by the worker MUST belong to a workflow
 	// published via PutWorkflow during startup.
 	registeredActions := map[string]bool{}
-	engine.mu.Lock()
-	for _, wf := range engine.putWorkflow {
-		for _, task := range wf.GetTasks() {
-			registeredActions[task.GetAction()] = true
+	for _, wf := range engine.srv.RegisteredWorkflows() {
+		for _, task := range wf.Tasks {
+			registeredActions[task.Action] = true
 		}
 	}
-	engine.mu.Unlock()
 	for _, act := range r.Worker.Actions() {
 		if !registeredActions[act] {
 			t.Fatalf("worker advertised action %q, but HatchetRuntime.Run never published a workflow containing it (published=%v)", act, registeredActions)

@@ -130,6 +130,39 @@ EXPECTED_DEPGUARD_RULES: dict[str, dict[str, dict[str, Any]]] = {
                 }
             ),
         },
+        "hatchet-protocol-encapsulation": {
+            "keys": frozenset({"files", "deny"}),
+            "files": frozenset(
+                {
+                    "**/*.go",
+                    "!**/internal/hatchet/*.go",
+                    "!**/internal/hatchet/**/*.go",
+                    "!**/internal/hatchetprotocol/*.go",
+                    "!**/internal/hatchetprotocol/**/*.go",
+                }
+            ),
+            "deny": frozenset(
+                {
+                    "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol",
+                    "google.golang.org/grpc",
+                }
+            ),
+        },
+        "hatchet-no-deliverable": {
+            "keys": frozenset({"files", "deny"}),
+            "files": frozenset(
+                {
+                    "**/internal/hatchet/*.go",
+                    "**/internal/hatchet/**/*.go",
+                    "!$test",
+                }
+            ),
+            "deny": frozenset(
+                {
+                    "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable",
+                }
+            ),
+        },
     },
     "control-plane": {
         "core-services-no-http": {

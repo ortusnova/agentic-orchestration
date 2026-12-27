@@ -275,7 +275,7 @@ func TestInteractiveGitLeaseNestedSmolvmAndWorkflowDefinition(t *testing.T) {
 		t.Fatalf("WorkflowDefinition: %v", err)
 	}
 	if wfDef.Name != WorkflowNamespace || len(wfDef.Tasks) != 1 || !wfDef.Tasks[0].IsDurable ||
-		wfDef.Tasks[0].ReadableId != StepSandboxLease || wfDef.Tasks[0].Action != ActionSandboxLease {
+		wfDef.Tasks[0].ReadableID != StepSandboxLease || wfDef.Tasks[0].Action != ActionSandboxLease {
 		t.Fatalf("unexpected workflow definition: %+v", wfDef)
 	}
 

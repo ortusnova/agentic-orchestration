@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
-	v1 "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/v1"
 )
 
 // ActionName returns the Hatchet action ID for a ci-rehearsal step, e.g.
@@ -38,68 +37,58 @@ func Steps(runner *Runner) ([]hatchet.Step, error) {
 	}, nil
 }
 
-// WorkflowDefinition constructs the Hatchet v1 workflow declaration for
-// "ci-rehearsal" carrying exact scalar DesiredWorkerLabels on the rehearsal
-// task (deploy_env, pressure_gate_open, nested=true, backend=smolvm,
+// WorkflowDefinition constructs the Hatchet workflow declaration for
+// "ci-rehearsal" carrying exact scalar DesiredLabels on the rehearsal task
+// (deploy_env, pressure_gate_open, nested=true, backend=smolvm,
 // pack_<slug>=true, baseline_<slug>).
-func WorkflowDefinition(deployEnv, pack, baseline, compatHash string) (*v1.CreateWorkflowVersionRequest, error) {
+func WorkflowDefinition(deployEnv, pack, baseline, compatHash string) (hatchet.WorkflowSpec, error) {
 	env := strings.TrimSpace(deployEnv)
 	if env == "" {
-		return nil, fmt.Errorf("%w: deploy_env is required for workflow definition", ErrInvalidInput)
+		return hatchet.WorkflowSpec{}, fmt.Errorf("%w: deploy_env is required for workflow definition", ErrInvalidInput)
 	}
 	req := StepRequirements(env, pack, baseline, compatHash)
 	if err := req.Validate(); err != nil {
-		return nil, fmt.Errorf("%w: %w", ErrInvalidInput, err)
+		return hatchet.WorkflowSpec{}, fmt.Errorf("%w: %w", ErrInvalidInput, err)
 	}
 
-	maxRuns := int32(1)
-	cancelNewest := v1.ConcurrencyLimitStrategy_CANCEL_NEWEST
 	concKey := fmt.Sprintf("'%s:' + input.repository + ':' + input.head_sha", env)
-	scheduleTimeout := DefaultScheduleTimeout
-	backoffFactor := DefaultBackoffFactor
-	backoffMaxSeconds := DefaultBackoffMaxSeconds
-
-	return &v1.CreateWorkflowVersionRequest{
+	return hatchet.WorkflowSpec{
 		Name:          WorkflowName,
 		Description:   "Isolated CoW smolvm warm-vm PR CI rehearsal dispatched via scalar capability, pack, and warm-baseline labels.",
 		EventTriggers: []string{"ci.rehearsal.requested"},
-		ConcurrencyArr: []*v1.Concurrency{
+		Concurrency: []hatchet.ConcurrencySpec{
 			{
 				Expression:    concKey,
-				MaxRuns:       &maxRuns,
-				LimitStrategy: &cancelNewest,
+				MaxRuns:       1,
+				LimitStrategy: hatchet.ConcurrencyCancelNewest,
 			},
 		},
-		Tasks: []*v1.CreateTaskOpts{
+		Tasks: []hatchet.TaskSpec{
 			{
-				ReadableId:        StepRunRehearsal,
+				ReadableID:        StepRunRehearsal,
 				Action:            ActionName(StepRunRehearsal),
 				Timeout:           "75m",
-				ScheduleTimeout:   &scheduleTimeout,
+				ScheduleTimeout:   DefaultScheduleTimeout,
 				Retries:           DefaultRetries,
-				BackoffFactor:     &backoffFactor,
-				BackoffMaxSeconds: &backoffMaxSeconds,
-				WorkerLabels:      req.DesiredWorkerLabels(),
+				BackoffFactor:     DefaultBackoffFactor,
+				BackoffMaxSeconds: DefaultBackoffMaxSeconds,
+				WorkerLabels:      req.DesiredLabels(),
 			},
 		},
 	}, nil
 }
 
-// RegisterWorkflow publishes the ci-rehearsal Hatchet v1 workflow definition
-// via v1.AdminService.PutWorkflow.
-func RegisterWorkflow(ctx context.Context, svc *hatchet.Services, deployEnv, pack, baseline, compatHash string) (*v1.CreateWorkflowVersionResponse, error) {
-	if svc == nil {
-		return nil, errors.New("cirehearsal: hatchet services is required")
+// RegisterWorkflow publishes the ci-rehearsal Hatchet workflow definition via
+// reg.PutWorkflow.
+func RegisterWorkflow(ctx context.Context, reg hatchet.WorkflowRegistrar, deployEnv, pack, baseline, compatHash string) (hatchet.WorkflowVersion, error) {
+	if reg == nil {
+		return hatchet.WorkflowVersion{}, errors.New("cirehearsal: hatchet workflow registrar is required")
 	}
 	def, err := WorkflowDefinition(deployEnv, pack, baseline, compatHash)
 	if err != nil {
-		return nil, err
+		return hatchet.WorkflowVersion{}, err
 	}
-	admin, err := svc.AdminService()
-	if err != nil {
-		return nil, err
-	}
-	return admin.PutWorkflow(ctx, def)
+	return reg.PutWorkflow(ctx, def)
 }
 
 func decodeStepInput(in hatchet.StepInput, defaultDeployEnv string) (RehearsalInput, error) {

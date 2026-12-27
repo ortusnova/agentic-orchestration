@@ -63,6 +63,37 @@ func (s *Services) V1Dispatcher() (v1.V1DispatcherClient, error) {
 	return v1.NewV1DispatcherClient(s.conn), nil
 }
 
+// EmittedEvent is the protobuf-free acknowledgement returned by EventEmitter.
+type EmittedEvent struct {
+	Key      string
+	EventID  string
+	TenantID string
+}
+
+// EventEmitter publishes orchestrator events that trigger event-driven workflows.
+type EventEmitter interface {
+	EmitEvent(ctx context.Context, key string, payload any) (EmittedEvent, error)
+}
+
+var (
+	_ WorkflowRegistrar = (*Services)(nil)
+	_ EventEmitter      = (*Services)(nil)
+)
+
+// EmitEvent pushes an event that triggers an event-based workflow and returns
+// a protobuf-free acknowledgement.
+func (s *Services) EmitEvent(ctx context.Context, key string, payload any) (EmittedEvent, error) {
+	ev, err := s.PushEvent(ctx, key, payload)
+	if err != nil {
+		return EmittedEvent{}, err
+	}
+	return EmittedEvent{
+		Key:      ev.GetKey(),
+		EventID:  ev.GetEventId(),
+		TenantID: ev.GetTenantId(),
+	}, nil
+}
+
 // PushEvent pushes an event that triggers an event-based workflow.
 func (s *Services) PushEvent(ctx context.Context, key string, payload any) (*events.Event, error) {
 	cl, err := s.EventsService()

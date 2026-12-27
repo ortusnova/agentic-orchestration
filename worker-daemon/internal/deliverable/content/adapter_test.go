@@ -13,13 +13,11 @@ import (
 	"testing"
 	"time"
 
-	"google.golang.org/grpc"
-
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/engineering"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/ops"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
-	v1 "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/v1"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet/hatchettest"
 )
 
 type stageTracker struct {
@@ -184,16 +182,6 @@ func (o *recordingObserver) snapshot() []string {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return slices.Clone(o.events)
-}
-
-type mockAdminService struct {
-	v1.AdminServiceClient
-	workflows []*v1.CreateWorkflowVersionRequest
-}
-
-func (m *mockAdminService) PutWorkflow(_ context.Context, in *v1.CreateWorkflowVersionRequest, _ ...grpc.CallOption) (*v1.CreateWorkflowVersionResponse, error) {
-	m.workflows = append(m.workflows, in)
-	return &v1.CreateWorkflowVersionResponse{Id: "wf-" + in.GetName()}, nil
 }
 
 func mustSpecJSON(t *testing.T, spec ContentSpec) json.RawMessage {
@@ -903,25 +891,25 @@ func TestHatchetWorkflowRegistrationAndStepExecution(t *testing.T) {
 	if _, err := Steps(deliverable.NewRegistry()); !errors.Is(err, deliverable.ErrUnknownAdapter) {
 		t.Fatalf("Steps(emptyRegistry) err = %v, want ErrUnknownAdapter", err)
 	}
-	admin := &mockAdminService{}
+	admin := &hatchettest.FakeRegistrar{}
 	if err := RegisterWorkflow(context.Background(), admin); err != nil {
 		t.Fatalf("RegisterWorkflow: %v", err)
 	}
-	if len(admin.workflows) != 1 {
-		t.Fatalf("registered workflows = %d, want 1", len(admin.workflows))
+	if len(admin.Workflows) != 1 {
+		t.Fatalf("registered workflows = %d, want 1", len(admin.Workflows))
 	}
-	wf := admin.workflows[0]
-	if wf.GetName() != WorkflowName {
-		t.Fatalf("workflow name = %q, want %q", wf.GetName(), WorkflowName)
+	wf := admin.Workflows[0]
+	if wf.Name != WorkflowName {
+		t.Fatalf("workflow name = %q, want %q", wf.Name, WorkflowName)
 	}
-	if !slices.Equal(wf.GetEventTriggers(), []string{EventContentRequested}) {
-		t.Fatalf("event triggers = %v, want [%s]", wf.GetEventTriggers(), EventContentRequested)
+	if !slices.Equal(wf.EventTriggers, []string{EventContentRequested}) {
+		t.Fatalf("event triggers = %v, want [%s]", wf.EventTriggers, EventContentRequested)
 	}
-	if len(wf.GetConcurrencyArr()) != 1 || wf.GetConcurrencyArr()[0].GetExpression() != "input.content_id" {
-		t.Fatalf("unexpected concurrency config: %+v", wf.GetConcurrencyArr())
+	if len(wf.Concurrency) != 1 || wf.Concurrency[0].Expression != "input.content_id" {
+		t.Fatalf("unexpected concurrency config: %+v", wf.Concurrency)
 	}
-	if len(wf.GetTasks()) != 4 {
-		t.Fatalf("tasks count = %d, want 4", len(wf.GetTasks()))
+	if len(wf.Tasks) != 4 {
+		t.Fatalf("tasks count = %d, want 4", len(wf.Tasks))
 	}
 	wantActions := []string{
 		"content:prepare_workspace",
@@ -930,18 +918,18 @@ func TestHatchetWorkflowRegistrationAndStepExecution(t *testing.T) {
 		"content:ship_deliverable",
 	}
 	for i, want := range wantActions {
-		if got := wf.GetTasks()[i].GetAction(); got != want {
+		if got := wf.Tasks[i].Action; got != want {
 			t.Fatalf("task[%d].Action = %q, want %q", i, got, want)
 		}
 	}
-	if !wf.GetTasks()[2].GetIsDurable() {
+	if !wf.Tasks[2].IsDurable {
 		t.Fatalf("content:verify_gate task must be durable for HITL wait")
 	}
-	if !slices.Equal(wf.GetTasks()[2].GetParents(), []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession}) {
-		t.Fatalf("verify_gate parents = %v", wf.GetTasks()[2].GetParents())
+	if !slices.Equal(wf.Tasks[2].Parents, []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession}) {
+		t.Fatalf("verify_gate parents = %v", wf.Tasks[2].Parents)
 	}
-	if !slices.Equal(wf.GetTasks()[3].GetParents(), []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession, deliverable.StepVerifyGate}) {
-		t.Fatalf("ship_deliverable parents = %v", wf.GetTasks()[3].GetParents())
+	if !slices.Equal(wf.Tasks[3].Parents, []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession, deliverable.StepVerifyGate}) {
+		t.Fatalf("ship_deliverable parents = %v", wf.Tasks[3].Parents)
 	}
 
 	// 2. Register content:* steps alongside engineering:* and ops:* with zero collisions.
@@ -965,7 +953,7 @@ func TestHatchetWorkflowRegistrationAndStepExecution(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	engSteps, err := hatchet.EngineerSteps(deliverables)
+	engSteps, err := engineering.Steps(deliverables)
 	if err != nil {
 		t.Fatal(err)
 	}

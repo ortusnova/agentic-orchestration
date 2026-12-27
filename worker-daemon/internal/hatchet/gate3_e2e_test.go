@@ -1,4 +1,4 @@
-package hatchet
+package hatchet_test
 
 import (
 	"bufio"
@@ -30,6 +30,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/engineering"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 	dispatcher "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/dispatcher/contracts"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/workspace"
 )
@@ -961,7 +962,7 @@ func TestGate3EngineeringEndToEndCrossWorkerAndCutover(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	engine, issueWorker := newMultiWorkerEngine(t, deployEnv, tenantID, hatchetTok)
+	engine, issueWorker := hatchet.ExportNewMultiWorkerEngine(t, deployEnv, tenantID, hatchetTok)
 
 	// Upload the story's Git seed bundle to shared /api/v1/bundles/<ws>/seed.bundle.
 	seedData := githubAPI.createSeedBundle(t, branchName)
@@ -982,7 +983,7 @@ func TestGate3EngineeringEndToEndCrossWorkerAndCutover(t *testing.T) {
 
 	type workerRig struct {
 		id       string
-		worker   *Worker
+		worker   *hatchet.Worker
 		sessions *gate3SessionExecutor
 		scm      *engineering.GitHubSCM
 		ckpts    *workspace.HTTPCheckpointStore
@@ -992,7 +993,7 @@ func TestGate3EngineeringEndToEndCrossWorkerAndCutover(t *testing.T) {
 	startGate3Worker := func(workerID string) *workerRig {
 		t.Helper()
 		fix := issueWorker(workerID)
-		cfg := engine.workerConfig(fix, workerID, config.BackendSmolvm, deployEnv)
+		cfg := engine.WorkerConfig(fix, workerID, config.BackendSmolvm, deployEnv)
 		cfg.Hatchet.BundlesURL = controlPlane.server.URL
 		cfg.Hatchet.EgressURL = egressProxy.server.URL
 		wsRoot := filepath.Join(cfg.StateDir, "workspaces")
@@ -1058,7 +1059,7 @@ func TestGate3EngineeringEndToEndCrossWorkerAndCutover(t *testing.T) {
 		if err := reg.Register(adapter); err != nil {
 			t.Fatal(err)
 		}
-		steps, err := EngineerSteps(reg)
+		steps, err := engineering.Steps(reg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1066,23 +1067,22 @@ func TestGate3EngineeringEndToEndCrossWorkerAndCutover(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		w, err := NewWorker(Options{
-			Config:       cfg,
-			Registry:     mustRegistry(t, steps...),
-			Deliverables: reg,
-			Probe:        staticProbe{snap},
-			Log:          discardLogger(),
-			TLS:          tlsCfg,
+		w, err := hatchet.NewWorker(hatchet.Options{
+			Config:   cfg,
+			Registry: hatchet.ExportMustRegistry(t, steps...),
+			Probe:    hatchet.ExportStaticProbe(hatchet.ExportDefaultSnap()),
+			Log:      hatchet.ExportDiscardLogger(),
+			TLS:      tlsCfg,
 		})
 		if err != nil {
 			t.Fatalf("NewWorker(%s): %v", workerID, err)
 		}
-		stop := runWorker(t, w)
-		waitFor(t, workerID+" registration", func() bool { return w.WorkerID() != "" })
+		stop := hatchet.ExportRunWorker(t, w)
+		hatchet.ExportWaitFor(t, workerID+" registration", func() bool { return w.WorkerID() != "" })
 		return &workerRig{id: workerID, worker: w, sessions: sessExec, scm: scm, ckpts: ckpts, stop: stop}
 	}
 
-	backoffShort(t)
+	hatchet.ExportBackoffShort(t)
 	workerA := startGate3Worker("worker-a")
 	workerB := startGate3Worker("worker-b")
 
@@ -1093,7 +1093,7 @@ func TestGate3EngineeringEndToEndCrossWorkerAndCutover(t *testing.T) {
 		a := &dispatcher.AssignedAction{
 			TenantId:          tenantID,
 			WorkflowRunId:     "wf-gate3-run",
-			ActionId:          Action(EngKind, step),
+			ActionId:          hatchet.Action(engineering.Kind, step),
 			ActionType:        dispatcher.ActionType_START_STEP_RUN,
 			ActionPayload:     payload,
 			JobId:             "job-" + taskID,
@@ -1103,14 +1103,14 @@ func TestGate3EngineeringEndToEndCrossWorkerAndCutover(t *testing.T) {
 			TaskName:          step,
 			RetryCount:        0,
 		}
-		engine.dispatchTo(rig.worker.WorkerID(), a)
+		engine.DispatchTo(rig.worker.WorkerID(), a)
 		var final *dispatcher.StepActionEvent
-		waitFor(t, fmt.Sprintf("%s on %s (%s)", step, rig.id, taskID), func() bool {
-			if ev, ok := engine.hasEvent(taskID, dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED); ok {
+		hatchet.ExportWaitFor(t, fmt.Sprintf("%s on %s (%s)", step, rig.id, taskID), func() bool {
+			if ev, ok := engine.HasEvent(taskID, dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED); ok {
 				final = ev
 				return true
 			}
-			if ev, ok := engine.hasEvent(taskID, dispatcher.StepActionEventType_STEP_EVENT_TYPE_FAILED); ok {
+			if ev, ok := engine.HasEvent(taskID, dispatcher.StepActionEventType_STEP_EVENT_TYPE_FAILED); ok {
 				final = ev
 				return true
 			}
@@ -1477,7 +1477,7 @@ func TestGate3EngineeringEndToEndCrossWorkerAndCutover(t *testing.T) {
 	if err := workerB.stop(); err != nil {
 		t.Fatalf("worker-b clean shutdown: %v", err)
 	}
-	if !engine.unsubscribed(workerA.worker.WorkerID()) || !engine.unsubscribed(workerB.worker.WorkerID()) {
+	if !engine.Unsubscribed(workerA.worker.WorkerID()) || !engine.Unsubscribed(workerB.worker.WorkerID()) {
 		t.Fatalf("expected both workers to unsubscribe cleanly on shutdown")
 	}
 }

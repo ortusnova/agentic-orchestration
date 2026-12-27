@@ -28,19 +28,6 @@ func TestStepEnvelopeAndWorkstreamFromPropagateTenantID(t *testing.T) {
 	if req.WorkstreamID != "ws-tenant-9" {
 		t.Fatalf("decoded Requirements.WorkstreamID = %q, want ws-tenant-9", req.WorkstreamID)
 	}
-
-	ws, err := WorkstreamFrom(StepInput{
-		WorkflowRunID: "run-9",
-		WorkerID:      "worker-1",
-		Requirements:  req,
-		Payload:       map[string]any{"input": map[string]any{"story_id": "ST-1"}},
-	}, "engineering")
-	if err != nil {
-		t.Fatalf("WorkstreamFrom: %v", err)
-	}
-	if ws.TenantID != "tenant-acme" {
-		t.Fatalf("WorkstreamContext.TenantID = %q, want tenant-acme", ws.TenantID)
-	}
 }
 
 func TestDecodePayloadBytesRejectsConflictingTenantID(t *testing.T) {

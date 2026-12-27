@@ -4,150 +4,18 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
-	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
-	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
-
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
-	dispatcher "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/dispatcher/contracts"
-	events "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/events/contracts"
-	v1 "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/v1"
-	workflows "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/workflows/contracts"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet/hatchettest"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
 )
-
-type stewardTestEngine struct {
-	dispatcher.UnimplementedDispatcherServer
-	events.UnimplementedEventsServiceServer
-
-	mu         sync.Mutex
-	addr       string
-	server     *grpc.Server
-	queue      chan *dispatcher.AssignedAction
-	events     []*dispatcher.StepActionEvent
-	registered []*v1.CreateWorkflowVersionRequest
-	triggered  []*v1.TriggerWorkflowRequest
-	pushed     []*events.PushEventRequest
-}
-
-type stewardWorkflowServer struct {
-	workflows.UnimplementedWorkflowServiceServer
-	eng *stewardTestEngine
-}
-
-func (s stewardWorkflowServer) TriggerWorkflow(_ context.Context, req *v1.TriggerWorkflowRequest) (*workflows.TriggerWorkflowResponse, error) {
-	s.eng.mu.Lock()
-	s.eng.triggered = append(s.eng.triggered, req)
-	id := fmt.Sprintf("run-%s-%d", req.GetName(), len(s.eng.triggered))
-	s.eng.mu.Unlock()
-	return &workflows.TriggerWorkflowResponse{WorkflowRunId: id}, nil
-}
-
-type stewardAdminServer struct {
-	v1.UnimplementedAdminServiceServer
-	eng *stewardTestEngine
-}
-
-func (s stewardAdminServer) PutWorkflow(_ context.Context, req *v1.CreateWorkflowVersionRequest) (*v1.CreateWorkflowVersionResponse, error) {
-	s.eng.mu.Lock()
-	s.eng.registered = append(s.eng.registered, req)
-	s.eng.mu.Unlock()
-	return &v1.CreateWorkflowVersionResponse{Id: "ver-" + req.GetName(), WorkflowId: "wf-" + req.GetName()}, nil
-}
-
-func startStewardTestEngine(t *testing.T) *stewardTestEngine {
-	t.Helper()
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	e := &stewardTestEngine{
-		addr:   lis.Addr().String(),
-		server: grpc.NewServer(),
-		queue:  make(chan *dispatcher.AssignedAction, 32),
-	}
-	dispatcher.RegisterDispatcherServer(e.server, e)
-	workflows.RegisterWorkflowServiceServer(e.server, stewardWorkflowServer{eng: e})
-	events.RegisterEventsServiceServer(e.server, e)
-	v1.RegisterAdminServiceServer(e.server, stewardAdminServer{eng: e})
-	go func() { _ = e.server.Serve(lis) }()
-	t.Cleanup(func() {
-		e.server.GracefulStop()
-		_ = lis.Close()
-	})
-	return e
-}
-
-func (e *stewardTestEngine) Register(_ context.Context, req *dispatcher.WorkerRegisterRequest) (*dispatcher.WorkerRegisterResponse, error) {
-	return &dispatcher.WorkerRegisterResponse{
-		TenantId:   "tenant-prod",
-		WorkerId:   "worker-steward-test",
-		WorkerName: req.GetWorkerName(),
-	}, nil
-}
-
-func (e *stewardTestEngine) ListenV2(_ *dispatcher.WorkerListenRequest, stream dispatcher.Dispatcher_ListenV2Server) error {
-	for {
-		select {
-		case <-stream.Context().Done():
-			return stream.Context().Err()
-		case a := <-e.queue:
-			if err := stream.Send(a); err != nil {
-				return err
-			}
-		}
-	}
-}
-
-func (e *stewardTestEngine) Heartbeat(context.Context, *dispatcher.HeartbeatRequest) (*dispatcher.HeartbeatResponse, error) {
-	return &dispatcher.HeartbeatResponse{}, nil
-}
-
-func (e *stewardTestEngine) Unsubscribe(_ context.Context, req *dispatcher.WorkerUnsubscribeRequest) (*dispatcher.WorkerUnsubscribeResponse, error) {
-	return &dispatcher.WorkerUnsubscribeResponse{TenantId: "tenant-prod", WorkerId: req.GetWorkerId()}, nil
-}
-
-func (e *stewardTestEngine) SendStepActionEvent(_ context.Context, ev *dispatcher.StepActionEvent) (*dispatcher.ActionEventResponse, error) {
-	e.mu.Lock()
-	e.events = append(e.events, ev)
-	e.mu.Unlock()
-	return &dispatcher.ActionEventResponse{TenantId: "tenant-prod", WorkerId: ev.GetWorkerId()}, nil
-}
-
-func (e *stewardTestEngine) Push(_ context.Context, req *events.PushEventRequest) (*events.Event, error) {
-	e.mu.Lock()
-	e.pushed = append(e.pushed, req)
-	e.mu.Unlock()
-	return &events.Event{Key: req.GetKey(), Payload: req.GetPayload()}, nil
-}
-
-func (e *stewardTestEngine) waitEvent(t *testing.T, taskRunID string, typ dispatcher.StepActionEventType) *dispatcher.StepActionEvent {
-	t.Helper()
-	deadline := time.Now().Add(5 * time.Second)
-	for time.Now().Before(deadline) {
-		e.mu.Lock()
-		for _, ev := range e.events {
-			if ev.GetTaskRunExternalId() == taskRunID && ev.GetEventType() == typ {
-				e.mu.Unlock()
-				return ev
-			}
-		}
-		e.mu.Unlock()
-		time.Sleep(10 * time.Millisecond)
-	}
-	t.Fatalf("timed out waiting for event %s on task_run %s", typ, taskRunID)
-	return nil
-}
 
 type staticHostProbe struct{}
 
@@ -162,53 +30,63 @@ func (staticHostProbe) Snapshot(string) (hostinfo.Snapshot, error) {
 	}, nil
 }
 
+func cronInputStr(p *string) string {
+	if p == nil {
+		return ""
+	}
+	return *p
+}
+
 func TestWorkflowDefinitionsMetadata(t *testing.T) {
 	opts := WorkflowOptions{DeployEnv: "prod"}
 	pDef := PlannerWorkflowDefinition(opts)
-	if pDef.GetName() != WorkflowPlannerSteward {
-		t.Fatalf("planner workflow name = %q", pDef.GetName())
+	if pDef.Name != WorkflowPlannerSteward {
+		t.Fatalf("planner workflow name = %q", pDef.Name)
 	}
-	if !slices.Equal(pDef.GetEventTriggers(), []string{EventGoalUpdated, EventMilestoneCompleted}) {
-		t.Fatalf("planner event triggers = %v", pDef.GetEventTriggers())
+	if !slices.Equal(pDef.EventTriggers, []string{EventGoalUpdated, EventMilestoneCompleted}) {
+		t.Fatalf("planner event triggers = %v", pDef.EventTriggers)
 	}
-	if len(pDef.GetCronTriggers()) != 1 || pDef.GetCronTriggers()[0] != DefaultPlannerCron {
-		t.Fatalf("planner cron triggers = %v", pDef.GetCronTriggers())
+	if len(pDef.CronTriggers) != 1 || pDef.CronTriggers[0] != DefaultPlannerCron {
+		t.Fatalf("planner cron triggers = %v", pDef.CronTriggers)
 	}
 	var pCron map[string]string
-	if err := json.Unmarshal([]byte(pDef.GetCronInput()), &pCron); err != nil || pCron["deploy_env"] != "prod" || pCron["trigger"] != "schedule" {
-		t.Fatalf("planner cron input = %q (%v), want deploy_env=prod trigger=schedule", pDef.GetCronInput(), err)
+	if err := json.Unmarshal([]byte(cronInputStr(pDef.CronInput)), &pCron); err != nil || pCron["deploy_env"] != "prod" || pCron["trigger"] != "schedule" {
+		t.Fatalf("planner cron input = %q (%v), want deploy_env=prod trigger=schedule", cronInputStr(pDef.CronInput), err)
 	}
-	if len(pDef.GetTasks()) != 3 {
-		t.Fatalf("planner tasks = %d, want 3", len(pDef.GetTasks()))
+	if len(pDef.Tasks) != 3 {
+		t.Fatalf("planner tasks = %d, want 3", len(pDef.Tasks))
 	}
-	if !slices.Equal(pDef.GetTasks()[2].GetParents(), []string{StepPlannerLoadContext, StepPlannerPlanSlices}) {
-		t.Fatalf("planner dispatch parents = %v", pDef.GetTasks()[2].GetParents())
+	if !slices.Equal(pDef.Tasks[2].Parents, []string{StepPlannerLoadContext, StepPlannerPlanSlices}) {
+		t.Fatalf("planner dispatch parents = %v", pDef.Tasks[2].Parents)
 	}
 
 	sDef := SpecWorkflowDefinition(opts)
-	if sDef.GetName() != WorkflowSpecSteward {
-		t.Fatalf("spec workflow name = %q", sDef.GetName())
+	if sDef.Name != WorkflowSpecSteward {
+		t.Fatalf("spec workflow name = %q", sDef.Name)
 	}
-	if !slices.Equal(sDef.GetEventTriggers(), []string{EventPRMerged, EventReleasePromoted}) {
-		t.Fatalf("spec event triggers = %v", sDef.GetEventTriggers())
+	if !slices.Equal(sDef.EventTriggers, []string{EventPRMerged, EventReleasePromoted}) {
+		t.Fatalf("spec event triggers = %v", sDef.EventTriggers)
 	}
-	if len(sDef.GetCronTriggers()) != 1 || sDef.GetCronTriggers()[0] != DefaultSpecCron {
-		t.Fatalf("spec cron triggers = %v", sDef.GetCronTriggers())
+	if len(sDef.CronTriggers) != 1 || sDef.CronTriggers[0] != DefaultSpecCron {
+		t.Fatalf("spec cron triggers = %v", sDef.CronTriggers)
 	}
 	var sCron map[string]string
-	if err := json.Unmarshal([]byte(sDef.GetCronInput()), &sCron); err != nil || sCron["deploy_env"] != "prod" || sCron["trigger"] != "schedule" {
-		t.Fatalf("spec cron input = %q (%v), want deploy_env=prod trigger=schedule", sDef.GetCronInput(), err)
+	if err := json.Unmarshal([]byte(cronInputStr(sDef.CronInput)), &sCron); err != nil || sCron["deploy_env"] != "prod" || sCron["trigger"] != "schedule" {
+		t.Fatalf("spec cron input = %q (%v), want deploy_env=prod trigger=schedule", cronInputStr(sDef.CronInput), err)
 	}
-	if len(sDef.GetTasks()) != 3 {
-		t.Fatalf("spec tasks = %d, want 3", len(sDef.GetTasks()))
+	if len(sDef.Tasks) != 3 {
+		t.Fatalf("spec tasks = %d, want 3", len(sDef.Tasks))
 	}
-	if !slices.Equal(sDef.GetTasks()[2].GetParents(), []string{StepSpecInspectStore, StepSpecComputeHygiene}) {
-		t.Fatalf("spec open_hygiene_pr parents = %v", sDef.GetTasks()[2].GetParents())
+	if !slices.Equal(sDef.Tasks[2].Parents, []string{StepSpecInspectStore, StepSpecComputeHygiene}) {
+		t.Fatalf("spec open_hygiene_pr parents = %v", sDef.Tasks[2].Parents)
 	}
 }
 
 func TestHatchetPlannerAndSpecStewardWorkflowsEndToEnd(t *testing.T) {
-	eng := startStewardTestEngine(t)
+	eng := hatchettest.NewServer(t, hatchettest.Options{
+		TenantID: "tenant-prod",
+		WorkerID: "worker-steward-test",
+	})
 	now := time.Date(2026, 12, 10, 12, 30, 0, 0, time.UTC)
 
 	tokFile := filepath.Join(t.TempDir(), "hatchet-token")
@@ -273,25 +151,15 @@ goals:
 	prCreator := &recordingPRCreator{}
 	gitStore := &GitPlanningStore{Dir: repoDir, PRCreator: prCreator}
 
-	// Build a standalone gRPC client connection to our test engine for
-	// HatchetWorkstreamSpawner and EventOperatorInbox.
-	svcConn, err := grpc.NewClient(eng.addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = svcConn.Close() })
-	services := hatchet.FromConn(svcConn)
+	services := eng.Services(t)
 
-	// Register both workflows via v1.AdminService.PutWorkflow.
+	// Register both workflows via WorkflowRegistrar.
 	if err := RegisterWorkflows(context.Background(), services, WorkflowOptions{DeployEnv: "prod"}); err != nil {
 		t.Fatalf("RegisterWorkflows failed: %v", err)
 	}
-	eng.mu.Lock()
-	if len(eng.registered) != 2 {
-		eng.mu.Unlock()
-		t.Fatalf("expected 2 PutWorkflow registrations, got %d", len(eng.registered))
+	if got := len(eng.RegisteredWorkflows()); got != 2 {
+		t.Fatalf("expected 2 PutWorkflow registrations, got %d", got)
 	}
-	eng.mu.Unlock()
 
 	planner := &PlannerSteward{
 		Config: PlannerConfig{
@@ -334,18 +202,15 @@ goals:
 			DeployEnv: "prod",
 			DiskPath:  t.TempDir(),
 			Hatchet: &config.Hatchet{
-				URL:       "http://" + eng.addr,
+				URL:       eng.URL(),
 				TokenFile: tokFile,
 				TenantID:  "tenant-prod",
 			},
 		},
-		Registry:    reg,
-		Probe:       staticHostProbe{},
-		Log:         discardSlog(),
-		DialOptions: []grpc.DialOption{grpc.WithTransportCredentials(insecure.NewCredentials())},
-		Dial: func(_ string, opts ...grpc.DialOption) (*grpc.ClientConn, error) {
-			return grpc.NewClient(eng.addr, opts...)
-		},
+		Registry:  reg,
+		Probe:     staticHostProbe{},
+		Log:       discardSlog(),
+		Transport: eng.Transport(),
 	})
 	if err != nil {
 		t.Fatalf("hatchet.NewWorker failed: %v", err)
@@ -370,18 +235,17 @@ goals:
 	}
 
 	// 1. Execute planner-steward 3-step DAG over the real Hatchet worker.
-	eng.queue <- &dispatcher.AssignedAction{
-		ActionType:        dispatcher.ActionType_START_STEP_RUN,
-		ActionId:          ActionPlannerLoadContext,
+	eng.DispatchStep(hatchettest.AssignedStep{
+		ActionID:          ActionPlannerLoadContext,
 		TaskName:          StepPlannerLoadContext,
-		TaskRunExternalId: "plan-step-1",
-		WorkflowRunId:     "wf-plan-1",
-		ActionPayload:     `{"deploy_env":"prod","input":{"trigger":"goal.updated"}}`,
-	}
-	ev1 := eng.waitEvent(t, "plan-step-1", dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)
+		TaskRunExternalID: "plan-step-1",
+		WorkflowRunID:     "wf-plan-1",
+		Payload:           `{"deploy_env":"prod","input":{"trigger":"goal.updated"}}`,
+	})
+	ev1 := eng.WaitStepEvent(t, "plan-step-1", hatchettest.StepEventCompleted)
 
 	var snapObj any
-	if err := json.Unmarshal([]byte(ev1.GetEventPayload()), &snapObj); err != nil {
+	if err := json.Unmarshal([]byte(ev1.Payload), &snapObj); err != nil {
 		t.Fatalf("decode step 1 output: %v", err)
 	}
 	step2Payload, err := json.Marshal(map[string]any{
@@ -391,18 +255,17 @@ goals:
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng.queue <- &dispatcher.AssignedAction{
-		ActionType:        dispatcher.ActionType_START_STEP_RUN,
-		ActionId:          ActionPlannerPlanSlices,
+	eng.DispatchStep(hatchettest.AssignedStep{
+		ActionID:          ActionPlannerPlanSlices,
 		TaskName:          StepPlannerPlanSlices,
-		TaskRunExternalId: "plan-step-2",
-		WorkflowRunId:     "wf-plan-1",
-		ActionPayload:     string(step2Payload),
-	}
-	ev2 := eng.waitEvent(t, "plan-step-2", dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)
+		TaskRunExternalID: "plan-step-2",
+		WorkflowRunID:     "wf-plan-1",
+		Payload:           string(step2Payload),
+	})
+	ev2 := eng.WaitStepEvent(t, "plan-step-2", hatchettest.StepEventCompleted)
 
 	var planObj any
-	if err := json.Unmarshal([]byte(ev2.GetEventPayload()), &planObj); err != nil {
+	if err := json.Unmarshal([]byte(ev2.Payload), &planObj); err != nil {
 		t.Fatalf("decode step 2 output: %v", err)
 	}
 	step3Payload, err := json.Marshal(map[string]any{
@@ -415,18 +278,17 @@ goals:
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng.queue <- &dispatcher.AssignedAction{
-		ActionType:        dispatcher.ActionType_START_STEP_RUN,
-		ActionId:          ActionPlannerDispatch,
+	eng.DispatchStep(hatchettest.AssignedStep{
+		ActionID:          ActionPlannerDispatch,
 		TaskName:          StepPlannerDispatch,
-		TaskRunExternalId: "plan-step-3",
-		WorkflowRunId:     "wf-plan-1",
-		ActionPayload:     string(step3Payload),
-	}
-	ev3 := eng.waitEvent(t, "plan-step-3", dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)
+		TaskRunExternalID: "plan-step-3",
+		WorkflowRunID:     "wf-plan-1",
+		Payload:           string(step3Payload),
+	})
+	ev3 := eng.WaitStepEvent(t, "plan-step-3", hatchettest.StepEventCompleted)
 
 	var plannerReport PlannerReport
-	if err := json.Unmarshal([]byte(ev3.GetEventPayload()), &plannerReport); err != nil {
+	if err := json.Unmarshal([]byte(ev3.Payload), &plannerReport); err != nil {
 		t.Fatalf("decode planner report: %v", err)
 	}
 	if len(plannerReport.Spawned) != 2 {
@@ -436,16 +298,13 @@ goals:
 		t.Fatalf("expected 1 batched arch-boundary proposal, got %+v", plannerReport)
 	}
 
-	eng.mu.Lock()
-	if len(eng.triggered) != 2 {
-		eng.mu.Unlock()
-		t.Fatalf("expected 2 Hatchet TriggerWorkflow calls, got %d", len(eng.triggered))
+	if got := len(eng.TriggeredWorkflows()); got != 2 {
+		t.Fatalf("expected 2 Hatchet TriggerWorkflow calls, got %d", got)
 	}
-	if len(eng.pushed) != 1 || eng.pushed[0].GetKey() != "operator.inbox.proposal_batch" {
-		eng.mu.Unlock()
-		t.Fatalf("expected 1 operator inbox event push, got %+v", eng.pushed)
+	pushed := eng.PushedEvents()
+	if len(pushed) != 1 || pushed[0].Key != "operator.inbox.proposal_batch" {
+		t.Fatalf("expected 1 operator inbox event push, got %+v", pushed)
 	}
-	eng.mu.Unlock()
 
 	// 2. Execute spec-steward 3-step DAG over the real Hatchet worker reacting
 	// to pr.merged.
@@ -466,18 +325,17 @@ goals:
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng.queue <- &dispatcher.AssignedAction{
-		ActionType:        dispatcher.ActionType_START_STEP_RUN,
-		ActionId:          ActionSpecInspectStore,
+	eng.DispatchStep(hatchettest.AssignedStep{
+		ActionID:          ActionSpecInspectStore,
 		TaskName:          StepSpecInspectStore,
-		TaskRunExternalId: "spec-step-1",
-		WorkflowRunId:     "wf-spec-1",
-		ActionPayload:     string(specIn),
-	}
-	sev1 := eng.waitEvent(t, "spec-step-1", dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)
+		TaskRunExternalID: "spec-step-1",
+		WorkflowRunID:     "wf-spec-1",
+		Payload:           string(specIn),
+	})
+	sev1 := eng.WaitStepEvent(t, "spec-step-1", hatchettest.StepEventCompleted)
 
 	var specSnapObj any
-	if err := json.Unmarshal([]byte(sev1.GetEventPayload()), &specSnapObj); err != nil {
+	if err := json.Unmarshal([]byte(sev1.Payload), &specSnapObj); err != nil {
 		t.Fatal(err)
 	}
 	specStep2Payload, err := json.Marshal(map[string]any{
@@ -487,18 +345,17 @@ goals:
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng.queue <- &dispatcher.AssignedAction{
-		ActionType:        dispatcher.ActionType_START_STEP_RUN,
-		ActionId:          ActionSpecComputeHygiene,
+	eng.DispatchStep(hatchettest.AssignedStep{
+		ActionID:          ActionSpecComputeHygiene,
 		TaskName:          StepSpecComputeHygiene,
-		TaskRunExternalId: "spec-step-2",
-		WorkflowRunId:     "wf-spec-1",
-		ActionPayload:     string(specStep2Payload),
-	}
-	sev2 := eng.waitEvent(t, "spec-step-2", dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)
+		TaskRunExternalID: "spec-step-2",
+		WorkflowRunID:     "wf-spec-1",
+		Payload:           string(specStep2Payload),
+	})
+	sev2 := eng.WaitStepEvent(t, "spec-step-2", hatchettest.StepEventCompleted)
 
 	var specPlanObj any
-	if err := json.Unmarshal([]byte(sev2.GetEventPayload()), &specPlanObj); err != nil {
+	if err := json.Unmarshal([]byte(sev2.Payload), &specPlanObj); err != nil {
 		t.Fatal(err)
 	}
 	specStep3Payload, err := json.Marshal(map[string]any{
@@ -511,18 +368,17 @@ goals:
 	if err != nil {
 		t.Fatal(err)
 	}
-	eng.queue <- &dispatcher.AssignedAction{
-		ActionType:        dispatcher.ActionType_START_STEP_RUN,
-		ActionId:          ActionSpecOpenHygienePR,
+	eng.DispatchStep(hatchettest.AssignedStep{
+		ActionID:          ActionSpecOpenHygienePR,
 		TaskName:          StepSpecOpenHygienePR,
-		TaskRunExternalId: "spec-step-3",
-		WorkflowRunId:     "wf-spec-1",
-		ActionPayload:     string(specStep3Payload),
-	}
-	sev3 := eng.waitEvent(t, "spec-step-3", dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)
+		TaskRunExternalID: "spec-step-3",
+		WorkflowRunID:     "wf-spec-1",
+		Payload:           string(specStep3Payload),
+	})
+	sev3 := eng.WaitStepEvent(t, "spec-step-3", hatchettest.StepEventCompleted)
 
 	var specReport SpecStewardReport
-	if err := json.Unmarshal([]byte(sev3.GetEventPayload()), &specReport); err != nil {
+	if err := json.Unmarshal([]byte(sev3.Payload), &specReport); err != nil {
 		t.Fatalf("decode spec report: %v", err)
 	}
 	if !specReport.PROpened || specReport.PR == nil {
@@ -537,39 +393,36 @@ goals:
 	// Both planner-steward and spec-steward must accept their CronInput without deploy_env refusal.
 	pCronDef := PlannerWorkflowDefinition(WorkflowOptions{DeployEnv: "prod"})
 	sCronDef := SpecWorkflowDefinition(WorkflowOptions{DeployEnv: "prod"})
-	eng.queue <- &dispatcher.AssignedAction{
-		ActionType:        dispatcher.ActionType_START_STEP_RUN,
-		ActionId:          ActionPlannerLoadContext,
+	eng.DispatchStep(hatchettest.AssignedStep{
+		ActionID:          ActionPlannerLoadContext,
 		TaskName:          StepPlannerLoadContext,
-		TaskRunExternalId: "plan-cron-1",
-		WorkflowRunId:     "wf-plan-cron",
-		ActionPayload:     `{"input":` + pCronDef.GetCronInput() + `,"parents":{}}`,
-	}
-	_ = eng.waitEvent(t, "plan-cron-1", dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)
-	eng.queue <- &dispatcher.AssignedAction{
-		ActionType:        dispatcher.ActionType_START_STEP_RUN,
-		ActionId:          ActionSpecInspectStore,
+		TaskRunExternalID: "plan-cron-1",
+		WorkflowRunID:     "wf-plan-cron",
+		Payload:           `{"input":` + cronInputStr(pCronDef.CronInput) + `,"parents":{}}`,
+	})
+	_ = eng.WaitStepEvent(t, "plan-cron-1", hatchettest.StepEventCompleted)
+	eng.DispatchStep(hatchettest.AssignedStep{
+		ActionID:          ActionSpecInspectStore,
 		TaskName:          StepSpecInspectStore,
-		TaskRunExternalId: "spec-cron-1",
-		WorkflowRunId:     "wf-spec-cron",
-		ActionPayload:     `{"input":` + sCronDef.GetCronInput() + `,"parents":{}}`,
-	}
-	_ = eng.waitEvent(t, "spec-cron-1", dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED)
+		TaskRunExternalID: "spec-cron-1",
+		WorkflowRunID:     "wf-spec-cron",
+		Payload:           `{"input":` + cronInputStr(sCronDef.CronInput) + `,"parents":{}}`,
+	})
+	_ = eng.WaitStepEvent(t, "spec-cron-1", hatchettest.StepEventCompleted)
 
 	// 3. Invalid goals.yaml must report FAILED with should_not_retry = true.
 	if err := os.WriteFile(filepath.Join(repoDir, "goals.yaml"), []byte("schema_version: 99\nnode: bad\ngoals: []\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	eng.queue <- &dispatcher.AssignedAction{
-		ActionType:        dispatcher.ActionType_START_STEP_RUN,
-		ActionId:          ActionPlannerRun,
+	eng.DispatchStep(hatchettest.AssignedStep{
+		ActionID:          ActionPlannerRun,
 		TaskName:          StepPlannerRun,
-		TaskRunExternalId: "plan-bad-goals",
-		WorkflowRunId:     "wf-plan-bad",
-		ActionPayload:     `{"deploy_env":"prod","input":{"trigger":"schedule"}}`,
-	}
-	failEv := eng.waitEvent(t, "plan-bad-goals", dispatcher.StepActionEventType_STEP_EVENT_TYPE_FAILED)
-	if !failEv.GetShouldNotRetry() {
+		TaskRunExternalID: "plan-bad-goals",
+		WorkflowRunID:     "wf-plan-bad",
+		Payload:           `{"deploy_env":"prod","input":{"trigger":"schedule"}}`,
+	})
+	failEv := eng.WaitStepEvent(t, "plan-bad-goals", hatchettest.StepEventFailed)
+	if !failEv.ShouldNotRetry {
 		t.Fatalf("invalid goals.yaml must not be retried: %+v", failEv)
 	}
 }

@@ -15,13 +15,11 @@ import (
 	"testing"
 	"time"
 
-	"google.golang.org/grpc"
-
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/engineering"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/ops"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
-	v1 "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/v1"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet/hatchettest"
 )
 
 // --- Thread-safe test doubles ------------------------------------------------
@@ -162,16 +160,6 @@ type failingApprovalStore struct {
 
 func (f failingApprovalStore) GetApproval(_ context.Context, _ ApprovalQuery) (ApprovalRecord, bool, error) {
 	return ApprovalRecord{}, false, f.err
-}
-
-type mockAdminService struct {
-	v1.AdminServiceClient
-	workflows []*v1.CreateWorkflowVersionRequest
-}
-
-func (m *mockAdminService) PutWorkflow(_ context.Context, in *v1.CreateWorkflowVersionRequest, _ ...grpc.CallOption) (*v1.CreateWorkflowVersionResponse, error) {
-	m.workflows = append(m.workflows, in)
-	return &v1.CreateWorkflowVersionResponse{Id: "wf-" + in.GetName()}, nil
 }
 
 func mustMarshalInput(t *testing.T, v any) json.RawMessage {
@@ -972,25 +960,25 @@ func TestGroundingGateAndQuotaStop(t *testing.T) {
 
 func TestHatchetWorkflowDefinitionAndStepsRegistration(t *testing.T) {
 	ctx := context.Background()
-	admin := &mockAdminService{}
+	admin := &hatchettest.FakeRegistrar{}
 	if err := RegisterWorkflows(ctx, admin); err != nil {
 		t.Fatalf("RegisterWorkflows failed: %v", err)
 	}
-	if len(admin.workflows) != 1 {
-		t.Fatalf("registered workflows = %d, want 1", len(admin.workflows))
+	if len(admin.Workflows) != 1 {
+		t.Fatalf("registered workflows = %d, want 1", len(admin.Workflows))
 	}
-	wf := admin.workflows[0]
-	if wf.GetName() != WorkflowSupport {
-		t.Fatalf("workflow name = %q, want %q", wf.GetName(), WorkflowSupport)
+	wf := admin.Workflows[0]
+	if wf.Name != WorkflowSupport {
+		t.Fatalf("workflow name = %q, want %q", wf.Name, WorkflowSupport)
 	}
-	if !slices.Equal(wf.GetEventTriggers(), []string{EventTicketReceived, EventTicketUpdated, EventReplyApproved}) {
-		t.Fatalf("triggers = %v", wf.GetEventTriggers())
+	if !slices.Equal(wf.EventTriggers, []string{EventTicketReceived, EventTicketUpdated, EventReplyApproved}) {
+		t.Fatalf("triggers = %v", wf.EventTriggers)
 	}
-	if len(wf.GetConcurrencyArr()) != 1 || wf.GetConcurrencyArr()[0].GetExpression() != "input.ticket_id" {
-		t.Fatalf("expected concurrency deduplication on input.ticket_id: %+v", wf.GetConcurrencyArr())
+	if len(wf.Concurrency) != 1 || wf.Concurrency[0].Expression != "input.ticket_id" {
+		t.Fatalf("expected concurrency deduplication on input.ticket_id: %+v", wf.Concurrency)
 	}
-	if len(wf.GetTasks()) != 4 || !wf.GetTasks()[2].GetIsDurable() {
-		t.Fatalf("expected 4 lifecycle tasks with durable verify_gate: %+v", wf.GetTasks())
+	if len(wf.Tasks) != 4 || !wf.Tasks[2].IsDurable {
+		t.Fatalf("expected 4 lifecycle tasks with durable verify_gate: %+v", wf.Tasks)
 	}
 	wantActions := []string{
 		"support:prepare_workspace",
@@ -998,16 +986,16 @@ func TestHatchetWorkflowDefinitionAndStepsRegistration(t *testing.T) {
 		"support:verify_gate",
 		"support:ship_deliverable",
 	}
-	for i, task := range wf.GetTasks() {
-		if task.GetAction() != wantActions[i] {
-			t.Fatalf("task[%d].Action = %q, want %q", i, task.GetAction(), wantActions[i])
+	for i, task := range wf.Tasks {
+		if task.Action != wantActions[i] {
+			t.Fatalf("task[%d].Action = %q, want %q", i, task.Action, wantActions[i])
 		}
 	}
-	if !slices.Equal(wf.GetTasks()[2].GetParents(), []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession}) {
-		t.Fatalf("verify_gate parents = %v", wf.GetTasks()[2].GetParents())
+	if !slices.Equal(wf.Tasks[2].Parents, []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession}) {
+		t.Fatalf("verify_gate parents = %v", wf.Tasks[2].Parents)
 	}
-	if !slices.Equal(wf.GetTasks()[3].GetParents(), []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession, deliverable.StepVerifyGate}) {
-		t.Fatalf("ship_deliverable parents = %v", wf.GetTasks()[3].GetParents())
+	if !slices.Equal(wf.Tasks[3].Parents, []string{deliverable.StepPrepareWorkspace, deliverable.StepExecuteSession, deliverable.StepVerifyGate}) {
+		t.Fatalf("ship_deliverable parents = %v", wf.Tasks[3].Parents)
 	}
 }
 
@@ -1045,7 +1033,7 @@ func TestHatchetSupportStepsPauseThenUnblockWithExactSHAApproval(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	engSteps, err := hatchet.EngineerSteps(deliverables)
+	engSteps, err := engineering.Steps(deliverables)
 	if err != nil {
 		t.Fatal(err)
 	}

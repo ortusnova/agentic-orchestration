@@ -1,54 +1,31 @@
 package hatchet
 
 import (
-	"context"
 	"encoding/json"
 	"testing"
 
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	dispatcher "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/dispatcher/contracts"
 )
 
-type parkedAdapter struct{}
-
-func (parkedAdapter) Kind() string { return "parked" }
-
-func (parkedAdapter) PrepareWorkspace(context.Context, deliverable.WorkstreamContext) (deliverable.Workspace, error) {
-	return deliverable.Workspace{RootDir: "/w"}, nil
+type stubClassifiedError struct {
+	msg  string
+	kind string
 }
 
-func (parkedAdapter) ExecuteSession(context.Context, deliverable.WorkstreamContext, deliverable.Workspace) (deliverable.SessionResult, error) {
-	return deliverable.SessionResult{Metadata: map[string]string{"head_sha": "h1"}}, nil
-}
+func (e stubClassifiedError) Error() string            { return e.msg }
+func (e stubClassifiedError) HatchetErrorKind() string { return e.kind }
 
-func (parkedAdapter) VerifyGate(context.Context, deliverable.WorkstreamContext, deliverable.Workspace, deliverable.SessionResult) (deliverable.GateResult, error) {
-	return deliverable.GateResult{NeedsHuman: true, GateName: "human-review", VerdictReason: "waiting for a person"}, nil
-}
-
-func (parkedAdapter) ShipDeliverable(context.Context, deliverable.WorkstreamContext, deliverable.Workspace, deliverable.SessionResult, deliverable.GateResult) (deliverable.ShipResult, error) {
-	panic("a parked gate must never ship")
-}
-
-// TestParkedHumanGateIsNotRetried checks the two halves of a human wait: the
-// durable wrapper returns ErrHumanWait (its sentinel for a durable pause),
-// and the worker maps that to a step failure the engine does not retry.
+// TestParkedHumanGateIsNotRetried checks that a human_wait classified error
+// maps to a step failure the engine does not retry.
 func TestParkedHumanGateIsNotRetried(t *testing.T) {
-	reg := deliverable.NewRegistry()
-	if err := reg.Register(parkedAdapter{}); err != nil {
-		t.Fatal(err)
-	}
-	ws := deliverable.WorkstreamContext{
-		WorkstreamID: "ws-1", RunID: "run-1", Deliverable: "parked", DeployEnv: "prod",
-		Input: json.RawMessage(`{}`),
-	}
-	_, err := deliverable.Run(context.Background(), reg, ws, nil)
+	err := stubClassifiedError{msg: "waiting for a person", kind: string(ErrorKindHumanWait)}
 	if Classify(err) != ErrorKindHumanWait {
 		t.Fatalf("a parked gate classifies as a human wait, got %v (%v)", Classify(err), err)
 	}
 	if !ShouldNotRetry(ErrorKindHumanWait) {
 		t.Fatal("a human wait is never retried in place")
 	}
-	payload := failurePayload(Classify(err), deliverable.StepVerifyGate, "ws-1", err)
+	payload := failurePayload(Classify(err), "verify_gate", "ws-1", err)
 	var ev StepErrorEvent
 	if err := json.Unmarshal([]byte(payload), &ev); err != nil {
 		t.Fatal(err)

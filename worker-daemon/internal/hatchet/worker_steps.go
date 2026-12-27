@@ -23,7 +23,6 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/config"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
-	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	dispatcher "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/dispatcher/contracts"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
 )
@@ -71,8 +70,6 @@ type Options struct {
 	Config config.Config
 	// Registry maps action names to the steps this worker runs.
 	Registry *Registry
-	// Deliverables holds the adapter registry the steps run against.
-	Deliverables *deliverable.Registry
 	// Probe reads the host, for the labels a registration advertises.
 	Probe hostinfo.Probe
 	// Log receives the worker's diagnostics.
@@ -80,7 +77,10 @@ type Options struct {
 	// TLS is the Pomerium client certificate and trust store; nil builds it
 	// from the configuration's control plane TLS.
 	TLS *tls.Config
-	// DialOptions replace the defaults, for an in-process test.
+	// Transport replaces the default gRPC dial options with an opaque
+	// DialConfig (for in-process tests outside package hatchet).
+	Transport *DialConfig
+	// DialOptions replace the defaults, for an in-process test inside package hatchet.
 	DialOptions []grpc.DialOption
 	// Dial opens a connection; nil is grpc.NewClient.
 	Dial func(target string, opts ...grpc.DialOption) (*grpc.ClientConn, error)
@@ -389,6 +389,10 @@ func (w *Worker) Heartbeats() int64 { return w.heartbeats.Load() }
 // Steps counts the step runs received.
 func (w *Worker) Steps() int64 { return w.steps.Load() }
 
+// Connected reports whether the worker currently holds an active transport
+// connection to Hatchet.
+func (w *Worker) Connected() bool { return w.Conn() != nil }
+
 // Conn returns the gRPC connection, for the services this worker does not
 // itself call: WorkflowService, EventsService, and v1.V1Dispatcher.
 func (w *Worker) Conn() *grpc.ClientConn {
@@ -431,6 +435,9 @@ func (w *Worker) Connect(context.Context) error {
 		}
 	}
 	opts := w.opts.DialOptions
+	if w.opts.Transport != nil && len(w.opts.Transport.opts) > 0 {
+		opts = w.opts.Transport.opts
+	}
 	if opts == nil {
 		var err error
 		if opts, err = dialOptions(w.opts.Config, w.opts.TLS); err != nil {

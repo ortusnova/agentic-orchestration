@@ -11,11 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
-
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/engineering"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 )
 
@@ -408,13 +406,13 @@ func (h *HatchetWorkstreamSpawner) SpawnWorkstream(ctx context.Context, req Spaw
 	explicitWF := strings.TrimSpace(h.WorkflowName)
 	wf := explicitWF
 	if wf == "" {
-		wf = hatchet.EngineeringWorkflowNameForBackend(backend)
+		wf = engineering.WorkflowNameForBackend(backend)
 	}
 	workstreamID := fmt.Sprintf("%s--%s", req.GoalID, req.PlanFingerprint)
 	payload := buildSpawnWorkstreamPayload(req, workstreamID, backend)
 	runID, err := h.Services.TriggerWorkflow(ctx, wf, payload)
-	if err != nil && explicitWF == "" && wf == hatchet.EngineeringWorkflowNameForBackend("smolvm") && status.Code(err) == codes.NotFound {
-		runID, err = h.Services.TriggerWorkflow(ctx, hatchet.EngineeringWorkflowName, payload)
+	if err != nil && explicitWF == "" && wf == engineering.WorkflowNameForBackend("smolvm") && hatchet.IsNotFound(err) {
+		runID, err = h.Services.TriggerWorkflow(ctx, engineering.WorkflowName, payload)
 	}
 	if err != nil {
 		return SpawnWorkstreamResult{}, err

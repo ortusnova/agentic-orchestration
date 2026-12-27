@@ -31,6 +31,26 @@ linters:
           deny:
             - pkg: "github.com/ortusnova/agentic-orchestration/pkg/workclass"
               desc: "Compute-fabric machine layer must stay decoupled from domain WorkClass policy (PRODUCT.md Invariant #5)."
+        hatchet-protocol-encapsulation:
+          files:
+            - "**/*.go"
+            - "!**/internal/hatchet/*.go"
+            - "!**/internal/hatchet/**/*.go"
+            - "!**/internal/hatchetprotocol/*.go"
+            - "!**/internal/hatchetprotocol/**/*.go"
+          deny:
+            - pkg: "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol"
+              desc: "Hatchet protobuf contracts must remain encapsulated inside worker-daemon/internal/hatchet (PRODUCT.md Invariant #2)."
+            - pkg: "google.golang.org/grpc"
+              desc: "Direct gRPC transport types must remain encapsulated inside worker-daemon/internal/hatchet (PRODUCT.md Invariant #2)."
+        hatchet-no-deliverable:
+          files:
+            - "**/internal/hatchet/*.go"
+            - "**/internal/hatchet/**/*.go"
+            - "!$test"
+          deny:
+            - pkg: "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
+              desc: "Hatchet orchestrator layer must never import domain deliverable packages (PRODUCT.md Invariant #2/#5)."
     errcheck:
       check-type-assertions: true
     exhaustive:
