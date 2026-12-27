@@ -20,7 +20,7 @@ import (
 
 const (
 	// DefaultIdentityHeader is Pomerium's worker identity header.
-	DefaultIdentityHeader = "X-Sortie-Worker-Identity"
+	DefaultIdentityHeader = "X-AO-Worker-Identity"
 
 	tokenIntrospectPath = "/api/v1/tokens/introspect" // #nosec G101 -- HTTP route path, not a credential
 )

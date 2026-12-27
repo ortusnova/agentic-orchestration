@@ -48,12 +48,12 @@ const (
 	SessionFlow = "session"
 
 	// DefaultIdentityHeader is the default worker identity header set by Pomerium.
-	DefaultIdentityHeader = "X-Sortie-Worker-Identity"
+	DefaultIdentityHeader = "X-AO-Worker-Identity"
 
 	// JobHeader is the job a worker's egress forwarder names on each
 	// CONNECT. It is a claim, logged beside a refusal only: the gate
 	// admits by the job token.
-	JobHeader = "X-Sortie-Job"
+	JobHeader = "X-AO-Job"
 
 	// DefaultForgeHydrateTTL bounds how long a replica caches on-demand
 	// hydrated ForgeTokens before re-checking control-plane for refresh or
@@ -119,7 +119,7 @@ type Config struct {
 	WorkClasses *workclass.Catalog
 	// GatewayInternalTokenFile optionally points to a bearer token secret file
 	// authenticating cluster-internal control-plane services (such as org-context)
-	// on /v1/llm/* routes without X-Sortie-Worker-Identity. AO_CONTROL_TOKEN
+	// on /v1/llm/* routes without X-AO-Worker-Identity. AO_CONTROL_TOKEN
 	// (ControlTokenFile) is always accepted for internal /v1/llm/* callers.
 	GatewayInternalTokenFile string
 	// GatewayInternalTokens optionally supplies in-memory internal gateway bearer
@@ -680,7 +680,7 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	if !ok {
 		g.log.Info("egress refused", slog.String("worker", worker), slog.String("job", r.Header.Get(JobHeader)), slog.String("host", host), slog.String("reason", "no live egress token"))
-		w.Header().Set("Proxy-Authenticate", `Bearer realm="sortie-job"`)
+		w.Header().Set("Proxy-Authenticate", `Bearer realm="ao-job"`)
 		http.Error(w, "the job token does not admit the egress flow", http.StatusProxyAuthRequired)
 		return
 	}
@@ -700,7 +700,7 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if err := g.ensureForgeHydrated(r.Context(), rawToken, grant); err != nil {
 			if errors.Is(err, errForgeTokenRevoked) {
 				g.log.Info("egress refused", append(attrs, slog.String("reason", "attempt token revoked during forge hydration"), tenantAttr)...)
-				w.Header().Set("Proxy-Authenticate", `Bearer realm="sortie-job"`)
+				w.Header().Set("Proxy-Authenticate", `Bearer realm="ao-job"`)
 				http.Error(w, "the job token does not admit the egress flow", http.StatusProxyAuthRequired)
 				return
 			}

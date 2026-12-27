@@ -997,7 +997,7 @@ func (g *Gateway) serveSandboxTunnel(w http.ResponseWriter, r *http.Request) {
 
 	jobTok := bearerToken(r.Header.Get("Authorization"))
 	if jobTok == "" {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="sortie-job"`)
+		w.Header().Set("WWW-Authenticate", `Bearer realm="ao-job"`)
 		writeJSONError(w, http.StatusUnauthorized, "missing job bearer token")
 		return
 	}
@@ -1364,7 +1364,7 @@ func hasSandboxKeyInRequest(r *http.Request) bool {
 			return true
 		}
 	}
-	for _, h := range []string{HeaderDispatchID, HeaderSortieDispatchID, HeaderJobID, HeaderAttempt} {
+	for _, h := range []string{HeaderDispatchID, HeaderJobID, HeaderAttempt} {
 		if strings.TrimSpace(r.Header.Get(h)) != "" {
 			return true
 		}
@@ -1377,7 +1377,6 @@ func parseSandboxKeyFromRequest(r *http.Request) (SandboxKey, error) {
 	dispatchID := cmp.Or(
 		strings.TrimSpace(q.Get("dispatch_id")),
 		strings.TrimSpace(r.Header.Get(HeaderDispatchID)),
-		strings.TrimSpace(r.Header.Get(HeaderSortieDispatchID)),
 	)
 	jobID := cmp.Or(strings.TrimSpace(q.Get("job_id")), strings.TrimSpace(r.Header.Get(HeaderJobID)))
 	attemptStr := cmp.Or(strings.TrimSpace(q.Get("attempt")), strings.TrimSpace(r.Header.Get(HeaderAttempt)))
@@ -1411,7 +1410,6 @@ func validateSandboxKeyConsistency(r *http.Request, key SandboxKey) error {
 	}{
 		{"query dispatch_id", q.Get("dispatch_id"), key.DispatchID},
 		{HeaderDispatchID, r.Header.Get(HeaderDispatchID), key.DispatchID},
-		{HeaderSortieDispatchID, r.Header.Get(HeaderSortieDispatchID), key.DispatchID},
 		{"query job_id", q.Get("job_id"), key.JobID},
 		{HeaderJobID, r.Header.Get(HeaderJobID), key.JobID},
 	} {

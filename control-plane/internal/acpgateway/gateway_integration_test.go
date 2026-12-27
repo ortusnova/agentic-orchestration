@@ -1278,7 +1278,7 @@ func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.
 		gw.Close()
 	}()
 
-	// Mock sandbox endpoint serving BOTH /mcp and /sortie-mcp/mcp while enforcing
+	// Mock sandbox endpoint serving BOTH /mcp and /ao-mcp/mcp while enforcing
 	// single-use sandbox_token authorization.
 	startCombinedSandbox := func(t *testing.T, wantTok string) (*httptest.Server, func() []string) {
 		t.Helper()
@@ -1297,8 +1297,8 @@ func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.
 			switch {
 			case r.URL.Path == "/mcp":
 				payload = "COMBINED_SANDBOX_MCP"
-			case strings.HasPrefix(r.URL.Path, "/sortie-mcp"):
-				payload = "GUEST_SORTIE_TOOLS_FORWARD_OK:" + r.URL.RequestURI()
+			case strings.HasPrefix(r.URL.Path, "/ao-mcp"):
+				payload = "GUEST_AO_TOOLS_FORWARD_OK:" + r.URL.RequestURI()
 			default:
 				http.NotFound(w, r)
 				return
@@ -1386,10 +1386,10 @@ func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.
 
 	// Conflicting header/body job_id -> 400.
 	if st := doReq(http.MethodPost, gwSrv.URL+PathSandboxRegister, map[string]string{
-		"Authorization":        "Bearer " + goodSandbox,
-		"Content-Type":         "application/json",
-		HeaderJobID:            "ONS-WRONG",
-		HeaderSortieDispatchID: "d1",
+		"Authorization":  "Bearer " + goodSandbox,
+		"Content-Type":   "application/json",
+		HeaderJobID:      "ONS-WRONG",
+		HeaderDispatchID: "d1",
 	}, fmt.Sprintf(`{"dispatch_id":"d1","job_id":"ONS-101","attempt":2,"endpoint_url":"%s/mcp","sandbox_token":%q}`, httpMCP.URL, sandboxTok)); st != http.StatusBadRequest {
 		t.Fatalf("conflicting header POST = %d, want 400", st)
 	}
@@ -1397,12 +1397,11 @@ func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.
 	// Valid worker flow token POST -> 201 Created, DELETE by other job token -> 403,
 	// DELETE by matching flow token -> 200 OK.
 	if st := doReq(http.MethodPost, gwSrv.URL+PathSandboxRegister, map[string]string{
-		"Authorization":        "Bearer " + goodSandbox,
-		"Content-Type":         "application/json",
-		HeaderSortieDispatchID: "d-flow-1",
-		HeaderDispatchID:       "d-flow-1",
-		HeaderJobID:            "ONS-101",
-		HeaderAttempt:          "2",
+		"Authorization":  "Bearer " + goodSandbox,
+		"Content-Type":   "application/json",
+		HeaderDispatchID: "d-flow-1",
+		HeaderJobID:      "ONS-101",
+		HeaderAttempt:    "2",
 	}, fmt.Sprintf(`{"dispatch_id":"d-flow-1","job_id":"ONS-101","attempt":2,"endpoint_url":"%s/mcp","sandbox_token":%q}`, httpMCP.URL, sandboxTok)); st != http.StatusCreated {
 		t.Fatalf("valid flow token POST = %d, want 201", st)
 	}
@@ -1421,7 +1420,7 @@ func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.
 	}
 
 	// Re-register with matching egress flow token AND verify session/new guest-loopback
-	// http://127.0.0.1:47800/mcp forwards cleanly to /sortie-mcp/mcp over HTTP sandbox!
+	// http://127.0.0.1:47800/mcp forwards cleanly to /ao-mcp/mcp over HTTP sandbox!
 	if st := doReq(http.MethodPost, gwSrv.URL+PathSandboxRegister, map[string]string{
 		"Authorization": "Bearer " + goodEgress,
 		"Content-Type":  "application/json",
@@ -1498,17 +1497,17 @@ func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.
 	}
 
 	httpReport := runGuestMCPSession("d-flow-2", "ONS-102", 1, "http://127.0.0.1:47800/mcp?from=guest")
-	if !strings.Contains(httpReport, "GUEST_SORTIE_TOOLS_FORWARD_OK:/sortie-mcp/mcp?from=guest") {
-		t.Fatalf("HTTP sandbox did not forward guest 47800 URL through /sortie-mcp: %s", httpReport)
+	if !strings.Contains(httpReport, "GUEST_AO_TOOLS_FORWARD_OK:/ao-mcp/mcp?from=guest") {
+		t.Fatalf("HTTP sandbox did not forward guest 47800 URL through /ao-mcp: %s", httpReport)
 	}
-	if paths := getHTTPPaths(); !slices.Contains(paths, "/mcp") || !slices.Contains(paths, "/sortie-mcp/mcp?from=guest") {
-		t.Fatalf("httpPaths = %v, want /mcp and /sortie-mcp/mcp?from=guest", paths)
+	if paths := getHTTPPaths(); !slices.Contains(paths, "/mcp") || !slices.Contains(paths, "/ao-mcp/mcp?from=guest") {
+		t.Fatalf("httpPaths = %v, want /mcp and /ao-mcp/mcp?from=guest", paths)
 	}
 	if strings.Contains(httpReport, sandboxTok) {
 		t.Fatal("sandbox_token leaked into agy on forwarded control-tools")
 	}
 
-	// Verify reverse tunnel ALSO forwards http://127.0.0.1:47802/mcp cleanly via /sortie-mcp/mcp!
+	// Verify reverse tunnel ALSO forwards http://127.0.0.1:47802/mcp cleanly via /ao-mcp/mcp!
 	tunnelMCP, getTunPaths := startCombinedSandbox(t, tunnelTok)
 	tunnelAddr := strings.TrimPrefix(tunnelMCP.URL, "http://")
 	grants["tunnel-egress"] = TokenGrant{TenantID: "tenant-test", Job: "ONS-103", Attempt: 1, Flow: "egress", WorkstreamID: "ws-flow"}
@@ -1539,11 +1538,11 @@ func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.
 		}
 	}()
 	tunReport := runGuestMCPSession("d-tun-fwd", "ONS-103", 1, "http://127.0.0.1:47802/mcp")
-	if !strings.Contains(tunReport, "GUEST_SORTIE_TOOLS_FORWARD_OK:/sortie-mcp/mcp") {
-		t.Fatalf("reverse tunnel did not forward guest 47802 URL through /sortie-mcp: %s", tunReport)
+	if !strings.Contains(tunReport, "GUEST_AO_TOOLS_FORWARD_OK:/ao-mcp/mcp") {
+		t.Fatalf("reverse tunnel did not forward guest 47802 URL through /ao-mcp: %s", tunReport)
 	}
-	if paths := getTunPaths(); !slices.Contains(paths, "/mcp") || !slices.Contains(paths, "/sortie-mcp/mcp") {
-		t.Fatalf("tunPaths = %v, want /mcp and /sortie-mcp/mcp", paths)
+	if paths := getTunPaths(); !slices.Contains(paths, "/mcp") || !slices.Contains(paths, "/ao-mcp/mcp") {
+		t.Fatalf("tunPaths = %v, want /mcp and /ao-mcp/mcp", paths)
 	}
 	if strings.Contains(tunReport, tunnelTok) {
 		t.Fatal("tunnel sandbox_token leaked into agy")

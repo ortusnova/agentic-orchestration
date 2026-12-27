@@ -214,7 +214,7 @@ func (r *Runner) callROMCPTool(ctx context.Context, actor *ActorAuth, path, tool
 		if tok, merr := r.mintTenantToken(ctx, tenantID, "romcp-"+r.runID, "mcp", []string{"cluster-ro", "factory-state"}); merr == nil {
 			scopedActor := &ActorAuth{Role: "romcp-worker", BearerToken: tok}
 			st, doc, raw, err = r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+path, scopedActor, map[string]string{
-				"X-Sortie-Worker-Identity": "e2e-romcp",
+				"X-AO-Worker-Identity": "e2e-romcp",
 			}, payload)
 			if err != nil {
 				return err

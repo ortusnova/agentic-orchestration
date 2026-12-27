@@ -467,7 +467,7 @@ func TestGatewayStripsSensitiveAndIdentityHeaders(t *testing.T) {
 	req.Header.Set("X-Api-Key", "sk-guest-forged")
 	req.Header.Set("X-Goog-Api-Key", "goog-guest-forged")
 	req.Header.Set("Cookie", "session=secret")
-	req.Header.Set("X-Sortie-Job", "ONS-H")
+	req.Header.Set("X-AO-Job", "ONS-H")
 	req.Header.Set("X-Pomerium-Jwt", "pomerium-internal")
 	req.Header.Set("Connection", "X-Hop-Secret")
 	req.Header.Set("X-Hop-Secret", "drop-me")
@@ -481,8 +481,8 @@ func TestGatewayStripsSensitiveAndIdentityHeaders(t *testing.T) {
 		t.Fatalf("status = %d, want 200", resp.StatusCode)
 	}
 	for _, forbidden := range []string{
-		"X-Custom-Worker", "X-Sortie-Worker-Identity", "Authorization",
-		"X-Api-Key", "X-Goog-Api-Key", "Cookie", "X-Sortie-Job",
+		"X-Custom-Worker", "X-AO-Worker-Identity", "Authorization",
+		"X-Api-Key", "X-Goog-Api-Key", "Cookie", "X-AO-Job",
 		"X-Pomerium-Jwt", "X-Hop-Secret",
 	} {
 		if got := gotHeaders.Get(forbidden); got != "" {

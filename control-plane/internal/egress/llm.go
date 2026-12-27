@@ -860,7 +860,7 @@ func isHopByHop(k string) bool {
 // constant time; answers 401 when missing or mismatched.
 func (g *Gate) requireControlAuth(w http.ResponseWriter, r *http.Request) bool {
 	if t := bearer(r.Header.Get("Authorization")); t == "" || !g.controlToken.Equal(secret.New(t)) {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="sortie-control"`)
+		w.Header().Set("WWW-Authenticate", `Bearer realm="ao-control"`)
 		http.Error(w, "the control token is required", http.StatusUnauthorized)
 		return false
 	}

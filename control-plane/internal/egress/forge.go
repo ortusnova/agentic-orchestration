@@ -281,7 +281,7 @@ func (g *Gate) serveForge(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if t := bearer(r.Header.Get("Authorization")); t == "" || !g.controlToken.Equal(secret.New(t)) {
-		w.Header().Set("WWW-Authenticate", `Bearer realm="sortie-control"`)
+		w.Header().Set("WWW-Authenticate", `Bearer realm="ao-control"`)
 		http.Error(w, "the control token is required", http.StatusUnauthorized)
 		return
 	}

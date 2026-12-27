@@ -34,7 +34,6 @@ const (
 	// HeaderPolicy, HeaderWorker, HeaderRole, HeaderHarness, and
 	// HeaderSandboxToken carry session and sandbox metadata.
 	HeaderDispatchID       = "X-Ortus-Dispatch-ID"
-	HeaderSortieDispatchID = "X-Sortie-Dispatch-ID"
 	HeaderJobID            = "X-Ortus-Job-ID"
 	HeaderAttempt          = "X-Ortus-Attempt"
 	HeaderWorkstreamID     = "X-Ortus-Workstream-ID"

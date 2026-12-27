@@ -977,7 +977,7 @@ func (sr *sandboxRelay) RegisterExternal(srv acpclient.MCPServer) (string, error
 
 // RegisterSandboxForward registers a guest-loopback MCP server
 // (http://127.0.0.1:47800/mcp or :47802/mcp) so acp-gateway forwards calls
-// over the worker's authenticated sandbox transport (legacy /sortie-mcp/* path)
+// over the worker's authenticated sandbox transport (/ao-mcp/* path)
 // instead of dialing 127.0.0.1 inside the acp-gateway pod.
 func (sr *sandboxRelay) RegisterSandboxForward(srv acpclient.MCPServer, guestURL *url.URL) string {
 	targetURL := sr.buildSandboxForwardURL(guestURL)
@@ -1008,7 +1008,7 @@ func (sr *sandboxRelay) buildSandboxForwardURL(guestURL *url.URL) string {
 		}
 		rawQuery = guestURL.RawQuery
 	}
-	base.Path = basePath + "/sortie-mcp" + subPath
+	base.Path = basePath + "/ao-mcp" + subPath
 	base.RawPath = ""
 	base.RawQuery = rawQuery
 	base.Fragment = ""

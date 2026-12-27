@@ -31,7 +31,7 @@ const (
 	// DefaultRequestTimeout bounds a single tool call and its upstream HTTP calls.
 	DefaultRequestTimeout = 15 * time.Second
 	// DefaultIdentityHeader is Pomerium's worker identity header.
-	DefaultIdentityHeader = "X-Sortie-Worker-Identity"
+	DefaultIdentityHeader = "X-AO-Worker-Identity"
 
 	// JSON-RPC 2.0 error codes.
 	codeParse          = -32700

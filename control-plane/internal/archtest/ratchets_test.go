@@ -3,12 +3,14 @@ package archtest_test
 import (
 	"fmt"
 	"go/ast"
+	"go/constant"
 	"go/importer"
 	"go/parser"
 	"go/token"
 	"go/types"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -725,4 +727,130 @@ func okErrorReturn() (WireCfg, error) {
 	if len(violations) != 7 {
 		t.Fatalf("expected 7 violations from zero-value MultiTenant audit, got %d:\n- %s", len(violations), strings.Join(violations, "\n- "))
 	}
+}
+
+var bannedLegacySortieSubstrings = []string{
+	"x-sortie-",
+	"/sortie-mcp",
+	"headersortie",
+	"sortie-job",
+	"sortie-control",
+}
+
+func findBannedLegacySortiePattern(s string) (string, bool) {
+	lower := strings.ToLower(s)
+	for _, pat := range bannedLegacySortieSubstrings {
+		if strings.Contains(lower, pat) {
+			return pat, true
+		}
+	}
+	return "", false
+}
+
+func auditNoLegacySortieIdentifiers(fset *token.FileSet, info *types.Info, file *ast.File, relPath string) []string {
+	var violations []string
+	seen := make(map[string]struct{})
+	record := func(pos token.Pos, detail string) {
+		p := fset.Position(pos)
+		entry := fmt.Sprintf("%s:%d: %s", relPath, p.Line, detail)
+		if _, dup := seen[entry]; !dup {
+			seen[entry] = struct{}{}
+			violations = append(violations, entry)
+		}
+	}
+
+	ast.Inspect(file, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.Ident:
+			if pat, ok := findBannedLegacySortiePattern(node.Name); ok {
+				record(node.Pos(), fmt.Sprintf("banned legacy Sortie identifier %q (matched %q)", node.Name, pat))
+			}
+		case *ast.BasicLit:
+			if node.Kind == token.STRING {
+				if val, err := strconv.Unquote(node.Value); err == nil {
+					if pat, ok := findBannedLegacySortiePattern(val); ok {
+						record(node.Pos(), fmt.Sprintf("banned legacy Sortie string literal %q (matched %q)", val, pat))
+					}
+				}
+			}
+		case ast.Expr:
+			if info != nil {
+				if tv, ok := info.Types[node]; ok && tv.Value != nil && tv.Value.Kind() == constant.String {
+					val := constant.StringVal(tv.Value)
+					if pat, ok := findBannedLegacySortiePattern(val); ok {
+						record(node.Pos(), fmt.Sprintf("banned legacy Sortie constant string %q (matched %q)", val, pat))
+					}
+				}
+			}
+		}
+		return true
+	})
+
+	sort.Strings(violations)
+	return violations
+}
+
+// TestArch_NoLegacySortieIdentifiers fails closed if any non-test Go file in
+// control-plane/... defines or references retired Sortie wire/protocol
+// identifiers (X-Sortie-*, /sortie-mcp, HeaderSortie*, sortie-job, sortie-control).
+func TestArch_NoLegacySortieIdentifiers(t *testing.T) {
+	pkgs := loadControlPlanePackages(t)
+	cpRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("resolve control-plane root: %v", err)
+	}
+
+	var violations []string
+	for _, pkg := range pkgs {
+		for i, file := range pkg.Syntax {
+			if i >= len(pkg.CompiledGoFiles) {
+				continue
+			}
+			rel, relErr := filepath.Rel(cpRoot, pkg.CompiledGoFiles[i])
+			if relErr != nil {
+				t.Fatalf("rel path for %s: %v", pkg.CompiledGoFiles[i], relErr)
+			}
+			violations = append(violations, auditNoLegacySortieIdentifiers(pkg.Fset, pkg.TypesInfo, file, filepath.ToSlash(rel))...)
+		}
+	}
+	if len(violations) > 0 {
+		t.Fatalf("retired legacy Sortie identifiers found in non-test control-plane files:\n- %s", strings.Join(violations, "\n- "))
+	}
+
+	t.Run("FailsClosedOnSyntheticViolations", func(t *testing.T) {
+		const src = `package synth
+
+const (
+	HeaderSortieDispatchID = "X-AO-Dispatch-ID"
+	badIdentityHeader      = "X-" + "Sortie-Worker-Identity"
+	badMCPPath             = "/sortie-mcp/mcp"
+	badJobRealm            = "Bearer realm=\"sortie-job\""
+	badControlRealm        = "Bearer realm=\"sortie-control\""
+	okAOHeader             = "X-AO-Worker-Identity"
+	okLegacyBranchPrefix   = "sortie/"
+)
+`
+		fset := token.NewFileSet()
+		file, err := parser.ParseFile(fset, "synth.go", src, 0)
+		if err != nil {
+			t.Fatalf("parse synthetic: %v", err)
+		}
+		info := &types.Info{
+			Types: make(map[ast.Expr]types.TypeAndValue),
+		}
+		conf := types.Config{Importer: importer.Default()}
+		if _, err := conf.Check("synth", fset, []*ast.File{file}, info); err != nil {
+			t.Fatalf("typecheck synthetic: %v", err)
+		}
+		got := auditNoLegacySortieIdentifiers(fset, info, file, "synth.go")
+		joined := strings.Join(got, "\n")
+		for _, want := range []string{"headersortie", "x-sortie-", "/sortie-mcp", "sortie-job", "sortie-control"} {
+			if !strings.Contains(joined, want) {
+				t.Errorf("expected synthetic audit to catch %q; got:\n%s", want, joined)
+			}
+		}
+		if strings.Contains(joined, "okAOHeader") || strings.Contains(joined, "okLegacyBranchPrefix") {
+			t.Errorf("synthetic audit falsely flagged allowed constants:\n%s", joined)
+		}
+	})
 }

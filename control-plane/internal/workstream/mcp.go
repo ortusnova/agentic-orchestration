@@ -25,7 +25,7 @@ const (
 	// MCPProtocolVersion matches the control-plane MCP Streamable HTTP revision.
 	MCPProtocolVersion = "2025-06-18"
 	// DefaultIdentityHeader is Pomerium's worker identity header.
-	DefaultIdentityHeader = "X-Sortie-Worker-Identity"
+	DefaultIdentityHeader = "X-AO-Worker-Identity"
 
 	defaultMCPMaxRequestBytes int64 = 1 << 20 // 1 MiB
 	defaultMCPRequestTimeout        = 15 * time.Second

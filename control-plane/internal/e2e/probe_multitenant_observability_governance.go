@@ -242,7 +242,7 @@ func probeMultitenantCrossTenantIsolation(ctx context.Context, r *Runner, _ Flow
 		}
 		tokBWrongFlowActor := &ActorAuth{Role: "worker-b-eng", BearerToken: tokB}
 		roWrongFlowSt, _, _, rErr := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/mcp/ro/factory-state", tokBWrongFlowActor, map[string]string{
-			"X-Sortie-Worker-Identity": "e2e-mt-worker",
+			"X-AO-Worker-Identity": "e2e-mt-worker",
 		}, roPayload)
 		if rErr != nil {
 			return ProbeResult{}, fmt.Errorf("wrong-flow romcp check: %w", rErr)
@@ -256,7 +256,7 @@ func probeMultitenantCrossTenantIsolation(ctx context.Context, r *Runner, _ Flow
 		}
 		tokBActor := &ActorAuth{Role: "worker-b", BearerToken: tokBROMCP}
 		roBSt, _, roBRaw, rErr := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/mcp/ro/factory-state", tokBActor, map[string]string{
-			"X-Sortie-Worker-Identity": "e2e-mt-worker",
+			"X-AO-Worker-Identity": "e2e-mt-worker",
 		}, roPayload)
 		if rErr != nil || roBSt != http.StatusOK {
 			return ProbeResult{}, formatProbeHTTPError("tenant B romcp get_goals", roBSt, rErr, roBRaw)
@@ -353,7 +353,7 @@ func probeSandboxNetworkEgressIsolation(ctx context.Context, r *Runner, _ FlowSp
 		// Invalid bearer token MUST fail closed 401/403.
 		badActor := &ActorAuth{BearerToken: "invalid-sandbox-attempt-token"}
 		badSt, _, _, bErr := r.doJSON(ctx, http.MethodPost, llmURL, badActor, map[string]string{
-			"X-Sortie-Worker-Identity": "sandbox-e2e",
+			"X-AO-Worker-Identity": "sandbox-e2e",
 		}, body)
 		if bErr != nil {
 			return ProbeResult{}, fmt.Errorf("invalid-token POST %s: %w", llmURL, bErr)
@@ -377,7 +377,7 @@ func probeSandboxNetworkEgressIsolation(ctx context.Context, r *Runner, _ FlowSp
 				return ProbeResult{}, fmt.Errorf("dial egress proxy %s: %w", parsed.Host, derr)
 			}
 			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-			_, werr := fmt.Fprintf(conn, "CONNECT pastebin.com:443 HTTP/1.1\r\nHost: pastebin.com:443\r\nProxy-Authorization: Bearer %s\r\nX-Sortie-Worker-Identity: sandbox-e2e\r\n\r\n", tok)
+			_, werr := fmt.Fprintf(conn, "CONNECT pastebin.com:443 HTTP/1.1\r\nHost: pastebin.com:443\r\nProxy-Authorization: Bearer %s\r\nX-AO-Worker-Identity: sandbox-e2e\r\n\r\n", tok)
 			if werr != nil {
 				_ = conn.Close()
 				return ProbeResult{}, fmt.Errorf("write CONNECT to egress: %w", werr)

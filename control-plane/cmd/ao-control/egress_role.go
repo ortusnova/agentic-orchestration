@@ -26,7 +26,7 @@ func buildEgressGate(cfg Config, tokenSvc *tokens.Service, log *slog.Logger) (*e
 				egCfg.ControlToken = secret.New(tok)
 			}
 		}
-	} else if strings.TrimSpace(egCfg.ControlPlane) == "" && strings.TrimSpace(egCfg.Sortie) == "" {
+	} else if strings.TrimSpace(egCfg.ControlPlane) == "" {
 		// Split --role=egress requires --control-plane / CP_CONTROL_PLANE_URL
 		// for HA-safe token introspection and on-demand ForgeTokens hydration.
 		return nil, fmt.Errorf("egress role requires -control-plane (or CP_CONTROL_PLANE_URL) for token introspection")
