@@ -113,7 +113,7 @@ type otlpExporter struct {
 	closed bool
 }
 
-func newOTLPExporter(endpoint, deployEnv string, log *slog.Logger) *otlpExporter {
+func newOTLPExporter(ctx context.Context, endpoint, deployEnv string, log *slog.Logger) *otlpExporter {
 	ep := strings.TrimRight(strings.TrimSpace(endpoint), "/")
 	if ep == "" {
 		return nil
@@ -124,7 +124,7 @@ func newOTLPExporter(endpoint, deployEnv string, log *slog.Logger) *otlpExporter
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
+	shutdownCtx, shutdownCancel := context.WithCancel(ctx)
 	e := &otlpExporter{
 		endpoint:       ep,
 		deployEnv:      deployEnv,
@@ -137,7 +137,7 @@ func newOTLPExporter(endpoint, deployEnv string, log *slog.Logger) *otlpExporter
 		ch:             make(chan otlpEvent, 256),
 	}
 	e.wg.Add(1)
-	go e.loop()
+	go e.loop(shutdownCtx)
 	return e
 }
 
@@ -182,7 +182,7 @@ func (e *otlpExporter) close() {
 	e.shutdownCancel()
 }
 
-func (e *otlpExporter) loop() {
+func (e *otlpExporter) loop(ctx context.Context) {
 	defer func() {
 		if rec := recover(); rec != nil {
 			e.log.Error("otlp export loop panic recovered", slog.Any("panic", rec))
@@ -190,28 +190,28 @@ func (e *otlpExporter) loop() {
 		e.wg.Done()
 	}()
 	for ev := range e.ch {
-		if e.shutdownCtx.Err() != nil {
+		if ctx.Err() != nil {
 			return
 		}
-		e.sendEvent(ev)
+		e.sendEvent(ctx, ev)
 	}
 }
 
-func (e *otlpExporter) sendEvent(ev otlpEvent) {
-	if e.shutdownCtx.Err() != nil {
+func (e *otlpExporter) sendEvent(ctx context.Context, ev otlpEvent) {
+	if ctx.Err() != nil {
 		return
 	}
 	timeout := e.requestTimeout
 	if timeout <= 0 {
 		timeout = defaultOTLPRequestTimeout
 	}
-	ctx, cancel := context.WithTimeout(e.shutdownCtx, timeout)
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	e.postJSON(ctx, e.endpoint+"/v1/metrics", e.buildMetricsPayload(ev))
-	if e.shutdownCtx.Err() != nil {
+	e.postJSON(reqCtx, e.endpoint+"/v1/metrics", e.buildMetricsPayload(ev))
+	if ctx.Err() != nil {
 		return
 	}
-	e.postJSON(ctx, e.endpoint+"/v1/traces", e.buildTracesPayload(ev))
+	e.postJSON(reqCtx, e.endpoint+"/v1/traces", e.buildTracesPayload(ev))
 }
 
 func (e *otlpExporter) postJSON(ctx context.Context, url string, payload any) {

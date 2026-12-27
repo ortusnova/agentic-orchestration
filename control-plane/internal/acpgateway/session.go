@@ -334,7 +334,7 @@ func (g *Gateway) serveACPSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	claimCtx, cancelClaim := context.WithCancel(r.Context())
-	stopClaimCancel := context.AfterFunc(g.baseCtx, cancelClaim)
+	stopClaimCancel := g.bindShutdown(cancelClaim)
 	lease, err := g.sandboxes.ClaimContext(claimCtx, key)
 	stopClaimCancel()
 	cancelClaim()
@@ -472,7 +472,13 @@ func (g *Gateway) serveACPSession(w http.ResponseWriter, r *http.Request) {
 		g.activeSessions.Add(-1)
 	}()
 
-	sess.run(g.baseCtx)
+	sessCtx, cancelSess := context.WithCancel(r.Context())
+	stopSessCancel := g.bindShutdown(cancelSess)
+	defer func() {
+		stopSessCancel()
+		cancelSess()
+	}()
+	sess.run(sessCtx)
 }
 
 func (g *Gateway) authorizeSessionAccess(ctx context.Context, pc PrincipalContext, agent AgentConfig) (CredentialAccess, int, error) {
@@ -603,11 +609,11 @@ func (s *acpBridgeSession) run(parentCtx context.Context) {
 	// subprocess/pool release, workdir cleanup, and connection close on every
 	// exit path.
 	var workDir string
-	defer func() {
+	defer func(cleanupCtx context.Context) {
 		if sid := s.activeSessionID(); sid != "" && s.poolLease != nil {
 			s.poolLease.UnregisterPermissionScope(sid)
 			if !s.poolFatal && s.agent != nil {
-				closeCtx, closeCancel := context.WithTimeout(context.Background(), 2*time.Second)
+				closeCtx, closeCancel := context.WithTimeout(cleanupCtx, 2*time.Second)
 				if cerr := s.agent.CloseSession(closeCtx, sid); errors.Is(cerr, acpclient.ErrProcess) {
 					s.poolFatal = true
 				}
@@ -616,7 +622,7 @@ func (s *acpBridgeSession) run(parentCtx context.Context) {
 		}
 		s.permScope.Clear()
 		if s.poolLease != nil {
-			relCtx, relCancel := context.WithTimeout(context.Background(), 10*time.Second)
+			relCtx, relCancel := context.WithTimeout(cleanupCtx, 10*time.Second)
 			s.poolLease.Release(relCtx, s.poolFatal)
 			relCancel()
 		} else if s.agent != nil {
@@ -634,7 +640,7 @@ func (s *acpBridgeSession) run(parentCtx context.Context) {
 		if workDir != "" {
 			_ = os.RemoveAll(workDir)
 		}
-	}()
+	}(parentCtx)
 
 	stopCause := "completed"
 	var fallbackCount int64

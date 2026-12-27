@@ -188,6 +188,11 @@ type Gateway struct {
 	baseCtx    context.Context
 	baseCancel context.CancelFunc
 
+	shutdownMu     sync.Mutex
+	shutdownClosed bool
+	shutdownHooks  map[uint64]context.CancelFunc
+	nextHookID     uint64
+
 	activeSessions   atomic.Int64
 	totalSessions    atomic.Int64
 	fallbackSessions atomic.Int64
@@ -199,6 +204,12 @@ type Gateway struct {
 // New validates configuration, loads declarative policy, starts the internal
 // loopback CONNECT proxy, and returns a ready [Gateway].
 func New(cfg Config, log *slog.Logger) (*Gateway, error) {
+	return NewContext(context.Background(), cfg, log)
+}
+
+// NewContext validates configuration, loads declarative policy, starts the
+// internal loopback CONNECT proxy, and returns a ready [Gateway] bound to ctx.
+func NewContext(ctx context.Context, cfg Config, log *slog.Logger) (*Gateway, error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
@@ -249,7 +260,7 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 		return nil, err
 	}
 
-	baseCtx, baseCancel := context.WithCancel(context.Background())
+	baseCtx, baseCancel := context.WithCancel(ctx)
 	proxy, err := StartConnectProxy(baseCtx, store, cfg.ProxyDial, log)
 	if err != nil {
 		baseCancel()
@@ -356,7 +367,7 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 		baseCtx:             baseCtx,
 		baseCancel:          baseCancel,
 	}
-	g.otlp = newOTLPExporterWithHook(cfg.OTLPEndpoint, cfg.DeployEnv, log, g.recordTenantSessionEvent)
+	g.otlp = newOTLPExporterWithHook(ctx, cfg.OTLPEndpoint, cfg.DeployEnv, log, g.recordTenantSessionEvent)
 	g.acpSubPool = NewACPSubPool(baseCtx, workBase, g.openBaoStore, nowFn, log)
 	return g, nil
 }
@@ -407,6 +418,30 @@ func (g *Gateway) openBaoStore() *OpenBaoCredentialStore {
 // process pool (for stats and deterministic clock sweeps in tests).
 func (g *Gateway) ACPSubPool() *ACPSubPool { return g.acpSubPool }
 
+// bindShutdown registers cancel to run when the gateway closes, returning an
+// idempotent unregister function. If the gateway is already closing, cancel is
+// invoked immediately.
+func (g *Gateway) bindShutdown(cancel context.CancelFunc) func() {
+	g.shutdownMu.Lock()
+	if g.shutdownClosed {
+		g.shutdownMu.Unlock()
+		cancel()
+		return func() {}
+	}
+	if g.shutdownHooks == nil {
+		g.shutdownHooks = make(map[uint64]context.CancelFunc)
+	}
+	g.nextHookID++
+	id := g.nextHookID
+	g.shutdownHooks[id] = cancel
+	g.shutdownMu.Unlock()
+	return func() {
+		g.shutdownMu.Lock()
+		delete(g.shutdownHooks, id)
+		g.shutdownMu.Unlock()
+	}
+}
+
 // Run sweeps expired sandbox leases and idle multiplexed acp-sub processes
 // until ctx is cancelled, then closes the gateway cleanly.
 func (g *Gateway) Run(ctx context.Context) {
@@ -415,13 +450,13 @@ func (g *Gateway) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
-			g.Close()
+			g.CloseContext(ctx)
 			return
 		case <-ticker.C:
 			now := g.now()
 			g.sandboxes.Sweep(now)
 			if g.acpSubPool != nil {
-				g.acpSubPool.SweepIdle(now)
+				g.acpSubPool.SweepIdleContext(ctx, now)
 			}
 		}
 	}
@@ -431,11 +466,26 @@ func (g *Gateway) Run(ctx context.Context) {
 // CONNECT proxy, in-memory sandbox registrations/tokens, and flushes OTLP
 // telemetry.
 func (g *Gateway) Close() {
+	g.CloseContext(g.baseCtx)
+}
+
+// CloseContext tears down active sessions, pooled acp-sub processes, the
+// loopback CONNECT proxy, in-memory sandbox registrations/tokens, and flushes
+// OTLP telemetry, bounding pool teardown against ctx.
+func (g *Gateway) CloseContext(ctx context.Context) {
 	g.closeOnce.Do(func() {
+		g.shutdownMu.Lock()
+		g.shutdownClosed = true
+		hooks := g.shutdownHooks
+		g.shutdownHooks = nil
+		g.shutdownMu.Unlock()
+		for _, fn := range hooks {
+			fn()
+		}
 		g.baseCancel()
 		g.sessionsWG.Wait()
 		if g.acpSubPool != nil {
-			g.acpSubPool.Close()
+			g.acpSubPool.CloseContext(ctx)
 		}
 		_ = g.proxy.Close()
 		g.sandboxes.Close()

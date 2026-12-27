@@ -433,7 +433,7 @@ func TestOTLPExporter_ShutdownCancelsHangingCollector(t *testing.T) {
 		hangingSrv.Close()
 	}()
 
-	exp := newOTLPExporter(hangingSrv.URL, "test", nil)
+	exp := newOTLPExporter(t.Context(), hangingSrv.URL, "test", nil)
 	exp.requestTimeout = 30 * time.Second
 	exp.drainTimeout = 120 * time.Millisecond
 

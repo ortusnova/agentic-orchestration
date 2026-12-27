@@ -173,13 +173,15 @@ type acpSubPoolCounters struct {
 // (user, provider), with idle reaping, bounded uptime/session recycling, and
 // OpenBao-backed pod-local emptyDir credential hydration/write-back.
 type ACPSubPool struct {
-	baseCtx        context.Context
-	shutdownCtx    context.Context
-	shutdownCancel context.CancelFunc
-	workBaseDir    string
-	now            func() time.Time
-	openBao        func() *OpenBaoCredentialStore
-	log            *slog.Logger
+	baseCtx            context.Context
+	shutdownCtx        context.Context
+	shutdownCancel     context.CancelFunc
+	startAgent         func(ACPAgentDriver, DriverStartOptions) (ACPAgentSession, error)
+	retireWithShutdown func(*pooledACPSub, string)
+	workBaseDir        string
+	now                func() time.Time
+	openBao            func() *OpenBaoCredentialStore
+	log                *slog.Logger
 
 	mu          sync.Mutex
 	keyLocks    map[acpSubPoolKey]*keyLockEntry
@@ -197,9 +199,6 @@ type ACPSubPool struct {
 
 // NewACPSubPool constructs a multiplexed acp-sub process pool.
 func NewACPSubPool(baseCtx context.Context, workBaseDir string, openBaoFn func() *OpenBaoCredentialStore, now func() time.Time, log *slog.Logger) *ACPSubPool {
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
 	if now == nil {
 		now = time.Now
 	}
@@ -210,19 +209,28 @@ func NewACPSubPool(baseCtx context.Context, workBaseDir string, openBaoFn func()
 		workBaseDir = os.TempDir()
 	}
 	shutdownCtx, shutdownCancel := context.WithCancel(baseCtx)
-	return &ACPSubPool{
+	p := &ACPSubPool{
 		baseCtx:        baseCtx,
 		shutdownCtx:    shutdownCtx,
 		shutdownCancel: shutdownCancel,
-		workBaseDir:    workBaseDir,
-		now:            now,
-		openBao:        openBaoFn,
-		log:            log,
-		keyLocks:       make(map[acpSubPoolKey]*keyLockEntry),
-		active:         make(map[acpSubPoolKey]*pooledACPSub),
-		draining:       make(map[*pooledACPSub]struct{}),
-		tenantStats:    make(map[string]*acpSubPoolCounters),
+		startAgent: func(drv ACPAgentDriver, opts DriverStartOptions) (ACPAgentSession, error) {
+			return drv.Start(baseCtx, opts)
+		},
+		workBaseDir: workBaseDir,
+		now:         now,
+		openBao:     openBaoFn,
+		log:         log,
+		keyLocks:    make(map[acpSubPoolKey]*keyLockEntry),
+		active:      make(map[acpSubPoolKey]*pooledACPSub),
+		draining:    make(map[*pooledACPSub]struct{}),
+		tenantStats: make(map[string]*acpSubPoolCounters),
 	}
+	p.retireWithShutdown = func(proc *pooledACPSub, reason string) {
+		retireCtx, cancelRetire := p.retireContext(shutdownCtx)
+		p.retireProcess(retireCtx, proc, reason)
+		cancelRetire()
+	}
+	return p
 }
 
 func (p *ACPSubPool) tenantCountersLocked(tenantID string) *acpSubPoolCounters {
@@ -242,9 +250,6 @@ func (p *ACPSubPool) tenantCounters(tenantID string) *acpSubPoolCounters {
 }
 
 func (p *ACPSubPool) retireContext(parent context.Context) (context.Context, context.CancelFunc) {
-	if parent == nil {
-		parent = p.shutdownCtx
-	}
 	return context.WithTimeout(parent, defaultRetireSyncTimeout)
 }
 
@@ -394,9 +399,17 @@ func (p *ACPSubPool) AcquireForTenant(ctx context.Context, tenantID, uid string,
 		startOpts.CredentialEnv = cred.Env
 	}
 
-	// Spawn against p.baseCtx so a single caller disconnect does not kill a
-	// warm multiplexed process serving sibling sessions for the same user.
-	agent, err := drv.Start(p.baseCtx, startOpts)
+	if err := ctx.Err(); err != nil {
+		_ = os.RemoveAll(workDir)
+		if cred != nil {
+			_ = cred.Cleanup()
+		}
+		return nil, err
+	}
+	// Spawn against p.baseCtx (captured in p.startAgent) so a single caller
+	// disconnect does not kill a warm multiplexed process serving sibling
+	// sessions for the same user.
+	agent, err := p.startAgent(drv, startOpts)
 	if err != nil {
 		_ = os.RemoveAll(workDir)
 		if cred != nil {
@@ -446,7 +459,7 @@ func (p *ACPSubPool) AcquireForTenant(ctx context.Context, tenantID, uid string,
 	p.mu.Lock()
 	if p.closed {
 		p.mu.Unlock()
-		retireCtx, cancelRetire := p.retireContext(p.shutdownCtx)
+		retireCtx, cancelRetire := p.retireContext(ctx)
 		p.retireProcess(retireCtx, proc, "shutdown")
 		cancelRetire()
 		return nil, errors.New("acp-gateway pool: shutting down")
@@ -472,9 +485,6 @@ func (p *ACPSubPool) AcquireForTenant(ctx context.Context, tenantID, uid string,
 }
 
 func (p *ACPSubPool) release(ctx context.Context, proc *pooledACPSub, fatal bool) {
-	if ctx == nil {
-		ctx = p.shutdownCtx
-	}
 	// Best-effort versioned refresh write-back on every session completion so
 	// refreshed OAuth tokens persist to OpenBao promptly even while warm.
 	syncCtx, cancelSync := p.retireContext(ctx)
@@ -573,15 +583,19 @@ func (p *ACPSubPool) reapIfIdle(proc *pooledACPSub) {
 
 	p.idleReaped.Add(1)
 	tc.idleReaped.Add(1)
-	retireCtx, cancelRetire := p.retireContext(p.shutdownCtx)
-	p.retireProcess(retireCtx, proc, "idle_reaped")
-	cancelRetire()
+	p.retireWithShutdown(proc, "idle_reaped")
 }
 
 // SweepIdle reaps any idle pooled process whose idle time or max uptime has
 // elapsed relative to now (useful for deterministic clock tests and periodic
 // gateway housekeeping).
 func (p *ACPSubPool) SweepIdle(now time.Time) {
+	p.SweepIdleContext(p.shutdownCtx, now)
+}
+
+// SweepIdleContext reaps any idle pooled process whose idle time or max uptime
+// has elapsed relative to now, bounding credential write-back against ctx.
+func (p *ACPSubPool) SweepIdleContext(ctx context.Context, now time.Time) {
 	var toRetire []*pooledACPSub
 	var reasons []string
 
@@ -615,7 +629,7 @@ func (p *ACPSubPool) SweepIdle(now time.Time) {
 	p.mu.Unlock()
 
 	for i, proc := range toRetire {
-		retireCtx, cancelRetire := p.retireContext(p.shutdownCtx)
+		retireCtx, cancelRetire := p.retireContext(ctx)
 		p.retireProcess(retireCtx, proc, reasons[i])
 		cancelRetire()
 	}
@@ -705,9 +719,6 @@ func (p *ACPSubPool) retireProcess(ctx context.Context, proc *pooledACPSub, reas
 		}
 		proc.mu.Unlock()
 
-		if ctx == nil {
-			ctx = p.shutdownCtx
-		}
 		syncCtx, cancel := context.WithTimeout(ctx, defaultRetireSyncTimeout)
 		_ = proc.syncCredentials(syncCtx)
 		cancel()
@@ -751,6 +762,12 @@ func (proc *pooledACPSub) syncCredentials(ctx context.Context) error {
 // Close shuts down all active and draining pooled acp-sub processes, writing
 // back any refreshed credentials and cleaning up every pod-local emptyDir.
 func (p *ACPSubPool) Close() {
+	p.CloseContext(p.shutdownCtx)
+}
+
+// CloseContext shuts down all active and draining pooled acp-sub processes,
+// bounding credential write-back against ctx.
+func (p *ACPSubPool) CloseContext(ctx context.Context) {
 	var all []*pooledACPSub
 	p.mu.Lock()
 	p.closed = true
@@ -764,7 +781,7 @@ func (p *ACPSubPool) Close() {
 	}
 	p.mu.Unlock()
 
-	retireCtx, cancelRetire := p.retireContext(p.shutdownCtx)
+	retireCtx, cancelRetire := p.retireContext(ctx)
 	defer func() {
 		cancelRetire()
 		p.shutdownCancel()

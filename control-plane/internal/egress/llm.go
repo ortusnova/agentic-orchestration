@@ -99,7 +99,7 @@ type llmMeter struct {
 	transports map[string]*http.Transport
 }
 
-func newLLMMeter(cfg LLMMetering, log *slog.Logger) (*llmMeter, error) {
+func newLLMMeter(ctx context.Context, cfg LLMMetering, log *slog.Logger) (*llmMeter, error) {
 	hosts := map[string]bool{}
 	for _, raw := range cfg.Hosts {
 		h := strings.ToLower(strings.TrimSpace(raw))
@@ -158,7 +158,7 @@ func newLLMMeter(cfg LLMMetering, log *slog.Logger) (*llmMeter, error) {
 	if err != nil {
 		return nil, err
 	}
-	otlp := newOTLPExporter(cfg.OTLPEndpoint, cfg.DeployEnv, log)
+	otlp := newOTLPExporter(ctx, cfg.OTLPEndpoint, cfg.DeployEnv, log)
 
 	return &llmMeter{
 		cfg:        cfg,

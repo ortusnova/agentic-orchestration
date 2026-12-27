@@ -1434,9 +1434,6 @@ func streamParseUsageWith(
 	log *slog.Logger,
 	parser func(io.Reader, string, string, int) (UsageTokens, string),
 ) (UsageTokens, string, int64) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	flusher, canFlush := w.(http.Flusher)
 	pr, pw := io.Pipe()
 	type parseResult struct {

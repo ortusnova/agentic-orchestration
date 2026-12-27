@@ -466,9 +466,6 @@ func (r *SandboxRegistry) Claim(key SandboxKey) (*SandboxLease, error) {
 // ClaimContext atomically claims the single-use sandbox registration for key,
 // waiting until any in-flight tunnel reservation completes Activate or Abort.
 func (r *SandboxRegistry) ClaimContext(ctx context.Context, key SandboxKey) (*SandboxLease, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
 	key = key.normalized("")
 	if err := key.Validate(); err != nil {
 		return nil, err

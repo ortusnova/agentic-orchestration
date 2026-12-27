@@ -254,6 +254,11 @@ type Gate struct {
 
 // New reads the secret files and builds the gate.
 func New(cfg Config, log *slog.Logger) (*Gate, error) {
+	return NewContext(context.Background(), cfg, log)
+}
+
+// NewContext reads the secret files and builds the gate bound to ctx.
+func NewContext(ctx context.Context, cfg Config, log *slog.Logger) (*Gate, error) {
 	var u *url.URL
 	rawCP := strings.TrimSpace(cfg.ControlPlane)
 	if rawCP != "" {
@@ -351,7 +356,7 @@ func New(cfg Config, log *slog.Logger) (*Gate, error) {
 		if cfg.LLMMetering.Gateway == nil {
 			cfg.LLMMetering.Gateway = cfg.LLMGateway
 		}
-		m, err := newLLMMeter(*cfg.LLMMetering, log)
+		m, err := newLLMMeter(ctx, *cfg.LLMMetering, log)
 		if err != nil {
 			if g.forge != nil {
 				g.forge.close()
