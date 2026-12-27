@@ -99,13 +99,17 @@ func (s *GoalGateService) CreateGoal(ctx context.Context, tid domain.TenantID, p
 	if err := s.checkStore(); err != nil {
 		return domain.Goal{}, err
 	}
+	cleanTID, err := requirePrincipalInTenant(tid, principal)
+	if err != nil {
+		return domain.Goal{}, err
+	}
 	priority := 50
 	if in.Priority != nil {
 		priority = *in.Priority
 	}
 	actor := firstNonEmptyString(principal.DisplayName(), principal.Email, principal.Key())
 	var goal domain.Goal
-	if err := s.store.WithTx(ctx, tid, func(repos store.Repos) error {
+	if err := s.store.WithTx(ctx, cleanTID, func(repos store.Repos) error {
 		var err error
 		goal, err = repos.Execution.CreateGoal(ctx, domain.Goal{
 			ID:          strings.TrimSpace(in.ID),
@@ -170,6 +174,10 @@ func (s *GoalGateService) DecideGate(ctx context.Context, tid domain.TenantID, p
 	if err := s.checkStore(); err != nil {
 		return GateDecisionResult{}, err
 	}
+	cleanTID, err := requirePrincipalInTenant(tid, principal)
+	if err != nil {
+		return GateDecisionResult{}, err
+	}
 	gateID := strings.TrimSpace(in.GateID)
 	if gateID == "" {
 		return GateDecisionResult{}, domain.NewError(domain.ErrCodeValidation, "gate id is required")
@@ -183,7 +191,7 @@ func (s *GoalGateService) DecideGate(ctx context.Context, tid domain.TenantID, p
 		RequireReasonOnReject: in.RequireReasonOnReject,
 	}
 	var out GateDecisionResult
-	if err := s.store.WithTx(ctx, tid, func(repos store.Repos) error {
+	if err := s.store.WithTx(ctx, cleanTID, func(repos store.Repos) error {
 		var txErr error
 		out.Resolution, txErr = repos.Approvals.ResolveGate(ctx, gateID, principal, action, in.Reason, in.Comment, policy)
 		if txErr == nil {

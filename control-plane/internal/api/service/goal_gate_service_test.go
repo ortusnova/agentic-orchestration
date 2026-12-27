@@ -141,3 +141,103 @@ func TestGoalGateService_GoalsGateDecisionsAndTenantIsolation(t *testing.T) {
 		t.Fatalf("GetWorkstream(tenantB) err = %v, want ErrCodeNotFound", err)
 	}
 }
+
+func TestGoalGateService_PrincipalTenantBindingFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	st := openServiceStore(t)
+	tenantA := domain.TenantID("tenant-a")
+	tenantB := domain.TenantID("tenant-b")
+	seedServiceTenants(t, st, tenantA, tenantB)
+	svc := service.NewGoalGateService(st)
+
+	plannerB := authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
+		TenantID:   tenantB,
+		Issuer:     "https://idp.example.test",
+		Subject:    "planner-b",
+		AuthMethod: domain.AuthMethodOIDC,
+		Roles:      []domain.Role{domain.RoleOperator, domain.RolePlanner},
+	})
+	approverB := authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
+		TenantID:   tenantB,
+		Issuer:     "https://idp.example.test",
+		Subject:    "approver-b",
+		AuthMethod: domain.AuthMethodOIDC,
+		Roles:      []domain.Role{domain.RoleOperator, domain.RoleApprover},
+		AMR:        []string{"pwd", "mfa"},
+	})
+
+	// Seed a pending gate attention item in tenantA.
+	if err := st.WithTx(ctx, tenantA, func(repos store.Repos) error {
+		_, _, err := repos.Execution.CreateAttentionItem(ctx, domain.AttentionItem{
+			ID:           "att-gate-bind-1",
+			Kind:         domain.AttentionKindHITLGate,
+			Title:        "Approve tenantA gate",
+			DecisionMode: domain.DecisionModeRuntimeHITL,
+			GateID:       "gate-bind-1",
+			Project:      "core",
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("seed gate fixture: %v", err)
+	}
+
+	// Cross-tenant verified planner (tenantB -> tenantA) cannot create a goal in tenantA.
+	if _, err := svc.CreateGoal(ctx, tenantA, plannerB, service.CreateGoalInput{
+		Title:   "Cross-tenant goal",
+		Project: "core",
+	}); !domain.IsCode(err, domain.ErrCodeForbidden) {
+		t.Fatalf("cross-tenant CreateGoal err = %v, want ErrCodeForbidden", err)
+	}
+
+	// Unauthenticated / zero-value principal cannot create a goal in tenantA.
+	if _, err := svc.CreateGoal(ctx, tenantA, domain.Principal{}, service.CreateGoalInput{
+		Title:   "Unauthenticated goal",
+		Project: "core",
+	}); !domain.IsCode(err, domain.ErrCodeUnauthorized) {
+		t.Fatalf("unauthenticated CreateGoal err = %v, want ErrCodeUnauthorized", err)
+	}
+
+	// Cross-tenant verified approver (tenantB -> tenantA) cannot resolve tenantA's gate.
+	if _, err := svc.DecideGate(ctx, tenantA, approverB, service.GateDecisionInput{
+		GateID:     "gate-bind-1",
+		Decision:   domain.DecisionApprove,
+		Reason:     "cross-tenant attempt",
+		RequireMFA: true,
+	}); !domain.IsCode(err, domain.ErrCodeForbidden) {
+		t.Fatalf("cross-tenant DecideGate err = %v, want ErrCodeForbidden", err)
+	}
+
+	// Unauthenticated / zero-value principal cannot resolve tenantA's gate.
+	if _, err := svc.DecideGate(ctx, tenantA, domain.Principal{}, service.GateDecisionInput{
+		GateID:   "gate-bind-1",
+		Decision: domain.DecisionApprove,
+		Reason:   "unauthenticated attempt",
+	}); !domain.IsCode(err, domain.ErrCodeUnauthorized) {
+		t.Fatalf("unauthenticated DecideGate err = %v, want ErrCodeUnauthorized", err)
+	}
+
+	// Verify zero goals, zero approval audits, and gate remains unresolved.
+	goalsA, err := svc.ListGoals(ctx, tenantA, store.GoalFilter{})
+	if err != nil || len(goalsA) != 0 {
+		t.Fatalf("ListGoals(tenantA) = (%d, %v), want 0/nil", len(goalsA), err)
+	}
+	if err := st.Read(ctx, tenantA, func(repos store.Repos) error {
+		audits, err := repos.Approvals.ListApprovalAudit(ctx, store.ApprovalAuditFilter{})
+		if err != nil {
+			return err
+		}
+		if len(audits) != 0 {
+			t.Fatalf("expected 0 approval_audit rows, got %d", len(audits))
+		}
+		item, err := repos.Execution.GetAttentionItem(ctx, "att-gate-bind-1")
+		if err != nil {
+			return err
+		}
+		if item.Status != domain.AttentionStatusPending {
+			t.Fatalf("expected gate attention item to remain pending, got %q", item.Status)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify tenantA state: %v", err)
+	}
+}

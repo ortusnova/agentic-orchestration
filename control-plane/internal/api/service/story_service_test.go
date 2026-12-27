@@ -132,3 +132,91 @@ func TestStoryService_LifecycleApprovalAuditAndTenantIsolation(t *testing.T) {
 		t.Fatalf("GetStory(tenantB) err = %v, want ErrCodeNotFound", err)
 	}
 }
+
+func TestStoryService_PrincipalTenantBindingFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	st := openServiceStore(t)
+	tenantA := domain.TenantID("tenant-a")
+	tenantB := domain.TenantID("tenant-b")
+	seedServiceTenants(t, st, tenantA, tenantB)
+	svc := service.NewStoryService(st)
+
+	plannerA := authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
+		TenantID:   tenantA,
+		Issuer:     "https://idp.example.test",
+		Subject:    "planner-a",
+		AuthMethod: domain.AuthMethodOIDC,
+		Roles:      []domain.Role{domain.RoleOperator, domain.RolePlanner},
+	})
+	plannerB := authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
+		TenantID:   tenantB,
+		Issuer:     "https://idp.example.test",
+		Subject:    "planner-b",
+		AuthMethod: domain.AuthMethodOIDC,
+		Roles:      []domain.Role{domain.RoleOperator, domain.RolePlanner},
+	})
+	approverB := authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
+		TenantID:   tenantB,
+		Issuer:     "https://idp.example.test",
+		Subject:    "approver-b",
+		AuthMethod: domain.AuthMethodOIDC,
+		Roles:      []domain.Role{domain.RoleOperator, domain.RoleApprover},
+		AMR:        []string{"pwd", "mfa"},
+	})
+
+	seedStory, err := svc.CreateStory(ctx, tenantA, plannerA, service.CreateStoryInput{
+		Project: "core",
+		Title:   "Tenant A draft story",
+	})
+	if err != nil {
+		t.Fatalf("seed CreateStory: %v", err)
+	}
+
+	// Cross-tenant verified planner (tenantB -> tenantA) fails closed with ErrCodeForbidden.
+	if _, err := svc.CreateStory(ctx, tenantA, plannerB, service.CreateStoryInput{
+		Project: "core",
+		Title:   "Spoofed cross-tenant story",
+	}); !domain.IsCode(err, domain.ErrCodeForbidden) {
+		t.Fatalf("cross-tenant CreateStory err = %v, want ErrCodeForbidden", err)
+	}
+
+	// Unauthenticated / zero-value principal fails closed with ErrCodeUnauthorized.
+	if _, err := svc.CreateStory(ctx, tenantA, domain.Principal{}, service.CreateStoryInput{
+		Project: "core",
+		Title:   "Unauthenticated story",
+	}); !domain.IsCode(err, domain.ErrCodeUnauthorized) {
+		t.Fatalf("unauthenticated CreateStory err = %v, want ErrCodeUnauthorized", err)
+	}
+
+	// Cross-tenant verified approver (tenantB -> tenantA) cannot approve tenantA's story.
+	if _, err := svc.RecordStoryDecision(ctx, tenantA, approverB, service.StoryDecisionInput{
+		StoryID:    seedStory.Story.ID.String(),
+		Decision:   domain.DecisionApprove,
+		Reason:     "cross-tenant attempt",
+		RequireMFA: true,
+	}); !domain.IsCode(err, domain.ErrCodeForbidden) {
+		t.Fatalf("cross-tenant RecordStoryDecision err = %v, want ErrCodeForbidden", err)
+	}
+
+	// Unauthenticated / zero-value principal cannot approve tenantA's story.
+	if _, err := svc.RecordStoryDecision(ctx, tenantA, domain.Principal{}, service.StoryDecisionInput{
+		StoryID:  seedStory.Story.ID.String(),
+		Decision: domain.DecisionApprove,
+		Reason:   "unauthenticated attempt",
+	}); !domain.IsCode(err, domain.ErrCodeUnauthorized) {
+		t.Fatalf("unauthenticated RecordStoryDecision err = %v, want ErrCodeUnauthorized", err)
+	}
+
+	// Verify zero extra stories and zero approval audit rows were written.
+	storiesA, err := svc.ListStories(ctx, tenantA, store.StoryFilter{Project: "core"})
+	if err != nil || len(storiesA) != 1 {
+		t.Fatalf("ListStories(tenantA) = (%d, %v), want 1/nil", len(storiesA), err)
+	}
+	detail, err := svc.GetStory(ctx, tenantA, seedStory.Story.ID.String())
+	if err != nil {
+		t.Fatalf("GetStory(tenantA): %v", err)
+	}
+	if detail.Story.Status != domain.StoryStatusDraft || len(detail.Audit) != 0 {
+		t.Fatalf("expected untouched draft story with 0 audits, got status=%s audits=%d", detail.Story.Status, len(detail.Audit))
+	}
+}

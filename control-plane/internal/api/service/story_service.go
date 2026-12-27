@@ -100,8 +100,12 @@ func (s *StoryService) CreateStory(ctx context.Context, tid domain.TenantID, pri
 	if err := s.checkStore(); err != nil {
 		return StoryWithDependencies{}, err
 	}
+	cleanTID, err := requirePrincipalInTenant(tid, principal)
+	if err != nil {
+		return StoryWithDependencies{}, err
+	}
 	var out StoryWithDependencies
-	if err := s.store.WithTx(ctx, tid, func(repos store.Repos) error {
+	if err := s.store.WithTx(ctx, cleanTID, func(repos store.Repos) error {
 		var txErr error
 		out.Story, txErr = repos.Work.CreateStory(ctx, domain.Story{
 			ID:                 domain.StoryID(in.ID).Normalized(),
@@ -188,12 +192,16 @@ func (s *StoryService) RecordStoryDecision(ctx context.Context, tid domain.Tenan
 	if err := s.checkStore(); err != nil {
 		return StoryDecisionResult{}, err
 	}
+	cleanTID, err := requirePrincipalInTenant(tid, principal)
+	if err != nil {
+		return StoryDecisionResult{}, err
+	}
 	storyID := strings.TrimSpace(in.StoryID)
 	if storyID == "" {
 		return StoryDecisionResult{}, domain.NewError(domain.ErrCodeValidation, "story id is required")
 	}
 	var out StoryDecisionResult
-	if err := s.store.WithTx(ctx, tid, func(repos store.Repos) error {
+	if err := s.store.WithTx(ctx, cleanTID, func(repos store.Repos) error {
 		var txErr error
 		out.Story, out.Audit, txErr = repos.Approvals.RecordApproval(ctx, principal, domain.DecisionRequest{
 			StoryID:               domain.StoryID(storyID),
