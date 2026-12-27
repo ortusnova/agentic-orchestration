@@ -213,6 +213,7 @@ func TestAuthentikForwardAuthAndUntrustedPeerSpoofing(t *testing.T) {
 		req.Header.Set("X-authentik-name", "Alice Example")
 		req.Header.Set("X-authentik-uid", "ak-101")
 		req.Header.Set("X-authentik-amr", "pwd,webauthn")
+		req.Header.Set(DefaultProxyTenantIDHeader, string(testTenantID))
 		rec = httptest.NewRecorder()
 		mux.ServeHTTP(rec, req)
 		if rec.Code != http.StatusOK {
@@ -239,6 +240,7 @@ func TestAuthentikForwardAuthAndUntrustedPeerSpoofing(t *testing.T) {
 			r.Header.Set("X-authentik-username", "alice")
 			r.Header.Set("X-authentik-groups", "approvers")
 			r.Header.Set("X-authentik-amr", "hwk")
+			r.Header.Set(DefaultProxyTenantIDHeader, string(testTenantID))
 			rr := httptest.NewRecorder()
 			mux.ServeHTTP(rr, r)
 			if rr.Code != http.StatusOK {
@@ -251,6 +253,7 @@ func TestAuthentikForwardAuthAndUntrustedPeerSpoofing(t *testing.T) {
 		rNoMFA.RemoteAddr = "10.42.1.15:39000"
 		rNoMFA.Header.Set("X-authentik-username", "alice")
 		rNoMFA.Header.Set("X-authentik-groups", "approvers")
+		rNoMFA.Header.Set(DefaultProxyTenantIDHeader, string(testTenantID))
 		rr := httptest.NewRecorder()
 		mux.ServeHTTP(rr, rNoMFA)
 		if rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), `"mfa_required"`) {
@@ -270,6 +273,7 @@ func TestAuthentikForwardAuthAndUntrustedPeerSpoofing(t *testing.T) {
 			r.RemoteAddr = "127.0.0.1:1234"
 			r.Header.Set("X-authentik-username", "bob")
 			r.Header.Set("X-authentik-groups", "operators")
+			r.Header.Set(DefaultProxyTenantIDHeader, string(testTenantID))
 			rr := httptest.NewRecorder()
 			mux.ServeHTTP(rr, r)
 			if rr.Code != tc.want {
@@ -282,6 +286,7 @@ func TestAuthentikForwardAuthAndUntrustedPeerSpoofing(t *testing.T) {
 		rGuest.RemoteAddr = "127.0.0.1:1234"
 		rGuest.Header.Set("X-authentik-username", "guest")
 		rGuest.Header.Set("X-authentik-groups", "visitors")
+		rGuest.Header.Set(DefaultProxyTenantIDHeader, string(testTenantID))
 		rr = httptest.NewRecorder()
 		mux.ServeHTTP(rr, rGuest)
 		if rr.Code != http.StatusForbidden || !strings.Contains(rr.Body.String(), `"role_required"`) {
@@ -322,6 +327,7 @@ func TestLocalScryptLoginSessionLifecycleExpiryAndTampering(t *testing.T) {
 		Local: LocalAuthConfig{
 			Enabled:      true,
 			PasswordHash: hash,
+			TenantID:     testTenantID,
 		},
 		Now: func() time.Time { return now },
 	})
@@ -431,9 +437,9 @@ func TestStaticBearerTokenFailClosedRolesAndNoSecretLeaks(t *testing.T) {
 
 	auth, err := NewAuthenticator(AuthConfig{
 		BearerTokens: []BearerTokenConfig{
-			{Token: defaultRoleToken, Username: "ci-bot"},
-			{Token: explicitApprover, Username: "release-bot", Roles: []domain.Role{domain.RoleApprover}},
-			{Token: zeroRoleToken, Username: "auditor", Roles: []domain.Role{}},
+			{Token: defaultRoleToken, Username: "ci-bot", TenantID: testTenantID},
+			{Token: explicitApprover, Username: "release-bot", TenantID: testTenantID, Roles: []domain.Role{domain.RoleApprover}},
+			{Token: zeroRoleToken, Username: "auditor", TenantID: testTenantID, Roles: []domain.Role{}},
 		},
 	})
 	if err != nil {
@@ -594,9 +600,10 @@ func TestAllFourAuthModesCoexistSimultaneously(t *testing.T) {
 		Local: LocalAuthConfig{
 			Enabled:      true,
 			PasswordHash: hash,
+			TenantID:     testTenantID,
 		},
 		BearerTokens: []BearerTokenConfig{
-			{Token: "static-op-token", Username: "automation"},
+			{Token: "static-op-token", Username: "automation", TenantID: testTenantID},
 		},
 		Now: func() time.Time { return now },
 	})
@@ -610,6 +617,7 @@ func TestAllFourAuthModesCoexistSimultaneously(t *testing.T) {
 	rProxy.RemoteAddr = "10.0.0.5:1234"
 	rProxy.Header.Set("X-authentik-username", "alice")
 	rProxy.Header.Set("X-authentik-groups", "approvers")
+	rProxy.Header.Set(DefaultProxyTenantIDHeader, string(testTenantID))
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, rProxy)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"authentik_proxy"`) {
@@ -619,7 +627,7 @@ func TestAllFourAuthModesCoexistSimultaneously(t *testing.T) {
 	// Mode 2: OIDC Device Flow Bearer JWT
 	devJWT := provider.signES256(map[string]any{
 		"iss": provider.issuer(), "sub": "cli-1", "preferred_username": "cli-user",
-		"aud": "ao-cli", "groups": []string{"eng"},
+		"aud": "ao-cli", "groups": []string{"eng"}, "tenant_id": string(testTenantID),
 		"iat": now.Unix(), "exp": now.Add(5 * time.Minute).Unix(),
 	})
 	rOIDC := httptest.NewRequest(http.MethodGet, "/api/me", http.NoBody)

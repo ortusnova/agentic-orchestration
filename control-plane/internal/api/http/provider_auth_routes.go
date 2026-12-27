@@ -375,24 +375,21 @@ type AuthRevokeRequest struct {
 
 // ProviderAuthRouteDeps configures RegisterProviderAuthRoutes.
 type ProviderAuthRouteDeps struct {
-	Store           ProviderConnectionStore
-	ACPGateway      ACPGatewayClient
-	FilesPolicy     *filespolicy.Engine
-	DefaultModel    string
-	MultiTenant     bool
-	DefaultTenantID domain.TenantID
-	Logger          *slog.Logger
+	Store        ProviderConnectionStore
+	ACPGateway   ACPGatewayClient
+	FilesPolicy  *filespolicy.Engine
+	DefaultModel string
+	Logger       *slog.Logger
 }
 
 // ProviderAuthRouter serves GET /api/v1/models and /api/v1/auth/{providers,connect,revoke}.
 type ProviderAuthRouter struct {
-	auth            *Authenticator
-	store           ProviderConnectionStore
-	gateway         ACPGatewayClient
-	filesPolicy     *filespolicy.Engine
-	defaultModel    string
-	defaultTenantID domain.TenantID
-	log             *slog.Logger
+	auth         *Authenticator
+	store        ProviderConnectionStore
+	gateway      ACPGatewayClient
+	filesPolicy  *filespolicy.Engine
+	defaultModel string
+	log          *slog.Logger
 }
 
 // RegisterProviderAuthRoutes mounts GET /api/v1/models and
@@ -410,25 +407,13 @@ func NewProviderAuthRouter(auth *Authenticator, deps ProviderAuthRouteDeps) *Pro
 		log = slog.New(slog.DiscardHandler)
 	}
 	defModel := strings.TrimSpace(deps.DefaultModel)
-	multiTenant := deps.MultiTenant || (auth != nil && auth.MultiTenant())
-	defTenant := deps.DefaultTenantID.Normalized()
-	if multiTenant {
-		defTenant = ""
-	} else if defTenant.IsEmpty() {
-		if auth != nil {
-			defTenant = auth.DefaultTenantID()
-		} else {
-			defTenant = domain.DefaultTenantID
-		}
-	}
 	return &ProviderAuthRouter{
-		auth:            auth,
-		store:           deps.Store,
-		gateway:         deps.ACPGateway,
-		filesPolicy:     deps.FilesPolicy,
-		defaultModel:    defModel,
-		defaultTenantID: defTenant,
-		log:             log,
+		auth:         auth,
+		store:        deps.Store,
+		gateway:      deps.ACPGateway,
+		filesPolicy:  deps.FilesPolicy,
+		defaultModel: defModel,
+		log:          log,
 	}
 }
 
@@ -481,7 +466,7 @@ func (rt *ProviderAuthRouter) ListModels(ctx context.Context, p domain.Principal
 	var connectedDTOs []ProviderConnectionDTO
 	connectedSet := make(map[string]struct{})
 	if rt.store != nil {
-		tenantID, err := tenantIDFromPrincipal(p, rt.defaultTenantID)
+		tenantID, err := tenantIDFromPrincipal(p)
 		if err != nil {
 			return ModelsResponse{}, mapPolicyOrStoreErr(err)
 		}
@@ -509,7 +494,7 @@ func (rt *ProviderAuthRouter) ListModels(ctx context.Context, p domain.Principal
 	var entries []GatewayProviderEntry
 
 	if rt.gateway != nil {
-		resolvedTid, _ := tenantIDFromPrincipal(p, rt.defaultTenantID)
+		resolvedTid, _ := tenantIDFromPrincipal(p)
 		cat, err := rt.gateway.ListProviders(ctx, GatewayProvidersRequest{
 			TenantID:    string(resolvedTid),
 			Principal:   p.CanonicalID(),
@@ -796,7 +781,7 @@ func isValidProviderSlug(prov string) bool {
 }
 
 func contextTenantString(ctx context.Context) string {
-	if tid, err := tenantIDFromContext(ctx, ""); err == nil && !tid.IsEmpty() {
+	if tid, err := tenantIDFromContext(ctx); err == nil && !tid.IsEmpty() {
 		return string(tid)
 	}
 	return ""

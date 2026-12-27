@@ -79,7 +79,7 @@ func TestIdleSessionReaperLogsErrorsAndContinuesSweep(t *testing.T) {
 		t.Fatalf("NewIdleSessionReaper: %v", err)
 	}
 
-	res := reaper.SweepOnce(ctx)
+	res := reaper.SweepOnce(ContextWithTenantID(ctx, testTenantID))
 	if res.ListError != nil {
 		t.Fatalf("unexpected ListError: %v", res.ListError)
 	}
@@ -136,7 +136,7 @@ func TestIdleSessionReaperRunAndGracefulShutdown(t *testing.T) {
 		t.Fatalf("NewIdleSessionReaper: %v", err)
 	}
 
-	runCtx, cancel := context.WithCancel(ctx)
+	runCtx, cancel := context.WithCancel(ContextWithTenantID(ctx, testTenantID))
 	done := make(chan error, 1)
 	go func() {
 		done <- reaper.Run(runCtx)

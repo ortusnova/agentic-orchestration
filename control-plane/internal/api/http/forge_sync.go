@@ -197,7 +197,6 @@ type ForgeSyncConfig struct {
 	WebhookSecret       string
 	Repositories        []string
 	TenantID            domain.TenantID
-	MultiTenant         bool
 	UseTenantCatalog    bool
 	TenantBindings      []TenantForgeBinding
 	DeliveredByProvider func() map[string][]string
@@ -224,7 +223,6 @@ type ForgeSyncService struct {
 	webhookSecret       string
 	repositories        []string
 	tenantID            domain.TenantID
-	multiTenant         bool
 	useTenantCatalog    bool
 	tenantBindings      []normalizedTenantForgeBinding
 	deliveredByProvider func() map[string][]string
@@ -308,20 +306,11 @@ func NewForgeSyncService(cfg ForgeSyncConfig) (*ForgeSyncService, error) {
 	}
 
 	tenantID := cfg.TenantID.Normalized()
-	if cfg.MultiTenant {
-		_, hasSystemStore := cfg.Store.(SystemStore)
-		if tenantID.IsEmpty() && len(bindings) == 0 && (!cfg.UseTenantCatalog || !hasSystemStore) {
-			return nil, domain.NewError(domain.ErrCodeValidation, "multi-tenant forge sync requires TenantID, TenantBindings, or UseTenantCatalog with a SystemStore")
-		}
-		if !tenantID.IsEmpty() {
-			if err := tenantID.Validate(); err != nil {
-				return nil, err
-			}
-		}
-	} else {
-		if tenantID.IsEmpty() {
-			tenantID = domain.DefaultTenantID
-		}
+	_, hasSystemStore := cfg.Store.(SystemStore)
+	if tenantID.IsEmpty() && len(bindings) == 0 && (!cfg.UseTenantCatalog || !hasSystemStore) {
+		return nil, domain.NewError(domain.ErrCodeValidation, "forge sync requires TenantID, TenantBindings, or UseTenantCatalog with a SystemStore")
+	}
+	if !tenantID.IsEmpty() {
 		if err := tenantID.Validate(); err != nil {
 			return nil, err
 		}
@@ -334,7 +323,6 @@ func NewForgeSyncService(cfg ForgeSyncConfig) (*ForgeSyncService, error) {
 		webhookSecret:       cfg.WebhookSecret,
 		repositories:        repos,
 		tenantID:            tenantID,
-		multiTenant:         cfg.MultiTenant,
 		useTenantCatalog:    cfg.UseTenantCatalog,
 		tenantBindings:      bindings,
 		deliveredByProvider: cfg.DeliveredByProvider,
@@ -641,7 +629,7 @@ func (s *ForgeSyncService) resolveWebhookTenantFromCatalog(
 }
 
 func (s *ForgeSyncService) resolvePollTenant(ctx context.Context, repository string) (domain.TenantID, error) {
-	if tid, err := tenantIDFromContext(ctx, ""); err == nil {
+	if tid, err := tenantIDFromContext(ctx); err == nil {
 		return tid, nil
 	}
 	repo := strings.TrimSpace(repository)

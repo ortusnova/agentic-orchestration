@@ -156,7 +156,7 @@ func WithObservabilityAuditWithEnv(obs ports.ObservabilityProvider, action, depl
 			end := time.Now().UTC()
 
 			p, _ := PrincipalFromContext(r.Context())
-			tid, _ := tenantIDFromContext(r.Context(), "")
+			tid, _ := tenantIDFromContext(r.Context())
 			if tid.IsEmpty() && !p.TenantID.IsEmpty() {
 				tid = p.TenantID.Normalized()
 			}

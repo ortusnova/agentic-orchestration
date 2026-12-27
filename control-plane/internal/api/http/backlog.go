@@ -137,7 +137,7 @@ func ComputeBacklogProjection(
 	if st == nil {
 		return doc, nil
 	}
-	tenantID, err := tenantIDFromContext(ctx, domain.DefaultTenantID)
+	tenantID, err := tenantIDFromContext(ctx)
 	if err != nil {
 		return doc, err
 	}

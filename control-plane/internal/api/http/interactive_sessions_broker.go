@@ -59,7 +59,7 @@ func (m *InteractiveSessionManager) RecordCommand(ctx context.Context, principal
 		if text == "" {
 			return nil, newSessionError(http.StatusBadRequest, "invalid_command", "steer requires text")
 		}
-		tenantID, err := tenantIDFromPrincipal(principal, m.defaultTenantID)
+		tenantID, err := tenantIDFromPrincipal(principal)
 		if err != nil {
 			return nil, mapPolicyOrStoreErr(err)
 		}
@@ -153,7 +153,7 @@ func (m *InteractiveSessionManager) ExecutePrompt(
 	if cleanText == "" {
 		return nil, newSessionError(http.StatusBadRequest, "empty_prompt", "prompt text is required")
 	}
-	tenantID, err := tenantIDFromPrincipal(principal, m.defaultTenantID)
+	tenantID, err := tenantIDFromPrincipal(principal)
 	if err != nil {
 		return nil, mapPolicyOrStoreErr(err)
 	}
@@ -373,7 +373,7 @@ func (m *InteractiveSessionManager) HandleBrokerCallback(ctx context.Context, se
 	if sid == "" {
 		return BrokerCallbackResponse{}, newSessionError(http.StatusBadRequest, "missing_session_id", "session_id is required")
 	}
-	tenantID, err := tenantIDFromContext(ctx, m.defaultTenantID)
+	tenantID, err := tenantIDFromContext(ctx)
 	if err != nil {
 		return BrokerCallbackResponse{}, mapPolicyOrStoreErr(err)
 	}

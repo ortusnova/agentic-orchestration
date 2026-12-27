@@ -126,7 +126,7 @@ func (m *InteractiveSessionManager) Grant(ctx context.Context, principal domain.
 // CheckCapability evaluates a tool/path/external_scope request against the
 // session's capability grant and active runtime grants fail-closed.
 func (m *InteractiveSessionManager) CheckCapability(ctx context.Context, sess domain.Session, tool, targetPath, externalScope string) (bool, string) {
-	tenantID, err := tenantIDFromContext(ctx, m.defaultTenantID)
+	tenantID, err := tenantIDFromContext(ctx)
 	if err != nil {
 		return false, "tenant context is required"
 	}

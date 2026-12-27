@@ -23,7 +23,7 @@ func (m *InteractiveSessionManager) ReapIdleSessions(ctx context.Context) Reaper
 	}
 
 	var tenantIDs []domain.TenantID
-	if pinned, err := tenantIDFromContext(ctx, ""); err == nil {
+	if pinned, err := tenantIDFromContext(ctx); err == nil {
 		tenantIDs = []domain.TenantID{pinned}
 	} else if sys, ok := m.store.(SystemStore); ok {
 		var tenants []domain.Tenant
@@ -42,7 +42,7 @@ func (m *InteractiveSessionManager) ReapIdleSessions(ctx context.Context) Reaper
 			}
 		}
 	} else {
-		tid, tidErr := tenantIDFromContext(ctx, m.defaultTenantID)
+		tid, tidErr := tenantIDFromContext(ctx)
 		if tidErr != nil {
 			res.ListError = tidErr
 			return res

@@ -25,9 +25,10 @@ func TestCSRFOriginValidationForCookieMutationsAndWebSockets(t *testing.T) {
 		Local: LocalAuthConfig{
 			Enabled:      true,
 			PasswordHash: hash,
+			TenantID:     testTenantID,
 		},
 		BearerTokens: []BearerTokenConfig{
-			{Token: "cli-bearer-token", Roles: []domain.Role{domain.RoleOperator, domain.RolePlanner}},
+			{Token: "cli-bearer-token", TenantID: testTenantID, Roles: []domain.Role{domain.RoleOperator, domain.RolePlanner}},
 		},
 		Now: func() time.Time { return now },
 	})
@@ -39,6 +40,7 @@ func TestCSRFOriginValidationForCookieMutationsAndWebSockets(t *testing.T) {
 		Issuer:     LocalIssuer,
 		Subject:    "operator",
 		Username:   "operator",
+		TenantID:   testTenantID,
 		Roles:      []domain.Role{domain.RoleOperator, domain.RolePlanner},
 		AuthMethod: domain.AuthMethodLocalScrypt,
 	})
@@ -223,6 +225,7 @@ func TestCSRFOriginValidationForCookieMutationsAndWebSockets(t *testing.T) {
 		wsNoOrigin.Header.Set("Upgrade", "websocket")
 		wsNoOrigin.Header.Set("X-authentik-username", "alice")
 		wsNoOrigin.Header.Set("X-authentik-groups", "operators")
+		wsNoOrigin.Header.Set(DefaultProxyTenantIDHeader, string(testTenantID))
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, wsNoOrigin)
 		if rec.Code != http.StatusForbidden {
@@ -243,6 +246,7 @@ func TestCSRFOriginValidationForCookieMutationsAndWebSockets(t *testing.T) {
 		crossPost.RemoteAddr = "10.0.0.10:1234"
 		crossPost.Header.Set("X-authentik-username", "alice")
 		crossPost.Header.Set("X-authentik-groups", "operators")
+		crossPost.Header.Set(DefaultProxyTenantIDHeader, string(testTenantID))
 		crossPost.Header.Set("Sec-Fetch-Site", "cross-site")
 		rec = httptest.NewRecorder()
 		h.ServeHTTP(rec, crossPost)

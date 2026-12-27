@@ -25,11 +25,11 @@ func TestBoundaryProposalsHTTPAndInboxSurfaceE2E(t *testing.T) {
 		t.Fatalf("open store: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	seedTenants(t, st, domain.DefaultTenantID)
+	seedTenants(t, st, testTenantID)
 
 	// Seed Stage 1 contract story and two Stage 2 dependent stories waiting on Stage 1 merge.
 	var stage1 domain.Story
-	if err := st.WithTx(ctx, domain.DefaultTenantID, func(repos store.Repos) error {
+	if err := st.WithTx(ctx, testTenantID, func(repos store.Repos) error {
 		epic, err := repos.Work.UpsertEpic(ctx, domain.Epic{
 			ID:         "epic-two-stage",
 			Project:    "demo",
@@ -96,8 +96,8 @@ func TestBoundaryProposalsHTTPAndInboxSurfaceE2E(t *testing.T) {
 
 	auth, err := NewAuthenticator(AuthConfig{
 		BearerTokens: []BearerTokenConfig{
-			{Token: "op-token", Subject: "op", Username: "operator", Roles: []domain.Role{domain.RoleOperator}},
-			{Token: "appr-token", Subject: "appr", Username: "approver", Roles: []domain.Role{domain.RoleOperator, domain.RoleApprover}},
+			{Token: "op-token", Subject: "op", Username: "operator", TenantID: testTenantID, Roles: []domain.Role{domain.RoleOperator}},
+			{Token: "appr-token", Subject: "appr", Username: "approver", TenantID: testTenantID, Roles: []domain.Role{domain.RoleOperator, domain.RoleApprover}},
 		},
 	})
 	if err != nil {

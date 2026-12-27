@@ -453,11 +453,11 @@ func (e *EscalationEmitter) Emit(ctx context.Context, esc domain.Escalation, eve
 		return EmitResult{Sent: false, Deduplicated: false, Attempts: 0, Reason: reason}
 	}
 	key := esc.EffectiveDedupKey()
-	tenantID, tidErr := tenantIDFromContext(ctx, domain.DefaultTenantID)
-	memKey := key
-	if tidErr == nil {
-		memKey = string(tenantID) + ":" + key
+	tenantID, tidErr := tenantIDFromContext(ctx)
+	if tidErr != nil {
+		return EmitResult{Sent: false, Reason: "tenant_required", DedupKey: key, Error: tidErr.Error()}
 	}
+	memKey := string(tenantID) + ":" + key
 
 	var (
 		now      time.Time

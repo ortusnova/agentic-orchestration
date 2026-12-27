@@ -120,14 +120,6 @@ type AuthConfig struct {
 	// About configures public /api/about license and source metadata.
 	About AboutConfig
 
-	// MultiTenant enforces strict fail-closed tenant context resolution when
-	// true. When false (default), single-tenant compatibility mode binds empty
-	// Principal.TenantID values explicitly to DefaultTenantID ("default").
-	MultiTenant bool
-	// DefaultTenantID is the tenant identifier bound in single-tenant mode when
-	// an authenticated principal has no explicit tenant claim. Defaults to
-	// domain.DefaultTenantID ("default").
-	DefaultTenantID domain.TenantID
 	// SystemStore optionally supplies global tenant_memberships verification
 	// via Store.System. Satisfied directly by *store.Store.
 	SystemStore SystemStore
@@ -234,12 +226,10 @@ type normalizedConfig struct {
 	bearerTokens      []normalizedBearerToken
 	identityProviders *ports.IdentityChain
 
-	allowedOrigins  map[string]struct{}
-	about           AboutConfig
-	multiTenant     bool
-	defaultTenantID domain.TenantID
-	systemStore     SystemStore
-	now             func() time.Time
+	allowedOrigins map[string]struct{}
+	about          AboutConfig
+	systemStore    SystemStore
+	now            func() time.Time
 }
 
 type normalizedProxyConfig struct {
@@ -302,14 +292,6 @@ type normalizedBearerToken struct {
 }
 
 func normalizeAuthConfig(cfg AuthConfig) (*normalizedConfig, error) {
-	defaultTenantID := cfg.DefaultTenantID.Normalized()
-	if defaultTenantID.IsEmpty() {
-		defaultTenantID = domain.DefaultTenantID
-	}
-	if err := defaultTenantID.Validate(); err != nil {
-		return nil, fmt.Errorf("apihttp: invalid DefaultTenantID %q: %w", cfg.DefaultTenantID, err)
-	}
-
 	nc := &normalizedConfig{
 		sessionSecret:     cfg.SessionSecret,
 		sessionCookieName: strings.TrimSpace(cfg.SessionCookieName),
@@ -320,8 +302,6 @@ func normalizeAuthConfig(cfg AuthConfig) (*normalizedConfig, error) {
 		trustProxyHeaders: cfg.TrustProxyHeaders,
 		allowedOrigins:    make(map[string]struct{}, len(cfg.AllowedOrigins)),
 		about:             cfg.About,
-		multiTenant:       cfg.MultiTenant,
-		defaultTenantID:   defaultTenantID,
 		systemStore:       cfg.SystemStore,
 		identityProviders: ports.NewIdentityChain(cfg.IdentityProviders...),
 		now:               cfg.Now,

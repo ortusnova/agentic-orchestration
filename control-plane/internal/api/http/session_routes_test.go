@@ -30,12 +30,14 @@ func newTestSessionAuthenticator(t *testing.T) *Authenticator {
 				Token:    "op-bearer-alice",
 				Subject:  "alice-uid",
 				Username: "alice",
+				TenantID: testTenantID,
 				Roles:    []domain.Role{domain.RoleOperator, domain.RolePlanner},
 			},
 			{
 				Token:    "op-bearer-admin",
 				Subject:  "admin-uid",
 				Username: "carol",
+				TenantID: testTenantID,
 				Roles:    []domain.Role{domain.RoleOperator, domain.RolePlanner, domain.RoleApprover},
 			},
 		},
@@ -50,6 +52,7 @@ func setProxyHeaders(req *http.Request, user, groups, origin string) {
 	req.Header.Set("X-authentik-username", user)
 	req.Header.Set("X-authentik-uid", user+"-uid")
 	req.Header.Set("X-authentik-groups", groups)
+	req.Header.Set(DefaultProxyTenantIDHeader, string(testTenantID))
 	if origin != "" {
 		req.Header.Set("Origin", origin)
 	}
@@ -65,6 +68,7 @@ func TestInteractiveSessionHTTPRoutesEndToEnd(t *testing.T) {
 		Manager:     mgr,
 		FilesPolicy: eng,
 		CallbackTokens: StaticCallbackTokenVerifier{
+			TenantID: testTenantID,
 			SessionTokens: map[string]string{
 				"isess-http-1": "cb-secret-session-1",
 			},

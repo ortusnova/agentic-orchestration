@@ -105,7 +105,6 @@ func TestForgeSyncMultiTenantRunPollPassWithZeroStaticReposPollsDBCatalog(t *tes
 	svc, err := NewForgeSyncService(ForgeSyncConfig{
 		Store:            st,
 		Client:           client,
-		MultiTenant:      true,
 		UseTenantCatalog: true,
 		Repositories:     nil,
 	})

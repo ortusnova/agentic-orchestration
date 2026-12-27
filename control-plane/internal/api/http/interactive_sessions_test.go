@@ -98,6 +98,7 @@ func testOperatorAlice() domain.Principal {
 		Username:   "alice",
 		Name:       "Alice Operator",
 		Email:      "alice@example.test",
+		TenantID:   testTenantID,
 		Roles:      []domain.Role{domain.RoleOperator, domain.RolePlanner},
 		Groups:     []string{"eng"},
 		AuthMethod: domain.AuthMethodAuthentikProxy,
@@ -111,6 +112,7 @@ func testApproverAdmin() domain.Principal {
 		Username:   "carol",
 		Name:       "Carol Approver",
 		Email:      "carol@example.test",
+		TenantID:   testTenantID,
 		Roles:      []domain.Role{domain.RoleOperator, domain.RolePlanner, domain.RoleApprover},
 		Groups:     []string{"eng", "platform"},
 		AuthMethod: domain.AuthMethodAuthentikProxy,
@@ -123,6 +125,7 @@ func testOperatorBob() domain.Principal {
 		Subject:    "bob-uid",
 		Username:   "bob",
 		Name:       "Bob Operator",
+		TenantID:   testTenantID,
 		Roles:      []domain.Role{domain.RoleOperator},
 		Groups:     []string{"eng"},
 		AuthMethod: domain.AuthMethodAuthentikProxy,
@@ -136,7 +139,7 @@ func openTestInteractiveManager(t *testing.T, clk *testSessionClock, hatchet Hat
 		t.Fatalf("store.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	seedTenants(t, st, domain.DefaultTenantID)
+	seedTenants(t, st, testTenantID)
 	eng := newTestFilesPolicyEngine(t, clk.Now)
 	cat, err := workclass.LoadPresets()
 	if err != nil {
@@ -275,7 +278,7 @@ func TestInteractiveSessionLifecycleAndACLs(t *testing.T) {
 	}
 
 	// Broker callback updates worker_id, broker_url, and never stores raw viewer_token.
-	cbResp, err := mgr.HandleBrokerCallback(ctx, sid, BrokerCallbackRequest{
+	cbResp, err := mgr.HandleBrokerCallback(ContextWithTenantID(ctx, testTenantID), sid, BrokerCallbackRequest{
 		WorkerID:    "worker-node-9",
 		SandboxID:   "sb-live-9",
 		HTTPURL:     "http://127.0.0.1:9999/sessions/" + sid,
@@ -294,7 +297,7 @@ func TestInteractiveSessionLifecycleAndACLs(t *testing.T) {
 	}
 
 	// Escalation records both session event and runtime AttentionItem in store.
-	escResp, err := mgr.Escalate(ctx, sid, SessionEscalationRequest{
+	escResp, err := mgr.Escalate(ContextWithTenantID(ctx, testTenantID), sid, SessionEscalationRequest{
 		Kind:    "permission",
 		Message: "agent wants to run prod migration",
 		Source:  "acp-broker",
@@ -306,7 +309,7 @@ func TestInteractiveSessionLifecycleAndACLs(t *testing.T) {
 		t.Fatalf("expected persisted attention item ID, got %+v", escResp)
 	}
 	var attItem domain.AttentionItem
-	err = st.Read(ctx, domain.DefaultTenantID, func(repos store.Repos) error {
+	err = st.Read(ctx, testTenantID, func(repos store.Repos) error {
 		var getErr error
 		attItem, getErr = repos.Execution.GetAttentionItem(ctx, escResp.AttentionItemID)
 		return getErr
@@ -450,7 +453,7 @@ func TestCreatePersistsSessionBeforeStartLeaseForFastWorkerCallback(t *testing.T
 		onStart: func(ctx context.Context, spec LeaseSpec) error {
 			// Simulate a fast gVisor worker posting POST /api/v1/sessions/{id}/broker
 			// before Create() finishes returning from StartLease().
-			_, err := mgr.HandleBrokerCallback(ctx, spec.SessionID, BrokerCallbackRequest{
+			_, err := mgr.HandleBrokerCallback(ContextWithTenantID(ctx, testTenantID), spec.SessionID, BrokerCallbackRequest{
 				State:     "running",
 				WorkerID:  "agent-sandbox-worker",
 				SandboxID: "wd-int-fast-1",
@@ -489,7 +492,7 @@ func TestDisableEchoFallbackAndAuthenticatedBrokerSSEForwarding(t *testing.T) {
 		t.Fatalf("store.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	seedTenants(t, st, domain.DefaultTenantID)
+	seedTenants(t, st, testTenantID)
 
 	fpEngine := newTestFilesPolicyEngine(t, clk.Now)
 
@@ -564,7 +567,7 @@ func TestDisableEchoFallbackAndAuthenticatedBrokerSSEForwarding(t *testing.T) {
 	}))
 	defer brokerSrv.Close()
 
-	if _, err := mgr.HandleBrokerCallback(ctx, sid, BrokerCallbackRequest{
+	if _, err := mgr.HandleBrokerCallback(ContextWithTenantID(ctx, testTenantID), sid, BrokerCallbackRequest{
 		State:       "running",
 		BrokerURL:   brokerSrv.URL,
 		ViewerToken: "ephemeral-viewer-tok",

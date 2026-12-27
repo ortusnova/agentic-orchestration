@@ -1,6 +1,7 @@
 package apihttp
 
 import (
+	"context"
 	"crypto"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -23,6 +24,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
 )
 
 type fakeAuthCode struct {
@@ -71,6 +73,7 @@ func newFakeOIDCProvider(t *testing.T, now func() time.Time) *fakeOIDCProvider {
 			"preferred_username": "ana",
 			"name":               "Ana Ruiz",
 			"email":              "ana@example.com",
+			"tenant_id":          string(testTenantID),
 			"groups":             []string{"eng", "plan-approvers"},
 			"amr":                []string{"pwd", "hwk"},
 		},
@@ -293,9 +296,21 @@ func signFakeHS256(claims map[string]any, secret string) string {
 func TestOIDCPKCERoundTripOpenRedirectRotationAndRefusals(t *testing.T) {
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 	provider := newFakeOIDCProvider(t, func() time.Time { return now })
+	st := newTestStore(t)
+	if err := st.System(context.Background(), func(sys system.Repos) error {
+		_, err := sys.Tenants.UpsertMembership(context.Background(), domain.TenantMembership{
+			Issuer:   provider.issuer(),
+			Subject:  "ana-sub-1",
+			TenantID: testTenantID,
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("seed membership: %v", err)
+	}
 
 	auth, err := NewAuthenticator(AuthConfig{
 		SessionSecret: "oidc-session-secret",
+		SystemStore:   st,
 		OIDC: &OIDCConfig{
 			Issuer:         provider.issuer(),
 			ClientID:       "ao-web",
@@ -559,6 +574,7 @@ func TestCoexistingAuthentikForwardAuthAndOIDCDeviceFlowBearerJWT(t *testing.T) 
 	proxyReq.RemoteAddr = "10.1.2.3:4444"
 	proxyReq.Header.Set("X-authentik-username", "web-user")
 	proxyReq.Header.Set("X-authentik-groups", "planners")
+	proxyReq.Header.Set(DefaultProxyTenantIDHeader, string(testTenantID))
 	proxyRec := httptest.NewRecorder()
 	mux.ServeHTTP(proxyRec, proxyReq)
 	if proxyRec.Code != http.StatusOK {
@@ -572,6 +588,7 @@ func TestCoexistingAuthentikForwardAuthAndOIDCDeviceFlowBearerJWT(t *testing.T) 
 		"preferred_username": "cli-operator",
 		"email":              "cli@example.com",
 		"aud":                "ao-cli",
+		"tenant_id":          string(testTenantID),
 		"groups":             []string{"approvers"},
 		"amr":                []string{"mfa", "hwk"},
 		"iat":                now.Unix(),
@@ -664,8 +681,22 @@ func TestOIDCZitadelMapKeyedRolesAndOrgIDClaim(t *testing.T) {
 		"urn:zitadel:iam:org:project:roles",
 		"urn:zitadel:iam:user:resourceowner",
 	}
+	st := newTestStore(t)
+	seedTenants(t, st, "org-acme-1", "org-beta-2")
+	if err := st.System(context.Background(), func(sys system.Repos) error {
+		_, err := sys.Tenants.UpsertMembership(context.Background(), domain.TenantMembership{
+			Issuer:   provider.issuer(),
+			Subject:  "zitadel-user-1",
+			TenantID: "org-acme-1",
+			Roles:    []domain.Role{domain.RoleOperator, domain.RolePlanner, domain.RoleApprover},
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("seed zitadel membership: %v", err)
+	}
 	auth, err := NewAuthenticator(AuthConfig{
 		SessionSecret: "zitadel-session-secret-0123456789",
+		SystemStore:   st,
 		CookieSecure:  false,
 		OIDC: &OIDCConfig{
 			Issuer:           provider.issuer(),
@@ -868,6 +899,7 @@ func TestOIDCZitadelMapKeyedRolesAndOrgIDClaim(t *testing.T) {
 		},
 		"urn:zitadel:iam:user:resourceowner:id": "org-acme-1",
 		"org_id":                                "org-acme-1",
+		"tenant_id":                             "org-acme-1",
 		"exp":                                   now.Add(10 * time.Minute).Unix(),
 		"iat":                                   now.Unix(),
 	}, nil)

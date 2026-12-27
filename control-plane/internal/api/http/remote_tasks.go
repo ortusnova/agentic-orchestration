@@ -160,8 +160,6 @@ type RemoteTaskConfig struct {
 	Redactor               *SecretRedactor
 	DeployEnv              string
 	DefaultBrokerURL       string
-	MultiTenant            bool
-	DefaultTenantID        domain.TenantID
 	SSEHeartbeat           time.Duration
 	Clock                  func() time.Time
 	Logger                 *slog.Logger
@@ -198,7 +196,6 @@ type RemoteTaskService struct {
 	redactor          *SecretRedactor
 	deployEnv         string
 	defaultBrokerURL  string
-	defaultTenantID   domain.TenantID
 	sseHeartbeat      time.Duration
 	now               func() time.Time
 	log               *slog.Logger
@@ -234,12 +231,6 @@ func NewRemoteTaskService(cfg RemoteTaskConfig) *RemoteTaskService {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	defTenant := cfg.DefaultTenantID.Normalized()
-	if cfg.MultiTenant {
-		defTenant = ""
-	} else if defTenant.IsEmpty() {
-		defTenant = domain.DefaultTenantID
-	}
 	return &RemoteTaskService{
 		store:             cfg.Store,
 		evaluator:         eval,
@@ -253,7 +244,6 @@ func NewRemoteTaskService(cfg RemoteTaskConfig) *RemoteTaskService {
 		redactor:          redactor,
 		deployEnv:         deployEnv,
 		defaultBrokerURL:  strings.TrimRight(strings.TrimSpace(cfg.DefaultBrokerURL), "/"),
-		defaultTenantID:   defTenant,
 		sseHeartbeat:      hb,
 		now:               clock,
 		log:               log,
@@ -270,17 +260,7 @@ func (s *RemoteTaskService) Redactor() *SecretRedactor {
 }
 
 func (s *RemoteTaskService) tenantIDFromCtx(ctx context.Context) (domain.TenantID, error) {
-	return tenantIDFromContext(ctx, s.defaultTenantID)
-}
-
-// PublishEvent fans out a redacted event to active SSE subscribers of taskID
-// in the service's default tenant. Multi-tenant callers should prefer
-// PublishEventForTenant.
-func (s *RemoteTaskService) PublishEvent(taskID string, ev TaskEvent) {
-	if s == nil {
-		return
-	}
-	s.PublishEventForTenant(s.defaultTenantID, taskID, ev)
+	return tenantIDFromContext(ctx)
 }
 
 // PublishEventForTenant fans out a redacted event strictly to active SSE
@@ -341,7 +321,7 @@ func (s *RemoteTaskService) DispatchTask(
 	if s.store == nil {
 		return nil, &RemoteTaskError{Status: http.StatusServiceUnavailable, Code: "store_unavailable", Message: "execution store is not configured"}
 	}
-	tenantID, err := tenantIDFromPrincipal(caller, s.defaultTenantID)
+	tenantID, err := tenantIDFromPrincipal(caller)
 	if err != nil {
 		return nil, err
 	}
@@ -726,7 +706,7 @@ func (s *RemoteTaskService) TaskStatus(
 	refresh bool,
 	trace TraceContext,
 ) (map[string]any, error) {
-	tenantID, err := tenantIDFromContext(ctx, s.defaultTenantID)
+	tenantID, err := tenantIDFromContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -882,7 +862,7 @@ func (s *RemoteTaskService) CancelTask(
 	trace TraceContext,
 ) (map[string]any, error) {
 	start := s.now()
-	tenantID, err := tenantIDFromPrincipal(caller, s.defaultTenantID)
+	tenantID, err := tenantIDFromPrincipal(caller)
 	if err != nil {
 		return nil, err
 	}
@@ -994,7 +974,7 @@ func (s *RemoteTaskService) ListTasks(ctx context.Context, filter ListTasksFilte
 		}
 	}
 
-	tenantID, err := tenantIDFromContext(ctx, s.defaultTenantID)
+	tenantID, err := tenantIDFromContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1051,7 +1031,7 @@ func (s *RemoteTaskService) loadRemoteWorkstream(ctx context.Context, taskID str
 	if s.store == nil {
 		return domain.Workstream{}, &RemoteTaskError{Status: http.StatusServiceUnavailable, Code: "store_unavailable", Message: "execution store is not configured"}
 	}
-	tenantID, err := tenantIDFromContext(ctx, s.defaultTenantID)
+	tenantID, err := tenantIDFromContext(ctx)
 	if err != nil {
 		return domain.Workstream{}, err
 	}

@@ -75,7 +75,7 @@ func (r *canonicalHatchetReader) ListWorkers(ctx context.Context) ([]HatchetWork
 }
 
 func (r *canonicalHatchetReader) ListRuns(ctx context.Context, limit int) ([]HatchetRun, error) {
-	tid, _ := tenantIDFromContext(ctx, "")
+	tid, _ := tenantIDFromContext(ctx)
 	rows, err := r.client.ListRunsFiltered(ctx, orchestrator.RunListOptions{
 		TenantID: string(tid),
 		Limit:    limit,
@@ -225,7 +225,7 @@ func (d *canonicalHatchetTaskDispatcher) DispatchTask(ctx context.Context, req T
 	wfName := resolveCanonicalTaskWorkflowName(req)
 	tenantStr := string(req.TenantID.Normalized())
 	if tenantStr == "" {
-		if tid, err := tenantIDFromContext(ctx, ""); err == nil && !tid.IsEmpty() {
+		if tid, err := tenantIDFromContext(ctx); err == nil && !tid.IsEmpty() {
 			tenantStr = string(tid)
 		}
 	}

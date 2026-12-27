@@ -34,24 +34,9 @@ func (r *ProjectRegistry) RegisterProjectRoutes(mux *http.ServeMux, auth *Authen
 }
 
 func (r *ProjectRegistry) projectSummary(ctx context.Context, ps *projectState) ProjectSummary {
-	var g MergedGraph
-	if r.multiTenant {
-		rebuilt, err := r.rebuildOne(ctx, ps.cfg.Slug)
-		if err == nil {
-			g = rebuilt
-		} else {
-			g = emptyMergedGraph(r.nowFn().UTC())
-		}
-	} else {
-		ps.mu.RLock()
-		needInit := ps.version == 0
-		ps.mu.RUnlock()
-		if needInit {
-			_, _ = r.rebuildOne(ctx, ps.cfg.Slug)
-		}
-		ps.mu.RLock()
-		g = ps.graph
-		ps.mu.RUnlock()
+	g, err := r.rebuildOne(ctx, ps.cfg.Slug)
+	if err != nil {
+		g = emptyMergedGraph(r.nowFn().UTC())
 	}
 	epics := 0
 	stories := 0

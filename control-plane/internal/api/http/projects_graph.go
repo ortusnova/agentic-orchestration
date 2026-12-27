@@ -305,7 +305,6 @@ type ProjectRegistryConfig struct {
 	Store             ProjectGraphStore
 	PlanSyncStore     store.TenantTxRunner
 	TenantID          domain.TenantID
-	MultiTenant       bool
 	Hatchet           HatchetReader
 	HeartbeatInterval time.Duration
 	Now               func() time.Time
@@ -328,14 +327,12 @@ type projectState struct {
 // ProjectRegistry manages declarative read-only projects, Go MergedGraph
 // computation, PlanSync retry triggers, and live SSE event fan-out.
 type ProjectRegistry struct {
-	store           ProjectGraphStore
-	planSyncStore   store.TenantTxRunner
-	hatchet         HatchetReader
-	defaultTenantID domain.TenantID
-	multiTenant     bool
-	heartbeat       time.Duration
-	nowFn           func() time.Time
-	log             *slog.Logger
+	store         ProjectGraphStore
+	planSyncStore store.TenantTxRunner
+	hatchet       HatchetReader
+	heartbeat     time.Duration
+	nowFn         func() time.Time
+	log           *slog.Logger
 
 	mu       sync.RWMutex
 	order    []string
@@ -356,22 +353,14 @@ func NewProjectRegistry(cfg ProjectRegistryConfig) (*ProjectRegistry, error) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	defaultTenant := cfg.TenantID.Normalized()
-	if cfg.MultiTenant {
-		defaultTenant = ""
-	} else if defaultTenant.IsEmpty() {
-		defaultTenant = domain.DefaultTenantID
-	}
 	reg := &ProjectRegistry{
-		store:           cfg.Store,
-		planSyncStore:   cfg.PlanSyncStore,
-		hatchet:         cfg.Hatchet,
-		defaultTenantID: defaultTenant,
-		multiTenant:     cfg.MultiTenant,
-		heartbeat:       hb,
-		nowFn:           nowFn,
-		log:             log,
-		projects:        make(map[string]*projectState, len(cfg.Projects)),
+		store:         cfg.Store,
+		planSyncStore: cfg.PlanSyncStore,
+		hatchet:       cfg.Hatchet,
+		heartbeat:     hb,
+		nowFn:         nowFn,
+		log:           log,
+		projects:      make(map[string]*projectState, len(cfg.Projects)),
 	}
 
 	now := nowFn().UTC()
@@ -390,29 +379,14 @@ func NewProjectRegistry(cfg ProjectRegistryConfig) (*ProjectRegistry, error) {
 			StorePath:  strings.TrimSpace(pc.StorePath),
 			Repository: strings.TrimSpace(pc.Repository),
 		}
-		var syncer *store.PlanSyncer
 		syncState := SyncStatus{State: "disabled"}
-		if cleanCfg.StorePath != "" && cfg.PlanSyncStore != nil && !defaultTenant.IsEmpty() {
-			var err error
-			syncer, err = store.NewPlanSyncer(cfg.PlanSyncStore, store.PlanSyncConfig{
-				TenantID:  defaultTenant,
-				Project:   slug,
-				StoreRoot: cleanCfg.StorePath,
-				Logger:    log,
-				Now:       nowFn,
-			})
-			if err != nil {
-				return nil, err
-			}
-			syncState = SyncStatus{State: "idle"}
-		} else if cleanCfg.StorePath != "" {
+		if cleanCfg.StorePath != "" {
 			syncState = SyncStatus{State: "idle"}
 		}
 
 		ps := &projectState{
 			id:         idx + 1,
 			cfg:        cleanCfg,
-			syncer:     syncer,
 			createdAt:  now,
 			syncStatus: syncState,
 			subs:       make(map[chan MergedGraph]domain.TenantID),
@@ -446,7 +420,7 @@ func (r *ProjectRegistry) GetConfig(slug string) (ProjectConfig, bool) {
 // mode before falling back to declarative store configs.
 func (r *ProjectRegistry) ResolveForTenant(ctx context.Context, tenantID domain.TenantID, slug string) (ProjectConfig, bool) {
 	trimmed := strings.TrimSpace(slug)
-	if r.multiTenant && r.store != nil {
+	if r.store != nil {
 		var dbProjects []domain.ProjectRecord
 		var dbRepos []domain.RepositoryRecord
 		_ = r.store.Read(ctx, tenantID, func(repos store.Repos) error {
@@ -526,7 +500,7 @@ func (r *ProjectRegistry) buildMergedGraph(ctx context.Context, ps *projectState
 	var deps []domain.StoryDependency
 
 	if r.store != nil {
-		tenantID, err := tenantIDFromContext(ctx, r.defaultTenantID)
+		tenantID, err := tenantIDFromContext(ctx)
 		if err != nil {
 			return MergedGraph{}, err
 		}

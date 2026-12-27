@@ -56,11 +56,11 @@ func TestPlanningStoreSnapshot_StewardSourcesContract(t *testing.T) {
 		t.Fatalf("open store: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	seedTenants(t, st, domain.DefaultTenantID)
+	seedTenants(t, st, testTenantID)
 
 	auth, err := NewAuthenticator(AuthConfig{
 		BearerTokens: []BearerTokenConfig{
-			{Token: "op-token", Subject: "op", Username: "op", Roles: []domain.Role{domain.RoleOperator}},
+			{Token: "op-token", Subject: "op", Username: "op", TenantID: testTenantID, Roles: []domain.Role{domain.RoleOperator}},
 		},
 	})
 	if err != nil {
@@ -95,6 +95,7 @@ func TestPlanningStoreSnapshot_StewardSourcesContract(t *testing.T) {
 	// 2. Authenticated via internal steward bearer token -> decodes into exact steward/sources.go schema.
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/planning-store/snapshot", http.NoBody)
 	req.Header.Set("Authorization", "Bearer steward-internal-bearer-secret")
+	req.Header.Set("X-Tenant-ID", string(testTenantID))
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -140,23 +141,23 @@ func TestPlanningRoutes_GoalsPlanStatusInboxDeliveriesWorkstreamsTelemetry(t *te
 		t.Fatalf("open store: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	seedTenants(t, st, domain.DefaultTenantID)
+	seedTenants(t, st, testTenantID)
 
 	// Seed goals, synced OpenSpec stories, delivery, workstream, and attention item.
-	if err := st.WithTx(ctx, domain.DefaultTenantID, func(repos store.Repos) error {
+	if err := st.WithTx(ctx, testTenantID, func(repos store.Repos) error {
 		_, err := repos.Execution.CreateGoal(ctx, domain.Goal{ID: "goal-1", Title: "Consolidate control plane", Priority: 10, Project: "demo"})
 		return err
 	}); err != nil {
 		t.Fatalf("CreateGoal: %v", err)
 	}
-	syncer, err := store.NewPlanSyncer(st, store.PlanSyncConfig{TenantID: domain.DefaultTenantID, Project: "demo", StoreRoot: storeRoot})
+	syncer, err := store.NewPlanSyncer(st, store.PlanSyncConfig{TenantID: testTenantID, Project: "demo", StoreRoot: storeRoot})
 	if err != nil {
 		t.Fatalf("NewPlanSyncer: %v", err)
 	}
 	if _, err := syncer.SyncOnce(ctx); err != nil {
 		t.Fatalf("SyncOnce: %v", err)
 	}
-	if err := st.WithTx(ctx, domain.DefaultTenantID, func(repos store.Repos) error {
+	if err := st.WithTx(ctx, testTenantID, func(repos store.Repos) error {
 		if _, _, err := repos.Execution.RecordDelivery(ctx, domain.Delivery{
 			Project: "demo", PlanKey: "work-ledger/stories-api", ForgeKind: domain.ForgeKindGitHub,
 			Repository: "ortusnova/factory", PRNumber: 55, Attribution: domain.AttributionBranch, Source: domain.DeliverySourcePoll,
@@ -173,8 +174,8 @@ func TestPlanningRoutes_GoalsPlanStatusInboxDeliveriesWorkstreamsTelemetry(t *te
 
 	auth, err := NewAuthenticator(AuthConfig{
 		BearerTokens: []BearerTokenConfig{
-			{Token: "op-token", Subject: "op", Username: "op", Roles: []domain.Role{domain.RoleOperator}},
-			{Token: "approver-token", Subject: "app", Username: "app", Roles: []domain.Role{domain.RoleApprover}},
+			{Token: "op-token", Subject: "op", Username: "op", TenantID: testTenantID, Roles: []domain.Role{domain.RoleOperator}},
+			{Token: "approver-token", Subject: "app", Username: "app", TenantID: testTenantID, Roles: []domain.Role{domain.RoleApprover}},
 		},
 	})
 	if err != nil {
@@ -277,10 +278,11 @@ func TestPlanningRoutes_GoalsPlanStatusInboxDeliveriesWorkstreamsTelemetry(t *te
 	}
 
 	// 6. Verify in-process GetGoals and GetPlanStatus provider methods work directly.
-	if _, err := rt.GetGoals(ctx, "active", 10); err != nil {
+	tenantCtx := ContextWithTenantID(ctx, testTenantID)
+	if _, err := rt.GetGoals(tenantCtx, "active", 10); err != nil {
 		t.Fatalf("in-process GetGoals: %v", err)
 	}
-	if _, err := rt.GetPlanStatus(ctx, "work-ledger", "", 10); err != nil {
+	if _, err := rt.GetPlanStatus(tenantCtx, "work-ledger", "", 10); err != nil {
 		t.Fatalf("in-process GetPlanStatus: %v", err)
 	}
 }
@@ -293,7 +295,7 @@ func TestPlanningStoreSnapshot_NilAuthAndRoleRequiredStatus(t *testing.T) {
 		t.Fatalf("open store: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	seedTenants(t, st, domain.DefaultTenantID)
+	seedTenants(t, st, testTenantID)
 
 	projects, err := NewProjectRegistry(ProjectRegistryConfig{
 		Projects:      []ProjectConfig{{Slug: "demo", Name: "Demo", StorePath: storeRoot}},
@@ -306,9 +308,8 @@ func TestPlanningStoreSnapshot_NilAuthAndRoleRequiredStatus(t *testing.T) {
 
 	t.Run("nil auth fails closed with 401 without panicking", func(t *testing.T) {
 		rt := &WorkLedgerRouter{
-			store:           st,
-			projects:        projects,
-			defaultTenantID: domain.DefaultTenantID,
+			store:    st,
+			projects: projects,
 		}
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/planning-store/snapshot", http.NoBody)
 		rec := httptest.NewRecorder()
@@ -321,7 +322,7 @@ func TestPlanningStoreSnapshot_NilAuthAndRoleRequiredStatus(t *testing.T) {
 	t.Run("authenticated principal without operator role returns 403 role_required", func(t *testing.T) {
 		auth, err := NewAuthenticator(AuthConfig{
 			BearerTokens: []BearerTokenConfig{
-				{Token: "norole-token", Subject: "viewer", Username: "viewer", Roles: []domain.Role{}},
+				{Token: "norole-token", Subject: "viewer", Username: "viewer", TenantID: testTenantID, Roles: []domain.Role{}},
 			},
 		})
 		if err != nil {

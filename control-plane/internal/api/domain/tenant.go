@@ -11,10 +11,6 @@ import (
 // PostgreSQL FORCE ROW LEVEL SECURITY policies.
 type TenantID string
 
-// DefaultTenantID is the seeded tenant identifier used in single-tenant
-// compatibility mode (--multi-tenant=false) and when backfilling pre-005 rows.
-const DefaultTenantID TenantID = "default"
-
 // Normalized returns the trimmed string value of id.
 func (id TenantID) Normalized() TenantID {
 	return TenantID(strings.TrimSpace(string(id)))

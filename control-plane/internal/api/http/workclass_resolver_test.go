@@ -356,7 +356,6 @@ func TestValidateWorkClassRecordPolicyHardeningAndWriteTimeBaseCatalog(t *testin
 			t.Fatalf("UpsertTenant: %v", err)
 		}
 		auth, err := NewAuthenticator(AuthConfig{
-			MultiTenant: true,
 			SystemStore: st,
 			BearerTokens: []BearerTokenConfig{
 				{

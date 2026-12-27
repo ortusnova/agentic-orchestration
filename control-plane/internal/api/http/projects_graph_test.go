@@ -107,7 +107,7 @@ func TestProjectsGraph_DeclarativeReadOnlyMergedGraphRequirementsAndSSE(t *testi
 		t.Fatalf("open store: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	seedTenants(t, st, domain.DefaultTenantID)
+	seedTenants(t, st, testTenantID)
 
 	started := float64(time.Date(2026, 6, 1, 11, 55, 0, 0, time.UTC).Unix())
 	hatchet := &fakeHatchetReader{
@@ -134,7 +134,7 @@ func TestProjectsGraph_DeclarativeReadOnlyMergedGraphRequirementsAndSSE(t *testi
 
 	auth, err := NewAuthenticator(AuthConfig{
 		BearerTokens: []BearerTokenConfig{
-			{Token: "op-token", Subject: "op", Username: "op", Roles: []domain.Role{domain.RoleOperator}},
+			{Token: "op-token", Subject: "op", Username: "op", TenantID: testTenantID, Roles: []domain.Role{domain.RoleOperator}},
 		},
 	})
 	if err != nil {
@@ -284,7 +284,7 @@ func TestProjectsGraph_DeclarativeReadOnlyMergedGraphRequirementsAndSSE(t *testi
 			if !triggeredUpdate {
 				triggeredUpdate = true
 				go func() {
-					_, _ = reg.Rebuild(context.Background(), "demo")
+					_, _ = reg.Rebuild(ContextWithTenantID(context.Background(), testTenantID), "demo")
 				}()
 			}
 		}

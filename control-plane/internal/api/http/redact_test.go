@@ -317,7 +317,7 @@ func TestRequestBodyLimiters_Return413AcrossRoutes(t *testing.T) {
 		t.Fatalf("open store: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	seedTenants(t, st, domain.DefaultTenantID)
+	seedTenants(t, st, testTenantID)
 
 	hash, err := HashScryptPassword("pw")
 	if err != nil {
@@ -332,7 +332,7 @@ func TestRequestBodyLimiters_Return413AcrossRoutes(t *testing.T) {
 		BearerTokens: []BearerTokenConfig{
 			{
 				Token:    "admin-token",
-				TenantID: domain.DefaultTenantID,
+				TenantID: testTenantID,
 				Subject:  "alice",
 				Username: "alice",
 				Roles:    []domain.Role{domain.RoleOperator, domain.RolePlanner, domain.RoleApprover},

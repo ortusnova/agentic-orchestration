@@ -80,7 +80,6 @@ func TestOTLPRelay_AuthTenantEnrichmentScrubbingAndTraceparent(t *testing.T) {
 		UpstreamEndpoint: collector.URL,
 		DeployEnv:        "prod-eu",
 		ControlTokens:    []string{"ctrl-relay-secret"},
-		MultiTenant:      true,
 		Redactor:         NewSecretRedactor("ghp_topsecretvalue123456"),
 		IntrospectGrant: func(_ context.Context, tok string) (*OTLPRelayGrant, error) {
 			switch tok {
@@ -205,7 +204,6 @@ func TestOTLPRelayScrubsNestedSpanEventScopeAndMetricDataPointTenantSpoofing(t *
 	mux := http.NewServeMux()
 	RegisterOTLPRelayRoutes(mux, OTLPRelayConfig{
 		UpstreamEndpoint: collector.URL,
-		MultiTenant:      true,
 		DeployEnv:        "prod-us",
 		IntrospectGrant: func(_ context.Context, token string) (*OTLPRelayGrant, error) {
 			if token == "worker-tok-a" {
@@ -375,7 +373,6 @@ func TestEgressRoutes_ApproverMFAAndTenantForwarding(t *testing.T) {
 
 	auth, err := NewAuthenticator(AuthConfig{
 		SystemStore:       st,
-		MultiTenant:       true,
 		TrustProxyHeaders: true,
 		TrustedProxyCIDRs: []string{"192.0.2.0/24"},
 		Proxy: ProxyAuthConfig{
@@ -462,7 +459,7 @@ func TestInteractiveSession_ModeWorkstreamNoHardcodedModelNoLangfuse(t *testing.
 		t.Fatalf("store.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	seedTenants(t, st, domain.DefaultTenantID)
+	seedTenants(t, st, testTenantID)
 	cat, err := workclass.LoadPresets()
 	if err != nil {
 		t.Fatalf("LoadPresets: %v", err)
@@ -491,7 +488,7 @@ func TestInteractiveSession_ModeWorkstreamNoHardcodedModelNoLangfuse(t *testing.
 	p := domain.Principal{
 		Subject:    "dev@example.com",
 		Username:   "dev",
-		TenantID:   domain.DefaultTenantID,
+		TenantID:   testTenantID,
 		Roles:      []domain.Role{domain.RoleOperator},
 		AuthMethod: domain.AuthMethodBearerToken,
 	}
@@ -541,7 +538,6 @@ func TestOTLPRelay_LogsOperatorAuthGzipAndMediaType(t *testing.T) {
 
 	auth, err := NewAuthenticator(AuthConfig{
 		SystemStore: st,
-		MultiTenant: true,
 		BearerTokens: []BearerTokenConfig{
 			{Token: "op-jwt-tok", Subject: "alice", Username: "alice", TenantID: "tenant-a", Roles: []domain.Role{domain.RoleOperator}},
 			{Token: "norole-tok", Subject: "bob", Username: "bob", TenantID: "tenant-a", Roles: []domain.Role{}},
@@ -556,7 +552,6 @@ func TestOTLPRelay_LogsOperatorAuthGzipAndMediaType(t *testing.T) {
 		UpstreamEndpoint: collector.URL,
 		DeployEnv:        "prod",
 		Authenticator:    auth,
-		MultiTenant:      true,
 		MaxBodyBytes:     4096,
 		Redactor:         NewSecretRedactor("sk-secret-api-key-999"),
 	})
@@ -707,7 +702,6 @@ func TestOTLPRelay_CookieCSRFFailsClosedAndSameOriginOrBearerSucceeds(t *testing
 	mux := http.NewServeMux()
 	RegisterOTLPRelayRoutes(mux, OTLPRelayConfig{
 		Authenticator: auth,
-		MultiTenant:   true,
 	})
 
 	endpoints := []struct {

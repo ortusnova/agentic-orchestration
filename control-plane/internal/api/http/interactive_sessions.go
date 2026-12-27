@@ -122,7 +122,7 @@ func (e *HTTPOTLPInteractiveExporter) EmitSpan(ctx context.Context, span OTLPSpa
 	if span.Model != "" {
 		attrs["gen_ai.request.model"] = span.Model
 	}
-	tid, _ := tenantIDFromContext(ctx, "")
+	tid, _ := tenantIDFromContext(ctx)
 	if err := e.provider.EmitSpan(ctx, ports.TraceSpan{
 		Name:        span.Name,
 		ServiceName: "ao-control",
@@ -160,8 +160,6 @@ type InteractiveSessionConfig struct {
 	BrokerClient        *http.Client
 	DeployEnv           string
 	DefaultModel        string
-	MultiTenant         bool
-	DefaultTenantID     domain.TenantID
 	Logger              *slog.Logger
 	Clock               func() time.Time
 	AllowedModelsFn     func(ctx context.Context, principal domain.Principal, profile string) ([]string, error)
@@ -382,7 +380,6 @@ type InteractiveSessionManager struct {
 	brokerClient        *http.Client
 	deployEnv           string
 	defaultModel        string
-	defaultTenantID     domain.TenantID
 	log                 *slog.Logger
 	clock               func() time.Time
 	allowedModelsFn     func(ctx context.Context, principal domain.Principal, profile string) ([]string, error)
@@ -433,12 +430,6 @@ func NewInteractiveSessionManager(cfg InteractiveSessionConfig) (*InteractiveSes
 	if brokerClient == nil {
 		brokerClient = &http.Client{Timeout: 30 * time.Second}
 	}
-	defTenant := cfg.DefaultTenantID.Normalized()
-	if cfg.MultiTenant {
-		defTenant = ""
-	} else if defTenant.IsEmpty() {
-		defTenant = domain.DefaultTenantID
-	}
 	return &InteractiveSessionManager{
 		store:               cfg.Store,
 		escalations:         escalations,
@@ -451,7 +442,6 @@ func NewInteractiveSessionManager(cfg InteractiveSessionConfig) (*InteractiveSes
 		brokerClient:        brokerClient,
 		deployEnv:           strings.TrimSpace(cfg.DeployEnv),
 		defaultModel:        defModel,
-		defaultTenantID:     defTenant,
 		log:                 log,
 		clock:               clk,
 		allowedModelsFn:     cfg.AllowedModelsFn,
@@ -497,7 +487,7 @@ func (m *InteractiveSessionManager) requireAccess(ctx context.Context, principal
 	if !principal.IsAuthenticated() {
 		return domain.Session{}, "", newSessionError(http.StatusUnauthorized, "unauthorized", "authenticated principal is required")
 	}
-	tenantID, err := tenantIDFromPrincipal(principal, m.defaultTenantID)
+	tenantID, err := tenantIDFromPrincipal(principal)
 	if err != nil {
 		return domain.Session{}, "", mapPolicyOrStoreErr(err)
 	}

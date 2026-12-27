@@ -75,7 +75,7 @@ func (r *ProjectRegistry) rebuildOne(ctx context.Context, slug string) (MergedGr
 	if err != nil {
 		return MergedGraph{}, err
 	}
-	graphTenant, _ := tenantIDFromContext(ctx, r.defaultTenantID)
+	graphTenant, _ := tenantIDFromContext(ctx)
 
 	ps.mu.Lock()
 	ps.version++
@@ -85,9 +85,6 @@ func (r *ProjectRegistry) rebuildOne(ctx context.Context, slug string) (MergedGr
 		graph.Home.Version = ps.version
 	}
 	ps.lastVal = valRes
-	if !r.multiTenant {
-		ps.graph = graph
-	}
 	subs := make([]chan MergedGraph, 0, len(ps.subs))
 	for ch, subTenant := range ps.subs {
 		if subTenant == graphTenant {
@@ -149,7 +146,7 @@ func (r *ProjectRegistry) TriggerSyncRetry(ctx context.Context, slug string) (Sy
 
 	syncer := ps.syncer
 	if syncer == nil && ps.cfg.StorePath != "" && r.planSyncStore != nil {
-		if tid, err := tenantIDFromContext(ctx, r.defaultTenantID); err == nil && !tid.IsEmpty() {
+		if tid, err := tenantIDFromContext(ctx); err == nil && !tid.IsEmpty() {
 			if dynSyncer, serr := store.NewPlanSyncer(r.planSyncStore, store.PlanSyncConfig{
 				TenantID:  tid,
 				Project:   ps.cfg.Slug,

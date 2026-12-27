@@ -44,7 +44,6 @@ func setupCatalogRoutesTest(t *testing.T) (*http.ServeMux, *spyObservability) {
 	}
 
 	auth, err := NewAuthenticator(AuthConfig{
-		MultiTenant:    true,
 		SystemStore:    st,
 		SessionSecret:  "test-session-secret-0123456789abcdef",
 		AllowedOrigins: []string{"http://catalog.example.test"},

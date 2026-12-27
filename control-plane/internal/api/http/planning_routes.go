@@ -54,8 +54,6 @@ type WorkLedgerConfig struct {
 	SpecPRClient          SpecPRClient
 	Escalations           *EscalationEmitter
 	InternalToken         string // optional internal bearer token for /api/v1/planning-store/snapshot
-	MultiTenant           bool
-	DefaultTenantID       domain.TenantID
 	RequireMFA            bool
 	RequireReasonOnReject bool
 	Logger                *slog.Logger
@@ -65,19 +63,17 @@ type WorkLedgerConfig struct {
 // WorkLedgerRouter mounts all Step C2a work ledger, forge sync, backlog,
 // planning snapshot, operator read, telemetry, and declarative project routes.
 type WorkLedgerRouter struct {
-	auth            *Authenticator
-	store           WorkLedgerStore
-	projects        *ProjectRegistry
-	stories         *StoriesHandler
-	forgeSync       *ForgeSyncService
-	specPRClient    SpecPRClient
-	escalations     *EscalationEmitter
-	internalToken   string
-	multiTenant     bool
-	defaultTenantID domain.TenantID
-	requireMFA      bool
-	log             *slog.Logger
-	nowFn           func() time.Time
+	auth          *Authenticator
+	store         WorkLedgerStore
+	projects      *ProjectRegistry
+	stories       *StoriesHandler
+	forgeSync     *ForgeSyncService
+	specPRClient  SpecPRClient
+	escalations   *EscalationEmitter
+	internalToken string
+	requireMFA    bool
+	log           *slog.Logger
+	nowFn         func() time.Time
 
 	errMu      sync.Mutex
 	errWindows map[string][]time.Time
@@ -99,22 +95,12 @@ func NewWorkLedgerRouter(cfg WorkLedgerConfig) (*WorkLedgerRouter, error) {
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	multiTenant := cfg.MultiTenant || cfg.Auth.MultiTenant()
-	defaultTenant := cfg.DefaultTenantID.Normalized()
-	if multiTenant {
-		defaultTenant = ""
-	} else if defaultTenant.IsEmpty() {
-		defaultTenant = cfg.Auth.DefaultTenantID()
-	}
-
 	projects := cfg.Projects
 	if projects == nil {
 		var err error
 		projects, err = NewProjectRegistry(ProjectRegistryConfig{
 			Store:         cfg.Store,
 			PlanSyncStore: cfg.PlanSyncStore,
-			TenantID:      defaultTenant,
-			MultiTenant:   multiTenant,
 			Now:           nowFn,
 			Logger:        log,
 		})
@@ -129,34 +115,24 @@ func NewWorkLedgerRouter(cfg WorkLedgerConfig) (*WorkLedgerRouter, error) {
 		RequireMFA:            cfg.RequireMFA,
 		RequireReasonOnReject: cfg.RequireReasonOnReject,
 		Logger:                log,
-		OnStoryChanged: func(project string) {
-			if multiTenant {
-				return
-			}
-			if _, ok := projects.GetConfig(project); ok {
-				_, _ = projects.Rebuild(ContextWithTenantID(context.Background(), defaultTenant), project)
-			}
-		},
 	})
 	if err != nil {
 		return nil, err
 	}
 
 	return &WorkLedgerRouter{
-		auth:            cfg.Auth,
-		store:           cfg.Store,
-		projects:        projects,
-		stories:         storiesHandler,
-		forgeSync:       cfg.ForgeSync,
-		specPRClient:    cfg.SpecPRClient,
-		escalations:     cfg.Escalations,
-		internalToken:   strings.TrimSpace(cfg.InternalToken),
-		multiTenant:     multiTenant,
-		defaultTenantID: defaultTenant,
-		requireMFA:      cfg.RequireMFA,
-		log:             log,
-		nowFn:           nowFn,
-		errWindows:      make(map[string][]time.Time),
+		auth:          cfg.Auth,
+		store:         cfg.Store,
+		projects:      projects,
+		stories:       storiesHandler,
+		forgeSync:     cfg.ForgeSync,
+		specPRClient:  cfg.SpecPRClient,
+		escalations:   cfg.Escalations,
+		internalToken: strings.TrimSpace(cfg.InternalToken),
+		requireMFA:    cfg.RequireMFA,
+		log:           log,
+		nowFn:         nowFn,
+		errWindows:    make(map[string][]time.Time),
 	}, nil
 }
 
@@ -410,13 +386,8 @@ func (rt *WorkLedgerRouter) handlePlanningStoreSnapshot(w http.ResponseWriter, r
 				return
 			}
 			tenantID = tid
-		} else if !rt.multiTenant {
-			tenantID = rt.defaultTenantID
-			if tenantID.IsEmpty() {
-				tenantID = domain.DefaultTenantID
-			}
 		} else {
-			writeError(w, http.StatusForbidden, "tenant_required", "internal planning snapshot requires verified tenant header in multi-tenant mode")
+			writeError(w, http.StatusForbidden, "tenant_required", "internal planning snapshot requires verified tenant header")
 			return
 		}
 	} else {
@@ -446,7 +417,7 @@ func (rt *WorkLedgerRouter) handlePlanningStoreSnapshot(w http.ResponseWriter, r
 			writeError(w, http.StatusForbidden, "role_required", "this action requires the operator role")
 			return
 		}
-		tid, err := tenantIDFromPrincipal(res.principal, rt.defaultTenantID)
+		tid, err := tenantIDFromPrincipal(res.principal)
 		if err != nil {
 			writeDomainError(w, err)
 			return
@@ -519,7 +490,7 @@ func (rt *WorkLedgerRouter) GetGoals(ctx context.Context, statusFilter string, l
 }
 
 func (rt *WorkLedgerRouter) buildGoalsResponse(ctx context.Context, statusFilter, project string, limit int) (map[string]any, error) {
-	tenantID, err := tenantIDFromContext(ctx, rt.defaultTenantID)
+	tenantID, err := tenantIDFromContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -584,7 +555,7 @@ func (rt *WorkLedgerRouter) GetPlanStatus(ctx context.Context, changeFilter, sto
 }
 
 func (rt *WorkLedgerRouter) buildPlanStatusResponse(ctx context.Context, project, changeFilter, storyFilter string, limit int) (map[string]any, error) {
-	tenantID, err := tenantIDFromContext(ctx, rt.defaultTenantID)
+	tenantID, err := tenantIDFromContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -730,7 +701,7 @@ func (rt *WorkLedgerRouter) handlePlanStatus(w http.ResponseWriter, r *http.Requ
 // ---------------------------------------------------------------------------
 
 func (rt *WorkLedgerRouter) reconcileBacklogs(ctx context.Context, project string) (map[string]BacklogProjection, error) {
-	tenantID, err := tenantIDFromContext(ctx, rt.defaultTenantID)
+	tenantID, err := tenantIDFromContext(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -887,7 +858,7 @@ func (rt *WorkLedgerRouter) handleListBoundaryProposals(w http.ResponseWriter, r
 	q := r.URL.Query()
 	project := strings.TrimSpace(q.Get("project"))
 	includeResolved := parseBoolParam(q.Get("include_resolved"))
-	svc := NewStoreBoundaryProposalServiceWithTenantConfig(rt.store, rt.multiTenant, rt.defaultTenantID)
+	svc := NewStoreBoundaryProposalService(rt.store)
 	proposals, err := svc.ListBoundaryProposals(r.Context(), project, includeResolved)
 	if err != nil {
 		writeDomainError(w, err)

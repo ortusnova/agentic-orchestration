@@ -445,7 +445,7 @@ func TestWorkLedgerAndImmutableApprovalAudit(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
 	runner := openTestRunner(t, &now)
-	repos := runner.repos(domain.DefaultTenantID)
+	repos := runner.repos(domain.TenantID("tenant-a"))
 
 	ep, err := repos.Work.UpsertEpic(ctx, domain.Epic{
 		Project: "core", ChangeName: "native-work", Title: "Native Work Epic", Source: domain.StorySourceNative,
@@ -480,14 +480,14 @@ func TestWorkLedgerAndImmutableApprovalAudit(t *testing.T) {
 	}
 
 	// Fail-closed RBAC: planner-only must be refused.
-	if _, _, err := repos.Approvals.RecordApproval(ctx, testPlannerOnly(domain.DefaultTenantID), domain.DecisionRequest{
+	if _, _, err := repos.Approvals.RecordApproval(ctx, testPlannerOnly(domain.TenantID("tenant-a")), domain.DecisionRequest{
 		StoryID: s1.ID, Decision: domain.DecisionApprove,
 	}); !domain.IsCode(err, domain.ErrCodeForbidden) {
 		t.Fatalf("expected ErrCodeForbidden for planner-only, got %v", err)
 	}
 
 	// Approver succeeds and appends immutable audit row.
-	approved, rec, err := repos.Approvals.RecordApproval(ctx, testApprover(domain.DefaultTenantID), domain.DecisionRequest{
+	approved, rec, err := repos.Approvals.RecordApproval(ctx, testApprover(domain.TenantID("tenant-a")), domain.DecisionRequest{
 		StoryID: s1.ID, Decision: domain.DecisionApprove, Reason: "meets spec", RequireMFA: true,
 	})
 	if err != nil {
@@ -519,7 +519,7 @@ func TestWorkLedgerAndImmutableApprovalAudit(t *testing.T) {
 			t.Fatalf("UpdateStoryStatus(%s): %v", next, err)
 		}
 	}
-	if _, _, err := repos.Approvals.RecordApproval(ctx, testApprover(domain.DefaultTenantID), domain.DecisionRequest{
+	if _, _, err := repos.Approvals.RecordApproval(ctx, testApprover(domain.TenantID("tenant-a")), domain.DecisionRequest{
 		StoryID: s1.ID, Decision: domain.DecisionReject,
 	}); !domain.IsCode(err, domain.ErrCodeInvalidTransition) {
 		t.Fatalf("expected ErrCodeInvalidTransition on delivered story, got %v", err)
@@ -530,7 +530,7 @@ func TestHITLApprovalsAndDualAuditResolveGate(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
 	runner := openTestRunner(t, &now)
-	repos := runner.repos(domain.DefaultTenantID)
+	repos := runner.repos(domain.TenantID("tenant-b"))
 
 	// 1. Standalone HITLApproval create + resolve + double-resolve conflict.
 	created, err := repos.Approvals.CreateHITLApproval(ctx, domain.HITLApproval{
@@ -547,14 +547,14 @@ func TestHITLApprovalsAndDualAuditResolveGate(t *testing.T) {
 	if err != nil || len(listPending) != 1 {
 		t.Fatalf("ListHITLApprovals: %+v err=%v", listPending, err)
 	}
-	if _, _, err := repos.Approvals.ResolveHITLApproval(ctx, created.ID, testPlannerOnly(domain.DefaultTenantID), domain.DecisionApprove, "no"); !domain.IsCode(err, domain.ErrCodeForbidden) {
+	if _, _, err := repos.Approvals.ResolveHITLApproval(ctx, created.ID, testPlannerOnly(domain.TenantID("tenant-b")), domain.DecisionApprove, "no"); !domain.IsCode(err, domain.ErrCodeForbidden) {
 		t.Fatalf("expected ErrCodeForbidden for planner-only, got %v", err)
 	}
-	resolved, audit, err := repos.Approvals.ResolveHITLApproval(ctx, created.ID, testApprover(domain.DefaultTenantID), domain.DecisionApprove, "reviewed")
+	resolved, audit, err := repos.Approvals.ResolveHITLApproval(ctx, created.ID, testApprover(domain.TenantID("tenant-b")), domain.DecisionApprove, "reviewed")
 	if err != nil || resolved.Status != domain.HITLApprovalApproved || resolved.ApprovalAuditID == nil || *resolved.ApprovalAuditID != audit.ID {
 		t.Fatalf("ResolveHITLApproval: %+v audit=%+v err=%v", resolved, audit, err)
 	}
-	if _, _, err := repos.Approvals.ResolveHITLApproval(ctx, created.ID, testApprover(domain.DefaultTenantID), domain.DecisionReject, "late"); !domain.IsCode(err, domain.ErrCodeConflict) {
+	if _, _, err := repos.Approvals.ResolveHITLApproval(ctx, created.ID, testApprover(domain.TenantID("tenant-b")), domain.DecisionReject, "late"); !domain.IsCode(err, domain.ErrCodeConflict) {
 		t.Fatalf("expected ErrCodeConflict on double resolve, got %v", err)
 	}
 
@@ -571,7 +571,7 @@ func TestHITLApprovalsAndDualAuditResolveGate(t *testing.T) {
 		t.Fatalf("CreateHITLApproval paired: %v", err)
 	}
 
-	gateRes, err := repos.Approvals.ResolveGate(ctx, gateID, testApprover(domain.DefaultTenantID), domain.DecisionApprove, "verified in vm", "ship it")
+	gateRes, err := repos.Approvals.ResolveGate(ctx, gateID, testApprover(domain.TenantID("tenant-b")), domain.DecisionApprove, "verified in vm", "ship it")
 	if err != nil {
 		t.Fatalf("ResolveGate: %v", err)
 	}
@@ -592,7 +592,7 @@ func TestExecutionAndForgeRepositories(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
 	runner := openTestRunner(t, &now)
-	repos := runner.repos(domain.DefaultTenantID)
+	repos := runner.repos(domain.TenantID("tenant-a"))
 
 	// Deliveries idempotency.
 	d1, created, err := repos.Execution.RecordDelivery(ctx, domain.Delivery{
@@ -701,7 +701,7 @@ func TestSessionsGrantsEventsAndConnections(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 4, 1, 12, 0, 0, 0, time.UTC)
 	runner := openTestRunner(t, &now)
-	repos := runner.repos(domain.DefaultTenantID)
+	repos := runner.repos(domain.TenantID("tenant-a"))
 
 	sess, err := repos.Sessions.CreateSession(ctx, domain.Session{
 		ID:                 "isess-1",

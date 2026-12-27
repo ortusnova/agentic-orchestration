@@ -41,8 +41,8 @@ type CallbackTokenVerifier interface {
 // StaticCallbackTokenVerifier verifies per-session or shared callback tokens
 // using constant-time SHA-256 comparison.
 type StaticCallbackTokenVerifier struct {
-	// TenantID optionally binds static callback tokens to a specific tenant
-	// (defaults to domain.DefaultTenantID in single-tenant compatibility mode).
+	// TenantID binds static callback tokens to an explicit tenant (required;
+	// empty or invalid TenantID fails closed).
 	TenantID domain.TenantID
 	// SharedToken optionally accepts one control-plane callback bearer token.
 	SharedToken string
@@ -57,8 +57,8 @@ func (v StaticCallbackTokenVerifier) VerifySessionCallbackToken(_ context.Contex
 		return SessionCallbackIdentity{}, false
 	}
 	tid := v.TenantID.Normalized()
-	if tid.IsEmpty() {
-		tid = domain.DefaultTenantID
+	if err := tid.Validate(); err != nil {
+		return SessionCallbackIdentity{}, false
 	}
 	candDigest := sha256.Sum256([]byte(cand))
 	if expected, ok := v.SessionTokens[sessionID]; ok && strings.TrimSpace(expected) != "" {

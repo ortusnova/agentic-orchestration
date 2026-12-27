@@ -241,7 +241,7 @@ func (s *RemoteTaskService) evaluatePolicy(
 ) (workclass.WorkClass, []string, bool, error) {
 	eval := s.evaluator
 	if s.workClassResolver != nil {
-		if tid, err := tenantIDFromContext(ctx, s.defaultTenantID); err == nil && !tid.IsEmpty() {
+		if tid, err := tenantIDFromContext(ctx); err == nil && !tid.IsEmpty() {
 			tenantCat, rerr := s.workClassResolver(ctx, tid)
 			if rerr != nil {
 				slog.Error("remote task tenant workclass catalog resolution failed",
@@ -462,7 +462,7 @@ func (s *RemoteTaskService) evaluatePolicy(
 }
 
 func (s *RemoteTaskService) countActiveTasksForWorkClass(ctx context.Context, wcID string) (int, error) {
-	tenantID, err := tenantIDFromContext(ctx, s.defaultTenantID)
+	tenantID, err := tenantIDFromContext(ctx)
 	if err != nil {
 		return 0, err
 	}
@@ -676,7 +676,7 @@ func deriveSubagentDelegation(workstreamID string, caller domain.Principal) (pri
 // for delegated subagent execution for the caller's tenant and principal
 // (spanning org-entitled providers and opted-in personal subscriptions).
 func (s *RemoteTaskService) ListSubagentProviders(ctx context.Context, caller domain.Principal) (map[string]any, error) {
-	tenantID, err := tenantIDFromContext(ctx, s.defaultTenantID)
+	tenantID, err := tenantIDFromContext(ctx)
 	if err != nil {
 		return nil, err
 	}

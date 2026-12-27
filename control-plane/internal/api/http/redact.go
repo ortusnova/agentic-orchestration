@@ -381,7 +381,7 @@ func (e *OTLPHTTPExporter) EmitSpan(ctx context.Context, span SpanRecord) {
 		return
 	}
 	attrs := make([]map[string]any, 0, len(span.Attributes)+5)
-	if tid, err := tenantIDFromContext(ctx, ""); err == nil && !tid.IsEmpty() {
+	if tid, err := tenantIDFromContext(ctx); err == nil && !tid.IsEmpty() {
 		attrs = append(attrs, otlpStringAttr("tenant.id", string(tid)))
 	}
 	if e.deployEnv != "" {

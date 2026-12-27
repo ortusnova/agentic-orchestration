@@ -201,7 +201,8 @@ func TestUpgradeFromPre005DatabaseBackfillsDefaultTenantAndPreservesTriggers(t *
 	}
 	defer func() { _ = st.Close() }()
 
-	if err := st.Read(ctx, domain.DefaultTenantID, func(repos tenant.Repos) error {
+	const legacyBackfillTenant = domain.TenantID("default")
+	if err := st.Read(ctx, legacyBackfillTenant, func(repos tenant.Repos) error {
 		s, err := repos.Work.GetStory(ctx, "s-legacy")
 		if err != nil || s.Title != "Legacy story" {
 			return errors.New("legacy story missing after 005 upgrade")
@@ -225,7 +226,7 @@ func TestUpgradeFromPre005DatabaseBackfillsDefaultTenantAndPreservesTriggers(t *
 
 	if err := st.System(ctx, func(sys system.Repos) error {
 		rec, err := sys.Tokens.Lookup(ctx, "hash-legacy", 20)
-		if err != nil || rec == nil || rec.TenantID != domain.DefaultTenantID {
+		if err != nil || rec == nil || rec.TenantID != legacyBackfillTenant {
 			return errors.New("legacy control_token not backfilled to default tenant")
 		}
 		return nil
@@ -245,8 +246,9 @@ func TestUpgradeFromPre005DatabaseBackfillsDefaultTenantAndPreservesTriggers(t *
 func TestUoWAtomicityPanicRollbackAndNonReentrancy(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)
+	const testTenant = domain.TenantID("tenant-uow")
 	if err := st.System(ctx, func(sys system.Repos) error {
-		_, err := sys.Tenants.UpsertTenant(ctx, domain.Tenant{ID: domain.DefaultTenantID, Slug: "default", Name: "Default", Status: domain.TenantStatusActive})
+		_, err := sys.Tenants.UpsertTenant(ctx, domain.Tenant{ID: testTenant, Slug: "tenant-uow", Name: "UoW Tenant", Status: domain.TenantStatusActive})
 		return err
 	}); err != nil {
 		t.Fatalf("provision test tenant: %v", err)
@@ -262,7 +264,7 @@ func TestUoWAtomicityPanicRollbackAndNonReentrancy(t *testing.T) {
 
 	// Multi-repo write rollback on error leaves zero partial state.
 	errBoom := errors.New("simulated audit failure")
-	if err := st.WithTx(ctx, domain.DefaultTenantID, func(repos tenant.Repos) error {
+	if err := st.WithTx(ctx, testTenant, func(repos tenant.Repos) error {
 		if _, err := repos.Work.CreateStory(ctx, domain.Story{ID: "s-rollback", Title: "Should roll back", Source: domain.StorySourceNative}); err != nil {
 			return err
 		}
@@ -270,7 +272,7 @@ func TestUoWAtomicityPanicRollbackAndNonReentrancy(t *testing.T) {
 	}); !errors.Is(err, errBoom) {
 		t.Fatalf("WithTx rollback err = %v, want errBoom", err)
 	}
-	if err := st.Read(ctx, domain.DefaultTenantID, func(repos tenant.Repos) error {
+	if err := st.Read(ctx, testTenant, func(repos tenant.Repos) error {
 		_, err := repos.Work.GetStory(ctx, "s-rollback")
 		if !domain.IsCode(err, domain.ErrCodeNotFound) {
 			t.Fatalf("expected s-rollback to be rolled back, got err=%v", err)
@@ -288,12 +290,12 @@ func TestUoWAtomicityPanicRollbackAndNonReentrancy(t *testing.T) {
 				t.Fatalf("expected re-panic 'boom-panic', got %v", r)
 			}
 		}()
-		_ = st.WithTx(ctx, domain.DefaultTenantID, func(repos tenant.Repos) error {
+		_ = st.WithTx(ctx, testTenant, func(repos tenant.Repos) error {
 			_, _ = repos.Work.CreateStory(ctx, domain.Story{ID: "s-panic", Title: "Panic story", Source: domain.StorySourceNative})
 			panic("boom-panic")
 		})
 	}()
-	if err := st.Read(ctx, domain.DefaultTenantID, func(repos tenant.Repos) error {
+	if err := st.Read(ctx, testTenant, func(repos tenant.Repos) error {
 		_, err := repos.Work.GetStory(ctx, "s-panic")
 		if !domain.IsCode(err, domain.ErrCodeNotFound) {
 			t.Fatalf("expected s-panic to be rolled back, got err=%v", err)
@@ -304,13 +306,13 @@ func TestUoWAtomicityPanicRollbackAndNonReentrancy(t *testing.T) {
 	}
 
 	// Non-reentrancy fails fast instead of deadlocking SQLite SetMaxOpenConns(1).
-	if err := st.WithTx(ctx, domain.DefaultTenantID, func(tenant.Repos) error {
-		return st.Read(ctx, domain.DefaultTenantID, func(tenant.Repos) error { return nil })
+	if err := st.WithTx(ctx, testTenant, func(tenant.Repos) error {
+		return st.Read(ctx, testTenant, func(tenant.Repos) error { return nil })
 	}); !domain.IsCode(err, domain.ErrCodeValidation) {
 		t.Fatalf("nested Read inside WithTx = %v, want ErrCodeValidation", err)
 	}
-	if err := st.Read(ctx, domain.DefaultTenantID, func(tenant.Repos) error {
-		return st.WithTx(ctx, domain.DefaultTenantID, func(tenant.Repos) error { return nil })
+	if err := st.Read(ctx, testTenant, func(tenant.Repos) error {
+		return st.WithTx(ctx, testTenant, func(tenant.Repos) error { return nil })
 	}); !domain.IsCode(err, domain.ErrCodeValidation) {
 		t.Fatalf("nested WithTx inside Read = %v, want ErrCodeValidation", err)
 	}
@@ -320,7 +322,7 @@ func TestUoWAtomicityPanicRollbackAndNonReentrancy(t *testing.T) {
 		t.Fatalf("nested System inside System = %v, want ErrCodeValidation", err)
 	}
 	if err := st.System(ctx, func(system.Repos) error {
-		return st.Read(ctx, domain.DefaultTenantID, func(tenant.Repos) error { return nil })
+		return st.Read(ctx, testTenant, func(tenant.Repos) error { return nil })
 	}); !domain.IsCode(err, domain.ErrCodeValidation) {
 		t.Fatalf("nested Read inside System = %v, want ErrCodeValidation", err)
 	}

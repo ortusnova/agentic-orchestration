@@ -22,7 +22,7 @@ func newTestStoriesEnv(t *testing.T, requireMFA bool) (*http.ServeMux, *store.St
 		t.Fatalf("open store: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	seedTenants(t, st, domain.DefaultTenantID)
+	seedTenants(t, st, testTenantID)
 
 	auth, err := NewAuthenticator(AuthConfig{
 		TrustProxyHeaders: true,
@@ -39,6 +39,7 @@ func newTestStoriesEnv(t *testing.T, requireMFA bool) (*http.ServeMux, *store.St
 				Subject:  "sub-approver",
 				Username: "alice",
 				Name:     "Alice Approver",
+				TenantID: testTenantID,
 				Roles:    []domain.Role{domain.RoleApprover},
 			},
 			{
@@ -46,6 +47,7 @@ func newTestStoriesEnv(t *testing.T, requireMFA bool) (*http.ServeMux, *store.St
 				Subject:  "sub-planner",
 				Username: "bob",
 				Name:     "Bob Planner",
+				TenantID: testTenantID,
 				Roles:    []domain.Role{domain.RolePlanner},
 			},
 			{
@@ -53,6 +55,7 @@ func newTestStoriesEnv(t *testing.T, requireMFA bool) (*http.ServeMux, *store.St
 				Subject:  "sub-operator",
 				Username: "carol",
 				Name:     "Carol Operator",
+				TenantID: testTenantID,
 				Roles:    []domain.Role{domain.RoleOperator},
 			},
 		},
@@ -212,7 +215,7 @@ func TestStories_CRUDAndRBACApprovalAudit(t *testing.T) {
 	}
 	// Verify directly in store too.
 	var audits []domain.ApprovalRecord
-	err := st.Read(context.Background(), domain.DefaultTenantID, func(repos store.Repos) error {
+	err := st.Read(context.Background(), testTenantID, func(repos store.Repos) error {
 		var listErr error
 		audits, listErr = repos.Approvals.ListApprovalAudit(context.Background(), store.ApprovalAuditFilter{StoryID: "story-1"})
 		return listErr
@@ -224,7 +227,7 @@ func TestStories_CRUDAndRBACApprovalAudit(t *testing.T) {
 
 func TestStories_ApproverMFARequiredAndCSRFEnforced(t *testing.T) {
 	mux, st, _ := newTestStoriesEnv(t, true)
-	if err := st.WithTx(context.Background(), domain.DefaultTenantID, func(repos store.Repos) error {
+	if err := st.WithTx(context.Background(), testTenantID, func(repos store.Repos) error {
 		_, err := repos.Work.CreateStory(context.Background(), domain.Story{
 			ID:      "story-mfa",
 			Project: "demo",
@@ -253,6 +256,7 @@ func TestStories_ApproverMFARequiredAndCSRFEnforced(t *testing.T) {
 	noMFAReq := httptest.NewRequest(http.MethodPost, "https://ao.example.com/api/v1/stories/story-mfa/approve", bytes.NewBufferString(`{}`))
 	noMFAReq.Header.Set("X-authentik-username", "alice")
 	noMFAReq.Header.Set("X-authentik-groups", "ao-approvers")
+	noMFAReq.Header.Set(DefaultProxyTenantIDHeader, string(testTenantID))
 	noMFAReq.Header.Set("Origin", "https://ao.example.com")
 	rec = httptest.NewRecorder()
 	mux.ServeHTTP(rec, noMFAReq)
@@ -264,6 +268,7 @@ func TestStories_ApproverMFARequiredAndCSRFEnforced(t *testing.T) {
 	mfaReq := httptest.NewRequest(http.MethodPost, "https://ao.example.com/api/v1/stories/story-mfa/approve", bytes.NewBufferString(`{"reason":"verified"}`))
 	mfaReq.Header.Set("X-authentik-username", "alice")
 	mfaReq.Header.Set("X-authentik-groups", "ao-approvers")
+	mfaReq.Header.Set(DefaultProxyTenantIDHeader, string(testTenantID))
 	mfaReq.Header.Set("X-authentik-amr", "hwk,mfa")
 	mfaReq.Header.Set("Origin", "https://ao.example.com")
 	rec = httptest.NewRecorder()
@@ -273,7 +278,7 @@ func TestStories_ApproverMFARequiredAndCSRFEnforced(t *testing.T) {
 	}
 
 	var audits []domain.ApprovalRecord
-	err := st.Read(context.Background(), domain.DefaultTenantID, func(repos store.Repos) error {
+	err := st.Read(context.Background(), testTenantID, func(repos store.Repos) error {
 		var listErr error
 		audits, listErr = repos.Approvals.ListApprovalAudit(context.Background(), store.ApprovalAuditFilter{StoryID: "story-mfa"})
 		return listErr

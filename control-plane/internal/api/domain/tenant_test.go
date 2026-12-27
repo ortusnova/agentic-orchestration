@@ -6,9 +6,6 @@ import (
 )
 
 func TestTenantIDValidationAndPrincipal(t *testing.T) {
-	if err := DefaultTenantID.Validate(); err != nil {
-		t.Fatalf("DefaultTenantID.Validate() = %v, want nil", err)
-	}
 	if err := TenantID("acme-corp_01.prod").Validate(); err != nil {
 		t.Fatalf("valid TenantID rejected: %v", err)
 	}

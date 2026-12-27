@@ -60,23 +60,6 @@ func NewAuthenticator(cfg AuthConfig) (*Authenticator, error) {
 	}, nil
 }
 
-// MultiTenant reports whether strict multi-tenant mode is enabled.
-func (a *Authenticator) MultiTenant() bool {
-	if a == nil || a.cfg == nil {
-		return false
-	}
-	return a.cfg.multiTenant
-}
-
-// DefaultTenantID returns the configured default tenant ID for single-tenant
-// compatibility mode.
-func (a *Authenticator) DefaultTenantID() domain.TenantID {
-	if a == nil || a.cfg == nil || a.cfg.defaultTenantID.IsEmpty() {
-		return domain.DefaultTenantID
-	}
-	return a.cfg.defaultTenantID
-}
-
 // ContextWithPrincipal returns a derived context carrying p as the
 // authenticated principal. Useful for tests and internal adapters.
 func ContextWithPrincipal(ctx context.Context, p domain.Principal) context.Context {
@@ -105,25 +88,19 @@ func PrincipalFromContext(ctx context.Context) (domain.Principal, bool) {
 	return res.principal, true
 }
 
-func tenantIDFromPrincipal(p domain.Principal, fallback domain.TenantID) (domain.TenantID, error) {
+func tenantIDFromPrincipal(p domain.Principal) (domain.TenantID, error) {
 	if tid := p.TenantID.Normalized(); !tid.IsEmpty() {
 		if err := tid.Validate(); err != nil {
 			return "", err
 		}
 		return tid, nil
 	}
-	if fb := fallback.Normalized(); !fb.IsEmpty() {
-		if err := fb.Validate(); err != nil {
-			return "", err
-		}
-		return fb, nil
-	}
 	return "", domain.NewError(domain.ErrCodeForbidden, "tenant context is required")
 }
 
-func tenantIDFromContext(ctx context.Context, fallback domain.TenantID) (domain.TenantID, error) {
+func tenantIDFromContext(ctx context.Context) (domain.TenantID, error) {
 	if p, ok := PrincipalFromContext(ctx); ok {
-		return tenantIDFromPrincipal(p, fallback)
+		return tenantIDFromPrincipal(p)
 	}
 	if ctx != nil {
 		if tid, ok := ctx.Value(tenantContextKey{}).(domain.TenantID); ok && !tid.IsEmpty() {
@@ -134,12 +111,6 @@ func tenantIDFromContext(ctx context.Context, fallback domain.TenantID) (domain.
 			return clean, nil
 		}
 	}
-	if fb := fallback.Normalized(); !fb.IsEmpty() {
-		if err := fb.Validate(); err != nil {
-			return "", err
-		}
-		return fb, nil
-	}
 	return "", domain.NewError(domain.ErrCodeForbidden, "tenant context is required")
 }
 
@@ -149,7 +120,7 @@ func requirePrincipalTenant(w http.ResponseWriter, r *http.Request) (domain.Prin
 		writeError(w, http.StatusUnauthorized, "unauthorized", "sign in first")
 		return domain.Principal{}, "", false
 	}
-	tid, err := tenantIDFromPrincipal(p, "")
+	tid, err := tenantIDFromPrincipal(p)
 	if err != nil {
 		writeError(w, http.StatusForbidden, "tenant_required", "tenant context is required")
 		return domain.Principal{}, "", false
@@ -411,17 +382,7 @@ func (a *Authenticator) resolveTenantContext(
 		p.TenantID = claimTenant
 	}
 
-	// Single-tenant compatibility mode (--multi-tenant=false): bind empty
-	// TenantID explicitly to DefaultTenantID ("default"), never honoring
-	// unverified query/header overrides.
-	if !a.cfg.multiTenant {
-		if p.TenantID.IsEmpty() {
-			p.TenantID = a.cfg.defaultTenantID
-		}
-		return p, 0, "", ""
-	}
-
-	// Multi-tenant fail-closed mode (--multi-tenant=true).
+	// Always multi-tenant fail-closed mode.
 	fromTrustedProxy := p.AuthMethod == domain.AuthMethodAuthentikProxy
 	rawRequested := requestedTenantSelector(r, fromTrustedProxy)
 	var requested domain.TenantID

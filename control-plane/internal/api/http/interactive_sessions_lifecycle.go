@@ -22,7 +22,7 @@ func (m *InteractiveSessionManager) Create(ctx context.Context, principal domain
 	if !principal.IsAuthenticated() {
 		return CreateSessionResponse{}, newSessionError(http.StatusUnauthorized, "unauthorized", "authenticated principal is required")
 	}
-	tenantID, err := tenantIDFromPrincipal(principal, m.defaultTenantID)
+	tenantID, err := tenantIDFromPrincipal(principal)
 	if err != nil {
 		return CreateSessionResponse{}, mapPolicyOrStoreErr(err)
 	}
@@ -310,7 +310,7 @@ func (m *InteractiveSessionManager) List(ctx context.Context, principal domain.P
 	if !principal.IsAuthenticated() {
 		return nil, newSessionError(http.StatusUnauthorized, "unauthorized", "authenticated principal is required")
 	}
-	tenantID, err := tenantIDFromPrincipal(principal, m.defaultTenantID)
+	tenantID, err := tenantIDFromPrincipal(principal)
 	if err != nil {
 		return nil, mapPolicyOrStoreErr(err)
 	}

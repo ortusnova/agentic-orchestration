@@ -21,7 +21,7 @@ func TestEscalationEmitter_RetryBackoffAndDedup(t *testing.T) {
 		t.Fatalf("open store: %v", err)
 	}
 	t.Cleanup(func() { _ = st.Close() })
-	seedTenants(t, st, domain.DefaultTenantID)
+	seedTenants(t, st, testTenantID)
 
 	var hits atomic.Int32
 	var seenTitle, seenPriority, seenAuth string
@@ -71,6 +71,8 @@ func TestEscalationEmitter_RetryBackoffAndDedup(t *testing.T) {
 		DedupKey: "incident:cluster-degraded",
 	}
 
+	ctx = ContextWithTenantID(ctx, testTenantID)
+
 	// 1. Retries twice on 503 with exponential backoff (100ms, 200ms) and succeeds on attempt 3.
 	res := emitter.Emit(ctx, esc, "created")
 	if !res.Sent || res.Attempts != 3 || res.StatusCode == nil || *res.StatusCode != http.StatusOK {
@@ -91,7 +93,7 @@ func TestEscalationEmitter_RetryBackoffAndDedup(t *testing.T) {
 
 	// 3. Store-backed dedup suppresses a fresh emitter instance when an earlier
 	// attention_item with the same dedup_key already exists within TTL.
-	if err := st.WithTx(ctx, domain.DefaultTenantID, func(repos store.Repos) error {
+	if err := st.WithTx(ctx, testTenantID, func(repos store.Repos) error {
 		_, _, err := repos.Execution.CreateAttentionItem(ctx, domain.AttentionItem{
 			ID:       "inc-1",
 			Kind:     domain.AttentionKindIncidentBrief,

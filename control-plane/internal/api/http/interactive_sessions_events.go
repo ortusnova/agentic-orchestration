@@ -18,7 +18,7 @@ func (m *InteractiveSessionManager) Escalate(ctx context.Context, sessionID stri
 	if sid == "" {
 		return SessionEscalationResponse{}, newSessionError(http.StatusBadRequest, "missing_session_id", "session_id is required")
 	}
-	tenantID, err := tenantIDFromContext(ctx, m.defaultTenantID)
+	tenantID, err := tenantIDFromContext(ctx)
 	if err != nil {
 		return SessionEscalationResponse{}, mapPolicyOrStoreErr(err)
 	}

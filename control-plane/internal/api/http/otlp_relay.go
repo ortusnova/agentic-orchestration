@@ -52,8 +52,6 @@ type OTLPRelayConfig struct {
 	ControlTokens    []string
 	IntrospectGrant  func(ctx context.Context, token string) (*OTLPRelayGrant, error)
 	Authenticator    *Authenticator
-	MultiTenant      bool
-	DefaultTenantID  domain.TenantID
 	Redactor         *SecretRedactor
 	HTTPClient       *http.Client
 	MaxBodyBytes     int64
@@ -67,8 +65,6 @@ type otlpRelayHandler struct {
 	controlDigests  [][sha256.Size]byte
 	introspect      func(ctx context.Context, token string) (*OTLPRelayGrant, error)
 	auth            *Authenticator
-	multiTenant     bool
-	defaultTenantID domain.TenantID
 	redactor        *SecretRedactor
 	client          *http.Client
 	maxBodyBytes    int64
@@ -106,11 +102,6 @@ func RegisterOTLPRelayRoutes(mux *http.ServeMux, cfg OTLPRelayConfig) {
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
-	defTenant := cfg.DefaultTenantID.Normalized()
-	if !cfg.MultiTenant && defTenant.IsEmpty() {
-		defTenant = domain.DefaultTenantID
-	}
-
 	upstreamBase := normalizeOTLPBaseEndpoint(cfg.UpstreamEndpoint)
 	hdrs := make(map[string]string, len(cfg.UpstreamHeaders))
 	maps.Copy(hdrs, cfg.UpstreamHeaders)
@@ -122,8 +113,6 @@ func RegisterOTLPRelayRoutes(mux *http.ServeMux, cfg OTLPRelayConfig) {
 		controlDigests:  digests,
 		introspect:      cfg.IntrospectGrant,
 		auth:            cfg.Authenticator,
-		multiTenant:     cfg.MultiTenant,
-		defaultTenantID: defTenant,
 		redactor:        redactor,
 		client:          hc,
 		maxBodyBytes:    maxBytes,
@@ -182,10 +171,7 @@ func (h *otlpRelayHandler) authenticate(r *http.Request) (OTLPRelayGrant, int, s
 		if grant != nil {
 			tid := domain.TenantID(grant.TenantID).Normalized()
 			if tid.IsEmpty() {
-				if h.multiTenant {
-					return OTLPRelayGrant{}, http.StatusForbidden, "tenant_required", "token grant lacks verified tenant_id"
-				}
-				tid = h.defaultTenantID
+				return OTLPRelayGrant{}, http.StatusForbidden, "tenant_required", "token grant lacks verified tenant_id"
 			}
 			if err := tid.Validate(); err != nil {
 				return OTLPRelayGrant{}, http.StatusForbidden, "invalid_tenant", "token grant carries invalid tenant_id"
@@ -200,10 +186,7 @@ func (h *otlpRelayHandler) authenticate(r *http.Request) (OTLPRelayGrant, int, s
 		rawTid := strings.TrimSpace(firstNonEmpty(r.Header.Get("X-Tenant-ID"), r.Header.Get("X-Ortus-Tenant-ID")))
 		tid := domain.TenantID(rawTid).Normalized()
 		if tid.IsEmpty() {
-			if h.multiTenant {
-				return OTLPRelayGrant{}, http.StatusForbidden, "tenant_required", "control token telemetry relay requires X-Tenant-ID in multi-tenant mode"
-			}
-			tid = h.defaultTenantID
+			return OTLPRelayGrant{}, http.StatusForbidden, "tenant_required", "control token telemetry relay requires X-Tenant-ID"
 		}
 		if err := tid.Validate(); err != nil {
 			return OTLPRelayGrant{}, http.StatusBadRequest, "invalid_tenant", "invalid tenant identifier"
@@ -252,10 +235,7 @@ func (h *otlpRelayHandler) authenticateViaPrincipal(r *http.Request) (OTLPRelayG
 	}
 	tid := res.principal.TenantID.Normalized()
 	if tid.IsEmpty() {
-		if h.multiTenant {
-			return OTLPRelayGrant{}, http.StatusForbidden, "tenant_required", "principal lacks verified tenant_id"
-		}
-		tid = h.defaultTenantID
+		return OTLPRelayGrant{}, http.StatusForbidden, "tenant_required", "principal lacks verified tenant_id"
 	}
 	if err := tid.Validate(); err != nil {
 		return OTLPRelayGrant{}, http.StatusForbidden, "invalid_tenant", "principal carries invalid tenant_id"

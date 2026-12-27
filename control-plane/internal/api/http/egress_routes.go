@@ -147,7 +147,7 @@ func NewHTTPEgressUsageClient(baseURL, bearerToken string, httpClient *http.Clie
 // Usage queries GET /v1/usage on the egress server.
 func (c *HTTPEgressUsageClient) Usage(ctx context.Context, job, workstreamID string) (map[string]any, error) {
 	q := url.Values{}
-	if tid, err := tenantIDFromContext(ctx, ""); err == nil && !tid.IsEmpty() {
+	if tid, err := tenantIDFromContext(ctx); err == nil && !tid.IsEmpty() {
 		q.Set("tenant_id", string(tid))
 	}
 	if j := strings.TrimSpace(job); j != "" {
@@ -166,7 +166,7 @@ func (c *HTTPEgressUsageClient) Usage(ctx context.Context, job, workstreamID str
 // BudgetOverride submits POST /v1/budget-override on the egress server.
 func (c *HTTPEgressUsageClient) BudgetOverride(ctx context.Context, req BudgetOverrideRequest) (map[string]any, error) {
 	if strings.TrimSpace(req.TenantID) == "" {
-		if tid, err := tenantIDFromContext(ctx, ""); err == nil && !tid.IsEmpty() {
+		if tid, err := tenantIDFromContext(ctx); err == nil && !tid.IsEmpty() {
 			req.TenantID = string(tid)
 		}
 	}
@@ -243,7 +243,7 @@ func doUpstreamJSON(
 	if bearerToken != "" {
 		req.Header.Set("Authorization", "Bearer "+bearerToken)
 	}
-	if tid, err := tenantIDFromContext(ctx, ""); err == nil && !tid.IsEmpty() {
+	if tid, err := tenantIDFromContext(ctx); err == nil && !tid.IsEmpty() {
 		req.Header.Set("X-Tenant-ID", string(tid))
 		req.Header.Set("X-Ortus-Tenant-ID", string(tid))
 	}

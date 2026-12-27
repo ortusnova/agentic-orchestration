@@ -21,7 +21,7 @@ func TestProviderAuthRoutesConnectModelsAndRevoke(t *testing.T) {
 		t.Fatalf("store.Open: %v", err)
 	}
 	defer func() { _ = st.Close() }()
-	seedTenants(t, st, domain.DefaultTenantID)
+	seedTenants(t, st, testTenantID)
 	eng := newTestFilesPolicyEngine(t, clk.Now)
 	auth := newTestSessionAuthenticator(t)
 
@@ -176,7 +176,7 @@ func TestProviderAuthRoutesConnectModelsAndRevoke(t *testing.T) {
 
 	// Verify raw credential NEVER entered api_store (Postgres).
 	var storedConns []domain.UserProviderConnection
-	err = st.Read(context.Background(), domain.DefaultTenantID, func(repos store.Repos) error {
+	err = st.Read(context.Background(), testTenantID, func(repos store.Repos) error {
 		var listErr error
 		storedConns, listErr = repos.Connections.ListProviderConnections(context.Background(), "user:alice", true)
 		return listErr
