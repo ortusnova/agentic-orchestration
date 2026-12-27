@@ -4,6 +4,7 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -346,7 +347,8 @@ func (rt *AuthRouter) handleOIDCLogin(w http.ResponseWriter, r *http.Request) {
 
 	authURL, err := rt.auth.oidc.AuthorizeURL(r.Context(), state, nonce, challenge)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "provider_unavailable", "the identity provider is unavailable: "+err.Error())
+		slog.Error("oidc authorize url failed", slog.String("error", defaultErrorRedactor.Scrub(err.Error())))
+		writeError(w, http.StatusBadGateway, "provider_unavailable", "the identity provider is unavailable")
 		return
 	}
 

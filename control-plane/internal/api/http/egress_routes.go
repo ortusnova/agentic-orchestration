@@ -333,7 +333,7 @@ func (h *egressHandler) handleProjectUsage(w http.ResponseWriter, r *http.Reques
 	if h.checkProject != nil {
 		exists, _, err := h.checkProject(ctx, slug)
 		if err != nil {
-			writeRedactedDomainError(w, err, h.redactor)
+			writeDomainErrorWithRedactor(w, err, h.redactor)
 			return
 		}
 		if !exists {
@@ -368,7 +368,7 @@ func (h *egressHandler) handleProjectOverride(w http.ResponseWriter, r *http.Req
 	if h.checkProject != nil {
 		exists, readOnly, err := h.checkProject(ctx, slug)
 		if err != nil {
-			writeRedactedDomainError(w, err, h.redactor)
+			writeDomainErrorWithRedactor(w, err, h.redactor)
 			return
 		}
 		if !exists {
@@ -575,14 +575,16 @@ func (h *egressHandler) fetchUsage(ctx context.Context, job, workstreamID string
 
 func (h *egressHandler) writeUpstreamError(w http.ResponseWriter, err error) {
 	if ue, ok := errors.AsType[*UpstreamClientError](err); ok {
-		status := http.StatusBadGateway
 		if ue.Status >= 400 && ue.Status < 500 {
-			status = ue.Status
+			writeError(w, ue.Status, ue.Code, h.redactor.Scrub(ue.Message))
+			return
 		}
-		writeError(w, status, ue.Code, h.redactor.Scrub(ue.Message))
+		slog.Error("egress upstream error", slog.String("code", ue.Code), slog.String("error", h.redactor.Scrub(ue.Message)))
+		writeError(w, http.StatusBadGateway, ue.Code, "upstream service unavailable")
 		return
 	}
-	writeError(w, http.StatusBadGateway, "upstream_error", h.redactor.Scrub(err.Error()))
+	slog.Error("egress upstream request failed", slog.String("error", h.redactor.Scrub(err.Error())))
+	writeError(w, http.StatusBadGateway, "upstream_error", "upstream service unavailable")
 }
 
 // ---------------------------------------------------------------------------

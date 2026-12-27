@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"os/exec"
 	"path/filepath"
@@ -268,7 +269,8 @@ func RegisterTenantSpecPRRoutes(
 		res, err := ListSpecPRs(ctx, client, storePath, configuredRepo, limit)
 		if err != nil {
 			if _, isForge := errors.AsType[*ForgeError](err); isForge {
-				writeError(w, http.StatusBadGateway, "forge_error", err.Error())
+				slog.Error("spec PR forge lookup failed", slog.String("error", defaultErrorRedactor.Scrub(err.Error())))
+				writeError(w, http.StatusBadGateway, "forge_error", "upstream forge request failed")
 				return
 			}
 			writeDomainError(w, err)

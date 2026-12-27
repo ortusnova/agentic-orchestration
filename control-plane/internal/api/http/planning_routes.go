@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -1168,7 +1167,7 @@ func (rt *WorkLedgerRouter) handleClientError(w http.ResponseWriter, r *http.Req
 		return
 	}
 	if err := validateClientError(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "validation_error", err.Error())
+		writeDomainError(w, err)
 		return
 	}
 
@@ -1204,32 +1203,32 @@ func validateClientError(req *clientErrorRequest) error {
 		req.Kind = "runtime"
 	}
 	if len(req.Kind) > 64 {
-		return errors.New("kind must be at most 64 characters")
+		return domain.NewError(domain.ErrCodeValidation, "kind must be at most 64 characters")
 	}
 	req.Message = strings.TrimSpace(req.Message)
 	if req.Message == "" || len(req.Message) > 512 {
-		return errors.New("message must be between 1 and 512 characters")
+		return domain.NewError(domain.ErrCodeValidation, "message must be between 1 and 512 characters")
 	}
 	req.Source = strings.TrimSpace(req.Source)
 	if len(req.Source) > 256 {
-		return errors.New("source must be at most 256 characters")
+		return domain.NewError(domain.ErrCodeValidation, "source must be at most 256 characters")
 	}
 	req.Path = strings.TrimSpace(req.Path)
 	if len(req.Path) > 256 {
-		return errors.New("path must be at most 256 characters")
+		return domain.NewError(domain.ErrCodeValidation, "path must be at most 256 characters")
 	}
 	req.Route = strings.TrimSpace(req.Route)
 	if len(req.Route) > 256 {
-		return errors.New("route must be at most 256 characters")
+		return domain.NewError(domain.ErrCodeValidation, "route must be at most 256 characters")
 	}
 	if req.Status != nil && (*req.Status < 0 || *req.Status > 599) {
-		return errors.New("status must be between 0 and 599")
+		return domain.NewError(domain.ErrCodeValidation, "status must be between 0 and 599")
 	}
 	if req.Count == 0 {
 		req.Count = 1
 	}
 	if req.Count < 1 || req.Count > 1000 {
-		return errors.New("count must be between 1 and 1000")
+		return domain.NewError(domain.ErrCodeValidation, "count must be between 1 and 1000")
 	}
 	return nil
 }

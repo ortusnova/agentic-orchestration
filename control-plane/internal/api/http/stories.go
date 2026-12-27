@@ -576,27 +576,6 @@ func decodeBoundedJSON(r io.Reader, maxBytes int64, dst any, allowEmpty bool) er
 	return nil
 }
 
-func writeDomainError(w http.ResponseWriter, err error) {
-	if de, ok := errors.AsType[*domain.Error](err); ok {
-		switch de.Code {
-		case domain.ErrCodeValidation:
-			writeError(w, http.StatusBadRequest, string(de.Code), de.Message)
-		case domain.ErrCodeUnauthorized:
-			writeError(w, http.StatusUnauthorized, string(de.Code), de.Message)
-		case domain.ErrCodeForbidden:
-			writeError(w, http.StatusForbidden, string(de.Code), de.Message)
-		case domain.ErrCodeNotFound:
-			writeError(w, http.StatusNotFound, string(de.Code), de.Message)
-		case domain.ErrCodeConflict, domain.ErrCodeInvalidTransition:
-			writeError(w, http.StatusConflict, string(de.Code), de.Message)
-		default:
-			writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
-		}
-		return
-	}
-	writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
-}
-
 func timeToUnixFloat(t time.Time) float64 {
 	if t.IsZero() {
 		return 0

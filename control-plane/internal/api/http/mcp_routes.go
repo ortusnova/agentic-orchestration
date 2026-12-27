@@ -602,24 +602,26 @@ func (h *mcpHandler) rpcErrorFromErr(err error) (int, *mcpRPCError) {
 		}
 	}
 	if de, ok := errors.AsType[*domain.Error](err); ok {
-		status := http.StatusInternalServerError
-		switch de.Code {
-		case domain.ErrCodeValidation:
-			status = http.StatusBadRequest
-		case domain.ErrCodeUnauthorized:
-			status = http.StatusUnauthorized
-		case domain.ErrCodeForbidden:
-			status = http.StatusForbidden
-		case domain.ErrCodeNotFound:
-			status = http.StatusNotFound
-		case domain.ErrCodeConflict, domain.ErrCodeInvalidTransition, domain.ErrCodeImmutableAudit:
-			status = http.StatusConflict
-		case domain.ErrCodeFailedPrecondition:
-			status = http.StatusPreconditionFailed
-		case domain.ErrCodeStoreClosed:
-			status = http.StatusServiceUnavailable
+		status := mapDomainErrorStatus(de.Code)
+		if status == http.StatusInternalServerError {
+			slog.Error("mcp internal domain error",
+				slog.String("code", string(de.Code)),
+				slog.String("error", h.redactor.Scrub(err.Error())),
+			)
+			return http.StatusInternalServerError, &mcpRPCError{
+				Code:    mcpRPCCodeBackendError,
+				Message: "internal server error",
+				Data: map[string]any{
+					"code":        "internal_error",
+					"message":     "internal server error",
+					"http_status": http.StatusInternalServerError,
+				},
+			}
 		}
 		msg := h.redactor.Scrub(de.Message)
+		if msg == "" {
+			msg = string(de.Code)
+		}
 		return status, &mcpRPCError{
 			Code:    rpcCodeForHTTPStatus(status),
 			Message: msg,
@@ -630,13 +632,15 @@ func (h *mcpHandler) rpcErrorFromErr(err error) (int, *mcpRPCError) {
 			},
 		}
 	}
-	msg := h.redactor.Scrub(err.Error())
+	slog.Error("mcp internal server error",
+		slog.String("error", h.redactor.Scrub(err.Error())),
+	)
 	return http.StatusInternalServerError, &mcpRPCError{
 		Code:    mcpRPCCodeBackendError,
-		Message: msg,
+		Message: "internal server error",
 		Data: map[string]any{
 			"code":        "internal_error",
-			"message":     msg,
+			"message":     "internal server error",
 			"http_status": http.StatusInternalServerError,
 		},
 	}

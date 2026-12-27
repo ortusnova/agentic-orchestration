@@ -392,7 +392,7 @@ func (h *remoteTaskHandler) writeTaskError(w http.ResponseWriter, err error) {
 		})
 		return
 	}
-	writeRedactedDomainError(w, err, h.svc.redactor)
+	writeDomainErrorWithRedactor(w, err, h.svc.redactor)
 }
 
 // ---------------------------------------------------------------------------

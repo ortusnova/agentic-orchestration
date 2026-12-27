@@ -213,11 +213,98 @@ func TestReadLimitedBodyAndWriteDomainError(t *testing.T) {
 	}
 
 	recErr := httptest.NewRecorder()
-	writeRedactedDomainError(recErr, domain.NewError(domain.ErrCodeNotFound, "missing Bearer supersecrettoken12345"), nil)
+	writeDomainErrorWithRedactor(recErr, domain.NewError(domain.ErrCodeNotFound, "missing Bearer supersecrettoken12345"), nil)
 	if recErr.Code != http.StatusNotFound {
 		t.Fatalf("status = %d, want 404", recErr.Code)
 	}
 	if strings.Contains(recErr.Body.String(), "supersecrettoken12345") {
-		t.Fatalf("writeRedactedDomainError leaked secret: %s", recErr.Body.String())
+		t.Fatalf("writeDomainErrorWithRedactor leaked secret: %s", recErr.Body.String())
 	}
+}
+
+func TestWriteDomainError_ZeroRawSQLLeakOn500AndConsistentStatusMapping(t *testing.T) {
+	rawPGErr := errors.New(`ERROR: duplicate key value violates unique constraint "stories_tenant_id_key" (SQLSTATE 23505)`)
+	rawSQLiteErr := errors.New(`SQLITE_CONSTRAINT: UNIQUE constraint failed: approval_audit.id`)
+
+	t.Run("writeDomainError hides raw Postgres and SQLite errors on 500", func(t *testing.T) {
+		for _, err := range []error{rawPGErr, rawSQLiteErr} {
+			rec := httptest.NewRecorder()
+			writeDomainError(rec, err)
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("status = %d, want 500", rec.Code)
+			}
+			body := rec.Body.String()
+			for _, forbidden := range []string{"SQLSTATE", "SQLITE_CONSTRAINT", "stories_tenant_id_key", "approval_audit", "unique constraint"} {
+				if strings.Contains(body, forbidden) {
+					t.Fatalf("HTTP 500 response leaked raw DB detail %q: %s", forbidden, body)
+				}
+			}
+			if !strings.Contains(body, "internal server error") {
+				t.Fatalf("expected generic 'internal server error', got: %s", body)
+			}
+		}
+	})
+
+	t.Run("writeSessionErr and mapPolicyOrStoreErr hide raw DB errors on 500", func(t *testing.T) {
+		for _, err := range []error{rawPGErr, rawSQLiteErr} {
+			rec := httptest.NewRecorder()
+			writeSessionErr(rec, err)
+			if rec.Code != http.StatusInternalServerError {
+				t.Fatalf("session status = %d, want 500", rec.Code)
+			}
+			body := rec.Body.String()
+			for _, forbidden := range []string{"SQLSTATE", "SQLITE_CONSTRAINT", "stories_tenant_id_key", "approval_audit"} {
+				if strings.Contains(body, forbidden) {
+					t.Fatalf("session HTTP 500 response leaked raw DB detail %q: %s", forbidden, body)
+				}
+			}
+			if !strings.Contains(body, "internal server error") {
+				t.Fatalf("expected generic 'internal server error', got: %s", body)
+			}
+		}
+	})
+
+	t.Run("mcpHandler rpcErrorFromErr hides raw DB errors on 500", func(t *testing.T) {
+		h := &mcpHandler{redactor: NewSecretRedactor()}
+		status, rpcErr := h.rpcErrorFromErr(rawPGErr)
+		if status != http.StatusInternalServerError {
+			t.Fatalf("mcp status = %d, want 500", status)
+		}
+		raw, _ := json.Marshal(rpcErr)
+		if strings.Contains(string(raw), "SQLSTATE") || strings.Contains(string(raw), "stories_tenant_id_key") {
+			t.Fatalf("MCP 500 response leaked raw DB detail: %s", string(raw))
+		}
+		if !strings.Contains(string(raw), "internal server error") {
+			t.Fatalf("expected generic 'internal server error', got: %s", string(raw))
+		}
+	})
+
+	t.Run("domain error code mapping is consistent", func(t *testing.T) {
+		cases := []struct {
+			code   domain.ErrorCode
+			status int
+		}{
+			{domain.ErrCodeValidation, http.StatusBadRequest},
+			{domain.ErrCodeUnauthorized, http.StatusUnauthorized},
+			{domain.ErrCodeForbidden, http.StatusForbidden},
+			{domain.ErrCodeNotFound, http.StatusNotFound},
+			{domain.ErrCodeConflict, http.StatusConflict},
+			{domain.ErrCodeInvalidTransition, http.StatusConflict},
+			{domain.ErrCodeImmutableAudit, http.StatusConflict},
+			{domain.ErrCodeFailedPrecondition, http.StatusPreconditionFailed},
+			{domain.ErrCodeStoreClosed, http.StatusServiceUnavailable},
+		}
+		for _, tc := range cases {
+			rec := httptest.NewRecorder()
+			writeDomainError(rec, domain.NewError(tc.code, "client-safe message"))
+			if rec.Code != tc.status {
+				t.Errorf("writeDomainError(%s) status = %d, want %d", tc.code, rec.Code, tc.status)
+			}
+			se := mapPolicyOrStoreErr(domain.NewError(tc.code, "client-safe message"))
+			sessErr, ok := errors.AsType[*InteractiveSessionError](se)
+			if !ok || sessErr.Status != tc.status {
+				t.Errorf("mapPolicyOrStoreErr(%s) status = %v, want %d", tc.code, se, tc.status)
+			}
+		}
+	})
 }

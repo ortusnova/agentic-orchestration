@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 
@@ -55,7 +56,8 @@ func handleTriggerForgeSync(w http.ResponseWriter, r *http.Request, svc *ForgeSy
 	results, err := svc.PollAll(r.Context(), body.Repositories)
 	if err != nil {
 		if _, isForge := errors.AsType[*ForgeError](err); isForge {
-			writeError(w, http.StatusBadGateway, "forge_error", err.Error())
+			slog.Error("forge sync upstream failed", slog.String("error", defaultErrorRedactor.Scrub(err.Error())))
+			writeError(w, http.StatusBadGateway, "forge_error", "upstream forge request failed")
 			return
 		}
 		writeDomainError(w, err)

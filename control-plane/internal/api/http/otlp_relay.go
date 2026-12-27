@@ -399,13 +399,19 @@ func (h *otlpRelayHandler) serveSignal(w http.ResponseWriter, r *http.Request, s
 			slog.String("tenant_id", grant.TenantID),
 			slog.String("error", h.redactor.Scrub(err.Error())),
 		)
-		writeError(w, http.StatusBadGateway, "relay_unreachable", h.redactor.Scrub("failed to forward telemetry upstream: "+err.Error()))
+		writeError(w, http.StatusBadGateway, "relay_unreachable", "failed to forward telemetry upstream")
 		return
 	}
 	defer func() { _ = resp.Body.Close() }()
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		writeError(w, http.StatusBadGateway, "relay_upstream_error", fmt.Sprintf("upstream OTLP collector returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(h.redactor.Scrub(string(respBody)))))
+		h.log.Warn("otlp relay upstream returned non-2xx",
+			slog.String("signal", signal),
+			slog.String("tenant_id", grant.TenantID),
+			slog.Int("upstream_status", resp.StatusCode),
+			slog.String("response_body", strings.TrimSpace(h.redactor.Scrub(string(respBody)))),
+		)
+		writeError(w, http.StatusBadGateway, "relay_upstream_error", fmt.Sprintf("upstream OTLP collector returned HTTP %d", resp.StatusCode))
 		return
 	}
 	writeJSON(w, http.StatusAccepted, map[string]any{

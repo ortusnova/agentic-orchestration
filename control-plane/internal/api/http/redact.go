@@ -519,31 +519,64 @@ func readLimitedBody(w http.ResponseWriter, r *http.Request, maxBytes int64) ([]
 	return raw, nil
 }
 
-func writeRedactedDomainError(w http.ResponseWriter, err error, redactor *SecretRedactor) {
+var defaultErrorRedactor = NewSecretRedactor()
+
+func mapDomainErrorStatus(code domain.ErrorCode) int {
+	switch code {
+	case domain.ErrCodeValidation:
+		return http.StatusBadRequest
+	case domain.ErrCodeUnauthorized:
+		return http.StatusUnauthorized
+	case domain.ErrCodeForbidden:
+		return http.StatusForbidden
+	case domain.ErrCodeNotFound:
+		return http.StatusNotFound
+	case domain.ErrCodeConflict, domain.ErrCodeInvalidTransition, domain.ErrCodeImmutableAudit:
+		return http.StatusConflict
+	case domain.ErrCodeFailedPrecondition:
+		return http.StatusPreconditionFailed
+	case domain.ErrCodeStoreClosed:
+		return http.StatusServiceUnavailable
+	default:
+		return http.StatusInternalServerError
+	}
+}
+
+// writeDomainError is the canonical HTTP error mapper for api/http.
+// Known *domain.Error codes are mapped consistently and secret-scrubbed; any
+// HTTP 500 or unknown internal/SQL error is logged server-side (redacted) and
+// returns ONLY a generic client-safe "internal server error" message.
+func writeDomainError(w http.ResponseWriter, err error) {
+	writeDomainErrorWithRedactor(w, err, nil)
+}
+
+func writeDomainErrorWithRedactor(w http.ResponseWriter, err error, redactor *SecretRedactor) {
+	if redactor == nil {
+		redactor = defaultErrorRedactor
+	}
+	if err == nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
+		return
+	}
 	if de, ok := errors.AsType[*domain.Error](err); ok {
-		status := http.StatusInternalServerError
-		switch de.Code {
-		case domain.ErrCodeValidation:
-			status = http.StatusBadRequest
-		case domain.ErrCodeUnauthorized:
-			status = http.StatusUnauthorized
-		case domain.ErrCodeForbidden:
-			status = http.StatusForbidden
-		case domain.ErrCodeNotFound:
-			status = http.StatusNotFound
-		case domain.ErrCodeConflict, domain.ErrCodeInvalidTransition, domain.ErrCodeImmutableAudit:
-			status = http.StatusConflict
-		case domain.ErrCodeFailedPrecondition:
-			status = http.StatusPreconditionFailed
-		case domain.ErrCodeStoreClosed:
-			status = http.StatusServiceUnavailable
+		status := mapDomainErrorStatus(de.Code)
+		if status == http.StatusInternalServerError {
+			slog.Error("api_http internal domain error",
+				slog.String("code", string(de.Code)),
+				slog.String("error", redactor.Scrub(err.Error())),
+			)
+			writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
+			return
 		}
 		msg := de.Message
 		if msg == "" {
-			msg = de.Error()
+			msg = string(de.Code)
 		}
 		writeError(w, status, string(de.Code), redactor.Scrub(msg))
 		return
 	}
-	writeError(w, http.StatusInternalServerError, "internal_error", redactor.Scrub(err.Error()))
+	slog.Error("api_http internal server error",
+		slog.String("error", redactor.Scrub(err.Error())),
+	)
+	writeError(w, http.StatusInternalServerError, "internal_error", "internal server error")
 }

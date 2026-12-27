@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strconv"
@@ -508,25 +509,31 @@ func mapPolicyOrStoreErr(err error) error {
 		if status == 0 {
 			status = http.StatusForbidden
 		}
-		return newSessionError(status, pe.Code, pe.Message)
+		return newSessionError(status, pe.Code, defaultErrorRedactor.Scrub(pe.Message))
 	}
 	if de, ok := errors.AsType[*domain.Error](err); ok {
-		switch de.Code {
-		case domain.ErrCodeNotFound:
-			return newSessionError(http.StatusNotFound, "session_not_found", de.Message)
-		case domain.ErrCodeConflict, domain.ErrCodeInvalidTransition:
-			return newSessionError(http.StatusConflict, string(de.Code), de.Message)
-		case domain.ErrCodeValidation:
-			return newSessionError(http.StatusBadRequest, string(de.Code), de.Message)
-		case domain.ErrCodeUnauthorized:
-			return newSessionError(http.StatusUnauthorized, string(de.Code), de.Message)
-		case domain.ErrCodeForbidden:
-			return newSessionError(http.StatusForbidden, string(de.Code), de.Message)
-		default:
-			return newSessionError(http.StatusInternalServerError, string(de.Code), de.Message)
+		status := mapDomainErrorStatus(de.Code)
+		if status == http.StatusInternalServerError {
+			slog.Error("api_http internal session domain error",
+				slog.String("code", string(de.Code)),
+				slog.String("error", defaultErrorRedactor.Scrub(err.Error())),
+			)
+			return newSessionError(http.StatusInternalServerError, "internal_error", "internal server error")
 		}
+		code := string(de.Code)
+		if de.Code == domain.ErrCodeNotFound {
+			code = "session_not_found"
+		}
+		msg := de.Message
+		if msg == "" {
+			msg = code
+		}
+		return newSessionError(status, code, defaultErrorRedactor.Scrub(msg))
 	}
-	return newSessionError(http.StatusInternalServerError, "internal_error", err.Error())
+	slog.Error("api_http internal session error",
+		slog.String("error", defaultErrorRedactor.Scrub(err.Error())),
+	)
+	return newSessionError(http.StatusInternalServerError, "internal_error", "internal server error")
 }
 
 func nonEmptyStringSlice(in []string) []string {

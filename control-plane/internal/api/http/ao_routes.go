@@ -243,7 +243,7 @@ func (h *aoHandler) handleListGoals(w http.ResponseWriter, r *http.Request) {
 		return listErr
 	})
 	if err != nil {
-		writeRedactedDomainError(w, err, h.redactor)
+		writeDomainErrorWithRedactor(w, err, h.redactor)
 		return
 	}
 	dtos := make([]goalDTO, len(goals))
@@ -277,7 +277,7 @@ func (h *aoHandler) handleGetGoal(w http.ResponseWriter, r *http.Request) {
 		return getErr
 	})
 	if err != nil {
-		writeRedactedDomainError(w, err, h.redactor)
+		writeDomainErrorWithRedactor(w, err, h.redactor)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"goal": toAOGoalDTO(goal)})
@@ -333,7 +333,7 @@ func (h *aoHandler) handleCreateGoal(w http.ResponseWriter, r *http.Request) {
 		return txErr
 	})
 	if err != nil {
-		writeRedactedDomainError(w, err, h.redactor)
+		writeDomainErrorWithRedactor(w, err, h.redactor)
 		return
 	}
 	h.log.Info("ao goal created",
@@ -392,7 +392,7 @@ func (h *aoHandler) handleGoalStatusChange(w http.ResponseWriter, r *http.Reques
 		return txErr
 	})
 	if err != nil {
-		writeRedactedDomainError(w, err, h.redactor)
+		writeDomainErrorWithRedactor(w, err, h.redactor)
 		return
 	}
 	h.log.Info("ao goal status updated",
@@ -444,7 +444,7 @@ func (h *aoHandler) handleReprioritizeGoal(w http.ResponseWriter, r *http.Reques
 		return txErr
 	})
 	if err != nil {
-		writeRedactedDomainError(w, err, h.redactor)
+		writeDomainErrorWithRedactor(w, err, h.redactor)
 		return
 	}
 	h.log.Info("ao goal reprioritized",
@@ -527,7 +527,7 @@ func (h *aoHandler) handleGateDecision(w http.ResponseWriter, r *http.Request) {
 		return txErr
 	})
 	if err != nil {
-		writeRedactedDomainError(w, err, h.redactor)
+		writeDomainErrorWithRedactor(w, err, h.redactor)
 		return
 	}
 
@@ -632,7 +632,7 @@ func (h *aoHandler) handleWorkstreamEvents(w http.ResponseWriter, r *http.Reques
 		return getErr
 	})
 	if err != nil {
-		writeRedactedDomainError(w, err, h.redactor)
+		writeDomainErrorWithRedactor(w, err, h.redactor)
 		return
 	}
 
@@ -791,7 +791,7 @@ func (h *aoHandler) handleWorkstreamCommand(w http.ResponseWriter, r *http.Reque
 		return getErr
 	})
 	if err != nil {
-		writeRedactedDomainError(w, err, h.redactor)
+		writeDomainErrorWithRedactor(w, err, h.redactor)
 		return
 	}
 	raw, err := readLimitedBody(w, r, maxJSONBodyBytes)
@@ -815,7 +815,8 @@ func (h *aoHandler) handleWorkstreamCommand(w http.ResponseWriter, r *http.Reque
 	}
 	statusCode, respBody, err := h.relay.SendCommand(r.Context(), ws, cmd, principal)
 	if err != nil {
-		writeError(w, http.StatusBadGateway, "relay_error", h.redactor.Scrub(err.Error()))
+		slog.Error("workstream command relay failed", slog.String("error", h.redactor.Scrub(err.Error())))
+		writeError(w, http.StatusBadGateway, "relay_error", "failed to relay workstream command")
 		return
 	}
 	if statusCode < 100 || statusCode > 599 {
