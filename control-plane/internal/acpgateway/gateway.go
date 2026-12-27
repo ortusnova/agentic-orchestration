@@ -1,6 +1,7 @@
 package acpgateway
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -146,7 +147,8 @@ type UsageSnapshot struct {
 }
 
 type tenantSessionCounters struct {
-	completed int64
+	active    int64
+	total     int64
 	fallbacks int64
 }
 
@@ -463,7 +465,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case PathACPBreakerReset:
 		g.serveBreakerReset(w, r)
 	case PathACPSession:
-		g.serveACPSession(w, r)
+		g.serveACPSessionWithTenantAccounting(w, r)
 	case PathProviders, PathACPCatalog:
 		g.serveProviders(w, r)
 	case PathSandboxTunnel:
@@ -753,7 +755,87 @@ func (g *Gateway) recordQuotaTripForTenant(tenantID string, resolved ResolvedPol
 	return &snap
 }
 
+type sessionAccountingResponseWriter struct {
+	http.ResponseWriter
+	onHijack func()
+	once     sync.Once
+}
+
+func (w *sessionAccountingResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *sessionAccountingResponseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err != nil {
+		return nil, nil, err
+	}
+	if w.onHijack != nil {
+		w.once.Do(w.onHijack)
+	}
+	return conn, rw, nil
+}
+
+func (g *Gateway) resolveHijackedSessionTenant(r *http.Request) string {
+	pc := parsePrincipalContextFromRequest(r)
+	t := strings.TrimSpace(pc.TenantID)
+	if t == "" {
+		if key, err := parseSandboxKeyFromRequest(r); err == nil {
+			g.sandboxes.mu.RLock()
+			for _, e := range g.sandboxes.entries {
+				if e.claimed &&
+					e.key.DispatchID == key.DispatchID &&
+					e.key.JobID == key.JobID &&
+					e.key.Attempt == key.Attempt {
+					t = strings.TrimSpace(cmp.Or(e.key.TenantID, e.tenantID))
+					break
+				}
+			}
+			g.sandboxes.mu.RUnlock()
+		}
+	}
+	resolved, _ := resolveTenantID(t, g.multiTenant, g.defaultTenantID)
+	return strings.TrimSpace(resolved)
+}
+
+func (g *Gateway) serveACPSessionWithTenantAccounting(w http.ResponseWriter, r *http.Request) {
+	var trackedTenant string
+	wrapped := &sessionAccountingResponseWriter{
+		ResponseWriter: w,
+		onHijack: func() {
+			t := g.resolveHijackedSessionTenant(r)
+			if t == "" {
+				return
+			}
+			g.tenantSessionsMu.Lock()
+			c, ok := g.tenantSessions[t]
+			if !ok {
+				c = &tenantSessionCounters{}
+				g.tenantSessions[t] = c
+			}
+			c.active++
+			c.total++
+			g.tenantSessionsMu.Unlock()
+			trackedTenant = t
+		},
+	}
+	defer func() {
+		if trackedTenant == "" {
+			return
+		}
+		g.tenantSessionsMu.Lock()
+		if c := g.tenantSessions[trackedTenant]; c != nil && c.active > 0 {
+			c.active--
+		}
+		g.tenantSessionsMu.Unlock()
+	}()
+	g.serveACPSession(wrapped, r)
+}
+
 func (g *Gateway) recordTenantSessionEvent(ev OTLPEvent) {
+	if ev.FallbackCount == 0 {
+		return
+	}
 	t := strings.TrimSpace(ev.TenantID)
 	if t == "" {
 		return
@@ -763,9 +845,6 @@ func (g *Gateway) recordTenantSessionEvent(ev OTLPEvent) {
 	if !ok {
 		c = &tenantSessionCounters{}
 		g.tenantSessions[t] = c
-	}
-	if ev.StopCause != "breaker_open" {
-		c.completed++
 	}
 	c.fallbacks += ev.FallbackCount
 	g.tenantSessionsMu.Unlock()
@@ -797,7 +876,7 @@ func (g *Gateway) sandboxStatsForTenant(tenantID string) SandboxStats {
 	return s
 }
 
-func (g *Gateway) sessionStatsForTenant(tenantID string, sb SandboxStats) SessionStats {
+func (g *Gateway) sessionStatsForTenant(tenantID string) SessionStats {
 	t := strings.TrimSpace(tenantID)
 	if t == "" {
 		return SessionStats{
@@ -807,18 +886,16 @@ func (g *Gateway) sessionStatsForTenant(tenantID string, sb SandboxStats) Sessio
 		}
 	}
 	g.tenantSessionsMu.Lock()
-	var completed, fallbacks int64
+	var stats SessionStats
 	if c := g.tenantSessions[t]; c != nil {
-		completed = c.completed
-		fallbacks = c.fallbacks
+		stats = SessionStats{
+			Active:    c.active,
+			Total:     c.total,
+			Fallbacks: c.fallbacks,
+		}
 	}
 	g.tenantSessionsMu.Unlock()
-	active := int64(sb.Claimed)
-	return SessionStats{
-		Active:    active,
-		Total:     active + completed,
-		Fallbacks: fallbacks,
-	}
+	return stats
 }
 
 func (g *Gateway) serveStatus(w http.ResponseWriter, r *http.Request) {
@@ -859,13 +936,13 @@ func (g *Gateway) serveStatus(w http.ResponseWriter, r *http.Request) {
 		sandboxStats = g.sandboxStatsForTenant(tenantID)
 		// Proxy CONNECT metrics are process-global; never expose cross-tenant totals on tenant-scoped status.
 		proxyStats = ConnectProxyStats{}
-		sessionStats = g.sessionStatsForTenant(tenantID, sandboxStats)
+		sessionStats = g.sessionStatsForTenant(tenantID)
 		poolStats = g.acpSubPool.StatsForTenant(tenantID)
 	} else {
 		breaker = g.breaker.Status()
 		sandboxStats = g.sandboxes.Stats()
 		proxyStats = g.proxy.Stats()
-		sessionStats = g.sessionStatsForTenant("", sandboxStats)
+		sessionStats = g.sessionStatsForTenant("")
 		poolStats = g.acpSubPool.Stats()
 	}
 	writeJSON(w, http.StatusOK, StatusResponse{

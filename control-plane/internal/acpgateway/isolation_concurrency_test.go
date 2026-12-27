@@ -1,11 +1,15 @@
 package acpgateway
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -63,6 +67,25 @@ func TestPiHTTPDriver_PerTenantConcurrencySemaphore(t *testing.T) {
 		Principal: PrincipalContext{TenantID: "tenant-b"},
 	}); !errors.Is(err, acpclient.ErrQuotaExceeded) {
 		t.Fatalf("tenant-b second Start err = %v, want ErrQuotaExceeded", err)
+	}
+
+	// Whitespace-only Principal.TenantID falls back to TenantIDFromContext(ctx).
+	ctxC := ContextWithTenantID(context.Background(), "tenant-c")
+	sessC1, err := drv.Start(ctxC, DriverStartOptions{
+		Agent:     agent,
+		EgressURL: egressURL,
+		Principal: PrincipalContext{TenantID: "   "},
+	})
+	if err != nil {
+		t.Fatalf("tenant-c Start via context fallback failed: %v", err)
+	}
+	defer func() { _ = sessC1.Close() }()
+	if _, err := drv.Start(ctxC, DriverStartOptions{
+		Agent:     agent,
+		EgressURL: egressURL,
+		Principal: PrincipalContext{TenantID: "   "},
+	}); !errors.Is(err, acpclient.ErrQuotaExceeded) {
+		t.Fatalf("tenant-c second Start err = %v, want ErrQuotaExceeded", err)
 	}
 }
 
@@ -134,6 +157,11 @@ func TestPiHTTPSession_StartPromptPanicRecoveryAndConfigOption(t *testing.T) {
 func TestGatewayServeStatus_TenantFilteredCounters(t *testing.T) {
 	t.Parallel()
 
+	sandboxSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{"tools": []any{}}})
+	}))
+	t.Cleanup(sandboxSrv.Close)
+
 	pol := &Policy{
 		Version:       1,
 		DefaultPolicy: "default",
@@ -155,6 +183,7 @@ func TestGatewayServeStatus_TenantFilteredCounters(t *testing.T) {
 		PolicyStore:             NewPolicyStore(pol, DefaultDrivers()),
 		ControlPlaneURL:         "http://127.0.0.1:1",
 		ControlToken:            "ctrl-status-secret",
+		EgressURL:               "http://127.0.0.1:1/v1/llm",
 		AllowLoopbackSandboxURL: true,
 		MultiTenant:             true,
 		RequireStatusAuth:       true,
@@ -164,40 +193,35 @@ func TestGatewayServeStatus_TenantFilteredCounters(t *testing.T) {
 	}
 	t.Cleanup(gw.Close)
 
-	// Register 1 sandbox for tenant-a (claimed) and 2 sandboxes for tenant-b (1 claimed, 1 unclaimed).
+	// Register 1 sandbox for tenant-a (claimed by a real hijacked session below)
+	// and 2 sandboxes for tenant-b (1 claimed directly, 1 unclaimed).
 	keyA1 := SandboxKey{TenantID: "tenant-a", DispatchID: "d-a1", JobID: "j-a1", Attempt: 1}
 	keyB1 := SandboxKey{TenantID: "tenant-b", DispatchID: "d-b1", JobID: "j-b1", Attempt: 1}
 	keyB2 := SandboxKey{TenantID: "tenant-b", DispatchID: "d-b2", JobID: "j-b2", Attempt: 1}
-	if err := gw.sandboxes.RegisterHTTPForTenant(keyA1, "http://127.0.0.1:9991", "tok-a1", "tenant-a", time.Hour); err != nil {
+	if err := gw.sandboxes.RegisterHTTPForTenant(keyA1, sandboxSrv.URL, "tok-a1", "tenant-a", time.Hour); err != nil {
 		t.Fatalf("RegisterHTTP tenant-a: %v", err)
 	}
-	if err := gw.sandboxes.RegisterHTTPForTenant(keyB1, "http://127.0.0.1:9992", "tok-b1", "tenant-b", time.Hour); err != nil {
+	if err := gw.sandboxes.RegisterHTTPForTenant(keyB1, sandboxSrv.URL, "tok-b1", "tenant-b", time.Hour); err != nil {
 		t.Fatalf("RegisterHTTP tenant-b 1: %v", err)
 	}
-	if err := gw.sandboxes.RegisterHTTPForTenant(keyB2, "http://127.0.0.1:9993", "tok-b2", "tenant-b", time.Hour); err != nil {
+	if err := gw.sandboxes.RegisterHTTPForTenant(keyB2, sandboxSrv.URL, "tok-b2", "tenant-b", time.Hour); err != nil {
 		t.Fatalf("RegisterHTTP tenant-b 2: %v", err)
 	}
-	leaseA, err := gw.sandboxes.ClaimContext(context.Background(), keyA1)
-	if err != nil {
-		t.Fatalf("Claim tenant-a: %v", err)
-	}
-	defer leaseA.Release()
 	leaseB, err := gw.sandboxes.ClaimContext(context.Background(), keyB1)
 	if err != nil {
 		t.Fatalf("Claim tenant-b: %v", err)
 	}
 	defer leaseB.Release()
 
-	// Seed global proxy and session counters + tenant-specific events + pooled processes.
+	// Seed global proxy and global session counters so any cross-tenant leakage fails loudly.
 	gw.proxy.allowed.Add(17)
 	gw.proxy.blocked.Add(3)
 	gw.totalSessions.Add(99)
 	gw.activeSessions.Add(42)
 	gw.fallbackSessions.Add(11)
 
-	gw.otlp.emit(OTLPEvent{TenantID: "tenant-a", StopCause: "completed", FallbackCount: 1})
-	gw.otlp.emit(OTLPEvent{TenantID: "tenant-b", StopCause: "completed", FallbackCount: 4})
-	gw.otlp.emit(OTLPEvent{TenantID: "tenant-b", StopCause: "completed", FallbackCount: 2})
+	// Trip tenant-b's scoped breaker so a PathACPSession request hits writeBreakerOpen (503).
+	gw.scopedBreakers.TripForTenant("tenant-b", "openai", "", "quota_exceeded", "429", time.Minute)
 
 	poolDrv := &poolCounterDriver{}
 	agentCfg := AgentConfig{Name: "sub-agent", Driver: DriverNameAgy, Provider: "agy", MaxSessions: 4}
@@ -243,6 +267,67 @@ func TestGatewayServeStatus_TenantFilteredCounters(t *testing.T) {
 		return st
 	}
 
+	// 1. Trigger a real breaker-open fast-fail (503) for tenant-b:
+	//    MUST increment Fallbacks=1 and keep Active=0, Total=0 (NOT miscounted as a session!).
+	breakerReq, err := http.NewRequestWithContext(context.Background(), http.MethodGet,
+		srv.URL+PathACPSession+"?dispatch_id=d-b2&job_id=j-b2&attempt=1", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	breakerReq.Header.Set("Authorization", "Bearer ctrl-status-secret")
+	breakerReq.Header.Set("Upgrade", SessionProtocol)
+	breakerReq.Header.Set("Connection", "Upgrade")
+	breakerReq.Header.Set("X-Tenant-ID", "tenant-b")
+	breakerResp, err := srv.Client().Do(breakerReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = breakerResp.Body.Close()
+	if breakerResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("tenant-b breaker-open status = %d, want 503", breakerResp.StatusCode)
+	}
+
+	// 2. Open a real hijacked PathACPSession connection for tenant-a.
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	connA, err := net.DialTimeout("tcp", u.Host, 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial gateway: %v", err)
+	}
+	rawReq := strings.Join([]string{
+		"GET " + PathACPSession + "?dispatch_id=d-a1&job_id=j-a1&attempt=1 HTTP/1.1",
+		"Host: " + u.Host,
+		"Authorization: Bearer ctrl-status-secret",
+		"Connection: Upgrade",
+		"Upgrade: " + SessionProtocol,
+		"X-Tenant-ID: tenant-a",
+		"", "",
+	}, "\r\n")
+	if _, err := connA.Write([]byte(rawReq)); err != nil {
+		_ = connA.Close()
+		t.Fatalf("write upgrade req: %v", err)
+	}
+	brA := bufio.NewReader(connA)
+	statusLine, err := brA.ReadString('\n')
+	if err != nil || !strings.Contains(statusLine, "101 Switching Protocols") {
+		_ = connA.Close()
+		t.Fatalf("tenant-a upgrade response = (%q, %v), want 101", statusLine, err)
+	}
+	for {
+		line, rerr := brA.ReadString('\n')
+		if rerr != nil {
+			_ = connA.Close()
+			t.Fatalf("read upgrade headers: %v", rerr)
+		}
+		if line == "\r\n" {
+			break
+		}
+	}
+
+	// While tenant-a's session is live: tenant-a sees Active=1, Total=1, Fallbacks=0;
+	// tenant-b sees Active=0, Total=0, Fallbacks=1 (never tenant-a's active session or global counters!).
 	stA := fetchStatus("tenant-a")
 	if stA.Sandbox.Registered != 1 || stA.Sandbox.Claimed != 1 {
 		t.Fatalf("tenant-a sandbox stats = %+v, want Registered=1 Claimed=1", stA.Sandbox)
@@ -250,8 +335,8 @@ func TestGatewayServeStatus_TenantFilteredCounters(t *testing.T) {
 	if stA.Proxy.AllowedConnects != 0 || stA.Proxy.BlockedConnects != 0 {
 		t.Fatalf("tenant-a proxy stats leaked global counts: %+v", stA.Proxy)
 	}
-	if stA.Session.Active != 1 || stA.Session.Total != 2 || stA.Session.Fallbacks != 1 {
-		t.Fatalf("tenant-a session stats = %+v, want Active=1 Total=2 Fallbacks=1", stA.Session)
+	if stA.Session.Active != 1 || stA.Session.Total != 1 || stA.Session.Fallbacks != 0 {
+		t.Fatalf("tenant-a live session stats = %+v, want Active=1 Total=1 Fallbacks=0", stA.Session)
 	}
 	if stA.Pool.ActiveProcesses != 1 || stA.Pool.TotalSpawned != 1 {
 		t.Fatalf("tenant-a pool stats = %+v, want ActiveProcesses=1 TotalSpawned=1", stA.Pool)
@@ -261,11 +346,28 @@ func TestGatewayServeStatus_TenantFilteredCounters(t *testing.T) {
 	if stB.Sandbox.Registered != 2 || stB.Sandbox.Claimed != 1 {
 		t.Fatalf("tenant-b sandbox stats = %+v, want Registered=2 Claimed=1", stB.Sandbox)
 	}
-	if stB.Session.Active != 1 || stB.Session.Total != 3 || stB.Session.Fallbacks != 6 {
-		t.Fatalf("tenant-b session stats = %+v, want Active=1 Total=3 Fallbacks=6", stB.Session)
+	if stB.Session.Active != 0 || stB.Session.Total != 0 || stB.Session.Fallbacks != 1 {
+		t.Fatalf("tenant-b session stats = %+v, want Active=0 Total=0 Fallbacks=1", stB.Session)
 	}
 	if stB.Pool.ActiveProcesses != 2 || stB.Pool.TotalSpawned != 2 {
 		t.Fatalf("tenant-b pool stats = %+v, want ActiveProcesses=2 TotalSpawned=2", stB.Pool)
+	}
+
+	// Close tenant-a's session and verify Active drops cleanly to 0 while Total stays 1 (zero double-count).
+	_ = connA.Close()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		stAAfter := fetchStatus("tenant-a")
+		if stAAfter.Session.Active == 0 {
+			if stAAfter.Session.Total != 1 {
+				t.Fatalf("tenant-a post-close session stats = %+v, want Active=0 Total=1", stAAfter.Session)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for tenant-a active session to drain; last=%+v", stAAfter.Session)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 

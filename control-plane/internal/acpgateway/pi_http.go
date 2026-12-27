@@ -96,7 +96,7 @@ func (d *PiHTTPDriver) Start(ctx context.Context, opts DriverStartOptions) (ACPA
 	if strings.TrimSpace(opts.Agent.Binary) != "" {
 		return startPiSubprocessSession(opts, egressURL), nil
 	}
-	tenantID := strings.TrimSpace(cmp.Or(opts.Principal.TenantID, TenantIDFromContext(ctx)))
+	tenantID := cmp.Or(strings.TrimSpace(opts.Principal.TenantID), strings.TrimSpace(TenantIDFromContext(ctx)))
 	rt := d.runtimeFor(tenantID, opts.Agent, egressURL, opts.EgressHTTPClient)
 	return rt.openHandle(opts, egressURL)
 }
