@@ -223,7 +223,7 @@ func setupPostgresRuntimeRole(t *testing.T, baseURL string) (adminURL, runtimeUR
 
 func TestPostgresRLSAll24TenantTablesAndImmutability(t *testing.T) {
 	ctx := context.Background()
-	_, runtimeURL := startTestPostgres(t)
+	adminURL, runtimeURL := startTestPostgres(t)
 
 	now := time.Date(2026, 4, 20, 12, 0, 0, 0, time.UTC)
 	st, err := Open(ctx, Config{
@@ -244,13 +244,13 @@ func TestPostgresRLSAll24TenantTablesAndImmutability(t *testing.T) {
 		t.Fatalf("expected NOSUPERUSER NOBYPASSRLS role, got super=%v bypassrls=%v", isSuper, canBypass)
 	}
 
-	// 2. Confirm all 8 migrations applied.
+	// 2. Confirm all 9 migrations applied.
 	applied, err := st.AppliedMigrations(ctx)
 	if err != nil {
 		t.Fatalf("AppliedMigrations: %v", err)
 	}
-	if len(applied) < 8 || applied[len(applied)-1].Version != 8 {
-		t.Fatalf("expected migrations 1..8 applied, got %+v", applied)
+	if len(applied) < 9 || applied[len(applied)-1].Version != 9 {
+		t.Fatalf("expected migrations 1..9 applied, got %+v", applied)
 	}
 
 	// 3. Dynamically inspect EVERY table in schema 'public' via pg_tables/pg_class/
@@ -419,8 +419,10 @@ func TestPostgresRLSAll24TenantTablesAndImmutability(t *testing.T) {
 		})
 	}
 
-	// 7. Verify ALL 5 append-only tables reject UPDATE and DELETE even by the OWNING tenant!
+	// 7. Verify ALL 5 append-only tables reject UPDATE and DELETE even by the OWNING tenant,
+	//    and verify BEFORE TRUNCATE triggers exist and block live TRUNCATE on all 5 + tenants.
 	verifyAll5AppendOnlyImmutable(t, ctx, st, tenantA)
+	verifyPostgresTruncateGuardsAndNoSecurityDefinerOracle(t, ctx, adminURL, st.db)
 
 	// 8. Verify composite (tenant_id, ...) integrity triggers/FKs on PostgreSQL.
 	verifyCompositeTenantConstraints(t, ctx, st, tenantA, tenantB)
@@ -832,19 +834,54 @@ func verifyCompositeTenantConstraints(t *testing.T, ctx context.Context, st *Sto
 		t.Fatalf("(%s) expected composite tenant FK/trigger to block story referencing tenantA epic", st.Dialect())
 	}
 
-	// 2. story_dependencies referencing a cross-tenant or missing story MUST FAIL.
+	// 2. story_dependencies:
+	//    (a) blocked_id pointing to another tenant's story OR a nonexistent story
+	//        MUST FAIL identically (no cross-tenant attachment and no oracle).
+	//    (b) blocker_id pointing to another tenant's story vs a nonexistent story
+	//        MUST behave identically (zero cross-tenant existence oracle: Tenant B
+	//        cannot distinguish whether an arbitrary ID belongs to Tenant A vs
+	//        does not exist, and Tenant B still cannot read Tenant A's story).
+	errBlockedCross := st.WithTx(ctx, tenantB, func(r tenant.Repos) error {
+		return r.Work.ReplaceStoryDependencies(ctx, "s-rls-1", []domain.StoryDependency{
+			{BlockerID: "s-beta-0", BlockedID: "s-rls-1", Kind: domain.DependencyBlocks},
+		})
+	})
+	errBlockedMissing := st.WithTx(ctx, tenantB, func(r tenant.Repos) error {
+		return r.Work.ReplaceStoryDependencies(ctx, "s-nonexistent-999", []domain.StoryDependency{
+			{BlockerID: "s-beta-0", BlockedID: "s-nonexistent-999", Kind: domain.DependencyBlocks},
+		})
+	})
+	if errBlockedCross == nil || errBlockedMissing == nil {
+		t.Fatalf("(%s) expected blocked_id FK violation for both cross-tenant and missing story: cross=%v missing=%v", st.Dialect(), errBlockedCross, errBlockedMissing)
+	}
+
 	err = st.WithTx(ctx, tenantB, func(r tenant.Repos) error {
 		if _, err := r.Work.CreateStory(ctx, domain.Story{
 			ID: "s-beta-1", Project: "proj-b", Title: "Beta story", Source: domain.StorySourceNative,
 		}); err != nil {
 			return err
 		}
-		return r.Work.ReplaceStoryDependencies(ctx, "s-beta-1", []domain.StoryDependency{
+		// Probing tenantA's story ID ("s-rls-1") vs a nonexistent ID MUST produce
+		// the exact same result (both allowed as unresolved forward refs in tenantB)
+		// without leaking any cross-tenant existence signal.
+		if err := r.Work.ReplaceStoryDependencies(ctx, "s-beta-1", []domain.StoryDependency{
 			{BlockerID: "s-rls-1", BlockedID: "s-beta-1", Kind: domain.DependencyBlocks},
-		})
+		}); err != nil {
+			return fmt.Errorf("probing tenantA story id behaved differently from nonexistent id: %w", err)
+		}
+		if err := r.Work.ReplaceStoryDependencies(ctx, "s-beta-1", []domain.StoryDependency{
+			{BlockerID: "s-nonexistent-999", BlockedID: "s-beta-1", Kind: domain.DependencyBlocks},
+		}); err != nil {
+			return fmt.Errorf("nonexistent forward ref failed: %w", err)
+		}
+		// Tenant B still cannot read Tenant A's story.
+		if _, err := r.Work.GetStory(ctx, "s-rls-1"); !domain.IsCode(err, domain.ErrCodeNotFound) {
+			return fmt.Errorf("tenantB read tenantA story: err=%v, want ErrCodeNotFound", err)
+		}
+		return nil
 	})
-	if err == nil {
-		t.Fatalf("(%s) expected composite tenant FK/trigger to block cross-tenant story dependency", st.Dialect())
+	if err != nil {
+		t.Fatalf("(%s) story_dependencies oracle isolation check failed: %v", st.Dialect(), err)
 	}
 
 	// 3. hitl_approvals referencing a non-existent or cross-tenant approval_audit_id MUST FAIL.
@@ -893,6 +930,73 @@ func verifyReentrancyGuard(t *testing.T, ctx context.Context, st *Store, tid dom
 	activeCtx := WithActiveTxContext(ctx)
 	if err := st.Read(activeCtx, tid, func(tenant.Repos) error { return nil }); !domain.IsCode(err, domain.ErrCodeValidation) {
 		t.Fatalf("(%s) Read with WithActiveTxContext = %v, want ErrCodeValidation", st.Dialect(), err)
+	}
+}
+
+func verifyPostgresTruncateGuardsAndNoSecurityDefinerOracle(t *testing.T, ctx context.Context, adminURL string, runtimeDB *sql.DB) {
+	t.Helper()
+
+	// 1. Dynamically verify story_dependencies_tenant_fk_check is SECURITY INVOKER (prosecdef = false).
+	var isSecDef bool
+	if err := runtimeDB.QueryRowContext(ctx, `
+		SELECT p.prosecdef
+		FROM pg_proc p
+		JOIN pg_namespace n ON n.oid = p.pronamespace
+		WHERE n.nspname = 'public' AND p.proname = 'story_dependencies_tenant_fk_check'
+	`).Scan(&isSecDef); err != nil {
+		t.Fatalf("query pg_proc for story_dependencies_tenant_fk_check: %v", err)
+	}
+	if isSecDef {
+		t.Fatal("story_dependencies_tenant_fk_check MUST be SECURITY INVOKER (prosecdef=false), got SECURITY DEFINER")
+	}
+
+	// 2. Dynamically verify BEFORE TRUNCATE statement triggers exist in pg_trigger
+	//    on ALL 5 append-only tables AND tenants.
+	protectedTables := append(slices.Clone(all5AppendOnlyTables), "tenants")
+	for _, tbl := range protectedTables {
+		var trigCount int
+		// tgtype bitmask in PostgreSQL: BEFORE=2, TRUNCATE=32 (row=1 unset for statement-level).
+		if err := runtimeDB.QueryRowContext(ctx, `
+			SELECT COUNT(*)
+			FROM pg_trigger tg
+			JOIN pg_class c ON c.oid = tg.tgrelid
+			JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname = 'public'
+			  AND c.relname = $1
+			  AND NOT tg.tgisinternal
+			  AND (tg.tgtype & 2) <> 0
+			  AND (tg.tgtype & 32) <> 0
+		`, tbl).Scan(&trigCount); err != nil {
+			t.Fatalf("query pg_trigger for BEFORE TRUNCATE on %s: %v", tbl, err)
+		}
+		if trigCount < 1 {
+			t.Fatalf("table %s missing BEFORE TRUNCATE trigger in pg_trigger", tbl)
+		}
+	}
+
+	// 3. Execute live TRUNCATE against BOTH admin (table owner/superuser, proving
+	//    the trigger itself rejects TRUNCATE rather than permission denied) AND
+	//    the runtime NOBYPASSRLS role on all 5 append-only tables + tenants.
+	adminDB, err := sql.Open("pgx", adminURL)
+	if err != nil {
+		t.Fatalf("open admin DB for live TRUNCATE test: %v", err)
+	}
+	defer func() { _ = adminDB.Close() }()
+
+	for _, tbl := range protectedTables {
+		t.Run("TruncateBlocked_"+tbl, func(t *testing.T) {
+			if _, err := adminDB.ExecContext(ctx, fmt.Sprintf("TRUNCATE TABLE %s CASCADE", tbl)); err == nil {
+				t.Fatalf("TRUNCATE TABLE %s CASCADE SUCCEEDED as admin — BEFORE TRUNCATE trigger missing or broken!", tbl)
+			} else {
+				msg := strings.ToLower(err.Error())
+				if !strings.Contains(msg, "append-only") && !strings.Contains(msg, "cannot be truncated") {
+					t.Fatalf("expected BEFORE TRUNCATE trigger exception on %s, got: %v", tbl, err)
+				}
+			}
+			if _, err := runtimeDB.ExecContext(ctx, fmt.Sprintf("TRUNCATE TABLE %s", tbl)); err == nil {
+				t.Fatalf("TRUNCATE TABLE %s SUCCEEDED as runtime role!", tbl)
+			}
+		})
 	}
 }
 

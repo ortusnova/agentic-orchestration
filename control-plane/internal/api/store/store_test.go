@@ -53,10 +53,10 @@ func TestMigrationsIdempotencyAndFiveVersions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AppliedMigrations: %v", err)
 	}
-	if len(applied) != 8 {
-		t.Fatalf("applied migrations = %d, want 8: %+v", len(applied), applied)
+	if len(applied) != 9 {
+		t.Fatalf("applied migrations = %d, want 9: %+v", len(applied), applied)
 	}
-	for i, want := range []int{1, 2, 3, 4, 5, 6, 7, 8} {
+	for i, want := range []int{1, 2, 3, 4, 5, 6, 7, 8, 9} {
 		if applied[i].Version != want {
 			t.Fatalf("applied[%d].Version = %d, want %d", i, applied[i].Version, want)
 		}
@@ -90,8 +90,8 @@ func TestPostgresMigrationsParseAndIncludeRLS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadMigrations(postgres): %v", err)
 	}
-	if len(migs) != 8 {
-		t.Fatalf("postgres migration count = %d, want 8", len(migs))
+	if len(migs) != 9 {
+		t.Fatalf("postgres migration count = %d, want 9", len(migs))
 	}
 	var mig5, mig6 Migration
 	for _, m := range migs {
