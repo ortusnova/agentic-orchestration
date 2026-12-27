@@ -90,7 +90,11 @@ type realHarness struct {
 	lastConfig map[string]any
 
 	// Pre-HTTP install state
-	installDBPath string
+	installTarget installDBTarget
+
+	// PostgreSQL / extended harness cleanup & dataplane components
+	storeCleanup func()
+	ext          *extendedHarness
 }
 
 func newRealHarness() *realHarness {
@@ -101,6 +105,10 @@ func newRealHarness() *realHarness {
 }
 
 func (h *realHarness) cleanup() {
+	if h.ext != nil {
+		h.ext.cleanup()
+		h.ext = nil
+	}
 	if h.egressSrv != nil {
 		h.egressSrv.Close()
 		h.egressSrv = nil
@@ -121,6 +129,14 @@ func (h *realHarness) cleanup() {
 		_ = h.st.Close()
 		h.st = nil
 	}
+	if h.storeCleanup != nil {
+		h.storeCleanup()
+		h.storeCleanup = nil
+	}
+	if h.installTarget.cleanup != nil {
+		h.installTarget.cleanup()
+		h.installTarget.cleanup = nil
+	}
 	if h.tmpDir != "" {
 		_ = os.RemoveAll(h.tmpDir)
 		h.tmpDir = ""
@@ -133,7 +149,7 @@ func (h *realHarness) setupMultiTenantControlPlane(ctx context.Context, tA, tB s
 	if err != nil {
 		return err
 	}
-	h.st, err = store.Open(ctx, store.Config{SQLitePath: filepath.Join(h.tmpDir, "ao.db")})
+	h.st, h.storeCleanup, err = provisionScenarioStore(ctx, h.tmpDir)
 	if err != nil {
 		return err
 	}
@@ -159,8 +175,16 @@ func (h *realHarness) setupMultiTenantControlPlane(ctx context.Context, tA, tB s
 	h.tokens[tB] = tokB
 
 	auth, err := apihttp.NewAuthenticator(apihttp.AuthConfig{
-		MultiTenant: true,
-		SystemStore: h.st,
+		MultiTenant:       true,
+		SystemStore:       h.st,
+		TrustProxyHeaders: true,
+		TrustedProxyCIDRs: []string{"127.0.0.1/32"},
+		Proxy: apihttp.ProxyAuthConfig{
+			Enabled:        true,
+			ApproverGroups: []string{"approvers"},
+			PlannerGroups:  []string{"planners"},
+			OperatorGroups: []string{"operators"},
+		},
 		BearerTokens: []apihttp.BearerTokenConfig{
 			{
 				Token:    tokA,
@@ -310,6 +334,9 @@ func (h *realHarness) setupMultiTenantControlPlane(ctx context.Context, tA, tB s
 		return err
 	}
 	h.egressSrv = httptest.NewServer(h.egressGate)
+	if err := h.initExtendedComponents(ctx, auth, baseCat, tA, tB); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -674,16 +701,13 @@ func (h *realHarness) givenFreshUnbootstrappedDB(ctx context.Context) error {
 			return err
 		}
 	}
-	h.installDBPath = filepath.Join(h.tmpDir, "fresh.db")
-	st, err := store.Open(ctx, store.Config{SQLitePath: h.installDBPath})
-	if err != nil {
-		return err
-	}
-	return st.Close()
+	var err error
+	h.installTarget, err = provisionFreshInstallTarget(ctx, h.tmpDir)
+	return err
 }
 
 func (h *realHarness) assertBootstrapFailsClosed(ctx context.Context) error {
-	st, err := store.Open(ctx, store.Config{SQLitePath: h.installDBPath})
+	st, err := store.Open(ctx, h.installTarget.storeConfig())
 	if err != nil {
 		return err
 	}
@@ -697,17 +721,17 @@ func (h *realHarness) assertBootstrapFailsClosed(ctx context.Context) error {
 
 func (h *realHarness) runInProcessInstall(ctx context.Context, tenantID, issuer, subject string) error {
 	var stdout, stderr bytes.Buffer
-	return admin.RunInstall(ctx, []string{
-		"-sqlite-path", h.installDBPath,
+	args := append(h.installTarget.installArgs(),
 		"-tenant-id", tenantID,
 		"-admin-issuer", issuer,
 		"-admin-subject", subject,
 		"-json",
-	}, &stdout, &stderr)
+	)
+	return admin.RunInstall(ctx, args, &stdout, &stderr)
 }
 
 func (h *realHarness) assertBootstrapSucceeds(ctx context.Context, wantTenant string) error {
-	st, err := store.Open(ctx, store.Config{SQLitePath: h.installDBPath})
+	st, err := store.Open(ctx, h.installTarget.storeConfig())
 	if err != nil {
 		return err
 	}
@@ -724,10 +748,8 @@ func (h *realHarness) assertBootstrapSucceeds(ctx context.Context, wantTenant st
 
 func (h *realHarness) assertSecondInstallConflicts(ctx context.Context, tenantID string) error {
 	var stdout, stderr bytes.Buffer
-	err := admin.RunInstall(ctx, []string{
-		"-sqlite-path", h.installDBPath,
-		"-tenant-id", tenantID,
-	}, &stdout, &stderr)
+	args := append(h.installTarget.installArgs(), "-tenant-id", tenantID)
+	err := admin.RunInstall(ctx, args, &stdout, &stderr)
 	if !domain.IsCode(err, domain.ErrCodeConflict) {
 		return fmt.Errorf("expected ErrCodeConflict on second install, got %v", err)
 	}
@@ -782,4 +804,6 @@ func InitializeScenario(sc *godog.ScenarioContext) {
 	sc.Step(`^I run in-process ao-control install for platform tenant "([^"]*)" with admin issuer "([^"]*)" and subject "([^"]*)"$`, h.runInProcessInstall)
 	sc.Step(`^verifying control-plane bootstrap succeeds with platform admin tenant "([^"]*)"$`, h.assertBootstrapSucceeds)
 	sc.Step(`^running in-process ao-control install again for tenant "([^"]*)" fails with conflict$`, h.assertSecondInstallConflicts)
+
+	registerExtendedSteps(sc, h)
 }
