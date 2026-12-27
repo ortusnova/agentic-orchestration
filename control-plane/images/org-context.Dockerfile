@@ -5,7 +5,7 @@
 # readOnlyRootFilesystem-ready with writable /var/lib/org-context and /tmp, and
 # zero upstream LLM provider keys.
 # Build from the repository root: make -C control-plane images.
-FROM docker.io/library/golang:1.27.4-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28 AS go
+FROM docker.io/library/golang:1.27.5-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50 AS go
 ENV CGO_ENABLED=0 GOWORK=off GOFLAGS=-trimpath
 WORKDIR /src
 COPY pkg/httpx/ pkg/httpx/
