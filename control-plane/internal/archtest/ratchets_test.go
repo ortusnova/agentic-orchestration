@@ -27,10 +27,8 @@ import (
 // tightening this map fails closed immediately.
 var apiHTTPDirectStoreRatchet = map[string]int{
 	"ao_routes.go":                      8,
-	"auth.go":                           3,
 	"backlog.go":                        1,
 	"boundary_proposals.go":             1,
-	"config.go":                         0, // imports store/system for SystemStore interface
 	"escalations.go":                    1,
 	"forge_sync.go":                     12,
 	"forge_sync_handlers.go":            1,
@@ -50,7 +48,7 @@ var apiHTTPDirectStoreRatchet = map[string]int{
 
 // apiHTTPDirectStoreCallCeiling is the monotonic total call-site ceiling across
 // all files in control-plane/internal/api/http.
-const apiHTTPDirectStoreCallCeiling = 80
+const apiHTTPDirectStoreCallCeiling = 77
 
 // multiTenantToggleRatchetFiles is burned down to empty (0 files), enforcing an
 // unconditional global AST ban across all non-test files in control-plane/...

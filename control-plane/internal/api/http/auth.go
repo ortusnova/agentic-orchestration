@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"errors"
 	"net"
 	"net/http"
 	"net/netip"
@@ -11,7 +12,7 @@ import (
 	"strings"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
-	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
 )
 
 type (
@@ -414,223 +415,44 @@ func requestedTenantSelector(r *http.Request, fromTrustedProxy bool) string {
 }
 
 // resolveTenantContext resolves and verifies Principal.TenantID exclusively from
-// verified credentials, trusted proxy headers, or global tenant_memberships.
-// In multi-tenant mode, empty/invalid tenants or revoked memberships fail closed
-// with 401/403 and unverified request parameters can never switch tenants.
+// verified credentials, trusted proxy headers, or global tenant_memberships via
+// AuthMembershipService. Empty/invalid tenants or revoked memberships fail
+// closed with 401/403 and unverified request parameters can never switch tenants.
 func (a *Authenticator) resolveTenantContext(
 	ctx context.Context,
 	r *http.Request,
 	principal domain.Principal,
 	viaCookie bool,
 ) (domain.Principal, int, string, string) {
-	if !principal.IsVerified() || !principal.IsAuthenticated() {
-		return domain.Principal{}, http.StatusUnauthorized, "unauthorized", "unverified principal"
-	}
-	p := principal
-	rebind := func(tid domain.TenantID, roles []domain.Role) (domain.Principal, int, string, string) {
-		bound, err := p.WithTenantAndRoles(tid, roles)
-		if err != nil {
-			if domain.IsCode(err, domain.ErrCodeUnauthorized) {
-				return domain.Principal{}, http.StatusUnauthorized, "unauthorized", "unverified principal"
-			}
-			return domain.Principal{}, http.StatusForbidden, "invalid_tenant", "invalid tenant identifier"
-		}
-		return bound, 0, "", ""
-	}
-	claimTenant := p.TenantID.Normalized()
-	if !claimTenant.IsEmpty() {
-		if err := claimTenant.Validate(); err != nil {
-			return domain.Principal{}, http.StatusForbidden, "invalid_tenant", "invalid tenant identifier"
-		}
-	}
-
-	// Always multi-tenant fail-closed mode.
-	fromTrustedProxy := p.AuthMethod == domain.AuthMethodAuthentikProxy
+	fromTrustedProxy := principal.AuthMethod == domain.AuthMethodAuthentikProxy
 	rawRequested := requestedTenantSelector(r, fromTrustedProxy)
-	var requested domain.TenantID
-	if rawRequested != "" {
-		requested = domain.TenantID(rawRequested).Normalized()
-		if err := requested.Validate(); err != nil {
-			return domain.Principal{}, http.StatusForbidden, "invalid_tenant", "invalid requested tenant_id"
-		}
+	memberships := a.cfg.membershipService
+	if memberships == nil {
+		memberships = service.NewAuthMembershipService(a.cfg.systemStore)
 	}
-
-	// Cookie-authenticated requests (except local_scrypt) MUST re-verify
-	// (Issuer, Subject, TenantID) and roles against tenant_memberships on every
-	// request so revoked memberships take effect immediately.
-	if viaCookie && p.AuthMethod != domain.AuthMethodLocalScrypt {
-		if a.cfg.systemStore == nil {
-			return domain.Principal{}, http.StatusUnauthorized, "tenant_store_unavailable", "tenant membership store is not configured"
-		}
-		targetTenant := claimTenant
-		if !requested.IsEmpty() {
-			targetTenant = requested
-		}
-		if targetTenant.IsEmpty() {
-			return domain.Principal{}, http.StatusForbidden, "tenant_required", "tenant context is required"
-		}
-		membership, ok, err := a.lookupActiveMembership(ctx, p.Issuer, p.Subject, targetTenant)
-		if err != nil {
-			return domain.Principal{}, http.StatusUnauthorized, "membership_check_failed", "failed to verify tenant membership"
-		}
-		if !ok {
-			if !requested.IsEmpty() && requested != claimTenant {
-				return domain.Principal{}, http.StatusForbidden, "tenant_forbidden", "principal does not have access to requested tenant"
-			}
-			return domain.Principal{}, http.StatusUnauthorized, "membership_revoked", "tenant membership revoked or missing"
-		}
-		return rebind(membership.TenantID, membership.Roles)
-	}
-
-	// Static bearer tokens and local_scrypt are pinned strictly to their
-	// configured TenantID and cannot switch tenants via request parameters.
-	if p.AuthMethod == domain.AuthMethodBearerToken || p.AuthMethod == domain.AuthMethodLocalScrypt {
-		if claimTenant.IsEmpty() {
-			return domain.Principal{}, http.StatusForbidden, "tenant_required", "tenant context is required"
-		}
-		if !requested.IsEmpty() && requested != claimTenant {
-			return domain.Principal{}, http.StatusForbidden, "tenant_forbidden", "cannot switch tenant on static credential"
-		}
-		return rebind(claimTenant, nil)
-	}
-
-	// Non-cookie OIDC / Authentik proxy requests in multi-tenant mode.
-	if a.cfg.systemStore != nil && strings.TrimSpace(p.Issuer) != "" && strings.TrimSpace(p.Subject) != "" {
-		if !requested.IsEmpty() {
-			membership, ok, err := a.lookupActiveMembership(ctx, p.Issuer, p.Subject, requested)
-			if err != nil {
-				return domain.Principal{}, http.StatusForbidden, "membership_check_failed", "failed to verify tenant membership"
-			}
-			if ok {
-				return rebind(membership.TenantID, membership.Roles)
-			}
-			if !claimTenant.IsEmpty() && requested == claimTenant {
-				hasAny, activeOK, err := a.checkClaimTenantWithoutMembership(ctx, p.Issuer, p.Subject, claimTenant)
-				if err != nil {
-					return domain.Principal{}, http.StatusForbidden, "membership_check_failed", "failed to verify tenant context"
-				}
-				if !hasAny && activeOK {
-					return rebind(claimTenant, nil)
-				}
-			}
-			return domain.Principal{}, http.StatusForbidden, "tenant_forbidden", "principal does not have access to requested tenant"
-		}
-
-		if !claimTenant.IsEmpty() {
-			membership, ok, err := a.lookupActiveMembership(ctx, p.Issuer, p.Subject, claimTenant)
-			if err != nil {
-				return domain.Principal{}, http.StatusForbidden, "membership_check_failed", "failed to verify tenant membership"
-			}
-			if ok {
-				return rebind(membership.TenantID, membership.Roles)
-			}
-			hasAny, activeOK, err := a.checkClaimTenantWithoutMembership(ctx, p.Issuer, p.Subject, claimTenant)
-			if err != nil {
-				return domain.Principal{}, http.StatusForbidden, "membership_check_failed", "failed to verify tenant context"
-			}
-			if hasAny || !activeOK {
-				return domain.Principal{}, http.StatusForbidden, "tenant_forbidden", "principal does not have active membership in claimed tenant"
-			}
-			return rebind(claimTenant, nil)
-		}
-
-		// No explicit tenant claim: resolve from tenant_memberships (only if unambiguous).
-		activeMemberships, err := a.listActiveMemberships(ctx, p.Issuer, p.Subject)
-		if err != nil {
-			return domain.Principal{}, http.StatusForbidden, "membership_check_failed", "failed to resolve tenant memberships"
-		}
-		if len(activeMemberships) == 0 {
-			return domain.Principal{}, http.StatusForbidden, "tenant_required", "tenant context is required"
-		}
-		if len(activeMemberships) > 1 {
-			return domain.Principal{}, http.StatusForbidden, "tenant_ambiguous", "multiple tenant memberships exist; select a tenant"
-		}
-		return rebind(activeMemberships[0].TenantID, activeMemberships[0].Roles)
-	}
-
-	// Multi-tenant mode without SystemStore: rely strictly on verified IdP/proxy claim.
-	if claimTenant.IsEmpty() {
-		return domain.Principal{}, http.StatusForbidden, "tenant_required", "tenant context is required"
-	}
-	if !requested.IsEmpty() && requested != claimTenant {
-		return domain.Principal{}, http.StatusForbidden, "tenant_forbidden", "principal does not have access to requested tenant"
-	}
-	return rebind(claimTenant, nil)
-}
-
-func (a *Authenticator) lookupActiveMembership(ctx context.Context, issuer, subject string, tenantID domain.TenantID) (domain.TenantMembership, bool, error) {
-	var (
-		membership domain.TenantMembership
-		found      bool
-	)
-	err := a.cfg.systemStore.System(ctx, func(sys system.Repos) error {
-		m, err := sys.Tenants.GetMembership(ctx, issuer, subject, tenantID)
-		if err != nil {
-			if domain.IsCode(err, domain.ErrCodeNotFound) {
-				return nil
-			}
-			return err
-		}
-		t, err := sys.Tenants.GetTenant(ctx, tenantID)
-		if err != nil {
-			if domain.IsCode(err, domain.ErrCodeNotFound) {
-				return nil
-			}
-			return err
-		}
-		if t.Status != domain.TenantStatusActive {
-			return nil
-		}
-		membership = m
-		found = true
-		return nil
+	decision, err := memberships.ResolveTenantContext(ctx, service.ResolveTenantContextRequest{
+		Principal:       principal,
+		ViaCookie:       viaCookie,
+		RequestedTenant: rawRequested,
 	})
-	return membership, found, err
-}
-
-func (a *Authenticator) listActiveMemberships(ctx context.Context, issuer, subject string) ([]domain.TenantMembership, error) {
-	var out []domain.TenantMembership
-	err := a.cfg.systemStore.System(ctx, func(sys system.Repos) error {
-		all, err := sys.Tenants.ListMembershipsForPrincipal(ctx, issuer, subject)
-		if err != nil {
-			return err
-		}
-		for _, m := range all {
-			t, err := sys.Tenants.GetTenant(ctx, m.TenantID)
-			if err != nil {
-				if domain.IsCode(err, domain.ErrCodeNotFound) {
-					continue
-				}
-				return err
+	if err != nil {
+		if tre, ok := errors.AsType[*service.TenantResolutionError](err); ok {
+			status := http.StatusForbidden
+			if tre.Unauthorized {
+				status = http.StatusUnauthorized
 			}
-			if t.Status == domain.TenantStatusActive {
-				out = append(out, m)
-			}
+			return domain.Principal{}, status, tre.Code, tre.Message
 		}
-		return nil
-	})
-	return out, err
-}
-
-func (a *Authenticator) checkClaimTenantWithoutMembership(ctx context.Context, issuer, subject string, claimTenant domain.TenantID) (hasAnyMembership bool, tenantActive bool, err error) {
-	err = a.cfg.systemStore.System(ctx, func(sys system.Repos) error {
-		all, listErr := sys.Tenants.ListMembershipsForPrincipal(ctx, issuer, subject)
-		if listErr != nil {
-			return listErr
+		return domain.Principal{}, http.StatusForbidden, "membership_check_failed", "failed to verify tenant membership"
+	}
+	bound, err := principal.WithTenantAndRoles(decision.TenantID, decision.Roles)
+	if err != nil {
+		if domain.IsCode(err, domain.ErrCodeUnauthorized) {
+			return domain.Principal{}, http.StatusUnauthorized, "unauthorized", "unverified principal"
 		}
-		hasAnyMembership = len(all) > 0
-		t, getErr := sys.Tenants.GetTenant(ctx, claimTenant)
-		if getErr != nil {
-			if domain.IsCode(getErr, domain.ErrCodeNotFound) {
-				tenantActive = false
-				return nil
-			}
-			return getErr
-		}
-		tenantActive = t.Status == domain.TenantStatusActive
-		return nil
-	})
-	return hasAnyMembership, tenantActive, err
+		return domain.Principal{}, http.StatusForbidden, "invalid_tenant", "invalid tenant identifier"
+	}
+	return bound, 0, "", ""
 }
 
 func (a *Authenticator) matchStaticBearerToken(candidate string) (domain.Principal, bool) {

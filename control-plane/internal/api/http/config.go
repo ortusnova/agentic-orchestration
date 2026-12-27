@@ -1,7 +1,6 @@
 package apihttp
 
 import (
-	"context"
 	"fmt"
 	"net/http"
 	"net/netip"
@@ -11,16 +10,14 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
-	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/ports"
 )
 
 // SystemStore is the narrow global system-registry Unit-of-Work interface
 // satisfied by *store.Store for verifying tenant_memberships and enumerating
 // tenants.
-type SystemStore interface {
-	System(ctx context.Context, fn func(system.Repos) error) error
-}
+type SystemStore = service.SystemStore
 
 const (
 	// DefaultSessionCookieName matches workbench's existing session cookie name.
@@ -124,6 +121,10 @@ type AuthConfig struct {
 	// via Store.System. Satisfied directly by *store.Store.
 	SystemStore SystemStore
 
+	// MembershipService optionally injects a pre-built AuthMembershipService.
+	// When nil, NewAuthenticator constructs one backed by SystemStore.
+	MembershipService *service.AuthMembershipService
+
 	// Now overrides the clock for deterministic tests. Defaults to time.Now.
 	Now func() time.Time
 }
@@ -226,10 +227,11 @@ type normalizedConfig struct {
 	bearerTokens      []normalizedBearerToken
 	identityProviders *ports.IdentityChain
 
-	allowedOrigins map[string]struct{}
-	about          AboutConfig
-	systemStore    SystemStore
-	now            func() time.Time
+	allowedOrigins    map[string]struct{}
+	about             AboutConfig
+	systemStore       SystemStore
+	membershipService *service.AuthMembershipService
+	now               func() time.Time
 }
 
 type normalizedProxyConfig struct {
@@ -292,6 +294,10 @@ type normalizedBearerToken struct {
 }
 
 func normalizeAuthConfig(cfg AuthConfig) (*normalizedConfig, error) {
+	memberships := cfg.MembershipService
+	if memberships == nil {
+		memberships = service.NewAuthMembershipService(cfg.SystemStore)
+	}
 	nc := &normalizedConfig{
 		sessionSecret:     cfg.SessionSecret,
 		sessionCookieName: strings.TrimSpace(cfg.SessionCookieName),
@@ -303,6 +309,7 @@ func normalizeAuthConfig(cfg AuthConfig) (*normalizedConfig, error) {
 		allowedOrigins:    make(map[string]struct{}, len(cfg.AllowedOrigins)),
 		about:             cfg.About,
 		systemStore:       cfg.SystemStore,
+		membershipService: memberships,
 		identityProviders: ports.NewIdentityChain(cfg.IdentityProviders...),
 		now:               cfg.Now,
 	}
