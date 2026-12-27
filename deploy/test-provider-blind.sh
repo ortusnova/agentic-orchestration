@@ -156,7 +156,7 @@ smoke_out=$tmp/smoke.out
 env -i \
   HOME="$tmp/home" \
   PATH="$tmp/bin:$PATH" \
-  SORTIE_RULE=build \
+  AO_RULE=build \
   WORKER_LLM_URL="http://127.0.0.1:$(cat "$gw_port")/v1" \
   HTTPS_PROXY="http://127.0.0.1:$(cat "$trap_port")" \
   HTTP_PROXY="http://127.0.0.1:$(cat "$trap_port")" \
@@ -184,7 +184,7 @@ if [[ -n $opencode_bin ]]; then
   rm -f "$gw_log" "$trap_log"
   mkdir -p "$tmp/realhome/.config/opencode/plugins" "$tmp/realbin"
   cp "$KIT/pack/opencode.json" "$tmp/realhome/.config/opencode/opencode.json"
-  cp "$KIT/pack/sortie-usage.js" "$tmp/realhome/.config/opencode/plugins/sortie-usage.js"
+  cp "$KIT/pack/ao-usage.js" "$tmp/realhome/.config/opencode/plugins/ao-usage.js"
   cp "$KIT/pack/agent-acp" "$tmp/realbin/"
   chmod +x "$tmp/realbin/agent-acp"
   ln -sf "$node_bin" "$tmp/realbin/node"
@@ -196,7 +196,7 @@ if [[ -n $opencode_bin ]]; then
     XDG_STATE_HOME="$tmp/realstate" \
     XDG_CACHE_HOME="$tmp/realcache" \
     PATH="$tmp/realbin:$PATH" \
-    SORTIE_RULE=build \
+    AO_RULE=build \
     WORKER_LLM_URL="http://127.0.0.1:$(cat "$gw_port")/v1" \
     HTTPS_PROXY="http://127.0.0.1:$(cat "$trap_port")" \
     HTTP_PROXY="http://127.0.0.1:$(cat "$trap_port")" \

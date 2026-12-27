@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC2015,SC2329 # ok and fail always succeed; cleanup runs on EXIT
 # Checks the job machine's git credential for GitHub (pack/gitconfig-github,
-# pack/git-credential-sortie-github): git, through an HTTPS proxy as a
+# pack/git-credential-ao-github): git, through an HTTPS proxy as a
 # machine's egress is, sends for https://github.com/<owner>/... the
-# placeholder the worker bound for that owner, SORTIE_GITHUB_TOKEN_<OWNER>, and
+# placeholder the worker bound for that owner, AO_GITHUB_TOKEN_<OWNER>, and
 # nothing for an owner the job is granted nothing on. A fake proxy takes
 # the CONNECT, plays github.com with a test certificate, and records what
 # git sent. No network.
@@ -67,8 +67,8 @@ for _ in $(seq 100); do [[ -s $tmp/port ]] && break; sleep 0.05; done
 printf '[include]\n\tpath = %s\n' "$KIT/pack/gitconfig-github" > "$tmp/gitconfig"
 gitm() {
   env -i PATH="$KIT/pack:$PATH" HOME="$tmp" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL="$tmp/gitconfig" \
-    GIT_TERMINAL_PROMPT=0 SORTIE_GITHUB_TOKEN_ORTUSNOVA=sortie-credential-github-ortusnova \
-    SORTIE_GITHUB_TOKEN_EXAMPLE_USER=sortie-credential-github-example-user \
+    GIT_TERMINAL_PROMPT=0 AO_GITHUB_TOKEN_ORTUSNOVA=ao-credential-github-ortusnova \
+    AO_GITHUB_TOKEN_EXAMPLE_USER=ao-credential-github-example-user \
     https_proxy="http://127.0.0.1:$(cat "$tmp/port")" GIT_SSL_CAINFO="$tmp/cert.pem" git "$@"
 }
 for repo in ortusnova/fleet-vm example-user/example-site someoneelse/thing; do
@@ -76,18 +76,18 @@ for repo in ortusnova/fleet-vm example-user/example-site someoneelse/thing; do
 done
 
 sent() { jq -r --arg p "/$1.git/info/refs" 'select(.path | startswith($p)) | .basic' "$tmp/seen" | sort -u | paste -sd' '; }
-[[ $(sent ortusnova/fleet-vm) == " x-access-token:sortie-credential-github-ortusnova" ]] \
+[[ $(sent ortusnova/fleet-vm) == " x-access-token:ao-credential-github-ortusnova" ]] \
   && ok "git sends ortusnova's placeholder for ortusnova/fleet-vm, after GitHub's 401" || fail "ortusnova/fleet-vm: $(sent ortusnova/fleet-vm)"
-[[ $(sent example-user/example-site) == " x-access-token:sortie-credential-github-example-user" ]] \
+[[ $(sent example-user/example-site) == " x-access-token:ao-credential-github-example-user" ]] \
   && ok "git sends example-user's placeholder for example-user/example-site" || fail "example-user/example-site: $(sent example-user/example-site)"
 [[ $(sent someoneelse/thing) == "" ]] \
   && ok "git sends no credential for an owner the job is granted nothing on" || fail "someoneelse/thing: $(sent someoneelse/thing)"
 grep -q '"/ortusnova/fleet-vm.git/info/refs' "$tmp/seen" && ok "the requests went through the proxy as github.com" || fail "no request: $(cat "$tmp/seen")"
 
 # The packs install the helper and its gitconfig system-wide.
-grep -q 'git-credential-sortie-github' "$KIT/pack/install-harness.sh" && grep -q '/etc/sortie-github.gitconfig' "$KIT/pack/install-harness.sh" \
+grep -q 'git-credential-ao-github' "$KIT/pack/install-harness.sh" && grep -q '/etc/ao-github.gitconfig' "$KIT/pack/install-harness.sh" \
   && ok "install-harness.sh installs the helper and includes gitconfig-github from /etc/gitconfig" || fail "install-harness.sh"
-grep -q 'git-credential-sortie-github' "$KIT/pack/agent.Dockerfile" && grep -q 'git-credential-sortie-github' "$KIT/staged-pack.sh" \
+grep -q 'git-credential-ao-github' "$KIT/pack/agent.Dockerfile" && grep -q 'git-credential-ao-github' "$KIT/staged-pack.sh" \
   && ok "the stage-0 pack and the staged harness carry the helper" || fail "the packs lack the helper"
 
 exit $failed

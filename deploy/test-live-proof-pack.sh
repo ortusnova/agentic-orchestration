@@ -115,7 +115,7 @@ live_proof_pack
 pack=$ORTUS_NOVA_LIVE_PROOF_PACK
 [[ $pack == "$ORTUS_NOVA_HOME"/packs/live-proof-*.smolmachine && -s $pack && $(wc -l < "$tmp/builds") == 1 ]] \
   && ok "the pack is built as live-proof-<hash>.smolmachine" || fail "build: $pack, $(cat "$tmp/builds")"
-for f in Dockerfile smol-builder.toml check-tools.sh nested-probe.sh install-harness.sh agent-acp agent-usage sortie-usage.js git-credential-sortie-github gitconfig-github opencode.json; do
+for f in Dockerfile smol-builder.toml check-tools.sh nested-probe.sh install-harness.sh agent-acp agent-usage ao-usage.js git-credential-ao-github gitconfig-github opencode.json; do
   grep -qx "$f" "$tmp/staged" && ok "its build context holds $f" || fail "the staged context lacks $f: $(cat "$tmp/staged")"
 done
 [[ -s $ORTUS_NOVA_HOME/live-proof-pack-report.json && ! -e $ORTUS_NOVA_HOME/live-proof-pack-src ]] \

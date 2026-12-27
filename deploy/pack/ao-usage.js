@@ -2,7 +2,7 @@
 // command (agent-usage). An opencode server plugin, installed into the
 // agent user's ~/.config/opencode/plugins/ by install-harness.sh.
 //
-// agent-acp sets SORTIE_USAGE_FILE before it starts opencode. At setup the
+// agent-acp sets AO_USAGE_FILE before it starts opencode. At setup the
 // plugin takes the path out of the environment, so no opencode the agent
 // starts in a shell writes the file too, and writes zero totals there.
 // Then it sums, over every session of this opencode process (subagents'
@@ -11,13 +11,13 @@
 // start counts its whole total (session.usage.updated, Session.Info.tokens:
 // its steps, title and compactions); an older one that the run resumed
 // counts only the steps, titles and compactions it ran since. It never
-// fails the agent: an error goes to SORTIE_USAGE_FILE.log, never to the
+// fails the agent: an error goes to AO_USAGE_FILE.log, never to the
 // console, which may be ACP's stdout.
 import fs from "node:fs"
 import path from "node:path"
 
-const STATE = Symbol.for("sortie.usage")
-const RECONCILE_MS = Number(process.env.SORTIE_USAGE_RECONCILE_MS) || 10_000
+const STATE = Symbol.for("ao.usage")
+const RECONCILE_MS = Number(process.env.AO_USAGE_RECONCILE_MS) || 10_000
 const LOG_LIMIT = 1 << 20
 
 const zero = () => ({ input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } })
@@ -161,13 +161,13 @@ function tracker(file, start) {
 }
 
 export default {
-  id: "sortie.usage",
+  id: "ao.usage",
   setup(ctx) {
     // One tracker per process, whatever the number of locations that load it.
     if (globalThis[STATE]) return
-    const file = process.env.SORTIE_USAGE_FILE
+    const file = process.env.AO_USAGE_FILE
     if (!file) return
-    delete process.env.SORTIE_USAGE_FILE
+    delete process.env.AO_USAGE_FILE
     const t = tracker(file, Date.now())
     globalThis[STATE] = t
     const abort = new AbortController()
@@ -201,7 +201,7 @@ export default {
       Promise.resolve()
         .then(() =>
           ctx.shell?.hook?.("create.before", (event) => {
-            if (event?.env) delete event.env.SORTIE_USAGE_FILE
+            if (event?.env) delete event.env.AO_USAGE_FILE
           }),
         )
         .catch((e) => t.log(`shell hook: ${message(e)}`))

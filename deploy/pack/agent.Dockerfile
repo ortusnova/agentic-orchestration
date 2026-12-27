@@ -2,7 +2,7 @@ ARG BASE
 FROM ${BASE}
 # Claude Code behind ACP, agent-acp and both harnesses' policy files, for root
 # (install-harness.sh, shared across agent packs).
-COPY install-harness.sh install-opencode-plugins.sh agent-acp agent-usage sortie-usage.js claude-settings.json git-credential-sortie-github gitconfig-github opencode.json check-tools.sh /opt/stage0-harness/
+COPY install-harness.sh install-opencode-plugins.sh agent-acp agent-usage ao-usage.js claude-settings.json git-credential-ao-github gitconfig-github opencode.json check-tools.sh /opt/stage0-harness/
 RUN chmod 0755 /opt/stage0-harness/check-tools.sh \
  && /opt/stage0-harness/install-harness.sh root /root
 # The linters `make lint` runs in Go and shell repositories (multi-arch, SHA-256 verified fail-closed).
