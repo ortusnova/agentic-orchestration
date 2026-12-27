@@ -8,7 +8,6 @@ import (
 	"strings"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
-	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 )
 
 // MaxWebhookBodyBytes caps incoming GitHub/Forgejo webhook bodies at 2 MiB.
@@ -61,12 +60,7 @@ func handleTriggerForgeSync(w http.ResponseWriter, r *http.Request, svc *ForgeSy
 		writeDomainError(w, err)
 		return
 	}
-	var states []domain.ForgeSyncState
-	err = svc.store.Read(r.Context(), tenantID, func(repos store.Repos) error {
-		var listErr error
-		states, listErr = repos.Forge.ListForgeSyncStates(r.Context(), "", "")
-		return listErr
-	})
+	states, err := svc.ListSyncStates(r.Context(), tenantID)
 	if err != nil {
 		writeDomainError(w, err)
 		return
