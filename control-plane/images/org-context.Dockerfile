@@ -1,6 +1,6 @@
 # Organizational context indexer and permission-scoped MCP server (org-context):
 # standalone static pure-Go binary, ca-certificates, and git. Zero Python/uv,
-# zero cp-probe, zero coupling to control-plane or pkg/.
+# zero cp-probe, zero coupling to control-plane or pkg/{workclass,openspec}.
 # Multi-arch digest-pinned, non-root PodSecurity: restricted (10001:10001),
 # readOnlyRootFilesystem-ready with writable /var/lib/org-context and /tmp, and
 # zero upstream LLM provider keys.
@@ -8,7 +8,8 @@
 FROM docker.io/library/golang:1.27.4-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28 AS go
 ENV CGO_ENABLED=0 GOWORK=off GOFLAGS=-trimpath
 WORKDIR /src
-COPY pkg/ pkg/
+COPY pkg/httpx/ pkg/httpx/
+COPY pkg/secret/ pkg/secret/
 COPY org-context/go.mod org-context/go.sum org-context/
 RUN cd org-context && ([ -x /staged/org-context ] || go mod download)
 COPY org-context/ org-context/
