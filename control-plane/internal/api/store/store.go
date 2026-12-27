@@ -159,9 +159,10 @@ type Store struct {
 	localLocks   map[int64]struct{}
 
 	// Re-entrancy guard preventing nested Store.WithTx/Read/System calls on the
-	// same goroutine (which would otherwise deadlock SQLite MaxOpenConns(1) and
-	// violate Unit-of-Work single-tx semantics on Postgres). activeTxCount gates
-	// the fast path when no transactions are active.
+	// same goroutine for SQLite (which runs with MaxOpenConns(1) and would
+	// otherwise deadlock). Scoped strictly to DialectSQLite so PostgreSQL
+	// transactions incur zero runtime.Stack() overhead. activeTxCount gates the
+	// SQLite fast path when no transactions are active.
 	activeTxCount      atomic.Int64
 	activeTxGoroutines sync.Map
 }
@@ -606,7 +607,7 @@ func (s *Store) runTenantTx(ctx context.Context, tenantID domain.TenantID, readO
 }
 
 func (s *Store) isSameGoroutineActiveTx() bool {
-	if s.activeTxCount.Load() == 0 {
+	if s.dialect != DialectSQLite || s.activeTxCount.Load() == 0 {
 		return false
 	}
 	gid := currentGoroutineID()
@@ -618,6 +619,9 @@ func (s *Store) isSameGoroutineActiveTx() bool {
 }
 
 func (s *Store) acquireActiveTxOwner() func() {
+	if s.dialect != DialectSQLite {
+		return func() {}
+	}
 	gid := currentGoroutineID()
 	if gid == 0 {
 		return func() {}

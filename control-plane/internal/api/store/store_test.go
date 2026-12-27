@@ -643,3 +643,109 @@ func runCrossTenantIsolationSuite(t *testing.T, ctx context.Context, st *Store, 
 		}
 	}
 }
+
+func TestActiveTxGuardSQLiteOnlyAndPostgresZeroOverhead(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("sqlite_nested_tx_rejected", func(t *testing.T) {
+		st := openTestStore(t)
+		const tid domain.TenantID = "sqlite-nested"
+		if err := st.System(ctx, func(sys system.Repos) error {
+			if st.activeTxCount.Load() != 1 || !st.isSameGoroutineActiveTx() {
+				t.Fatalf("expected activeTxCount=1 and same-goroutine guard active inside SQLite System tx")
+			}
+			if nestedErr := st.System(ctx, func(system.Repos) error { return nil }); !domain.IsCode(nestedErr, domain.ErrCodeValidation) {
+				t.Fatalf("nested System inside System err = %v, want ErrCodeValidation", nestedErr)
+			}
+			_, err := sys.Tenants.UpsertTenant(ctx, domain.Tenant{ID: tid, Slug: string(tid), Name: "SQLite Nested"})
+			return err
+		}); err != nil {
+			t.Fatalf("seed tenant: %v", err)
+		}
+		if st.activeTxCount.Load() != 0 {
+			t.Fatalf("activeTxCount after System = %d, want 0", st.activeTxCount.Load())
+		}
+
+		if err := st.WithTx(ctx, tid, func(tenant.Repos) error {
+			if st.activeTxCount.Load() != 1 || !st.isSameGoroutineActiveTx() {
+				t.Fatalf("expected activeTxCount=1 and same-goroutine guard active inside SQLite WithTx")
+			}
+			if nestedErr := st.WithTx(ctx, tid, func(tenant.Repos) error { return nil }); !domain.IsCode(nestedErr, domain.ErrCodeValidation) {
+				t.Fatalf("nested WithTx err = %v, want ErrCodeValidation", nestedErr)
+			}
+			if nestedErr := st.Read(ctx, tid, func(tenant.Repos) error { return nil }); !domain.IsCode(nestedErr, domain.ErrCodeValidation) {
+				t.Fatalf("nested Read inside WithTx err = %v, want ErrCodeValidation", nestedErr)
+			}
+			if nestedErr := st.System(ctx, func(system.Repos) error { return nil }); !domain.IsCode(nestedErr, domain.ErrCodeValidation) {
+				t.Fatalf("nested System inside WithTx err = %v, want ErrCodeValidation", nestedErr)
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("WithTx: %v", err)
+		}
+		if st.activeTxCount.Load() != 0 {
+			t.Fatalf("activeTxCount after WithTx = %d, want 0", st.activeTxCount.Load())
+		}
+	})
+
+	t.Run("postgres_dialect_guard_is_noop", func(t *testing.T) {
+		pgStub := &Store{dialect: DialectPostgres}
+		release := pgStub.acquireActiveTxOwner()
+		if pgStub.activeTxCount.Load() != 0 {
+			t.Fatalf("postgres activeTxCount = %d, want 0 (zero runtime.Stack tracking)", pgStub.activeTxCount.Load())
+		}
+		if pgStub.isSameGoroutineActiveTx() {
+			t.Fatal("postgres isSameGoroutineActiveTx() = true, want false")
+		}
+		release()
+		if pgStub.activeTxCount.Load() != 0 {
+			t.Fatalf("postgres activeTxCount after release = %d, want 0", pgStub.activeTxCount.Load())
+		}
+	})
+
+	pgURL := strings.TrimSpace(os.Getenv("AO_TEST_POSTGRES_URL"))
+	if pgURL == "" && os.Getenv("AO_REQUIRE_POSTGRES_TESTS") == "1" {
+		t.Fatal("AO_REQUIRE_POSTGRES_TESTS=1 is set but AO_TEST_POSTGRES_URL is empty")
+	}
+	if pgURL != "" {
+		t.Run("postgres_live_tx_zero_tracking", func(t *testing.T) {
+			st, err := Open(ctx, Config{DatabaseURL: pgURL})
+			if err != nil {
+				t.Fatalf("Open postgres store: %v", err)
+			}
+			defer func() { _ = st.Close() }()
+
+			tid := domain.TenantID(fmt.Sprintf("pg-tx-clean-%x", time.Now().UnixNano()))
+			if err := st.System(ctx, func(sys system.Repos) error {
+				if st.activeTxCount.Load() != 0 || st.isSameGoroutineActiveTx() {
+					t.Fatalf("expected zero activeTx tracking on Postgres System tx")
+				}
+				_, err := sys.Tenants.UpsertTenant(ctx, domain.Tenant{ID: tid, Slug: string(tid), Name: "PG Clean"})
+				return err
+			}); err != nil {
+				t.Fatalf("postgres System: %v", err)
+			}
+			if err := st.WithTx(ctx, tid, func(repos tenant.Repos) error {
+				if st.activeTxCount.Load() != 0 || st.isSameGoroutineActiveTx() {
+					t.Fatalf("expected zero activeTx tracking on Postgres WithTx")
+				}
+				_, err := repos.Work.CreateStory(ctx, domain.Story{ID: "pg-clean-s1", Title: "Clean PG Tx"})
+				return err
+			}); err != nil {
+				t.Fatalf("postgres WithTx: %v", err)
+			}
+			if err := st.Read(ctx, tid, func(repos tenant.Repos) error {
+				if st.activeTxCount.Load() != 0 || st.isSameGoroutineActiveTx() {
+					t.Fatalf("expected zero activeTx tracking on Postgres Read")
+				}
+				got, err := repos.Work.GetStory(ctx, "pg-clean-s1")
+				if err != nil || got.Title != "Clean PG Tx" {
+					t.Fatalf("GetStory = (%+v, %v)", got, err)
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("postgres Read: %v", err)
+			}
+		})
+	}
+}

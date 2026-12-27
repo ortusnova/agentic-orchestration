@@ -910,6 +910,25 @@ func verifyCompositeTenantConstraints(t *testing.T, ctx context.Context, st *Sto
 
 func verifyReentrancyGuard(t *testing.T, ctx context.Context, st *Store, tid domain.TenantID) {
 	t.Helper()
+	if st.Dialect() != DialectSQLite {
+		// On PostgreSQL, the runtime.Stack() goroutine-ID re-entrancy guard is
+		// intentionally disabled to avoid per-transaction stack-capture overhead.
+		// Verify zero activeTxCount tracking and clean transaction execution.
+		if err := st.WithTx(ctx, tid, func(tenant.Repos) error {
+			if st.activeTxCount.Load() != 0 || st.isSameGoroutineActiveTx() {
+				t.Fatalf("(postgres) expected zero activeTx tracking inside WithTx")
+			}
+			return st.Read(ctx, tid, func(tenant.Repos) error {
+				if st.activeTxCount.Load() != 0 || st.isSameGoroutineActiveTx() {
+					t.Fatalf("(postgres) expected zero activeTx tracking inside Read")
+				}
+				return nil
+			})
+		}); err != nil {
+			t.Fatalf("(%s) postgres tx with zero stack tracking failed: %v", st.Dialect(), err)
+		}
+		return
+	}
 	if err := st.WithTx(ctx, tid, func(tenant.Repos) error {
 		return st.Read(ctx, tid, func(tenant.Repos) error { return nil })
 	}); !domain.IsCode(err, domain.ErrCodeValidation) {

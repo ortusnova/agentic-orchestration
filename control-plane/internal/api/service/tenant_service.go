@@ -20,6 +20,7 @@ type SystemStore interface {
 // Both api_http controllers and in-process internal/admin commands share it.
 type TenantService struct {
 	sys                SystemStore
+	memberships        *AuthMembershipService
 	platformAdminCheck func(domain.Principal) bool
 }
 
@@ -27,6 +28,7 @@ type TenantService struct {
 func NewTenantService(sys SystemStore, platformAdminCheck func(domain.Principal) bool) *TenantService {
 	return &TenantService{
 		sys:                sys,
+		memberships:        NewAuthMembershipService(sys),
 		platformAdminCheck: platformAdminCheck,
 	}
 }
@@ -66,28 +68,21 @@ type TenantOption struct {
 	Status domain.TenantStatus `json:"status"`
 }
 
-// IsPlatformAdmin reports whether p holds platform-admin authority, either via
-// an explicit callback or by being an approver bound to the active immutable
-// `is_platform_admin=true` superadmin platform tenant in the database.
+// IsPlatformAdmin reports whether p holds verified, authenticated platform-admin
+// authority, either via an explicit callback or by delegating to
+// AuthMembershipService.IsPlatformAdmin (approver bound to the sole active
+// immutable `is_platform_admin=true` superadmin platform tenant).
 func (s *TenantService) IsPlatformAdmin(ctx context.Context, p domain.Principal) bool {
-	if s != nil && s.platformAdminCheck != nil && s.platformAdminCheck(p) {
-		return true
-	}
-	if s == nil || s.sys == nil || p.TenantID.IsEmpty() || !p.HasRole(domain.RoleApprover) {
+	if s == nil {
 		return false
 	}
-	var match bool
-	_ = s.sys.System(ctx, func(sys system.Repos) error {
-		adminTenant, err := sys.Tenants.GetPlatformAdminTenant(ctx)
-		if err != nil {
-			return err
-		}
-		match = adminTenant.Status == domain.TenantStatusActive &&
-			adminTenant.IsPlatformAdmin &&
-			adminTenant.ID.Normalized() == p.TenantID.Normalized()
-		return nil
-	})
-	return match
+	if s.platformAdminCheck != nil && p.IsVerified() && p.IsAuthenticated() && s.platformAdminCheck(p) {
+		return true
+	}
+	if s.memberships == nil {
+		return false
+	}
+	return s.memberships.IsPlatformAdmin(ctx, p)
 }
 
 // GetPlatformAdminTenant fetches the sole immutable superadmin platform tenant.

@@ -426,3 +426,98 @@ func TestInteractiveSessionService_IdleReaperCrossTenantIsolationAndRace(t *test
 	}
 	wg.Wait()
 }
+
+type spyNaiveTenantTxRunner struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (r *spyNaiveTenantTxRunner) Read(_ context.Context, _ domain.TenantID, _ func(store.Repos) error) error {
+	r.mu.Lock()
+	r.calls++
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *spyNaiveTenantTxRunner) WithTx(_ context.Context, _ domain.TenantID, _ func(store.Repos) error) error {
+	r.mu.Lock()
+	r.calls++
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *spyNaiveTenantTxRunner) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls
+}
+
+func TestInteractiveSessionService_InvalidTenantIDFailsClosedBeforeTx(t *testing.T) {
+	ctx := context.Background()
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	runner := &spyNaiveTenantTxRunner{}
+	escRunner := &spyNaiveTenantTxRunner{}
+	svc := service.NewInteractiveSessionService(service.InteractiveSessionServiceConfig{
+		Store:       runner,
+		Escalations: escRunner,
+	})
+
+	for _, badTID := range []domain.TenantID{"", "   ", "../evil", "bad tenant"} {
+		check := func(name string, err error) {
+			t.Helper()
+			if !domain.IsCode(err, domain.ErrCodeValidation) {
+				t.Errorf("%s(%q) err = %v, want ErrCodeValidation", name, badTID, err)
+			}
+		}
+
+		_, err := svc.GetSession(ctx, badTID, "isess-1")
+		check("GetSession", err)
+		_, err = svc.ListSessions(ctx, badTID, store.InteractiveSessionFilter{})
+		check("ListSessions", err)
+		_, err = svc.CreateSession(ctx, badTID, domain.Session{ID: "isess-1"})
+		check("CreateSession", err)
+		_, err = svc.DeleteSession(ctx, badTID, "isess-1")
+		check("DeleteSession", err)
+		_, _, err = svc.FinalizeSessionStart(ctx, badTID, "isess-1", service.SessionStartFinalizeInput{})
+		check("FinalizeSessionStart", err)
+		_, _, err = svc.RecordCheckpoint(ctx, badTID, "isess-1", service.SessionCheckpointInput{})
+		check("RecordCheckpoint", err)
+		check("MarkSessionResuming", svc.MarkSessionResuming(ctx, badTID, "isess-1"))
+		check("RevertSessionHibernated", svc.RevertSessionHibernated(ctx, badTID, "isess-1"))
+		_, _, err = svc.RecordSessionResumed(ctx, badTID, "isess-1", service.SessionResumeInput{})
+		check("RecordSessionResumed", err)
+		_, _, err = svc.RecordSessionStopped(ctx, badTID, "isess-1", "", "done")
+		check("RecordSessionStopped", err)
+		_, err = svc.TouchActivity(ctx, badTID, "isess-1")
+		check("TouchActivity", err)
+		_, err = svc.TouchActivityAndAppendEvent(ctx, badTID, "isess-1", "steer", nil)
+		check("TouchActivityAndAppendEvent", err)
+		_, err = svc.RecordBrokerCallback(ctx, badTID, "isess-1", service.BrokerCallbackInput{})
+		check("RecordBrokerCallback", err)
+		_, err = svc.RecordGrant(ctx, badTID, service.RecordSessionGrantInput{SessionID: "isess-1"})
+		check("RecordGrant", err)
+		_, err = svc.ListActiveGrants(ctx, badTID, "isess-1", now)
+		check("ListActiveGrants", err)
+		_, err = svc.UpdateSessionModel(ctx, badTID, "isess-1", "m", "p")
+		check("UpdateSessionModel", err)
+		_, err = svc.UpdateSessionIdleTimeout(ctx, badTID, "isess-1", 60)
+		check("UpdateSessionIdleTimeout", err)
+		_, err = svc.AppendSessionEvent(ctx, badTID, "isess-1", "update", nil)
+		check("AppendSessionEvent", err)
+		_, err = svc.ListSessionEvents(ctx, badTID, "isess-1", 0, 10)
+		check("ListSessionEvents", err)
+		_, err = svc.RecordEscalation(ctx, badTID, "isess-1", service.SessionEscalationInput{})
+		check("RecordEscalation", err)
+		_, err = svc.ListIdleSessions(ctx, badTID, now)
+		check("ListIdleSessions", err)
+		_, _, err = svc.RecordIdleHibernated(ctx, badTID, "isess-1", "ckpt://1")
+		check("RecordIdleHibernated", err)
+	}
+
+	if got := runner.count(); got != 0 {
+		t.Fatalf("naive Store TenantTxRunner was called %d times on invalid TenantID, want 0", got)
+	}
+	if got := escRunner.count(); got != 0 {
+		t.Fatalf("naive Escalations TenantTxRunner was called %d times on invalid TenantID, want 0", got)
+	}
+}

@@ -91,6 +91,23 @@ func TestTenantService_InstallPlatformAdminAndAuthorization(t *testing.T) {
 	}); !domain.IsCode(err, domain.ErrCodeForbidden) {
 		t.Fatalf("non-admin UpsertTenant(beta) err = %v, want ErrCodeForbidden", err)
 	}
+
+	// Unverified/forged principal claiming platform tenant + approver role MUST fail closed.
+	unverified := domain.Principal{
+		TenantID: "platform",
+		Subject:  "forged-admin",
+		Roles:    []domain.Role{domain.RoleApprover},
+	}
+	if svc.IsPlatformAdmin(ctx, unverified) {
+		t.Fatal("IsPlatformAdmin accepted unverified principal, want false")
+	}
+	svcWithCallback := service.NewTenantService(st, func(domain.Principal) bool { return true })
+	if svcWithCallback.IsPlatformAdmin(ctx, unverified) {
+		t.Fatal("IsPlatformAdmin with callback accepted unverified principal, want false")
+	}
+	if !svc.IsPlatformAdmin(ctx, platformApprover) {
+		t.Fatal("IsPlatformAdmin rejected verified platform approver, want true")
+	}
 }
 
 func TestCatalogAndOnboardingServices_WorkClassValidationAndBootstrap(t *testing.T) {

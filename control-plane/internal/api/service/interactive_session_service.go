@@ -69,6 +69,17 @@ func (s *InteractiveSessionService) checkStore() error {
 	return nil
 }
 
+func (s *InteractiveSessionService) checkTenantStore(tenantID domain.TenantID) (domain.TenantID, error) {
+	if err := s.checkStore(); err != nil {
+		return "", err
+	}
+	cleanTID := tenantID.Normalized()
+	if err := cleanTID.Validate(); err != nil {
+		return "", err
+	}
+	return cleanTID, nil
+}
+
 // HasSystemStore reports whether global tenant enumeration is available for
 // multi-tenant idle-session reaper sweeps.
 func (s *InteractiveSessionService) HasSystemStore() bool {
@@ -85,7 +96,8 @@ func (s *InteractiveSessionService) ListActiveTenantIDs(ctx context.Context) ([]
 
 // GetSession fetches one tenant-scoped interactive session by ID.
 func (s *InteractiveSessionService) GetSession(ctx context.Context, tenantID domain.TenantID, sessionID string) (domain.Session, error) {
-	if err := s.checkStore(); err != nil {
+	cleanTID, err := s.checkTenantStore(tenantID)
+	if err != nil {
 		return domain.Session{}, err
 	}
 	sid := strings.TrimSpace(sessionID)
@@ -93,7 +105,7 @@ func (s *InteractiveSessionService) GetSession(ctx context.Context, tenantID dom
 		return domain.Session{}, domain.NewError(domain.ErrCodeValidation, "session_id is required")
 	}
 	var sess domain.Session
-	if err := s.store.Read(ctx, tenantID, func(repos store.Repos) error {
+	if err := s.store.Read(ctx, cleanTID, func(repos store.Repos) error {
 		var err error
 		sess, err = repos.Sessions.GetSession(ctx, sid)
 		return err
@@ -105,11 +117,12 @@ func (s *InteractiveSessionService) GetSession(ctx context.Context, tenantID dom
 
 // ListSessions lists tenant-scoped interactive sessions matching filter.
 func (s *InteractiveSessionService) ListSessions(ctx context.Context, tenantID domain.TenantID, filter store.InteractiveSessionFilter) ([]domain.Session, error) {
-	if err := s.checkStore(); err != nil {
+	cleanTID, err := s.checkTenantStore(tenantID)
+	if err != nil {
 		return nil, err
 	}
 	var rows []domain.Session
-	if err := s.store.Read(ctx, tenantID, func(repos store.Repos) error {
+	if err := s.store.Read(ctx, cleanTID, func(repos store.Repos) error {
 		var err error
 		rows, err = repos.Sessions.ListSessions(ctx, filter)
 		return err
@@ -121,11 +134,12 @@ func (s *InteractiveSessionService) ListSessions(ctx context.Context, tenantID d
 
 // CreateSession inserts a new tenant-scoped interactive session row.
 func (s *InteractiveSessionService) CreateSession(ctx context.Context, tenantID domain.TenantID, sess domain.Session) (domain.Session, error) {
-	if err := s.checkStore(); err != nil {
+	cleanTID, err := s.checkTenantStore(tenantID)
+	if err != nil {
 		return domain.Session{}, err
 	}
 	var created domain.Session
-	if err := s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+	if err := s.store.WithTx(ctx, cleanTID, func(repos store.Repos) error {
 		var err error
 		created, err = repos.Sessions.CreateSession(ctx, sess)
 		return err
@@ -137,7 +151,8 @@ func (s *InteractiveSessionService) CreateSession(ctx context.Context, tenantID 
 
 // DeleteSession deletes a tenant-scoped session, its grants, and its events.
 func (s *InteractiveSessionService) DeleteSession(ctx context.Context, tenantID domain.TenantID, sessionID string) (bool, error) {
-	if err := s.checkStore(); err != nil {
+	cleanTID, err := s.checkTenantStore(tenantID)
+	if err != nil {
 		return false, err
 	}
 	sid := strings.TrimSpace(sessionID)
@@ -145,7 +160,7 @@ func (s *InteractiveSessionService) DeleteSession(ctx context.Context, tenantID 
 		return false, domain.NewError(domain.ErrCodeValidation, "session_id is required")
 	}
 	var deleted bool
-	if err := s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+	if err := s.store.WithTx(ctx, cleanTID, func(repos store.Repos) error {
 		var err error
 		deleted, err = repos.Sessions.DeleteSession(ctx, sid)
 		return err
@@ -179,7 +194,8 @@ func (s *InteractiveSessionService) FinalizeSessionStart(
 	sessionID string,
 	in SessionStartFinalizeInput,
 ) (domain.Session, domain.SessionEvent, error) {
-	if err := s.checkStore(); err != nil {
+	cleanTID, err := s.checkTenantStore(tenantID)
+	if err != nil {
 		return domain.Session{}, domain.SessionEvent{}, err
 	}
 	sid := strings.TrimSpace(sessionID)
@@ -187,7 +203,7 @@ func (s *InteractiveSessionService) FinalizeSessionStart(
 		updated domain.Session
 		stateEv domain.SessionEvent
 	)
-	if err := s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+	if err := s.store.WithTx(ctx, cleanTID, func(repos store.Repos) error {
 		cur, curErr := repos.Sessions.GetSession(ctx, sid)
 		mergedMeta := make(map[string]any, len(in.BaseMetadata)+1)
 		maps.Copy(mergedMeta, in.BaseMetadata)
@@ -267,7 +283,8 @@ func (s *InteractiveSessionService) RecordCheckpoint(
 	sessionID string,
 	in SessionCheckpointInput,
 ) (domain.Session, domain.SessionEvent, error) {
-	if err := s.checkStore(); err != nil {
+	cleanTID, err := s.checkTenantStore(tenantID)
+	if err != nil {
 		return domain.Session{}, domain.SessionEvent{}, err
 	}
 	sid := strings.TrimSpace(sessionID)
@@ -287,7 +304,7 @@ func (s *InteractiveSessionService) RecordCheckpoint(
 		updated domain.Session
 		ckptEv  domain.SessionEvent
 	)
-	if err := s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+	if err := s.store.WithTx(ctx, cleanTID, func(repos store.Repos) error {
 		var txErr error
 		updated, txErr = repos.Sessions.UpdateSession(ctx, sid, patch)
 		if txErr != nil {
@@ -316,11 +333,12 @@ func (s *InteractiveSessionService) RecordCheckpoint(
 
 // MarkSessionResuming transitions a session's status to resuming.
 func (s *InteractiveSessionService) MarkSessionResuming(ctx context.Context, tenantID domain.TenantID, sessionID string) error {
-	if err := s.checkStore(); err != nil {
+	cleanTID, err := s.checkTenantStore(tenantID)
+	if err != nil {
 		return err
 	}
 	resuming := domain.SessionStatusResuming
-	return s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+	return s.store.WithTx(ctx, cleanTID, func(repos store.Repos) error {
 		_, err := repos.Sessions.UpdateSession(ctx, strings.TrimSpace(sessionID), store.InteractiveSessionUpdate{
 			Status: &resuming,
 		})
@@ -331,11 +349,12 @@ func (s *InteractiveSessionService) MarkSessionResuming(ctx context.Context, ten
 // RevertSessionHibernated transitions a session back to hibernated after a
 // failed resume attempt.
 func (s *InteractiveSessionService) RevertSessionHibernated(ctx context.Context, tenantID domain.TenantID, sessionID string) error {
-	if err := s.checkStore(); err != nil {
+	cleanTID, err := s.checkTenantStore(tenantID)
+	if err != nil {
 		return err
 	}
 	hib := domain.SessionStatusHibernated
-	return s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+	return s.store.WithTx(ctx, cleanTID, func(repos store.Repos) error {
 		_, err := repos.Sessions.UpdateSession(ctx, strings.TrimSpace(sessionID), store.InteractiveSessionUpdate{
 			Status: &hib,
 		})
@@ -362,7 +381,8 @@ func (s *InteractiveSessionService) RecordSessionResumed(
 	sessionID string,
 	in SessionResumeInput,
 ) (domain.Session, domain.SessionEvent, error) {
-	if err := s.checkStore(); err != nil {
+	cleanTID, err := s.checkTenantStore(tenantID)
+	if err != nil {
 		return domain.Session{}, domain.SessionEvent{}, err
 	}
 	sid := strings.TrimSpace(sessionID)
@@ -376,7 +396,7 @@ func (s *InteractiveSessionService) RecordSessionResumed(
 		updated  domain.Session
 		resumeEv domain.SessionEvent
 	)
-	if err := s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+	if err := s.store.WithTx(ctx, cleanTID, func(repos store.Repos) error {
 		var txErr error
 		updated, txErr = repos.Sessions.UpdateSession(ctx, sid, store.InteractiveSessionUpdate{
 			Status:        &running,
@@ -420,7 +440,8 @@ func (s *InteractiveSessionService) RecordSessionStopped(
 	tenantID domain.TenantID,
 	sessionID, checkpointRef, reason string,
 ) (domain.Session, domain.SessionEvent, error) {
-	if err := s.checkStore(); err != nil {
+	cleanTID, err := s.checkTenantStore(tenantID)
+	if err != nil {
 		return domain.Session{}, domain.SessionEvent{}, err
 	}
 	sid := strings.TrimSpace(sessionID)
@@ -431,7 +452,7 @@ func (s *InteractiveSessionService) RecordSessionStopped(
 		updated domain.Session
 		endedEv domain.SessionEvent
 	)
-	if err := s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+	if err := s.store.WithTx(ctx, cleanTID, func(repos store.Repos) error {
 		var txErr error
 		updated, txErr = repos.Sessions.UpdateSession(ctx, sid, store.InteractiveSessionUpdate{
 			Status:        &stopped,
@@ -466,11 +487,12 @@ func (s *InteractiveSessionService) RecordSessionStopped(
 
 // TouchActivity updates a session's last_activity_at timestamp.
 func (s *InteractiveSessionService) TouchActivity(ctx context.Context, tenantID domain.TenantID, sessionID string) (domain.Session, error) {
-	if err := s.checkStore(); err != nil {
+	cleanTID, err := s.checkTenantStore(tenantID)
+	if err != nil {
 		return domain.Session{}, err
 	}
 	var updated domain.Session
-	if err := s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+	if err := s.store.WithTx(ctx, cleanTID, func(repos store.Repos) error {
 		var err error
 		updated, err = repos.Sessions.UpdateSession(ctx, strings.TrimSpace(sessionID), store.InteractiveSessionUpdate{
 			TouchActivity: true,
@@ -490,12 +512,13 @@ func (s *InteractiveSessionService) TouchActivityAndAppendEvent(
 	sessionID, eventType string,
 	payload map[string]any,
 ) (domain.SessionEvent, error) {
-	if err := s.checkStore(); err != nil {
+	cleanTID, err := s.checkTenantStore(tenantID)
+	if err != nil {
 		return domain.SessionEvent{}, err
 	}
 	sid := strings.TrimSpace(sessionID)
 	var ev domain.SessionEvent
-	if err := s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+	if err := s.store.WithTx(ctx, cleanTID, func(repos store.Repos) error {
 		if _, err := repos.Sessions.UpdateSession(ctx, sid, store.InteractiveSessionUpdate{
 			TouchActivity: true,
 		}); err != nil {
@@ -542,13 +565,14 @@ func (s *InteractiveSessionService) RecordBrokerCallback(
 	sessionID string,
 	in BrokerCallbackInput,
 ) (BrokerCallbackOutcome, error) {
-	if err := s.checkStore(); err != nil {
+	cleanTID, err := s.checkTenantStore(tenantID)
+	if err != nil {
 		return BrokerCallbackOutcome{}, err
 	}
 	sid := strings.TrimSpace(sessionID)
 	state := strings.ToLower(strings.TrimSpace(in.State))
 	var out BrokerCallbackOutcome
-	if err := s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+	if err := s.store.WithTx(ctx, cleanTID, func(repos store.Repos) error {
 		sess, getErr := repos.Sessions.GetSession(ctx, sid)
 		if getErr != nil {
 			return getErr
@@ -662,12 +686,13 @@ func (s *InteractiveSessionService) RecordGrant(
 	tenantID domain.TenantID,
 	in RecordSessionGrantInput,
 ) (RecordSessionGrantOutcome, error) {
-	if err := s.checkStore(); err != nil {
+	cleanTID, err := s.checkTenantStore(tenantID)
+	if err != nil {
 		return RecordSessionGrantOutcome{}, err
 	}
 	sid := in.SessionID.String()
 	var out RecordSessionGrantOutcome
-	if err := s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+	if err := s.store.WithTx(ctx, cleanTID, func(repos store.Repos) error {
 		var txErr error
 		out.Grant, txErr = repos.Sessions.RecordSessionGrant(ctx, domain.SessionGrant{
 			SessionID: in.SessionID,
@@ -742,11 +767,12 @@ func (s *InteractiveSessionService) ListActiveGrants(
 	sessionID string,
 	now time.Time,
 ) ([]domain.SessionGrant, error) {
-	if err := s.checkStore(); err != nil {
+	cleanTID, err := s.checkTenantStore(tenantID)
+	if err != nil {
 		return nil, err
 	}
 	var grants []domain.SessionGrant
-	if err := s.store.Read(ctx, tenantID, func(repos store.Repos) error {
+	if err := s.store.Read(ctx, cleanTID, func(repos store.Repos) error {
 		var err error
 		grants, err = repos.Sessions.ListSessionGrants(ctx, strings.TrimSpace(sessionID), true, now)
 		return err
@@ -762,13 +788,14 @@ func (s *InteractiveSessionService) UpdateSessionModel(
 	tenantID domain.TenantID,
 	sessionID, model, provider string,
 ) (domain.Session, error) {
-	if err := s.checkStore(); err != nil {
+	cleanTID, err := s.checkTenantStore(tenantID)
+	if err != nil {
 		return domain.Session{}, err
 	}
 	m := model
 	p := provider
 	var updated domain.Session
-	if err := s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+	if err := s.store.WithTx(ctx, cleanTID, func(repos store.Repos) error {
 		var err error
 		updated, err = repos.Sessions.UpdateSession(ctx, strings.TrimSpace(sessionID), store.InteractiveSessionUpdate{
 			Model:         &m,
@@ -789,12 +816,13 @@ func (s *InteractiveSessionService) UpdateSessionIdleTimeout(
 	sessionID string,
 	idleTimeoutSeconds int,
 ) (domain.Session, error) {
-	if err := s.checkStore(); err != nil {
+	cleanTID, err := s.checkTenantStore(tenantID)
+	if err != nil {
 		return domain.Session{}, err
 	}
 	secs := idleTimeoutSeconds
 	var updated domain.Session
-	if err := s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+	if err := s.store.WithTx(ctx, cleanTID, func(repos store.Repos) error {
 		var err error
 		updated, err = repos.Sessions.UpdateSession(ctx, strings.TrimSpace(sessionID), store.InteractiveSessionUpdate{
 			IdleTimeoutSeconds: &secs,
@@ -814,11 +842,12 @@ func (s *InteractiveSessionService) AppendSessionEvent(
 	sessionID, eventType string,
 	payload map[string]any,
 ) (domain.SessionEvent, error) {
-	if err := s.checkStore(); err != nil {
+	cleanTID, err := s.checkTenantStore(tenantID)
+	if err != nil {
 		return domain.SessionEvent{}, err
 	}
 	var ev domain.SessionEvent
-	if err := s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+	if err := s.store.WithTx(ctx, cleanTID, func(repos store.Repos) error {
 		var err error
 		ev, err = repos.Sessions.AppendSessionEvent(ctx, strings.TrimSpace(sessionID), eventType, payload)
 		return err
@@ -836,11 +865,12 @@ func (s *InteractiveSessionService) ListSessionEvents(
 	afterSeq int64,
 	limit int,
 ) ([]domain.SessionEvent, error) {
-	if err := s.checkStore(); err != nil {
+	cleanTID, err := s.checkTenantStore(tenantID)
+	if err != nil {
 		return nil, err
 	}
 	var events []domain.SessionEvent
-	if err := s.store.Read(ctx, tenantID, func(repos store.Repos) error {
+	if err := s.store.Read(ctx, cleanTID, func(repos store.Repos) error {
 		var err error
 		events, err = repos.Sessions.ListSessionEvents(ctx, strings.TrimSpace(sessionID), afterSeq, limit)
 		return err
@@ -882,7 +912,8 @@ func (s *InteractiveSessionService) RecordEscalation(
 	sessionID string,
 	in SessionEscalationInput,
 ) (SessionEscalationOutcome, error) {
-	if err := s.checkStore(); err != nil {
+	cleanTID, err := s.checkTenantStore(tenantID)
+	if err != nil {
 		return SessionEscalationOutcome{}, err
 	}
 	sid := strings.TrimSpace(sessionID)
@@ -916,7 +947,7 @@ func (s *InteractiveSessionService) RecordEscalation(
 	}
 
 	var out SessionEscalationOutcome
-	if err := s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+	if err := s.store.WithTx(ctx, cleanTID, func(repos store.Repos) error {
 		var txErr error
 		out.Session, txErr = repos.Sessions.GetSession(ctx, sid)
 		if txErr != nil {
@@ -958,7 +989,7 @@ func (s *InteractiveSessionService) RecordEscalation(
 			item    domain.AttentionItem
 			created bool
 		)
-		aerr := s.escalations.WithTx(ctx, tenantID, func(repos store.Repos) error {
+		aerr := s.escalations.WithTx(ctx, cleanTID, func(repos store.Repos) error {
 			var txErr error
 			item, created, txErr = repos.Execution.CreateAttentionItem(ctx, buildAttentionItem(out.Session, out.Event.Seq))
 			return txErr
@@ -983,11 +1014,12 @@ func (s *InteractiveSessionService) ListIdleSessions(
 	tenantID domain.TenantID,
 	now time.Time,
 ) ([]domain.Session, error) {
-	if err := s.checkStore(); err != nil {
+	cleanTID, err := s.checkTenantStore(tenantID)
+	if err != nil {
 		return nil, err
 	}
 	var idleRows []domain.Session
-	if err := s.store.Read(ctx, tenantID, func(repos store.Repos) error {
+	if err := s.store.Read(ctx, cleanTID, func(repos store.Repos) error {
 		var err error
 		idleRows, err = repos.Sessions.ListIdleSessions(ctx, now)
 		return err
@@ -1004,7 +1036,8 @@ func (s *InteractiveSessionService) RecordIdleHibernated(
 	tenantID domain.TenantID,
 	sessionID, checkpointRef string,
 ) (domain.Session, domain.SessionEvent, error) {
-	if err := s.checkStore(); err != nil {
+	cleanTID, err := s.checkTenantStore(tenantID)
+	if err != nil {
 		return domain.Session{}, domain.SessionEvent{}, err
 	}
 	sid := strings.TrimSpace(sessionID)
@@ -1015,7 +1048,7 @@ func (s *InteractiveSessionService) RecordIdleHibernated(
 		updated domain.Session
 		hibEv   domain.SessionEvent
 	)
-	if err := s.store.WithTx(ctx, tenantID, func(repos store.Repos) error {
+	if err := s.store.WithTx(ctx, cleanTID, func(repos store.Repos) error {
 		var txErr error
 		updated, txErr = repos.Sessions.UpdateSession(ctx, sid, store.InteractiveSessionUpdate{
 			Status:        &hibStatus,
