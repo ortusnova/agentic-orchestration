@@ -25,12 +25,63 @@ func TestNewProviderValidation(t *testing.T) {
 	if _, err := NewProvider(domain.ForgeKindGitHub, "ftp://api.github.com", "", nil); err == nil {
 		t.Fatal("expected error for non-http(s) base URL")
 	}
+	for _, badURL := range []string{
+		"https://user:pass@api.github.com",
+		"https:///missing-host",
+		"https://api.github.com/path#frag",
+	} {
+		if _, err := NewProvider(domain.ForgeKindGitHub, badURL, "", nil); err == nil {
+			t.Fatalf("expected error for invalid base URL %q", badURL)
+		}
+	}
 	gh, err := NewProvider(domain.ForgeKindGitHub, "", "tok", nil)
 	if err != nil {
 		t.Fatalf("NewProvider(github, default URL): %v", err)
 	}
 	if gh.Kind() != domain.ForgeKindGitHub {
 		t.Fatalf("Kind() = %q, want github", gh.Kind())
+	}
+}
+
+func TestForgeSSRFAndCrossOriginRedirectBlocked(t *testing.T) {
+	var evilHits int
+	evil := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		evilHits++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer evil.Close()
+
+	// 1. Default client (nil) rejects loopback and metadata SSRF destinations fail-closed.
+	ghLoop, err := NewGitHubProvider(evil.URL, "gh-tok", nil)
+	if err != nil {
+		t.Fatalf("NewGitHubProvider loopback URL: %v", err)
+	}
+	if _, err := ghLoop.PullsSince(context.Background(), "acme/app", ""); err == nil {
+		t.Fatal("expected default GitHubProvider to block loopback SSRF")
+	}
+	ghMeta, err := NewGitHubProvider("http://169.254.169.254", "gh-tok", nil)
+	if err != nil {
+		t.Fatalf("NewGitHubProvider metadata URL: %v", err)
+	}
+	if _, err := ghMeta.PullsSince(context.Background(), "acme/app", ""); err == nil {
+		t.Fatal("expected default GitHubProvider to block metadata SSRF")
+	}
+
+	// 2. Cross-origin redirect is blocked even when caller provides an httptest client.
+	redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, evil.URL+"/steal", http.StatusFound)
+	}))
+	defer redir.Close()
+
+	ghRedir, err := NewGitHubProvider(redir.URL, "gh-secret", redir.Client())
+	if err != nil {
+		t.Fatalf("NewGitHubProvider redirector: %v", err)
+	}
+	if _, err := ghRedir.PullsSince(context.Background(), "acme/app", ""); err == nil {
+		t.Fatal("expected cross-origin redirect to be rejected")
+	}
+	if evilHits != 0 {
+		t.Fatalf("evil redirect target received %d hits, want 0", evilHits)
 	}
 }
 

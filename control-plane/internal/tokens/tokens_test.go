@@ -318,10 +318,26 @@ func TestGitHubAppMinterAndForgeHydration(t *testing.T) {
 		InstallationID: 98765,
 		PrivateKeyPEM:  keyPEM,
 		BaseURL:        fakeGH.URL,
+		HTTPClient:     fakeGH.Client(),
 		Now:            func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	// Default minter (without test HTTPClient) blocks loopback and metadata SSRF targets.
+	ssrfMinter, err := NewGitHubAppMinter(GitHubAppConfig{
+		AppID:          "12345",
+		InstallationID: 98765,
+		PrivateKeyPEM:  keyPEM,
+		BaseURL:        fakeGH.URL,
+		Now:            func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ssrfMinter.MintRepositoryToken(t.Context(), ForgeRepoGrant{Repository: "acme/app", Access: ForgeAccessRead}); err == nil {
+		t.Fatal("expected default GitHubAppMinter to block loopback SSRF target")
 	}
 
 	svc, err := NewService(Config{

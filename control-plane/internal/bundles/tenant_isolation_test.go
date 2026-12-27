@@ -91,6 +91,7 @@ func TestLocalStoreAndS3StoreTenantPrefixIsolationAndFailClosed(t *testing.T) {
 		AccessKeyID:     "ak",
 		SecretAccessKey: "sk",
 		RequireTenant:   true,
+		HTTPClient:      s3Srv.Client(),
 	})
 	if err != nil {
 		t.Fatalf("NewS3Store: %v", err)

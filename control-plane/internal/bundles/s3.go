@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
 )
 
 const (
@@ -105,7 +107,18 @@ func NewS3Store(cfg S3StoreConfig) (*S3Store, error) {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 2 * time.Minute}
+		client = httpx.NewOutboundClient(httpx.OutboundPolicy{
+			Timeout:              2 * time.Minute,
+			AllowPrivateNetworks: true,
+			AllowLoopback:        false,
+			RedirectMode:         httpx.RedirectReject,
+		})
+	} else {
+		cloned := *client
+		if cloned.CheckRedirect == nil {
+			cloned.CheckRedirect = httpx.RejectRedirect
+		}
+		client = &cloned
 	}
 	nowFn := cfg.Now
 	if nowFn == nil {

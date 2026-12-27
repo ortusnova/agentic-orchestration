@@ -188,6 +188,7 @@ func TestOpenObserveRO_MCPFlowAndTools(t *testing.T) {
 		TracesStream:  "factory_traces",
 		Token:         ooToken,
 		Authenticator: auth.authenticator(),
+		HTTPClient:    fakeOO.Client(),
 	})
 	if err != nil {
 		t.Fatalf("NewOpenObserveServer: %v", err)
@@ -465,6 +466,7 @@ func TestOpenObserveRO_TruncationTimeoutAndUnconfigured(t *testing.T) {
 		BaseURL:          bigOO.URL,
 		MaxResponseBytes: maxBytes,
 		Authenticator:    auth.authenticator(),
+		HTTPClient:       bigOO.Client(),
 	})
 	if err != nil {
 		t.Fatalf("NewOpenObserveServer: %v", err)
@@ -503,6 +505,7 @@ func TestOpenObserveRO_TruncationTimeoutAndUnconfigured(t *testing.T) {
 		BaseURL:        slowOO.URL,
 		RequestTimeout: 80 * time.Millisecond,
 		Authenticator:  auth.authenticator(),
+		HTTPClient:     slowOO.Client(),
 	})
 	if err != nil {
 		t.Fatalf("NewOpenObserveServer slow: %v", err)
@@ -565,6 +568,7 @@ func TestOpenObserveRO_TruncationTimeoutAndUnconfigured(t *testing.T) {
 	prefixedSrv, err := NewOpenObserveServer(OpenObserveConfig{
 		BaseURL:       prefixedOO.URL + "/openobserve",
 		Authenticator: auth.authenticator(),
+		HTTPClient:    prefixedOO.Client(),
 	})
 	if err != nil {
 		t.Fatalf("NewOpenObserveServer prefixed: %v", err)

@@ -124,6 +124,7 @@ func TestOpenObserveMultiTenantIsolationAllTools(t *testing.T) {
 		TenantOrgs:          map[string][]string{"acme": {"acme-org"}, "beta": {"beta-org"}},
 		TenantStreams:       map[string][]string{"acme": {"acme-logs"}, "beta": {"beta-logs"}},
 		Authenticator:       auth,
+		HTTPClient:          ooSrv.Client(),
 	})
 	if err != nil {
 		t.Fatalf("NewOpenObserveServer configured: %v", err)
@@ -213,6 +214,7 @@ func TestOpenObserveSharedOrgSQLAndPromQLBypassDefense(t *testing.T) {
 		MultiTenant:         true,
 		EnforceTenantFilter: true,
 		Authenticator:       auth,
+		HTTPClient:          ooSrv.Client(),
 	})
 	if err != nil {
 		t.Fatalf("NewOpenObserveServer shared-org: %v", err)
@@ -397,6 +399,7 @@ func TestClusterROMultiTenantNamespaceIsolationAllTools(t *testing.T) {
 		MultiTenant:      true,
 		TenantNamespaces: map[string][]string{"acme": {"ns-acme"}},
 		Authenticator:    auth,
+		HTTPClient:       k8sSrv.Client(),
 	})
 	if err != nil {
 		t.Fatalf("NewClusterServer: %v", err)
@@ -513,6 +516,7 @@ func TestFactoryStateMultiTenantIsolationAll7Tools(t *testing.T) {
 			mu.Unlock()
 			return map[string]any{"tenant_id": tenantID, "usd": 1.25}, nil
 		},
+		HTTPClient: forgeSrv.Client(),
 	})
 	if err != nil {
 		t.Fatalf("NewFactoryStateServer: %v", err)

@@ -136,6 +136,7 @@ func TestClusterRO_MCPFlowAndAllTools(t *testing.T) {
 		Token:            k8sToken,
 		DefaultNamespace: "factory",
 		Authenticator:    auth.authenticator(),
+		HTTPClient:       fakeK8s.Client(),
 	})
 	if err != nil {
 		t.Fatalf("NewClusterServer: %v", err)
@@ -402,6 +403,7 @@ func TestClusterRO_LogTruncationTLSCAAndUnconfigured(t *testing.T) {
 		DefaultNamespace: "default",
 		MaxResponseBytes: maxBytes,
 		Authenticator:    auth.authenticator(),
+		allowLoopback:    true,
 	})
 	if err != nil {
 		t.Fatalf("NewClusterServer TLS: %v", err)

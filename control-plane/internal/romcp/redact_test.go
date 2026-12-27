@@ -152,6 +152,7 @@ func TestReadOnlyMCP_CrossOriginRedirectAndNotificationForbidden(t *testing.T) {
 		BaseURL:       redirector.URL,
 		Token:         "oo-redirect-secret",
 		Authenticator: auth.authenticator(),
+		HTTPClient:    redirector.Client(),
 	})
 	if err != nil {
 		t.Fatalf("NewOpenObserveServer: %v", err)
@@ -169,6 +170,27 @@ func TestReadOnlyMCP_CrossOriginRedirectAndNotificationForbidden(t *testing.T) {
 	}
 	if targetHits.Load() != 0 {
 		t.Fatalf("cross-origin redirect target hit %d times, want 0", targetHits.Load())
+	}
+
+	// Default transport (no HTTPClient override) blocks loopback SSRF targets.
+	ssrfSrv, err := NewOpenObserveServer(OpenObserveConfig{
+		BaseURL:       otherHost.URL,
+		Authenticator: auth.authenticator(),
+	})
+	if err != nil {
+		t.Fatalf("NewOpenObserveServer SSRF: %v", err)
+	}
+	_, ssrfRPC := doMCPRequest(t, ssrfSrv, http.MethodPost, "/mcp/ro/openobserve-ro", "p1", "valid-mcp-token", map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "list_alerts", "arguments": map[string]any{}},
+	})
+	if _, _, isErr := decodeToolResult(t, ssrfRPC); !isErr {
+		t.Fatal("expected default OpenObserveServer transport to block loopback SSRF")
+	}
+	if targetHits.Load() != 0 {
+		t.Fatalf("SSRF loopback target hit %d times, want 0", targetHits.Load())
 	}
 
 	// Notification-style tools/call (no "id") for a forbidden action must still fail closed with 403.

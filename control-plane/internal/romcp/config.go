@@ -6,13 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
 )
 
 // DefaultRoutePrefix is the URL path prefix under which read-only MCP servers
@@ -310,17 +311,8 @@ func splitNonEmpty(p string) []string {
 // GitHub repositories) while refusing cross-host, scheme-downgrading, or
 // credential-bearing redirects fail-closed to prevent SSRF and secret leakage.
 func sameOriginCheckRedirect(req *http.Request, via []*http.Request) error {
-	if len(via) >= 5 {
-		return fmt.Errorf("%w: too many upstream redirects", ErrForbidden)
-	}
-	if req.URL == nil || (req.URL.Scheme != "http" && req.URL.Scheme != "https") || req.URL.User != nil {
-		return fmt.Errorf("%w: unsafe upstream redirect target", ErrForbidden)
-	}
-	if len(via) > 0 && via[0].URL != nil {
-		orig := via[0].URL
-		if !strings.EqualFold(req.URL.Scheme, orig.Scheme) || !strings.EqualFold(req.URL.Host, orig.Host) {
-			return fmt.Errorf("%w: cross-origin upstream redirect to %s is forbidden", ErrForbidden, req.URL.Host)
-		}
+	if err := httpx.SameOriginCheckRedirect(5)(req, via); err != nil {
+		return fmt.Errorf("%w: %w", ErrForbidden, err)
 	}
 	return nil
 }
@@ -328,16 +320,15 @@ func sameOriginCheckRedirect(req *http.Request, via []*http.Request) error {
 var defaultROTransport = newDefaultTransport()
 
 func newDefaultTransport() *http.Transport {
-	return &http.Transport{
-		Proxy: http.ProxyFromEnvironment,
-		DialContext: (&net.Dialer{
-			Timeout:   30 * time.Second,
-			KeepAlive: 30 * time.Second,
-		}).DialContext,
-		ForceAttemptHTTP2:     true,
-		MaxIdleConns:          100,
-		IdleConnTimeout:       90 * time.Second,
+	return httpx.NewOutboundTransport(httpx.OutboundPolicy{
+		AllowPrivateNetworks:  true,
+		AllowLoopback:         false,
+		ProxyFromEnv:          true,
+		DialTimeout:           30 * time.Second,
+		KeepAlive:             30 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
+		IdleConnTimeout:       90 * time.Second,
 		ExpectContinueTimeout: 1 * time.Second,
-	}
+		MaxIdleConns:          100,
+	})
 }

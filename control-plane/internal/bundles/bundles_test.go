@@ -216,10 +216,37 @@ func TestS3StoreSigV4PutGetHeadDelete(t *testing.T) {
 		AccessKeyID:     "AKIAFAKE",
 		SecretAccessKey: "SECRETFAKE",
 		MaxBytes:        1024,
+		HTTPClient:      fakeS3.Client(),
 		Now:             func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	// Default S3Store (without test HTTPClient) blocks loopback and metadata SSRF targets.
+	ssrfStore, err := NewS3Store(S3StoreConfig{
+		Endpoint:        fakeS3.URL,
+		Bucket:          "factory-artifacts",
+		AccessKeyID:     "AKIAFAKE",
+		SecretAccessKey: "SECRETFAKE",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ssrfStore.Head(t.Context(), NamespaceCheckpoints, "sess-1/ckpt-a"); err == nil {
+		t.Fatal("expected default S3Store to block loopback SSRF target")
+	}
+	metaStore, err := NewS3Store(S3StoreConfig{
+		Endpoint:        "http://169.254.169.254",
+		Bucket:          "latest",
+		AccessKeyID:     "AKIAFAKE",
+		SecretAccessKey: "SECRETFAKE",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := metaStore.Head(t.Context(), NamespaceCheckpoints, "meta-data"); err == nil {
+		t.Fatal("expected default S3Store to block cloud metadata SSRF target")
 	}
 
 	data := []byte("checkpoint-tarball-bytes")

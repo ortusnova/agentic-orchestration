@@ -176,6 +176,7 @@ func TestFactoryState_AllSevenToolsWithFakeBackends(t *testing.T) {
 			HatchetToken:     hatchetToken,
 			EgressUsageURL:   fakeUsage.URL,
 			EgressUsageToken: usageToken,
+			HTTPClient:       fakeForgejo.Client(),
 		},
 	})
 	if err != nil {
@@ -362,6 +363,7 @@ func TestFactoryState_GitHubHTTPPlanningStoreAndUnconfiguredDegradation(t *testi
 			return map[string]any{"job": job, "total_tokens": 500, "cost_usd": 0.01}, nil
 		},
 		Authenticator: auth.authenticator(),
+		HTTPClient:    fakeGH.Client(),
 	})
 	if err != nil {
 		t.Fatalf("NewFactoryStateServer: %v", err)

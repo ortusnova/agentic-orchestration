@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
 )
 
 // ServerNameCluster is the canonical MCP server name for read-only Kubernetes cluster tools.
@@ -36,6 +38,7 @@ type ClusterConfig struct {
 	DefaultTenantID  string `json:"-"`
 	Logger           *slog.Logger
 	HTTPClient       *http.Client
+	allowLoopback    bool
 }
 
 type clusterClient struct {
@@ -236,12 +239,21 @@ func NewClusterServer(cfg ClusterConfig) (*Server, error) {
 		if !pool.AppendCertsFromPEM(pemBytes) {
 			return nil, fmt.Errorf("kubernetes ca_file %q: no valid PEM certificates", cfg.CAFile)
 		}
-		tr := newDefaultTransport()
-		tr.TLSClientConfig = &tls.Config{
-			MinVersion: tls.VersionTLS12,
-			RootCAs:    pool,
-		}
-		baseTransport = tr
+		baseTransport = httpx.NewOutboundTransport(httpx.OutboundPolicy{
+			AllowPrivateNetworks:  true,
+			AllowLoopback:         cfg.allowLoopback,
+			ProxyFromEnv:          true,
+			DialTimeout:           30 * time.Second,
+			KeepAlive:             30 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			IdleConnTimeout:       90 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+			MaxIdleConns:          100,
+			TLSConfig: &tls.Config{
+				MinVersion: tls.VersionTLS12,
+				RootCAs:    pool,
+			},
+		})
 	}
 
 	httpClient := &http.Client{

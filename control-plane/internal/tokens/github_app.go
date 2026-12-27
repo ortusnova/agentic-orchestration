@@ -20,6 +20,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
 )
 
 const (
@@ -105,14 +107,25 @@ func NewGitHubAppMinter(cfg GitHubAppConfig) (*GitHubAppMinter, error) {
 	if rawBase == "" {
 		rawBase = DefaultGitHubAPIBaseURL
 	}
-	baseURL, err := url.Parse(rawBase)
-	if err != nil || (baseURL.Scheme != "http" && baseURL.Scheme != "https") || baseURL.Host == "" || baseURL.User != nil {
-		return nil, fmt.Errorf("tokens: invalid github base_url %q", rawBase)
+	baseURL, err := httpx.ValidateOutboundURL(rawBase, true)
+	if err != nil {
+		return nil, fmt.Errorf("tokens: invalid github base_url %q: %w", rawBase, err)
 	}
 
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 15 * time.Second}
+		client = httpx.NewOutboundClient(httpx.OutboundPolicy{
+			Timeout:              15 * time.Second,
+			AllowPrivateNetworks: httpx.IsClusterInternalHost(baseURL.Hostname()),
+			AllowLoopback:        false,
+			RedirectMode:         httpx.RedirectReject,
+		})
+	} else {
+		cloned := *client
+		if cloned.CheckRedirect == nil {
+			cloned.CheckRedirect = httpx.RejectRedirect
+		}
+		client = &cloned
 	}
 	nowFn := cfg.Now
 	if nowFn == nil {
