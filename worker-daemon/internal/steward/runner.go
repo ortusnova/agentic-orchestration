@@ -27,6 +27,7 @@ import (
 	events "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/events/contracts"
 	v1 "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/v1"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hostinfo"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/releasesteward"
 )
 
@@ -559,7 +560,7 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 			Now:         deps.Clock,
 		}
 
-		idHdr := firstNonEmptyStr(wfCfg.ControlPlaneIdentity, defaultWorkerIdentityHeader)
+		idHdr := firstNonEmptyStr(wfCfg.ControlPlaneIdentity, protocol.DefaultIdentityHeader)
 		ooClient := deps.OpsOpenObserve
 		if ooClient == nil && wfCfg.OpenObserve.URL != "" {
 			ep := wfCfg.OpenObserve
@@ -667,7 +668,7 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 			rsCfg.CanaryAutoPromote.ProtectedPaths = append(slices.Clone(rsCfg.CanaryAutoPromote.ProtectedPaths), protectedPaths...)
 			slices.Sort(rsCfg.CanaryAutoPromote.ProtectedPaths)
 			rsCfg.CanaryAutoPromote.ProtectedPaths = slices.Compact(rsCfg.CanaryAutoPromote.ProtectedPaths)
-			rsIdentityHdr := firstNonEmptyStr(wfCfg.ControlPlaneIdentity, defaultWorkerIdentityHeader)
+			rsIdentityHdr := firstNonEmptyStr(wfCfg.ControlPlaneIdentity, protocol.DefaultIdentityHeader)
 			if rsCfg.FactoryState.URL != "" {
 				if rsCfg.FactoryState.TokenFile == "" {
 					rsCfg.FactoryState.TokenFile = firstNonEmptyStr(wfCfg.FactoryState.TokenFile, wfCfg.ControlPlane.TokenFile)
@@ -763,7 +764,7 @@ func NewRunner(cfg RunnerConfig, deps RunnerDependencies) (*Runner, error) {
 			}
 		}
 	}
-	roIdentityHdr := firstNonEmptyStr(wfCfg.ControlPlaneIdentity, defaultWorkerIdentityHeader)
+	roIdentityHdr := firstNonEmptyStr(wfCfg.ControlPlaneIdentity, protocol.DefaultIdentityHeader)
 	fsReader := deps.FactoryState
 	if (specEnabled || plannerEnabled) && fsReader == nil && wfCfg.FactoryState.URL != "" {
 		fsReader = &HTTPFactoryStateClient{
@@ -1365,17 +1366,24 @@ func (c *httpMCPCaller) CallTool(ctx context.Context, server, tool string, args 
 		return synthetic, nil
 	}
 
-	tok, err := resolveBearerToken("", c.endpoint.TokenFile)
-	if err != nil {
-		return nil, fmt.Errorf("steward: read %s token_file: %w", server, err)
-	}
 	hc := c.http
 	if hc == nil {
 		hc = &http.Client{Timeout: timeout}
 	}
-	res, err := callJSONRPCMCPTool(reqCtx, hc, c.endpoint.URL, tok, c.identityHeader, c.workerID, wireTool, wireArgs)
+	mc := &cp.MCPClient{
+		Endpoint:       c.endpoint.URL,
+		TokenFile:      c.endpoint.TokenFile,
+		IdentityHeader: c.identityHeader,
+		WorkerID:       c.workerID,
+		Timeout:        timeout,
+		HTTP:           hc,
+	}
+	res, err := mc.CallToolRaw(reqCtx, wireTool, wireArgs)
 	if err != nil {
 		return nil, fmt.Errorf("steward: mcp %s/%s: %w", server, wireTool, err)
+	}
+	if len(res) == 0 {
+		return json.RawMessage("{}"), nil
 	}
 	return res, nil
 }

@@ -19,6 +19,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	events "github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchetprotocol/engine/events/contracts"
 )
 
@@ -243,95 +245,22 @@ func isReadOnlyMCPEndpoint(rawURL string) bool {
 	return strings.Contains(strings.TrimSpace(rawURL), "/mcp/ro/")
 }
 
-const defaultWorkerIdentityHeader = "X-AO-Worker-Identity"
-
 func callJSONRPCMCPTool(ctx context.Context, client *http.Client, endpoint, token, identityHeader, workerID, tool string, args any) (json.RawMessage, error) {
-	body, err := json.Marshal(map[string]any{
-		"jsonrpc": "2.0",
-		"id":      1,
-		"method":  "tools/call",
-		"params": map[string]any{
-			"name":      tool,
-			"arguments": args,
-		},
-	})
+	mc := &cp.MCPClient{
+		Endpoint:       endpoint,
+		BearerToken:    secret.New(token),
+		IdentityHeader: identityHeader,
+		WorkerID:       workerID,
+		HTTP:           client,
+	}
+	raw, err := mc.CallToolRaw(ctx, tool, args)
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimRight(endpoint, "/"), bytes.NewReader(body))
-	if err != nil {
-		return nil, err
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return json.RawMessage("{}"), nil
 	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json, text/event-stream")
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	if wid := strings.TrimSpace(workerID); wid != "" {
-		idHdr := strings.TrimSpace(identityHeader)
-		if idHdr == "" {
-			idHdr = defaultWorkerIdentityHeader
-		}
-		req.Header.Set(idHdr, wid)
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(respBody)))
-	}
-	return unwrapMCPJSONRPCResult(respBody)
-}
-
-func unwrapMCPJSONRPCResult(respBody []byte) (json.RawMessage, error) {
-	var rpc struct {
-		Result json.RawMessage `json:"result"`
-		Error  *struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	if json.Unmarshal(respBody, &rpc) == nil {
-		if rpc.Error != nil {
-			return nil, fmt.Errorf("mcp error %d: %s", rpc.Error.Code, rpc.Error.Message)
-		}
-		if len(bytes.TrimSpace(rpc.Result)) == 0 {
-			return json.RawMessage("{}"), nil
-		}
-		var toolRes struct {
-			IsError           bool            `json:"isError,omitempty"`
-			StructuredContent json.RawMessage `json:"structuredContent,omitempty"`
-			Content           []struct {
-				Type string `json:"type"`
-				Text string `json:"text,omitempty"`
-			} `json:"content,omitempty"`
-		}
-		if err := json.Unmarshal(rpc.Result, &toolRes); err == nil {
-			if toolRes.IsError {
-				msg := "tool reported error"
-				if len(toolRes.Content) > 0 && strings.TrimSpace(toolRes.Content[0].Text) != "" {
-					msg = strings.TrimSpace(toolRes.Content[0].Text)
-				}
-				return nil, errors.New(msg)
-			}
-			if len(bytes.TrimSpace(toolRes.StructuredContent)) > 0 {
-				return toolRes.StructuredContent, nil
-			}
-			for _, block := range toolRes.Content {
-				if txt := strings.TrimSpace(block.Text); txt != "" && json.Valid([]byte(txt)) {
-					return json.RawMessage(txt), nil
-				}
-			}
-		}
-		return rpc.Result, nil
-	}
-	return json.RawMessage(respBody), nil
+	return raw, nil
 }
 
 // GitPlanningStore implements PlanningStore and PlanningStoreWriter over any

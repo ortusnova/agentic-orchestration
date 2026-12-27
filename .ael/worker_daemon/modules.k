@@ -12,6 +12,9 @@ ext.Module("worker_protocol") {
     title = "Worker Protocol & Config Leaf"
     statement = "Pure wire schema, config, hostinfo/PSI probes, and secret helpers shared by worker runtime and adapters."
     runtime = "in_process_go_package"
+    uses = [
+        ael.Use(ref.component("pkg_secret")) { purpose = "Store tokens in self-redacting secret.Secret values and scrub diagnostics with the shared Redactor." }
+    ]
     forbids = [
         ael.Forbid(ref.component("worker_sandbox")) { reason = "Protocol/config leaf layer must never import sandbox/workspace internals." }
         ael.Forbid(ref.component("worker_runtime")) { reason = "Protocol/config leaf layer must never import daemon scheduling loops." }
@@ -27,6 +30,7 @@ ext.Module("worker_sandbox") {
     runtime = "in_process_go_package"
     implements = [ref.interface("sandbox_runtime")]
     uses = [
+        ael.Use(ref.component("pkg_secret")) { purpose = "Hold sandbox tokens in self-redacting secret.Secret values and scrub error outputs." }
         ael.Use(ref.component("worker_protocol")) { purpose = "Read typed job specs, hostinfo, and secret handles." }
     ]
     forbids = [
@@ -44,6 +48,7 @@ ext.Module("worker_deliverables") {
     runtime = "in_process_go_package"
     preserves = [ref.invariant("cirehearsal_execution_logs_captured")]
     uses = [
+        ael.Use(ref.component("pkg_secret")) { purpose = "Store deliverable/steward credentials in secret.Secret and scrub diagnostics with the shared Redactor." }
         ael.Use(ref.component("workclass_policy")) { purpose = "Enforce canonical WorkClass gates, protected_paths, and security boundaries fail-closed." }
         ael.Use(ref.component("worker_protocol")) { purpose = "Read capability/protocol schemas and config." }
         ael.Use(ref.component("worker_sandbox")) { purpose = "Acquire, checkpoint, and release isolated sandboxes and workspaces." }
@@ -62,6 +67,7 @@ ext.Module("worker_runtime") {
     implements = [ref.interface("compute_fabric")]
     preserves = [ref.invariant("worker_capability_admission")]
     uses = [
+        ael.Use(ref.component("pkg_secret")) { purpose = "Handle worker credentials via self-redacting secret.Secret values." }
         ael.Use(ref.component("workclass_policy")) { purpose = "Share canonical WorkClass policy types across worker runtime and deliverables." }
         ael.Use(ref.component("worker_protocol")) { purpose = "Build live capability/pack/baseline declarations." }
         ael.Use(ref.component("worker_sandbox")) { purpose = "Run jobs inside smolvm or gVisor sandboxes." }

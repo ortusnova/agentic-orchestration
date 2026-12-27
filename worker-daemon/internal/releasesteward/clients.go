@@ -1,7 +1,6 @@
 package releasesteward
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,9 +10,9 @@ import (
 	"net/http"
 	"os"
 	"strings"
-	"sync/atomic"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 )
 
@@ -74,8 +73,8 @@ type FleetSCMClient interface {
 }
 
 // MCPClient speaks JSON-RPC 2.0 Streamable HTTP (`tools/call`) to an MCP
-// server. Credentials are never stored in memory or config; TokenFile is read
-// per request.
+// server via the shared cp.MCPClient. Credentials are never stored in memory
+// or config; TokenFile is read per request.
 type MCPClient struct {
 	Endpoint       string
 	TokenFile      string
@@ -83,8 +82,6 @@ type MCPClient struct {
 	WorkerID       string
 	HTTP           *http.Client
 	Timeout        time.Duration
-
-	nextID atomic.Int64
 }
 
 func newMCPClient(ep MCPEndpoint, httpClient *http.Client) *MCPClient {
@@ -98,187 +95,31 @@ func newMCPClient(ep MCPEndpoint, httpClient *http.Client) *MCPClient {
 	}
 }
 
-type jsonRPCRequest struct {
-	JSONRPC string `json:"jsonrpc"`
-	ID      int64  `json:"id"`
-	Method  string `json:"method"`
-	Params  any    `json:"params"`
-}
-
-type jsonRPCError struct {
-	Code    int    `json:"code"`
-	Message string `json:"message"`
-}
-
-type mcpContentBlock struct {
-	Type string `json:"type"`
-	Text string `json:"text,omitempty"`
-}
-
-type mcpToolResult struct {
-	Content           []mcpContentBlock `json:"content,omitempty"`
-	StructuredContent json.RawMessage   `json:"structuredContent,omitempty"`
-	IsError           bool              `json:"isError,omitempty"`
-}
-
-type jsonRPCResponse struct {
-	JSONRPC string          `json:"jsonrpc"`
-	ID      int64           `json:"id"`
-	Result  json.RawMessage `json:"result,omitempty"`
-	Error   *jsonRPCError   `json:"error,omitempty"`
-}
-
 // CallTool invokes a named MCP tool over JSON-RPC 2.0 and decodes the tool
 // payload into out (when non-nil).
 func (c *MCPClient) CallTool(ctx context.Context, tool string, args any, out any) error {
 	if c == nil || strings.TrimSpace(c.Endpoint) == "" {
 		return fmt.Errorf("release-steward: mcp endpoint is not configured for tool %q", tool)
 	}
-	timeout := c.Timeout
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
-	cctx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	body, err := json.Marshal(jsonRPCRequest{
-		JSONRPC: "2.0",
-		ID:      c.nextID.Add(1),
-		Method:  "tools/call",
-		Params: map[string]any{
-			"name":      tool,
-			"arguments": args,
-		},
-	})
-	if err != nil {
-		return fmt.Errorf("release-steward: encode mcp %s request: %w", tool, err)
-	}
-
-	req, err := http.NewRequestWithContext(cctx, http.MethodPost, c.Endpoint, bytes.NewReader(body))
-	if err != nil {
-		return fmt.Errorf("release-steward: build mcp %s request: %w", tool, err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json, text/event-stream")
-	if c.TokenFile != "" {
-		tok, terr := readTokenFile(c.TokenFile)
-		if terr != nil {
-			return fmt.Errorf("release-steward: read mcp token for %s: %w", tool, terr)
-		}
-		req.Header.Set("Authorization", "Bearer "+tok)
-	}
-	if wid := strings.TrimSpace(c.WorkerID); wid != "" {
-		idHdr := strings.TrimSpace(c.IdentityHeader)
-		if idHdr == "" {
-			idHdr = "X-AO-Worker-Identity"
-		}
-		req.Header.Set(idHdr, wid)
-	}
-
 	httpClient := c.HTTP
 	if httpClient == nil {
 		httpClient = defaultReleaseHTTPClient
 	}
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("release-steward: mcp %s: %s", tool, hatchet.Redact(err.Error()))
+	client := &cp.MCPClient{
+		Endpoint:       c.Endpoint,
+		TokenFile:      c.TokenFile,
+		IdentityHeader: c.IdentityHeader,
+		WorkerID:       c.WorkerID,
+		Timeout:        c.Timeout,
+		HTTP:           httpClient,
 	}
-	defer func() { _ = resp.Body.Close() }()
-
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	if err != nil {
-		return fmt.Errorf("release-steward: read mcp %s response: %w", tool, err)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("release-steward: mcp %s HTTP %d: %s", tool, resp.StatusCode, hatchet.Redact(strings.TrimSpace(string(raw))))
-	}
-	if len(bytes.TrimSpace(raw)) == 0 {
-		return fmt.Errorf("release-steward: mcp %s: %w", tool, errEmptyResponse)
-	}
-
-	payload := raw
-	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
-		extracted, ok := extractSSEJSONPayload(raw)
-		if !ok {
-			return fmt.Errorf("release-steward: decode mcp %s sse response: no JSON data event", tool)
+	if err := client.CallTool(ctx, tool, args, out); err != nil {
+		if errors.Is(err, cp.ErrMCPEmptyResponse) {
+			return fmt.Errorf("release-steward: mcp %s: %w", tool, errEmptyResponse)
 		}
-		payload = extracted
-	}
-
-	var rpcResp jsonRPCResponse
-	if err := json.Unmarshal(payload, &rpcResp); err != nil {
-		return fmt.Errorf("release-steward: decode mcp %s rpc response: %w", tool, err)
-	}
-	if rpcResp.Error != nil {
-		return fmt.Errorf("release-steward: mcp %s error %d: %s", tool, rpcResp.Error.Code, hatchet.Redact(rpcResp.Error.Message))
-	}
-
-	var toolRes mcpToolResult
-	hasToolRes := len(bytes.TrimSpace(rpcResp.Result)) > 0 &&
-		json.Unmarshal(rpcResp.Result, &toolRes) == nil &&
-		(toolRes.IsError || len(toolRes.StructuredContent) > 0 || len(toolRes.Content) > 0)
-	if hasToolRes && toolRes.IsError {
-		msg := "tool reported error"
-		if len(toolRes.Content) > 0 && strings.TrimSpace(toolRes.Content[0].Text) != "" {
-			msg = toolRes.Content[0].Text
-		}
-		return fmt.Errorf("release-steward: mcp %s failed: %s", tool, hatchet.Redact(msg))
-	}
-	if out == nil {
-		return nil
-	}
-	if len(bytes.TrimSpace(rpcResp.Result)) == 0 {
-		return fmt.Errorf("release-steward: mcp %s: %w", tool, errEmptyResponse)
-	}
-
-	if hasToolRes {
-		if len(bytes.TrimSpace(toolRes.StructuredContent)) > 0 {
-			if err := json.Unmarshal(toolRes.StructuredContent, out); err != nil {
-				return fmt.Errorf("release-steward: decode mcp %s structuredContent: %w", tool, err)
-			}
-			return nil
-		}
-		for _, block := range toolRes.Content {
-			if strings.TrimSpace(block.Text) != "" {
-				if err := json.Unmarshal([]byte(block.Text), out); err != nil {
-					return fmt.Errorf("release-steward: decode mcp %s content text: %w", tool, err)
-				}
-				return nil
-			}
-		}
-	}
-
-	if err := json.Unmarshal(rpcResp.Result, out); err != nil {
-		return fmt.Errorf("release-steward: decode mcp %s result: %w", tool, err)
+		return fmt.Errorf("release-steward: %w", err)
 	}
 	return nil
-}
-
-func extractSSEJSONPayload(raw []byte) ([]byte, bool) {
-	var dataLines []string
-	var last []byte
-	flush := func() {
-		if len(dataLines) == 0 {
-			return
-		}
-		candidate := bytes.TrimSpace([]byte(strings.Join(dataLines, "\n")))
-		dataLines = dataLines[:0]
-		if len(candidate) > 0 && json.Valid(candidate) {
-			last = candidate
-		}
-	}
-	for line := range strings.SplitSeq(string(raw), "\n") {
-		line = strings.TrimRight(line, "\r")
-		if line == "" {
-			flush()
-			continue
-		}
-		if rest, ok := strings.CutPrefix(line, "data:"); ok {
-			dataLines = append(dataLines, strings.TrimSpace(rest))
-		}
-	}
-	flush()
-	return last, len(last) > 0
 }
 
 // MCPFactoryStateClient implements FactoryStateClient over the factory-state
