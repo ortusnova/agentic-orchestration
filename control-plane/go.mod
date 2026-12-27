@@ -7,7 +7,7 @@ require (
 	github.com/ortusnova/agentic-orchestration/pkg/openspec v0.0.0
 	github.com/ortusnova/agentic-orchestration/pkg/workclass v0.0.0
 	go.yaml.in/yaml/v4 v4.0.0
-	golang.org/x/crypto v0.61.0
+	golang.org/x/crypto v0.62.0
 	modernc.org/sqlite v1.64.0
 )
 
