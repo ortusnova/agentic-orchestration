@@ -3,6 +3,7 @@
 
 # Local built binaries.
 /.bin/
+/tools/archlint/bin/
 
 # Editors
 .idea/

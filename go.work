@@ -13,5 +13,6 @@ use (
 	./pkg/secret
 	./pkg/workclass
 	./smol-builder
+	./tools/archlint
 	./worker-daemon
 )
