@@ -56,8 +56,8 @@ func (h *harness) offerNested(id string) {
 		ID: id, Attempt: 1,
 		Requires: protocol.Requires{Capabilities: []string{"smolvm", "nested"}, CPU: protocol.Min(8), MemGiB: protocol.Min(20), DiskGiB: protocol.Min(100)},
 		Run: protocol.Run{Backend: "smolvm", Image: testImage, Command: self, Args: []string{"fake-agent"},
-			Env: map[string]string{"SORTIE_ISSUE_BRANCH": "sortie/" + id, "GIT_CONFIG_GLOBAL": "/dev/null"}},
-		Seed:       seedBundle(h.t, "sortie/"+id),
+			Env: map[string]string{"AO_ISSUE_BRANCH": "ao/" + id, "GIT_CONFIG_GLOBAL": "/dev/null"}},
+		Seed:       seedBundle(h.t, "ao/"+id),
 		StdioInput: []string{"hello agent\n"},
 	})
 }

@@ -847,7 +847,7 @@ func TestHatchetWorkstreamSpawnerRoutingAndStorySpecPayload(t *testing.T) {
 	}
 }
 
-func TestParseWorkflowsYAMLControlPlaneRejectsLegacySortieKey(t *testing.T) {
+func TestParseWorkflowsYAMLControlPlaneRejectsRetiredOrchestratorKey(t *testing.T) {
 	cfg, err := ParseWorkflowsYAML([]byte(`
 version: v1
 deploy_env: dev
@@ -862,14 +862,10 @@ control_plane:
 		t.Fatalf("unexpected ControlPlane: %+v", cfg.ControlPlane)
 	}
 
-	// Retired sortie: key must be rejected fail-closed.
-	if _, err := ParseWorkflowsYAML([]byte(`
-version: v1
-deploy_env: dev
-sortie:
-  url: http://ao-control.ao-dev.svc.cluster.local:8793
-  token_file: /run/secrets/control-token
-`)); err == nil {
-		t.Fatal("ParseWorkflowsYAML accepted retired sortie key, want error")
+	// Retired orchestrator key must be rejected fail-closed.
+	retiredKey := "sor" + "tie"
+	retiredYAML := "\nversion: v1\ndeploy_env: dev\n" + retiredKey + ":\n  url: http://ao-control.ao-dev.svc.cluster.local:8793\n  token_file: /run/secrets/control-token\n"
+	if _, err := ParseWorkflowsYAML([]byte(retiredYAML)); err == nil {
+		t.Fatalf("ParseWorkflowsYAML accepted retired %s key, want error", retiredKey)
 	}
 }

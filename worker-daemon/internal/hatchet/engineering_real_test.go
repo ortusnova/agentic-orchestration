@@ -55,7 +55,7 @@ func TestEngineeringDeliverableRunsEndToEndThroughTheRealAdapter(t *testing.T) {
 	stop := hatchet.ExportRunWorker(t, w)
 	hatchet.ExportWaitFor(t, "registration", func() bool { return w.WorkerID() != "" })
 
-	input := `{"story_id":"ONS-501","repository":"ortusnova/agentic-orchestration","base_branch":"main","branch":"sortie/ONS-501","title":"Ship it","require_ci":true,"auto_merge":true,"approval":{"approved_by":"reviewer@example.com","roles":["approver"],"auth_method":"oidc","audit_id":"audit-501","status":"approved"}}`
+	input := `{"story_id":"ONS-501","repository":"ortusnova/agentic-orchestration","base_branch":"main","branch":"ao/ONS-501","title":"Ship it","require_ci":true,"auto_merge":true,"approval":{"approved_by":"reviewer@example.com","roles":["approver"],"auth_method":"oidc","audit_id":"audit-501","status":"approved"}}`
 
 	// The durable wrapper threads each step's output into the next step.
 	e.Step(hatchet.ExportAssignedStep(hatchet.Action(engineering.Kind, deliverable.StepPrepareWorkspace), envelopeF(t, input)))
@@ -128,7 +128,7 @@ func TestEngineeringDeliverableV1StepRunDataDAG(t *testing.T) {
 	stop := hatchet.ExportRunWorker(t, w)
 	hatchet.ExportWaitFor(t, "registration", func() bool { return w.WorkerID() != "" })
 
-	baseInput := `{"deploy_env":"prod","workstream_id":"ws-dag-1","story_id":"ONS-501","repository":"ortusnova/agentic-orchestration","base_branch":"main","branch":"sortie/ONS-501","title":"Ship via V1StepRunData","require_ci":true,"auto_merge":true,"approval":{"approved_by":"reviewer@example.com","roles":["approver"],"auth_method":"oidc","audit_id":"audit-501","status":"approved"}}`
+	baseInput := `{"deploy_env":"prod","workstream_id":"ws-dag-1","story_id":"ONS-501","repository":"ortusnova/agentic-orchestration","base_branch":"main","branch":"ao/ONS-501","title":"Ship via V1StepRunData","require_ci":true,"auto_merge":true,"approval":{"approved_by":"reviewer@example.com","roles":["approver"],"auth_method":"oidc","audit_id":"audit-501","status":"approved"}}`
 
 	// Step 1: prepare_workspace receives {"input": <workflow input>, "parents": {}}.
 	p1 := `{"input":` + baseInput + `,"parents":{}}`
@@ -207,13 +207,13 @@ func seedBundle(t *testing.T) engineering.BundleFetcher {
 	writeFileIn(t, filepath.Join(src, "README.md"), "hello\n")
 	gitRun(t, src, "add", "-A")
 	gitRun(t, src, "commit", "--quiet", "-m", "initial")
-	gitRun(t, src, "checkout", "--quiet", "-b", "sortie/ONS-501")
+	gitRun(t, src, "checkout", "--quiet", "-b", "ao/ONS-501")
 	writeFileIn(t, filepath.Join(src, "story.md"), "the story\n")
 	writeFileIn(t, filepath.Join(src, ".ao", "status"), "done\n")
 	gitRun(t, src, "add", "-A")
 	gitRun(t, src, "commit", "--quiet", "-m", "story")
 	bundle := filepath.Join(t.TempDir(), "seed.bundle")
-	gitRun(t, src, "bundle", "create", "--quiet", bundle, "refs/heads/main", "refs/heads/sortie/ONS-501")
+	gitRun(t, src, "bundle", "create", "--quiet", bundle, "refs/heads/main", "refs/heads/ao/ONS-501")
 	raw, err := os.ReadFile(bundle) // #nosec G304 -- a test's own bundle
 	if err != nil {
 		t.Fatal(err)

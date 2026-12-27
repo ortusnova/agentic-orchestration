@@ -1200,7 +1200,7 @@ func TestWorkClassHardeningEdgeCases(t *testing.T) {
 
 		// Advance main with an unrelated protected-path commit.
 		git(t, repoDir, "checkout", "--quiet", "main")
-		writeFile(t, filepath.Join(repoDir, ".sortie", "egress.yaml"), "version: 1\n")
+		writeFile(t, filepath.Join(repoDir, ".ao", "egress.yaml"), "version: 1\n")
 		git(t, repoDir, "add", "-A")
 		git(t, repoDir, "commit", "--quiet", "-m", "main egress update")
 		git(t, repoDir, "checkout", "--quiet", "feat/clean")

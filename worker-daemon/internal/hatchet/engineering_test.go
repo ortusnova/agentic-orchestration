@@ -13,8 +13,8 @@ import (
 
 // story is an engineering workstream's input, as the durable wrapper hands
 // it to every step's envelope.
-const story = `{"story_id":"ONS-501", "repository":"ortusnova/agentic-orchestration","base_branch":"main","branch":"sortie/ONS-501","title":"Ship the durable layer","review_mode":"criteria","require_ci":true,"auto_merge":true}`
-const humanStory = `{"story_id":"ONS-501","repository":"ortusnova/agentic-orchestration","base_branch":"main","branch":"sortie/ONS-501","title":"Ship the durable layer","review_mode":"human","require_ci":true,"auto_merge":true}`
+const story = `{"story_id":"ONS-501", "repository":"ortusnova/agentic-orchestration","base_branch":"main","branch":"ao/ONS-501","title":"Ship the durable layer","review_mode":"criteria","require_ci":true,"auto_merge":true}`
+const humanStory = `{"story_id":"ONS-501","repository":"ortusnova/agentic-orchestration","base_branch":"main","branch":"ao/ONS-501","title":"Ship the durable layer","review_mode":"human","require_ci":true,"auto_merge":true}`
 
 // TestEngineeringDeliverableRunsEndToEnd starts a worker on the in-process
 // mTLS engine, hands it a story's four steps as one workflow, and checks

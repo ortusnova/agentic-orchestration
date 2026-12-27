@@ -272,7 +272,7 @@ func prepareStoryRepo(t *testing.T) (deliverable.WorkstreamContext, StorySpec, d
 	writeFile(t, filepath.Join(root, "README.md"), "base\n")
 	git(t, root, "add", "-A")
 	git(t, root, "commit", "--quiet", "-m", "base")
-	git(t, root, "checkout", "--quiet", "-b", "sortie/ONS-77")
+	git(t, root, "checkout", "--quiet", "-b", "ao/ONS-77")
 	git(t, root, "config", "user.name", "test")
 	git(t, root, "config", "user.email", "test@example.com")
 
@@ -280,7 +280,7 @@ func prepareStoryRepo(t *testing.T) (deliverable.WorkstreamContext, StorySpec, d
 		StoryID:    "ONS-77",
 		Repository: "ortusnova/agentic-orchestration",
 		BaseBranch: "main",
-		Branch:     "sortie/ONS-77",
+		Branch:     "ao/ONS-77",
 		Title:      "Wire Hatchet ACP gateway",
 	}
 	raw, _ := json.Marshal(spec)
@@ -502,8 +502,8 @@ func TestACPGatewayExecutorIsolatedSandboxHydratesAndSyncsWorkspace(t *testing.T
 			gitStatus, err := callSandboxTool(client, endpointURL, sandboxToken, "run_command", map[string]any{"command": "git status --short --branch"})
 			if err != nil {
 				t.Errorf("git status inside isolated sandbox failed: %v", err)
-			} else if !strings.Contains(gitStatus, "sortie/ONS-77") {
-				t.Errorf("git status = %q, want branch sortie/ONS-77", gitStatus)
+			} else if !strings.Contains(gitStatus, "ao/ONS-77") {
+				t.Errorf("git status = %q, want branch ao/ONS-77", gitStatus)
 			}
 			return []string{"inspected README.md"}, ""
 		}

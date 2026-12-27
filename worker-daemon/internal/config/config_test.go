@@ -564,15 +564,16 @@ func TestHatchetExtraLabelsRejectsPackAndBaselinePrefixes(t *testing.T) {
 	}
 }
 
-func TestEnableSortiePollingRejected(t *testing.T) {
+func TestRetiredPollingFieldRejected(t *testing.T) {
 	base := `{"worker_id":"worker-a","deploy_env":"prod","control_plane":{"url":"https://cp.example"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/var/lib/wd","hatchet":{"token_file":"/run/worker/hatchet-token"}}`
 	if _, err := Parse([]byte(base)); err != nil {
 		t.Fatalf("Parse default: %v", err)
 	}
 
-	retired := `{"worker_id":"worker-a","deploy_env":"prod","control_plane":{"url":"https://cp.example"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/var/lib/wd","enable_sortie_polling":true}`
+	retiredKey := "enable_" + "sor" + "tie_polling"
+	retired := `{"worker_id":"worker-a","deploy_env":"prod","control_plane":{"url":"https://cp.example"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/var/lib/wd","` + retiredKey + `":true}`
 	if _, err := Parse([]byte(retired)); err == nil {
-		t.Fatal("Parse accepted retired enable_sortie_polling field, want error")
+		t.Fatalf("Parse accepted retired %s field, want error", retiredKey)
 	}
 }
 

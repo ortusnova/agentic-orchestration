@@ -8,10 +8,10 @@ func TestParseHeads(t *testing.T) {
 	for name, tc := range map[string]struct {
 		out, branch, tip string
 	}{
-		"issue branch at base":   {a + " HEAD\n" + a + " refs/heads/main\n" + a + " refs/heads/sortie/ONS-7\n", "sortie/ONS-7", a},
-		"issue branch ahead":     {b + " HEAD\n" + a + " refs/heads/main\n" + b + " refs/heads/sortie/ONS-7\n", "sortie/ONS-7", b},
+		"issue branch at base":   {a + " HEAD\n" + a + " refs/heads/main\n" + a + " refs/heads/ao/ONS-7\n", "ao/ONS-7", a},
+		"issue branch ahead":     {b + " HEAD\n" + a + " refs/heads/main\n" + b + " refs/heads/ao/ONS-7\n", "ao/ONS-7", b},
 		"only branch, no HEAD":   {b + " refs/heads/feature\n", "feature", b},
-		"head on another branch": {a + " HEAD\n" + a + " refs/heads/main\n" + b + " refs/heads/sortie/ONS-7\n", "main", a},
+		"head on another branch": {a + " HEAD\n" + a + " refs/heads/main\n" + b + " refs/heads/ao/ONS-7\n", "main", a},
 	} {
 		t.Run(name, func(t *testing.T) {
 			s, err := parseHeads(tc.out, "ONS-7")

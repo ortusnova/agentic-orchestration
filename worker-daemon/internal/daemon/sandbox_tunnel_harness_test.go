@@ -693,7 +693,7 @@ func buildClusterEndpointURL(explicitURL, advertiseHost, boundAddr string) (stri
 
 // runSandboxTunnelAgent serves per-job sandboxmcp over an outbound Pomerium
 // mTLS reverse tunnel (or cluster-internal gVisor HTTP registration) while
-// maintaining the worker's sortie-stdio/3 stream for S/F snapshots, W/P
+// maintaining the worker's ao-stdio/3 stream for S/F snapshots, W/P
 // workspace probes, C completion, immediate teardown on cancel/409/410,
 // restart re-establishment, and transparent in-sandbox fallback when ACP
 // input arrives on stdio.

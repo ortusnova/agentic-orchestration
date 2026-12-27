@@ -10,10 +10,10 @@ import (
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/protocol"
 )
 
-// Scenario: Sortie restarts while a job's agent is mid-turn. The stdio
+// Scenario: the control plane restarts while a job's agent is mid-turn. The stdio
 // stream breaks without the C frame and the control plane answers 502
 // for a while. The daemon keeps the job's machine, stops the agent,
-// dials the stream again once Sortie is back, and starts the agent again
+// dials the stream again once the control plane is back, and starts the agent again
 // in the same workspace; the job then ends with one result and one
 // report, as if nothing happened.
 func TestARestartingControlPlaneKeepsTheJob(t *testing.T) {
@@ -25,12 +25,12 @@ func TestARestartingControlPlaneKeepsTheJob(t *testing.T) {
 	})
 
 	h.fake.Restart("ONS-7", 1)
-	h.waitFor("a request answered while Sortie is away", 10*time.Second, func() bool {
+	h.waitFor("a request answered while the control plane is away", 10*time.Second, func() bool {
 		return h.fake.Count("down", "", 0) > 2
 	})
 	m := h.machine("ONS-7", 1)
 	if !m.StoppedAt().IsZero() || h.fake.Count("report", "ONS-7", 1) != 0 {
-		t.Fatalf("the machine stopped or the job reported while Sortie restarted: %s", h.describe())
+		t.Fatalf("the machine stopped or the job reported while the control plane restarted: %s", h.describe())
 	}
 	h.fake.Up()
 

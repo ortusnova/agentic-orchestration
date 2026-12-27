@@ -43,8 +43,8 @@ func released(t *testing.T, h *harness) {
 	}
 }
 
-// Scenario: Sortie cancels a job across its restart. The stdio stream
-// breaks, and the restarted Sortie has cancelled the attempt: the next
+// Scenario: the control plane cancels a job across its restart. The stdio stream
+// breaks, and the restarted control plane has cancelled the attempt: the next
 // heartbeat or stdio dial answers 410. The daemon stops the agent,
 // deletes the machine, frees what the job reserved and reports nothing.
 func TestAJobCancelledAcrossARestartIsReleased(t *testing.T) {
@@ -55,7 +55,7 @@ func TestAJobCancelledAcrossARestartIsReleased(t *testing.T) {
 		return strings.Contains(h.fake.StdioOutput("ONS-7", 1), "holding")
 	})
 	h.fake.Restart("ONS-7", 1)
-	h.waitFor("a request answered while Sortie is away", 10*time.Second, func() bool {
+	h.waitFor("a request answered while control plane is away", 10*time.Second, func() bool {
 		return h.fake.Count("down", "", 0) > 2
 	})
 	h.fake.Cancel("ONS-7", 1)
@@ -63,7 +63,7 @@ func TestAJobCancelledAcrossARestartIsReleased(t *testing.T) {
 	released(t, h)
 }
 
-// Scenario: Sortie cancels a running job. Its heartbeat answers 410: the
+// Scenario: the control plane cancels a running job. Its heartbeat answers 410: the
 // daemon releases the job within a heartbeat interval and reports
 // nothing.
 func TestAJobCancelledWhileItRunsIsReleased(t *testing.T) {
@@ -78,8 +78,8 @@ func TestAJobCancelledWhileItRunsIsReleased(t *testing.T) {
 }
 
 // streamUnserved holds ONS-7's agent mid-turn, then breaks its stream
-// while Sortie keeps renewing the lease but serves no stream, as while a
-// Sortie that adopts the run again is slow to.
+// while the control plane keeps renewing the lease but serves no stream, as while a
+// control plane that adopts the run again is slow to.
 func streamUnserved(t *testing.T, h *harness) {
 	t.Helper()
 	h.offerJob("ONS-7", 1, map[string]string{"AGENT_MODE": "hold-first"}, func(j *fakecp.Job) { j.KeepInputOpen = true })
@@ -102,9 +102,9 @@ func waitLeases(t *testing.T, h *harness, n int) {
 	})
 }
 
-// Scenario: Sortie takes long to adopt the run again. While its
+// Scenario: the control plane takes long to adopt the run again. While its
 // heartbeats renew the lease, the daemon keeps dialing the stream, for
-// as many leases as it takes; once Sortie serves the stream the job goes
+// as many leases as it takes; once the control plane serves the stream the job goes
 // on and succeeds, reported once.
 func TestASlowReadoptionKeepsTheJob(t *testing.T) {
 	t.Parallel()
@@ -112,10 +112,10 @@ func TestASlowReadoptionKeepsTheJob(t *testing.T) {
 	streamUnserved(t, h)
 	waitLeases(t, h, 5)
 	if n := h.fake.Count("report", "ONS-7", 1); n != 0 {
-		t.Fatalf("the daemon reported %d times while Sortie renewed the lease: %s", n, h.describe())
+		t.Fatalf("the daemon reported %d times while the control plane renewed the lease: %s", n, h.describe())
 	}
 	if h.machine("ONS-7", 1).Deleted() {
-		t.Fatal("the daemon deleted the machine while Sortie renewed the lease")
+		t.Fatal("the daemon deleted the machine while the control plane renewed the lease")
 	}
 	h.fake.Serve("ONS-7", 1)
 	h.waitFor("the report", 20*time.Second, func() bool { return h.fake.Count("report", "ONS-7", 1) > 0 })
@@ -126,7 +126,7 @@ func TestASlowReadoptionKeepsTheJob(t *testing.T) {
 	}
 }
 
-// Scenario: Sortie cancels the job while the daemon redials its
+// Scenario: the control plane cancels the job while the daemon redials its
 // stream: the 410 releases it, the machine is deleted and nothing is
 // reported.
 func TestACancelWhileRedialingReleasesTheJob(t *testing.T) {
@@ -138,7 +138,7 @@ func TestACancelWhileRedialingReleasesTheJob(t *testing.T) {
 	released(t, h)
 }
 
-// Scenario: Sortie refuses the heartbeats (503) for longer than the
+// Scenario: the control plane refuses the heartbeats (503) for longer than the
 // lease while the stream is not served: the lease can no longer be
 // renewed, so the daemon ends the job, deletes the machine and reports
 // the attempt failed once.
@@ -160,7 +160,7 @@ func TestHeartbeatsRefusedPastTheLeaseFailTheJob(t *testing.T) {
 }
 
 // Scenario: the control plane stays away. No heartbeat is accepted for
-// longer than a lease, so Sortie can no longer hold the job: the daemon
+// longer than a lease, so the control plane can no longer hold the job: the daemon
 // stops the agent and deletes the machine instead of keeping it.
 func TestAControlPlaneAwayForALeaseEndsTheJob(t *testing.T) {
 	t.Parallel()

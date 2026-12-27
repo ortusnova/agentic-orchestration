@@ -286,7 +286,7 @@ func parseWorkspaceProbeOutput(raw []byte, branch string) (protocol.WorkspaceSta
 	return st, candidates
 }
 
-// workspaceProbeJSON answers sortie-stdio/3's W frame with a JSON-encoded
+// workspaceProbeJSON answers ao-stdio/3's W frame with a JSON-encoded
 // protocol.WorkspaceState guaranteed to fit within stdio.MaxPayload.
 func (j *job) workspaceProbeJSON(ctx context.Context, m machine.Machine, s seed) []byte {
 	st := probeWorkspace(ctx, m, s)

@@ -36,17 +36,17 @@ type mockGatewayKey struct {
 }
 
 type mockGatewayEntry struct {
-	key            mockGatewayKey
-	mode           string
-	workerCertDNS  string
-	authHeader     string
-	sortieDispatch string
-	ortusDispatch  string
-	sandboxToken   string
-	endpointURL    string
-	ttlSeconds     int64
-	mux            *flows.TunnelMux
-	closed         bool
+	key           mockGatewayKey
+	mode          string
+	workerCertDNS string
+	authHeader    string
+	aoDispatch    string
+	ortusDispatch string
+	sandboxToken  string
+	endpointURL   string
+	ttlSeconds    int64
+	mux           *flows.TunnelMux
+	closed        bool
 }
 
 // mockACPGateway simulates control-plane acp-gateway behind Pomerium
@@ -188,15 +188,15 @@ func (g *mockACPGateway) serveTunnel(w http.ResponseWriter, r *http.Request, cer
 	}
 
 	entry := &mockGatewayEntry{
-		key:            key,
-		mode:           protocol.SandboxTunnelModeTunnel,
-		workerCertDNS:  certDNS,
-		authHeader:     r.Header.Get("Authorization"),
-		sortieDispatch: r.Header.Get(protocol.DispatchIDHeader),
-		ortusDispatch:  r.Header.Get(protocol.OrtusDispatchIDHeader),
-		sandboxToken:   sandboxTok,
-		endpointURL:    "http://sandboxmcp.tunnel/mcp",
-		mux:            mux,
+		key:           key,
+		mode:          protocol.SandboxTunnelModeTunnel,
+		workerCertDNS: certDNS,
+		authHeader:    r.Header.Get("Authorization"),
+		aoDispatch:    r.Header.Get(protocol.DispatchIDHeader),
+		ortusDispatch: r.Header.Get(protocol.OrtusDispatchIDHeader),
+		sandboxToken:  sandboxTok,
+		endpointURL:   "http://sandboxmcp.tunnel/mcp",
+		mux:           mux,
 	}
 	g.mu.Lock()
 	muxRef = mux
@@ -247,15 +247,15 @@ func (g *mockACPGateway) serveRegister(w http.ResponseWriter, r *http.Request, c
 			return
 		}
 		entry := &mockGatewayEntry{
-			key:            key,
-			mode:           protocol.SandboxTunnelModeHTTP,
-			workerCertDNS:  certDNS,
-			authHeader:     r.Header.Get("Authorization"),
-			sortieDispatch: r.Header.Get(protocol.DispatchIDHeader),
-			ortusDispatch:  r.Header.Get(protocol.OrtusDispatchIDHeader),
-			sandboxToken:   req.SandboxToken,
-			endpointURL:    req.EndpointURL,
-			ttlSeconds:     req.TTLSeconds,
+			key:           key,
+			mode:          protocol.SandboxTunnelModeHTTP,
+			workerCertDNS: certDNS,
+			authHeader:    r.Header.Get("Authorization"),
+			aoDispatch:    r.Header.Get(protocol.DispatchIDHeader),
+			ortusDispatch: r.Header.Get(protocol.OrtusDispatchIDHeader),
+			sandboxToken:  req.SandboxToken,
+			endpointURL:   req.EndpointURL,
+			ttlSeconds:    req.TTLSeconds,
 		}
 		g.entries[key] = entry
 		g.history = append(g.history, entry)
@@ -424,8 +424,8 @@ func newMTLSHarness(t *testing.T, s setup) (*harness, *mockACPGateway) {
 // TestSandboxTunnelOutboundMTLSAndMultiplexedWorkspaceMCP verifies pure-compute
 // outbound Pomerium mTLS reverse tunnel mode (zero agy_acp config, zero model
 // config, zero agy binary, zero OAuth tokens, zero inbound worker ports),
-// multiplexed /workspace-confined sandboxmcp execution, optional Sortie mcp
-// flow forwarding, guest token isolation, sortie-stdio/2 S/F snapshots, and
+// multiplexed /workspace-confined sandboxmcp execution, optional control-plane mcp
+// flow forwarding, guest token isolation, ao-stdio/2 S/F snapshots, and
 // clean C completion with immediate teardown and token purge.
 func TestSandboxTunnelOutboundMTLSAndMultiplexedWorkspaceMCP(t *testing.T) {
 	s := defaults()
@@ -458,8 +458,8 @@ func TestSandboxTunnelOutboundMTLSAndMultiplexedWorkspaceMCP(t *testing.T) {
 	if entry.workerCertDNS != "worker-gpu-1" {
 		t.Errorf("mTLS worker identity = %q, want worker-gpu-1", entry.workerCertDNS)
 	}
-	if entry.sortieDispatch != key.DispatchID || entry.ortusDispatch != key.DispatchID {
-		t.Errorf("dispatch headers = (%q, %q), want %q", entry.sortieDispatch, entry.ortusDispatch, key.DispatchID)
+	if entry.aoDispatch != key.DispatchID || entry.ortusDispatch != key.DispatchID {
+		t.Errorf("dispatch headers = (%q, %q), want %q", entry.aoDispatch, entry.ortusDispatch, key.DispatchID)
 	}
 	if len(entry.sandboxToken) != 64 {
 		t.Errorf("sandbox_token hex len = %d, want 64 (256-bit)", len(entry.sandboxToken))
@@ -525,7 +525,7 @@ func TestSandboxTunnelOutboundMTLSAndMultiplexedWorkspaceMCP(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Write .sortie files and commit via sandboxmcp run_command.
+	// Write .ao files and commit via sandboxmcp run_command.
 	for path, data := range map[string]string{
 		".ao/pr.json":       `{"title":"Tunnel work","body":"Done over reverse tunnel."}`,
 		".ao/status":        "needs-human-review\ncheck tunnel",
@@ -543,7 +543,7 @@ func TestSandboxTunnelOutboundMTLSAndMultiplexedWorkspaceMCP(t *testing.T) {
 		t.Fatalf("git commit via sandboxmcp failed: %d %+v", st, resp)
 	}
 
-	// Verify optional Sortie mcp flow forwarding over the reverse tunnel.
+	// Verify optional control-plane mcp flow forwarding over the reverse tunnel.
 	{
 		cli := gw.clientFor(entry)
 		// Unauthorized without sandbox_token.
@@ -579,7 +579,7 @@ func TestSandboxTunnelOutboundMTLSAndMultiplexedWorkspaceMCP(t *testing.T) {
 			t.Fatalf("origin /ao-mcp status = %d, want 403", origResp.StatusCode)
 		}
 		// Authorized with sandbox_token forwards to fakecp's mcp flow with job mcp token.
-		authReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://sandboxmcp.tunnel/ao-mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sortie_status"}}`))
+		authReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://sandboxmcp.tunnel/ao-mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ao_status"}}`))
 		authReq.Header.Set("Authorization", "Bearer "+entry.sandboxToken)
 		authReq.Header.Set("Content-Type", "application/json")
 		authResp, err := cli.Do(authReq)
@@ -593,12 +593,12 @@ func TestSandboxTunnelOutboundMTLSAndMultiplexedWorkspaceMCP(t *testing.T) {
 		}
 	}
 
-	// Verify sortie-stdio/2 S/F snapshot between turns.
+	// Verify ao-stdio/2 S/F snapshot between turns.
 	if err := h.fake.RequestControlFiles("ONS-7", 1); err != nil {
-		t.Fatalf("RequestSortieFiles: %v", err)
+		t.Fatalf("RequestControlFiles: %v", err)
 	}
 	var snap map[string][]byte
-	h.waitFor("S/F sortie files snapshot", 10*time.Second, func() bool {
+	h.waitFor("S/F control files snapshot", 10*time.Second, func() bool {
 		var ok bool
 		snap, ok = h.fake.ControlFiles("ONS-7", 1)
 		return ok
@@ -882,7 +882,7 @@ func TestSandboxTunnelTeardownOnLeaseLoss409Withdrawal410AndCancel(t *testing.T)
 // adoption across:
 //   - graceful smolvm daemon restarts (errLeave -> adopt/resume/re-register, clean
 //     and stale 409 DELETE + retry POST recovery),
-//   - live Sortie restarts on k8s-sandbox gVisor workers (stdio break -> redial ->
+//   - live control-plane restarts on k8s-sandbox gVisor workers (stdio break -> redial ->
 //     stale 409 DELETE + retry POST with rotated sandbox_token), and
 //   - unclean k8s-sandbox daemon crash adoption (persisted job.json + Reopenable
 //     running sandbox + stale gateway entry -> adopt/resume/409 recovery).
@@ -892,14 +892,14 @@ func TestSandboxTunnelDaemonRestartAdoptionReRegisters(t *testing.T) {
 		name               string
 		mode               string
 		backend            string
-		kind               string // "daemon_restart", "sortie_restart", "unclean_crash"
+		kind               string // "daemon_restart", "cp_restart", "unclean_crash"
 		simulateCrashStale bool
 		expectFlowRotate   bool
 	}{
 		{"tunnel", protocol.SandboxTunnelModeTunnel, "smolvm", "daemon_restart", false, true},
 		{"http_smolvm_clean_restart", protocol.SandboxTunnelModeHTTP, "smolvm", "daemon_restart", false, true},
 		{"http_smolvm_stale_409_recovery", protocol.SandboxTunnelModeHTTP, "smolvm", "daemon_restart", true, true},
-		{"gvisor_http_sortie_restart_409_recovery", protocol.SandboxTunnelModeHTTP, "k8s-sandbox", "sortie_restart", true, false},
+		{"gvisor_http_cp_restart_409_recovery", protocol.SandboxTunnelModeHTTP, "k8s-sandbox", "cp_restart", true, false},
 		{"gvisor_http_unclean_crash_adoption_409_recovery", protocol.SandboxTunnelModeHTTP, "k8s-sandbox", "unclean_crash", true, true},
 	}
 
@@ -958,14 +958,14 @@ func TestSandboxTunnelDaemonRestartAdoptionReRegisters(t *testing.T) {
 					gw.mu.Unlock()
 				}
 				h.restartDaemon()
-			case "sortie_restart":
+			case "cp_restart":
 				if tc.simulateCrashStale {
 					gw.mu.Lock()
 					gw.ignoreNextDeletes = 1
 					gw.mu.Unlock()
 				}
 				h.fake.Restart("ONS-7", 1)
-				h.waitFor("stdio disconnected during sortie restart", 10*time.Second, func() bool {
+				h.waitFor("stdio disconnected during control-plane restart", 10*time.Second, func() bool {
 					return gw.deregisters() >= 1
 				})
 				h.fake.Up()
@@ -1105,7 +1105,7 @@ func TestSandboxTunnelTransparentInSandboxFallback(t *testing.T) {
 
 	flowTokens := h.fake.Tokens("ONS-7", 1)
 
-	// Phase 2: acp-gateway triggers fallback; Sortie sends fallback input on stdio.
+	// Phase 2: acp-gateway triggers fallback; control plane sends fallback input on stdio.
 	if err := h.fake.SendStdioInput("ONS-7", 1, []byte("continue work in fallback\n")); err != nil {
 		t.Fatalf("SendStdioInput: %v", err)
 	}
@@ -1365,13 +1365,13 @@ func TestSandboxTunnelClusterHTTPPreserves409Owner(t *testing.T) {
 	}
 }
 
-// TestSandboxTunnelFrozenSortieFlagAndFallback verifies frozen Sortie
+// TestSandboxTunnelFrozenControlPlaneFlagAndFallback verifies frozen control-plane
 // offers carrying --acp-gateway-sandbox in run.Args (without run.harness or a
 // separate sandbox flow): external workers dial --acp-gateway-url or derive
-// Pomerium /acp-tunnel/ with the egress flow token and forward Sortie mcp by
+// Pomerium /acp-tunnel/ with the egress flow token and forward control-plane mcp by
 // default, k8s-sandbox workers use k8s_sandbox.sandbox_register_url in HTTP
 // mode, and invalid --acp-gateway-url values fail fast before starting a machine.
-func TestSandboxTunnelFrozenSortieFlagAndFallback(t *testing.T) {
+func TestSandboxTunnelFrozenControlPlaneFlagAndFallback(t *testing.T) {
 	t.Parallel()
 	t.Run("smolvm_flag_and_mcp_forward", func(t *testing.T) {
 		s := defaults()
@@ -1403,13 +1403,13 @@ func TestSandboxTunnelFrozenSortieFlagAndFallback(t *testing.T) {
 
 		key := mockGatewayKey{DispatchID: "ONS-7-1", JobID: "ONS-7", Attempt: 1}
 		var entry *mockGatewayEntry
-		h.waitFor("frozen sortie flag tunnel", 15*time.Second, func() bool {
+		h.waitFor("frozen control-plane flag tunnel", 15*time.Second, func() bool {
 			entry = gw.active(key)
 			return entry != nil
 		})
 		// Default forwardMCP when run.SandboxTunnel == nil routes /ao-mcp.
 		cli := gw.clientFor(entry)
-		authReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://sandboxmcp.tunnel/ao-mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sortie_status"}}`))
+		authReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://sandboxmcp.tunnel/ao-mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ao_status"}}`))
 		authReq.Header.Set("Authorization", "Bearer "+entry.sandboxToken)
 		authReq.Header.Set("Content-Type", "application/json")
 		authResp, err := cli.Do(authReq)
@@ -1425,7 +1425,7 @@ func TestSandboxTunnelFrozenSortieFlagAndFallback(t *testing.T) {
 		if err := h.fake.CloseStdioInput("ONS-7", 1); err != nil {
 			t.Fatal(err)
 		}
-		h.waitFor("frozen sortie report", 15*time.Second, func() bool {
+		h.waitFor("frozen control-plane report", 15*time.Second, func() bool {
 			return h.fake.Count("report", "ONS-7", 1) > 0
 		})
 		reports := h.reports("ONS-7", 1)

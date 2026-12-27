@@ -75,7 +75,7 @@ func (scmStub) MergePullRequest(context.Context, engineering.StorySpec, engineer
 
 // TestDaemonRunsHatchetWorkerWhenConfigured starts the daemon with a Hatchet
 // block: it registers over Pomerium mTLS with the bearer token, heartbeats,
-// and wires the four engineering steps onto the worker beside Sortie
+// and wires the four engineering steps onto the worker.
 // polling.
 func TestDaemonRunsHatchetWorkerWhenConfigured(t *testing.T) {
 	t.Parallel()
@@ -168,18 +168,17 @@ func hatchetConfig(e *hatchetEngine, dir string) map[string]any {
 	}
 }
 
-// TestDaemonLeavesSortiePollingAloneWhenHatchetIsUnset starts a daemon whose
 // TestDaemonRunsHatchetOnlyWithZeroControlPlanePolling proves that default
 // worker-daemon mode runs Hatchet as the single orchestrator and issues zero
-// legacy Sortie /api/v1/workers/checkin or /api/v1/workers/poll calls.
-func TestDaemonDisablesSortiePollingByDefaultWithHatchet(t *testing.T) {
+// legacy /api/v1/workers/checkin or /api/v1/workers/poll calls.
+func TestDaemonDisablesControlPlanePollingByDefaultWithHatchet(t *testing.T) {
 	t.Parallel()
 	fake := fakecp.New()
 	t.Cleanup(fake.Close)
 	engine := newHatchetEngine(t)
 	dir := t.TempDir()
 
-	// Point control_plane.url at fakecp (recording any legacy Sortie check-in or
+	// Point control_plane.url at fakecp (recording any legacy check-in or
 	// poll requests) while hatchet.url points at the in-process Hatchet engine.
 	doc := map[string]any{
 		"worker_id": "worker-hatchet",
@@ -246,17 +245,17 @@ func TestDaemonDisablesSortiePollingByDefaultWithHatchet(t *testing.T) {
 		return beats > 0
 	})
 	if got := fake.Count("checkin", "", 0); got != 0 {
-		t.Fatalf("default mode issued %d legacy Sortie check-in(s), want 0", got)
+		t.Fatalf("default mode issued %d legacy control-plane check-in(s), want 0", got)
 	}
 	if got := fake.Count("poll", "", 0); got != 0 {
-		t.Fatalf("default mode issued %d legacy Sortie poll(s), want 0", got)
+		t.Fatalf("default mode issued %d legacy control-plane poll(s), want 0", got)
 	}
 }
 
-// TestDaemonDisablesSortiePollingByDefaultWithoutHatchet verifies that even
-// when Hatchet is omitted, default mode does not poll Sortie unless
-// enable_sortie_polling is explicitly enabled.
-func TestDaemonDisablesSortiePollingByDefaultWithoutHatchet(t *testing.T) {
+// TestDaemonDisablesControlPlanePollingByDefaultWithoutHatchet verifies that
+// even when Hatchet is omitted, default mode issues zero control-plane check-in
+// or poll requests.
+func TestDaemonDisablesControlPlanePollingByDefaultWithoutHatchet(t *testing.T) {
 	t.Parallel()
 	fake := fakecp.New()
 	t.Cleanup(fake.Close)
@@ -288,10 +287,10 @@ func TestDaemonDisablesSortiePollingByDefaultWithoutHatchet(t *testing.T) {
 		t.Fatalf("Run: %v", err)
 	}
 	if got := fake.Count("checkin", "", 0); got != 0 {
-		t.Fatalf("default mode without Hatchet issued %d Sortie check-in(s), want 0", got)
+		t.Fatalf("default mode without Hatchet issued %d control-plane check-in(s), want 0", got)
 	}
 	if got := fake.Count("poll", "", 0); got != 0 {
-		t.Fatalf("default mode without Hatchet issued %d Sortie poll(s), want 0", got)
+		t.Fatalf("default mode without Hatchet issued %d control-plane poll(s), want 0", got)
 	}
 }
 

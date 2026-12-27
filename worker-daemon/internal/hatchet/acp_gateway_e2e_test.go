@@ -518,7 +518,7 @@ func TestHatchetACPGatewayDeliverableE2E(t *testing.T) {
 	runFourSteps := func(idx int, workstreamID, title string) (spaceRoot string) {
 		t.Helper()
 		baseCompleted := len(e.EventsOf(dispatcher.StepActionEventType_STEP_EVENT_TYPE_COMPLETED))
-		baseInput := fmt.Sprintf(`{"deploy_env":"prod","tenant_id":"tenant-a","workstream_id":%q,"story_id":"ONS-501","repository":"ortusnova/agentic-orchestration","base_branch":"main","branch":"sortie/ONS-501","title":%q,"require_ci":true,"auto_merge":true,"approval":{"approved_by":"reviewer@example.com","roles":["approver"],"auth_method":"oidc","audit_id":"audit-501","status":"approved"}}`, workstreamID, title)
+		baseInput := fmt.Sprintf(`{"deploy_env":"prod","tenant_id":"tenant-a","workstream_id":%q,"story_id":"ONS-501","repository":"ortusnova/agentic-orchestration","base_branch":"main","branch":"ao/ONS-501","title":%q,"require_ci":true,"auto_merge":true,"approval":{"approved_by":"reviewer@example.com","roles":["approver"],"auth_method":"oidc","audit_id":"audit-501","status":"approved"}}`, workstreamID, title)
 
 		p1 := `{"input":` + baseInput + `,"parents":{}}`
 		e.Step(hatchet.ExportAssignedStep(hatchet.Action(engineering.Kind, deliverable.StepPrepareWorkspace), p1))

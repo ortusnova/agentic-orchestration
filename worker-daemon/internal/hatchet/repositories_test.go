@@ -12,8 +12,8 @@ func TestStepEnvelopeRepositoriesRoundTripAndValidation(t *testing.T) {
 	env := StepEnvelope{
 		DeployEnv:    "prod",
 		WorkstreamID: "ws-multi-1",
-		Branch:       "sortie/multi-1",
-		Input:        json.RawMessage(`{"story_id":"multi-1","repository":"example-org/estate","branch":"sortie/multi-1"}`),
+		Branch:       "ao/multi-1",
+		Input:        json.RawMessage(`{"story_id":"multi-1","repository":"example-org/estate","branch":"ao/multi-1"}`),
 		Repositories: []protocol.RunRepository{
 			{Repo: "example-org/estate", Ref: "main", Access: protocol.RepoAccessWrite, Mount: "/workspace"},
 			{Repo: "ortusnova/homelab", Ref: "main", Access: protocol.RepoAccessRead, Mount: ".repos/homelab", Env: "HOMELAB_DIR"},

@@ -183,7 +183,7 @@ func TestDialSandboxTunnelMTLSAndHeaders(t *testing.T) {
 	srvTLS, cliTLS := newTestMTLSPKI(t, "worker-p1")
 
 	var mu sync.Mutex
-	var gotCertDNS, gotAuth, gotSortieDisp, gotOrtusDisp, gotJob, gotAttempt, gotSandboxTok, gotQuery string
+	var gotCertDNS, gotAuth, gotAODisp, gotOrtusDisp, gotJob, gotAttempt, gotSandboxTok, gotQuery string
 	var gotQueryHasToken bool
 	serverMuxCh := make(chan *flows.TunnelMux, 1)
 
@@ -203,7 +203,7 @@ func TestDialSandboxTunnelMTLSAndHeaders(t *testing.T) {
 		mu.Lock()
 		gotCertDNS = r.TLS.PeerCertificates[0].DNSNames[0]
 		gotAuth = r.Header.Get("Authorization")
-		gotSortieDisp = r.Header.Get(protocol.DispatchIDHeader)
+		gotAODisp = r.Header.Get(protocol.DispatchIDHeader)
 		gotOrtusDisp = r.Header.Get(protocol.OrtusDispatchIDHeader)
 		gotJob = r.Header.Get(protocol.OrtusJobIDHeader)
 		gotAttempt = r.Header.Get(protocol.OrtusAttemptHeader)
@@ -262,8 +262,8 @@ func TestDialSandboxTunnelMTLSAndHeaders(t *testing.T) {
 	if gotAuth != "Bearer job-sandbox-flow-token" {
 		t.Errorf("Authorization = %q, want Bearer job-sandbox-flow-token", gotAuth)
 	}
-	if gotSortieDisp != "disp-mtls-42" || gotOrtusDisp != "disp-mtls-42" {
-		t.Errorf("dispatch headers = (%q, %q), want disp-mtls-42", gotSortieDisp, gotOrtusDisp)
+	if gotAODisp != "disp-mtls-42" || gotOrtusDisp != "disp-mtls-42" {
+		t.Errorf("dispatch headers = (%q, %q), want disp-mtls-42", gotAODisp, gotOrtusDisp)
 	}
 	if gotJob != "ONS-99" || gotAttempt != "2" {
 		t.Errorf("job/attempt headers = (%q, %q), want (ONS-99, 2)", gotJob, gotAttempt)

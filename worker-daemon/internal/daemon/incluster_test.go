@@ -331,15 +331,15 @@ func (fk *inClusterFakeK8s) counts() (claims, sandboxes, delClaims, delSandboxes
 	return fk.claimCount, fk.sbCount, fk.deletedClm, fk.deletedSB
 }
 
-// TestInClusterK8sSandboxRegistersWithSortieAndACPGatewayWithoutHostCredentials
+// TestInClusterK8sSandboxRegistersWithControlPlaneAndACPGatewayWithoutHostCredentials
 // proves Scenario 1 end-to-end:
 //   - read-only config & projected ServiceAccount volume (readOnlyRootFilesystem: true)
 //   - Kubernetes auth strictly via LoadInClusterConfigFrom (no kubeconfig / api_server / TLS certs)
-//   - cluster-internal HTTP Sortie check-in declaring backends=["k8s-sandbox"], kvm=false, nested=false
+//   - cluster-internal HTTP control-plane check-in declaring backends=["k8s-sandbox"], kvm=false, nested=false
 //   - POD_IP resolved into k8s_sandbox.forwarder_host and advertised to acp-gateway
 //   - gVisor SandboxClaim creation, POST /v1/sandbox/register, live sandboxmcp tool call,
 //     clean completion, DELETE /v1/sandbox/register, and token purge with zero host credentials.
-func TestInClusterK8sSandboxRegistersWithSortieAndACPGatewayWithoutHostCredentials(t *testing.T) {
+func TestInClusterK8sSandboxRegistersWithControlPlaneAndACPGatewayWithoutHostCredentials(t *testing.T) {
 	t.Parallel()
 	fakeCP := fakecp.New()
 	t.Cleanup(fakeCP.Close)
@@ -514,7 +514,7 @@ func TestInClusterK8sSandboxRegistersWithSortieAndACPGatewayWithoutHostCredentia
 		}
 	})
 
-	// 1. Verify cluster-internal Sortie check-in declares k8s-sandbox, kvm=false, nested=false.
+	// 1. Verify cluster-internal control-plane check-in declares k8s-sandbox, kvm=false, nested=false.
 	var decl protocol.Declaration
 	deadline := time.Now().Add(5 * time.Second)
 	for {
@@ -537,7 +537,7 @@ func TestInClusterK8sSandboxRegistersWithSortieAndACPGatewayWithoutHostCredentia
 		t.Fatalf("Declaration.DeployEnv = %q, want prod", decl.DeployEnv)
 	}
 
-	// 2. Offer an ACP gateway job with no static credentials (uses Sortie ephemeral flow token).
+	// 2. Offer an ACP gateway job with no static credentials (uses control-plane ephemeral flow token).
 	fakeCP.Offer(fakecp.Job{
 		ID:      "ONS-INCLUSTER-1",
 		Attempt: 1,
@@ -554,11 +554,11 @@ func TestInClusterK8sSandboxRegistersWithSortieAndACPGatewayWithoutHostCredentia
 			Image:      "ghcr.io/ortusnova/agent-sandbox:gvisor",
 			Args:       []string{"--acp-gateway-sandbox"},
 			Env: map[string]string{
-				"SORTIE_ISSUE_IDENTIFIER": "ONS-INCLUSTER-1",
-				"SORTIE_ISSUE_BRANCH":     "sortie/ONS-INCLUSTER-1",
+				"AO_ISSUE_IDENTIFIER": "ONS-INCLUSTER-1",
+				"AO_ISSUE_BRANCH":     "ao/ONS-INCLUSTER-1",
 			},
 		},
-		Seed: seedBundle(t, "sortie/ONS-INCLUSTER-1"),
+		Seed: seedBundle(t, "ao/ONS-INCLUSTER-1"),
 	})
 
 	// Wait for POST /v1/sandbox/register to fire.
@@ -731,7 +731,7 @@ func TestInClusterK8sSandboxRefusesNestedOffersFailClosed(t *testing.T) {
 					Harness: protocol.HarnessACPGateway,
 					Image:   "ghcr.io/ortusnova/agent-sandbox:gvisor",
 				},
-				Seed: seedBundle(t, "sortie/ONS-NESTED-INCLUSTER"),
+				Seed: seedBundle(t, "ao/ONS-NESTED-INCLUSTER"),
 			})
 
 			deadline := time.Now().Add(5 * time.Second)
@@ -775,7 +775,7 @@ func TestNewInClusterK8sSandboxDaemonFailClosed(t *testing.T) {
 		"worker_id": "k8s-incluster-0",
 		"deploy_env": "prod",
 		"backend": "k8s-sandbox",
-		"control_plane": {"url": "http://sortie.agent-factory.svc.cluster.local:7690"},
+		"control_plane": {"url": "http://ao-control.agent-factory.svc.cluster.local:7690"},
 		"k8s_sandbox": {
 			"template": "agent-gvisor",
 			"sandbox_register_url": "http://agent-factory-acp-gateway.agent-factory.svc.cluster.local:8080/v1/sandbox/register"
@@ -803,7 +803,7 @@ func TestNewInClusterK8sSandboxDaemonFailClosed(t *testing.T) {
 
 	// Host TLS certs must fail closed.
 	tlsCfg := baseCfg
-	tlsCfg.ControlPlane.URL = "https://sortie.example"
+	tlsCfg.ControlPlane.URL = "https://ao-control.example"
 	tlsCfg.ControlPlane.TLS = config.TLS{CertFile: "/etc/worker/c.pem", KeyFile: "/etc/worker/k.pem"}
 	if _, err := daemon.NewInClusterK8sSandboxDaemon(tlsCfg, daemon.InClusterDaemonOptions{
 		Getenv:  func(string) string { return "" },
@@ -929,7 +929,7 @@ func TestInClusterK8sSandboxAcceptsACPGatewayHarnessWithoutSandboxFlow(t *testin
 			DispatchID: "disp-harness-1",
 			Image:      "ghcr.io/ortusnova/agent-sandbox:gvisor",
 		},
-		Seed: seedBundle(t, "sortie/ONS-INCLUSTER-HARNESS"),
+		Seed: seedBundle(t, "ao/ONS-INCLUSTER-HARNESS"),
 	})
 
 	deadline := time.Now().Add(10 * time.Second)

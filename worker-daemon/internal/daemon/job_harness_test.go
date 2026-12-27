@@ -946,7 +946,7 @@ type seed struct {
 // parseHeads reads `git bundle list-heads`. The checked-out branch is
 // the branch at HEAD's commit; when several are there, as when the
 // issue branch has not left its base yet, it is the one named after
-// the job, the issue identifier (sortie/ONS-7 for ONS-7). A bundle
+// the job, the issue identifier (ao/ONS-7 for ONS-7). A bundle
 // without HEAD must hold one branch.
 func parseHeads(out, jobID string) (seed, error) {
 	var s seed
@@ -1516,8 +1516,8 @@ func (a activityReader) Read(p []byte) (int, error) {
 // until C, the stream's end, or a frame the control plane does not send,
 // and reports whether the input closed: C, or an agent that stopped
 // reading. A stream that ends without C is broken; the caller closes w.
-// On sortie-stdio/2+ it answers each S frame with files, as an F frame,
-// without holding up the input. On sortie-stdio/3 it answers each W
+// On ao-stdio/2+ it answers each S frame with files, as an F frame,
+// without holding up the input. On ao-stdio/3 it answers each W
 // frame with workspace state, as a P frame, without holding up the input.
 func pumpStdin(c *stdio.Conn, w *io.PipeWriter, wg *sync.WaitGroup, files, workspace func() []byte) (bool, error) {
 	launch := func(fn func()) {
@@ -1628,9 +1628,9 @@ func (j *job) exportBundleAndControlFiles(ctx context.Context, m machine.Machine
 // returnResult returns the issue branch on the bundles flow: a bundle of
 // refs/heads/<branch> that leaves out the seed's commits (a branch with
 // nothing new is bundled as its tip alone), and the agent's
-// .sortie/pr.json, .sortie/status and .sortie/criteria.json beside it
+// .ao/pr.json, .ao/status and .ao/criteria.json beside it
 // when there are. When the job exited without a clean normal completion
-// (new commits + .sortie/pr.json + status 0), it probes /workspace and
+// (new commits + .ao/pr.json + status 0), it probes /workspace and
 // preserves any uncommitted modified/untracked files as a bounded WIP patch
 // part (wip_patch) before teardown.
 func (j *job) returnResult(ctx context.Context, m machine.Machine, share string, s seed, exitCode int, runErr error) (string, error) {

@@ -169,7 +169,7 @@ func TestK8sSandboxRefusesNestedOffersFailClosed(t *testing.T) {
 					Image:   "ghcr.io/ortusnova/agent:v1",
 					Command: "true",
 				},
-				Seed: seedBundle(t, "sortie/ONS-NESTED"),
+				Seed: seedBundle(t, "ao/ONS-NESTED"),
 			})
 
 			deadline := time.Now().Add(5 * time.Second)
@@ -265,12 +265,12 @@ func TestK8sSandboxWaivesSmolvmPackLookupAndPreservesSmolvmDefault(t *testing.T)
 			Command: self,
 			Args:    []string{"fake-agent"},
 			Env: map[string]string{
-				"SORTIE_ISSUE_IDENTIFIER": "ONS-K8S-IMG",
-				"SORTIE_ISSUE_BRANCH":     "sortie/ONS-K8S-IMG",
-				"GIT_CONFIG_GLOBAL":       "/dev/null",
+				"AO_ISSUE_IDENTIFIER": "ONS-K8S-IMG",
+				"AO_ISSUE_BRANCH":     "ao/ONS-K8S-IMG",
+				"GIT_CONFIG_GLOBAL":   "/dev/null",
 			},
 		},
-		Seed:       seedBundle(t, "sortie/ONS-K8S-IMG"),
+		Seed:       seedBundle(t, "ao/ONS-K8S-IMG"),
 		StdioInput: []string{"go\n"},
 	})
 
@@ -478,14 +478,14 @@ func TestK8sSandboxEndToEndWithFakeK8sAPIServer(t *testing.T) {
 			Command: self,
 			Args:    []string{"fake-agent"},
 			Env: map[string]string{
-				"SORTIE_ISSUE_IDENTIFIER": "ONS-K8S-E2E",
-				"SORTIE_ISSUE_BRANCH":     "sortie/ONS-K8S-E2E",
-				"GIT_CONFIG_GLOBAL":       "/dev/null",
-				"AGENT_USE_LLM_FLOW":      "1",
+				"AO_ISSUE_IDENTIFIER": "ONS-K8S-E2E",
+				"AO_ISSUE_BRANCH":     "ao/ONS-K8S-E2E",
+				"GIT_CONFIG_GLOBAL":   "/dev/null",
+				"AGENT_USE_LLM_FLOW":  "1",
 			},
 		},
 		IncludeLLM: true,
-		Seed:       seedBundle(t, "sortie/ONS-K8S-E2E"),
+		Seed:       seedBundle(t, "ao/ONS-K8S-E2E"),
 		StdioInput: []string{"build feature\n"},
 	})
 
@@ -536,13 +536,13 @@ func TestK8sSandboxEndToEndWithFakeK8sAPIServer(t *testing.T) {
 			t.Errorf("flow %s token leaked into guest environment", flow)
 		}
 	}
-	// Verify result bundle and .sortie/pr.json were returned via /run/worker copy.
+	// Verify result bundle and .ao/pr.json were returned via /run/worker copy.
 	res, ok := fakeCP.Result("ONS-K8S-E2E", 1)
 	if !ok || len(res.Bundle) == 0 {
 		t.Fatal("expected result.bundle to be copied from /run/worker and uploaded")
 	}
 	if gotPR := string(res.PR); gotPR != testPR {
-		t.Errorf("uploaded .sortie/pr.json = %q, want %q", gotPR, testPR)
+		t.Errorf("uploaded .ao/pr.json = %q, want %q", gotPR, testPR)
 	}
 }
 

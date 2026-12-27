@@ -151,7 +151,7 @@ func fakeAgent() int {
 	case "none":
 		gitSteps = nil
 	case "no-branch":
-		gitSteps = [][]string{{"checkout", "-q", "--detach"}, {"branch", "-q", "-D", os.Getenv("SORTIE_ISSUE_BRANCH")}}
+		gitSteps = [][]string{{"checkout", "-q", "--detach"}, {"branch", "-q", "-D", os.Getenv("AO_ISSUE_BRANCH")}}
 	}
 	for _, args := range gitSteps {
 		cmd := exec.Command("git", args...)
@@ -174,7 +174,7 @@ func fakeAgent() int {
 	return 0
 }
 
-// testPR is the .sortie/pr.json the fake agent writes.
+// testPR is the .ao/pr.json the fake agent writes.
 const testPR = `{"title": "Agent work", "body": "Adds work.txt."}`
 
 // modelRequest is an HTTPS model call as a client makes it: CONNECT
@@ -643,15 +643,15 @@ func (h *harness) offerJob(id string, attempt int, env map[string]string, adjust
 	if env == nil {
 		env = map[string]string{}
 	}
-	env["SORTIE_ISSUE_IDENTIFIER"] = id
-	env["SORTIE_ISSUE_BRANCH"] = "sortie/" + id
+	env["AO_ISSUE_IDENTIFIER"] = id
+	env["AO_ISSUE_BRANCH"] = "ao/" + id
 	env["GIT_CONFIG_GLOBAL"] = "/dev/null"
 	j := fakecp.Job{
 		ID: id, Attempt: attempt,
 		Requires: protocol.Requires{Capabilities: []string{"smolvm"}, CPU: protocol.Min(2), MemGiB: protocol.Min(4), DiskGiB: protocol.Min(10)},
 		Run: protocol.Run{Backend: "smolvm", Image: testImage, Command: self, Args: []string{"fake-agent"}, Env: env,
-			Credentials: []protocol.RunCredential{{Name: "anthropic", Env: "ANTHROPIC_API_KEY", Placeholder: "sortie-credential-anthropic", Hosts: []string{"api.anthropic.com"}}}},
-		Seed:       seedBundle(h.t, "sortie/"+id),
+			Credentials: []protocol.RunCredential{{Name: "anthropic", Env: "ANTHROPIC_API_KEY", Placeholder: "ao-credential-anthropic", Hosts: []string{"api.anthropic.com"}}}},
+		Seed:       seedBundle(h.t, "ao/"+id),
 		StdioInput: []string{"hello agent\n"},
 	}
 	if adjust != nil {

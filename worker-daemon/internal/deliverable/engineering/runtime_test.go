@@ -101,12 +101,12 @@ func seed(t *testing.T) []byte {
 	writeFile(t, filepath.Join(src, "README.md"), "hello\n")
 	git(t, src, "add", "-A")
 	git(t, src, "commit", "--quiet", "-m", "initial")
-	git(t, src, "checkout", "--quiet", "-b", "sortie/ONS-1")
+	git(t, src, "checkout", "--quiet", "-b", "ao/ONS-1")
 	writeFile(t, filepath.Join(src, "story.md"), "the story\n")
 	git(t, src, "add", "-A")
 	git(t, src, "commit", "--quiet", "-m", "story")
 	bundle := filepath.Join(t.TempDir(), "seed.bundle")
-	git(t, src, "bundle", "create", "--quiet", bundle, "refs/heads/main", "refs/heads/sortie/ONS-1")
+	git(t, src, "bundle", "create", "--quiet", bundle, "refs/heads/main", "refs/heads/ao/ONS-1")
 	b, err := os.ReadFile(bundle) // #nosec G304 -- a test's own bundle
 	if err != nil {
 		t.Fatal(err)
@@ -137,7 +137,7 @@ func TestEngineeringAdapterRunsEndToEndOverGit(t *testing.T) {
 		WorkerID: "worker-prod",
 		Input: mustJSON(t, StorySpec{
 			StoryID: "ONS-1", Repository: "ortusnova/agentic-orchestration",
-			Branch: "sortie/ONS-1", Title: "ship it", RequireCI: true, AutoMerge: true,
+			Branch: "ao/ONS-1", Title: "ship it", RequireCI: true, AutoMerge: true,
 			Approval: approvedAttestation("audit-ons-1"),
 		}),
 	}
@@ -154,12 +154,12 @@ func TestEngineeringAdapterRunsEndToEndOverGit(t *testing.T) {
 	// The agent's work is on the branch, and the branch fetches from the
 	// workspace's bundle into a fresh clone.
 	exported := filepath.Join(t.TempDir(), "result.bundle")
-	if err := adapter.Workspaces.(*GitWorkspaces).Export(context.Background(), out.Workspace.RootDir, "sortie/ONS-1", exported); err != nil {
+	if err := adapter.Workspaces.(*GitWorkspaces).Export(context.Background(), out.Workspace.RootDir, "ao/ONS-1", exported); err != nil {
 		t.Fatal(err)
 	}
 	clone := t.TempDir()
 	git(t, clone, "init", "--quiet")
-	git(t, clone, "fetch", "--quiet", exported, "refs/heads/sortie/ONS-1")
+	git(t, clone, "fetch", "--quiet", exported, "refs/heads/ao/ONS-1")
 	if head := git(t, clone, "rev-parse", "FETCH_HEAD"); head != out.Session.Metadata["head_sha"] {
 		t.Fatalf("the returned bundle's tip is the session's head: want %s got %s", out.Session.Metadata["head_sha"], head)
 	}
@@ -188,7 +188,7 @@ func TestEngineeringAdapterRefusesUnapprovedStory(t *testing.T) {
 	ws := deliverable.WorkstreamContext{
 		WorkstreamID: "ws-2", RunID: "run-2", Deliverable: Kind, DeployEnv: "prod",
 		Input: mustJSON(t, StorySpec{
-			StoryID: "ONS-2", Repository: "ortusnova/agentic-orchestration", Branch: "sortie/ONS-2",
+			StoryID: "ONS-2", Repository: "ortusnova/agentic-orchestration", Branch: "ao/ONS-2",
 			Approval: &ApprovalAttestation{Status: "draft"},
 		}),
 	}
@@ -203,7 +203,7 @@ func TestEngineeringAdapterRefusesUnapprovedStory(t *testing.T) {
 func TestSandboxExecutorMapsQuotaAndReadsStatus(t *testing.T) {
 	space := deliverable.Workspace{RootDir: seededWorkspace(t, "quota exceeded")}
 	ws := deliverable.WorkstreamContext{WorkstreamID: "ws-3", RunID: "run-3"}
-	spec := StorySpec{StoryID: "ONS-1", Branch: "sortie/ONS-1"}
+	spec := StorySpec{StoryID: "ONS-1", Branch: "ao/ONS-1"}
 	out, err := (&SandboxExecutor{}).RunSession(context.Background(), ws, spec, space)
 	if err != nil {
 		t.Fatalf("a quota stop is a result, not an error: %v", err)
@@ -247,7 +247,7 @@ func seededWorkspace(t *testing.T, status string) string {
 		t.Fatal(err)
 	}
 	if _, _, err := (&GitWorkspaces{Root: root, Bundles: &memoryBundles{seed: readBytes(t, bundle)}}).SeedBundle(context.Background(),
-		deliverable.WorkstreamContext{WorkstreamID: "ws"}, StorySpec{StoryID: "ONS-1", Branch: "sortie/ONS-1", BaseBranch: "main"}); err != nil {
+		deliverable.WorkstreamContext{WorkstreamID: "ws"}, StorySpec{StoryID: "ONS-1", Branch: "ao/ONS-1", BaseBranch: "main"}); err != nil {
 		t.Fatal(err)
 	}
 	wsDir := filepath.Join(root, "ONS-1")
@@ -276,11 +276,11 @@ func TestGitWorkspacesRestoreSnapshot(t *testing.T) {
 	g := &GitWorkspaces{Root: t.TempDir(), Bundles: bundles}
 	root, err := g.RestoreSnapshot(context.Background(),
 		deliverable.WorkstreamContext{WorkstreamID: "ws-1", RunID: "run-9", WorkerID: "worker-b"},
-		StorySpec{StoryID: "ONS-1", Branch: "sortie/ONS-1"}, "s3://snapshots/ws-1/turn-1.bundle")
+		StorySpec{StoryID: "ONS-1", Branch: "ao/ONS-1"}, "s3://snapshots/ws-1/turn-1.bundle")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if branch := git(t, root, "symbolic-ref", "--short", "HEAD"); branch != "sortie/ONS-1" {
+	if branch := git(t, root, "symbolic-ref", "--short", "HEAD"); branch != "ao/ONS-1" {
 		t.Fatalf("the restored workspace is on the story's branch, got %q", branch)
 	}
 	if len(bundles.fetched) != 1 || bundles.fetched[0] != "s3://snapshots/ws-1/turn-1.bundle" {
@@ -293,7 +293,7 @@ func TestGitWorkspacesRestoreSnapshot(t *testing.T) {
 	}
 	// Stale untracked files left in workspace are removed on re-seed.
 	writeFile(t, filepath.Join(root, "stale-leftover.txt"), "stale\n")
-	if _, _, err := g.SeedBundle(context.Background(), deliverable.WorkstreamContext{WorkstreamID: "ws-1"}, StorySpec{StoryID: "ONS-1", Branch: "sortie/ONS-1"}); err != nil {
+	if _, _, err := g.SeedBundle(context.Background(), deliverable.WorkstreamContext{WorkstreamID: "ws-1"}, StorySpec{StoryID: "ONS-1", Branch: "ao/ONS-1"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(root, "stale-leftover.txt")); !errors.Is(err, os.ErrNotExist) {

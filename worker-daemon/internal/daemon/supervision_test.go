@@ -14,7 +14,7 @@ import (
 
 // The workbench shows each job's step as the job reports it
 // (agent-platform/run-supervision): the job writes its step to the file
-// SORTIE_STEP_FILE names, and each heartbeat carries the last one.
+// AO_STEP_FILE names, and each heartbeat carries the last one.
 func TestTheStepAJobReportsReachesTheHeartbeat(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t, defaults())
@@ -75,10 +75,10 @@ func TestReadStep(t *testing.T) {
 	}
 }
 
-// Scenario: A machine Sortie did not start. A sandbox created by hand
+// Scenario: A machine the control plane did not start. A sandbox created by hand
 // runs on the worker; the check-in lists it with its name and age, and
-// none of the machines a Sortie started.
-func TestAMachineSortieDidNotStartIsDeclared(t *testing.T) {
+// none of the machines the control plane started.
+func TestAMachineControlPlaneDidNotStartIsDeclared(t *testing.T) {
 	defer func(d time.Duration) { daemon.ListEvery = d }(daemon.ListEvery)
 	daemon.ListEvery = 0
 	s := defaults()
