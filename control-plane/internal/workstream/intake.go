@@ -111,6 +111,12 @@ type IntakeConfig struct {
 	TokenFile string
 	// Tokens allows configuring multiple valid bearer tokens (e.g. during rotation).
 	Tokens []secret.Secret
+	// TokenTenant optionally pins configured static bearer tokens (Token /
+	// TokenFile / Tokens) to an explicit validated tenant ID (e.g. for
+	// OpenObserve SRE alert destinations or internal CronJobs). When empty,
+	// static intake tokens fail closed 403 unless request context carries a
+	// verified tenant ID.
+	TokenTenant string
 	// UseControlToken instructs the hosting Gate to accept its control token when
 	// no dedicated intake bearer token or mTLS policy was configured.
 	UseControlToken bool
@@ -194,6 +200,7 @@ type dedupeEntry struct {
 // and forwarding into HatchetEventEmitter.
 type IntakeHandler struct {
 	tokenHashes    [][32]byte
+	tokenTenant    string
 	introspect     IntrospectFunc
 	allowedFlows   []string
 	allowMTLS      bool
@@ -278,8 +285,14 @@ func NewIntakeHandler(cfg IntakeConfig) (*IntakeHandler, error) {
 		secretsToScrub = append(secretsToScrub, hc.SecretValues()...)
 	}
 
+	tokenTenant := strings.TrimSpace(cfg.TokenTenant)
+	if tokenTenant != "" && !validMTLSTenantID(tokenTenant) {
+		return nil, fmt.Errorf("event intake token tenant %q is invalid", cfg.TokenTenant)
+	}
+
 	return &IntakeHandler{
 		tokenHashes:    tokenHashes,
+		tokenTenant:    tokenTenant,
 		introspect:     cfg.Introspect,
 		allowedFlows:   slices.Clone(cfg.AllowedFlows),
 		allowMTLS:      cfg.AllowMTLS || cfg.RequireMTLS || cfg.ClientCAs != nil || len(allowedIDs) > 0 || len(mtlsTenantMap) > 0,
@@ -405,7 +418,7 @@ func (h *IntakeHandler) authenticate(r *http.Request) (string, string, *TypedErr
 			return "", "", newTypedError(http.StatusUnauthorized, ErrCodeUnauthorized, "invalid Authorization header")
 		}
 		if hasStaticTokens && h.matchTokenConstantTime(tok) {
-			tid, tidOK := resolveTenantID(ctxTenant)
+			tid, tidOK := resolveTenantID(firstNonEmpty(ctxTenant, h.tokenTenant))
 			if !tidOK {
 				return "", "", newTypedError(http.StatusForbidden, ErrCodeUnauthorizedCaller, "unscoped static intake token requires verified tenant context")
 			}

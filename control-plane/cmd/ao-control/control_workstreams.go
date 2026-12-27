@@ -229,8 +229,17 @@ func buildWorkstreamHandlers(
 
 	var intakeHandler *workstream.IntakeHandler
 	if cfg.EventIntakeEnable {
+		intakeTokenTenant := ""
+		if raw := strings.TrimSpace(cfg.EventIntakeTokenTenant); raw != "" {
+			tid := domain.TenantID(raw).Normalized()
+			if err := tid.Validate(); err != nil {
+				return nil, nil, fmt.Errorf("-event-intake-token-tenant: %w", err)
+			}
+			intakeTokenTenant = string(tid)
+		}
 		intakeCfg := workstream.IntakeConfig{
 			TokenFile:             cfg.EventIntakeTokenFile,
+			TokenTenant:           intakeTokenTenant,
 			UseControlToken:       cfg.EventIntakeTokenFile == "" && !cfg.EventIntakeAllowMTLS && !cfg.EventIntakeRequireMTLS && len(cfg.EventIntakeMTLSIDs) == 0,
 			Introspect:            wsIntrospect,
 			AllowMTLS:             cfg.EventIntakeAllowMTLS,

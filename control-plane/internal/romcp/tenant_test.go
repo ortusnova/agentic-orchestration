@@ -146,6 +146,32 @@ func TestROMCP_MultiTenantFailClosedAndPropagation(t *testing.T) {
 		t.Fatalf("propagated plan status tenant=%q, want tenant-b", gotPlanTenant)
 	}
 
+	// 4b. Static InternalTokens with explicit X-Tenant-ID header (e.g. steward-worker)
+	//     succeeds and propagates tenant_id; malformed X-Tenant-ID fails closed 403.
+	gotPlanTenant = ""
+	hdrReq := httptest.NewRequest(http.MethodPost, "/mcp/ro/factory-state", bytes.NewReader(body))
+	hdrReq.Header.Set("Authorization", "Bearer static-internal-secret")
+	hdrReq.Header.Set("X-Tenant-ID", "tenant-c")
+	hdrReq.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, hdrReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("header-scoped internal token status=%d body=%s, want 200", rec.Code, rec.Body.String())
+	}
+	if gotPlanTenant != "tenant-c" {
+		t.Fatalf("propagated header tenant=%q, want tenant-c", gotPlanTenant)
+	}
+
+	badHdrReq := httptest.NewRequest(http.MethodPost, "/mcp/ro/factory-state", bytes.NewReader(body))
+	badHdrReq.Header.Set("Authorization", "Bearer static-internal-secret")
+	badHdrReq.Header.Set("X-Tenant-ID", "../escape")
+	badHdrReq.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, badHdrReq)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("malformed X-Tenant-ID internal token status=%d, want 403", rec.Code)
+	}
+
 	// 5. Defense-in-depth: Server.ServeHTTP rejects empty Identity.TenantID in multi-tenant mode
 	//    even when a custom Authenticator omits TenantID.
 	srv, err := NewFactoryStateServer(FactoryStateConfig{

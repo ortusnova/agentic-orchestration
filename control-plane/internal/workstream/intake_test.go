@@ -847,3 +847,48 @@ func TestHTTPHatchetClient_EmitEventGRPC(t *testing.T) {
 		t.Errorf("unexpected gRPC request frame len=%d body=%q", len(sawBody), sawBody)
 	}
 }
+
+func TestIntake_StaticTokenPinnedTenantAndFailClosedUnscoped(t *testing.T) {
+	if _, err := NewIntakeHandler(IntakeConfig{
+		Token:       secret.New("tok-bad"),
+		TokenTenant: "../invalid",
+	}); err == nil {
+		t.Fatal("expected NewIntakeHandler to reject invalid TokenTenant")
+	}
+
+	emitter := &recordingEmitter{}
+	unpinned, err := NewIntakeHandler(IntakeConfig{
+		Token:   secret.New("tok-unpinned"),
+		Emitter: emitter,
+	})
+	if err != nil {
+		t.Fatalf("NewIntakeHandler(unpinned): %v", err)
+	}
+	reqUnpinned := httptest.NewRequest(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"alert.resolved","source":"openobserve","fingerprint":"fp-unpinned"}`))
+	reqUnpinned.Header.Set("Authorization", "Bearer tok-unpinned")
+	rec := httptest.NewRecorder()
+	unpinned.ServeHTTP(rec, reqUnpinned)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("unpinned static intake token status = %d, want 403; body=%s", rec.Code, rec.Body.String())
+	}
+
+	pinned, err := NewIntakeHandler(IntakeConfig{
+		Token:       secret.New("tok-pinned"),
+		TokenTenant: "default",
+		Emitter:     emitter,
+	})
+	if err != nil {
+		t.Fatalf("NewIntakeHandler(pinned): %v", err)
+	}
+	reqPinned := httptest.NewRequest(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"alert.resolved","source":"openobserve","fingerprint":"fp-pinned"}`))
+	reqPinned.Header.Set("Authorization", "Bearer tok-pinned")
+	rec = httptest.NewRecorder()
+	pinned.ServeHTTP(rec, reqPinned)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("pinned static intake token status = %d, want 202; body=%s", rec.Code, rec.Body.String())
+	}
+	emitted := emitter.list()
+	if len(emitted) != 1 || emitted[0].TenantID != "default" {
+		t.Fatalf("emitted = %+v, want 1 event with TenantID=default", emitted)
+	}
+}
