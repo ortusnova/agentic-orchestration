@@ -192,6 +192,7 @@ func NewEgressEmbeddingClient(cfg EmbeddingConfig) (*EgressEmbeddingClient, erro
 			Timeout:              timeout,
 			AllowPrivateNetworks: true,
 			AllowLoopback:        isExplicitLoopbackURL(endpoint),
+			AllowedHosts:         pinnedOutboundHosts(endpoint),
 			RedirectMode:         httpx.RedirectReject,
 		})
 	} else {

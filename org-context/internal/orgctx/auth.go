@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -23,14 +24,29 @@ func isExplicitLoopbackURL(rawURL string) bool {
 	if err != nil {
 		return false
 	}
-	h := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(u.Hostname()), "."))
+	h := strings.ToLower(strings.TrimRight(strings.TrimSpace(u.Hostname()), "."))
 	if h == "localhost" {
 		return true
 	}
 	if ip, err := netip.ParseAddr(h); err == nil {
-		return ip.Unmap().IsLoopback()
+		return ip.Zone() == "" && ip.Unmap().IsLoopback()
 	}
 	return false
+}
+
+func pinnedOutboundHosts(rawURL string) []string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil {
+		return nil
+	}
+	host := strings.TrimSpace(u.Hostname())
+	if host == "" {
+		return nil
+	}
+	if port := httpx.EffectivePort(u); port != "" {
+		return []string{net.JoinHostPort(host, port)}
+	}
+	return []string{host}
 }
 
 const (
@@ -185,6 +201,7 @@ func NewAuthenticator(cfg AuthConfig) *Authenticator {
 			Timeout:              10 * time.Second,
 			AllowPrivateNetworks: true,
 			AllowLoopback:        isExplicitLoopbackURL(cpURL),
+			AllowedHosts:         pinnedOutboundHosts(cpURL),
 			RedirectMode:         httpx.RedirectReject,
 		})
 	} else {

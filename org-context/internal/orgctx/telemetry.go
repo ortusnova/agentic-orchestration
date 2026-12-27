@@ -269,6 +269,7 @@ func NewTracer(cfg TelemetryConfig) *Tracer {
 			Timeout:              5 * time.Second,
 			AllowPrivateNetworks: true,
 			AllowLoopback:        isExplicitLoopbackURL(ep),
+			AllowedHosts:         pinnedOutboundHosts(ep),
 			RedirectMode:         httpx.RedirectReject,
 		})
 	} else {
