@@ -108,7 +108,6 @@ func TestOpenBaoMultiTenantPathIsolationAndFailClosed(t *testing.T) {
 		Addr:             bao.srv.URL,
 		Token:            "bao-tok",
 		AllowHTTP:        true,
-		MultiTenant:      true,
 		HydrationBaseDir: filepath.Join(t.TempDir(), "hydrated"),
 	}, nil)
 	if err != nil {
@@ -252,7 +251,6 @@ func TestACPSubPoolAndScopedBreakerAndSandboxKeyTenantIsolation(t *testing.T) {
 		Addr:             bao.srv.URL,
 		Token:            "bao-tok",
 		AllowHTTP:        true,
-		MultiTenant:      true,
 		HydrationBaseDir: filepath.Join(t.TempDir(), "pool-creds"),
 	}, nil)
 	if err != nil {
@@ -358,7 +356,6 @@ func TestGatewayStatusFailClosedByDefaultAndTenantUsageIsolation(t *testing.T) {
 		ControlPlaneURL:        introspect.URL,
 		ControlToken:           "ctrl-secret",
 		ControlPlaneHTTPClient: introspect.Client(),
-		MultiTenant:            true,
 	}, nil)
 	if err != nil {
 		t.Fatalf("New gateway: %v", err)
@@ -584,7 +581,6 @@ func TestMultiTenantSandboxTunnelCloseCleansRegistryAndToken(t *testing.T) {
 	gw, err := New(Config{
 		ControlToken:    "ctrl-secret",
 		PolicyStore:     NewPolicyStore(pol, DefaultDrivers()),
-		MultiTenant:     true,
 		ControlPlaneURL: "http://127.0.0.1:1",
 		IdentityHeader:  "X-Pomerium-Claim-Email",
 	}, nil)
@@ -700,7 +696,6 @@ func TestMultiTenantSandboxDeleteFailClosedAndHeaderConsistency(t *testing.T) {
 	gw, err := New(Config{
 		ControlToken:    "ctrl-secret",
 		PolicyStore:     NewPolicyStore(pol, DefaultDrivers()),
-		MultiTenant:     true,
 		ControlPlaneURL: "http://127.0.0.1:1",
 	}, nil)
 	if err != nil {
@@ -777,13 +772,11 @@ func TestAuthorizeSessionAccessMapsMissingTenantIDTo403(t *testing.T) {
 	gw, err := New(Config{
 		ControlToken:    "ctrl-secret",
 		PolicyStore:     NewPolicyStore(pol, DefaultDrivers()),
-		MultiTenant:     true,
 		ControlPlaneURL: "http://127.0.0.1:1",
 		OpenBao: OpenBaoConfig{
-			Addr:        mockBao.srv.URL,
-			Token:       "bao-tok",
-			MultiTenant: true,
-			AllowHTTP:   true,
+			Addr:      mockBao.srv.URL,
+			Token:     "bao-tok",
+			AllowHTTP: true,
 		},
 	}, nil)
 	if err != nil {

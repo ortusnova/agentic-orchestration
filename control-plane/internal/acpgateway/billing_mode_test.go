@@ -280,6 +280,7 @@ func runStubSessionPrompt(t *testing.T, gwURL, controlToken, dispatchID, jobID s
 	t.Helper()
 	hdr := http.Header{
 		"Authorization":    []string{"Bearer " + controlToken},
+		HeaderTenantID:     []string{"tenant-test"},
 		HeaderDispatchID:   []string{dispatchID},
 		HeaderJobID:        []string{jobID},
 		HeaderAttempt:      []string{strconvUint(attempt)},
@@ -334,6 +335,7 @@ func strconvUint(v uint64) string {
 func registerDummyHTTPSandbox(t *testing.T, gw *Gateway, dispatchID, jobID string, attempt uint64) {
 	t.Helper()
 	err := gw.sandboxes.RegisterHTTP(SandboxKey{
+		TenantID:   "tenant-test",
 		DispatchID: dispatchID,
 		JobID:      jobID,
 		Attempt:    attempt,
@@ -438,6 +440,7 @@ func TestGatewayBillingModesOTLPAndUsageTelemetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	stReq.Header.Set("Authorization", "Bearer "+controlToken)
+	stReq.Header.Set(HeaderTenantID, "tenant-test")
 	resp, err := http.DefaultClient.Do(stReq)
 	if err != nil {
 		t.Fatal(err)

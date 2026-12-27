@@ -209,11 +209,11 @@ func (g *Gateway) resolveCustodyTenant(r *http.Request, bodyTenant string) (stri
 	if tenantID == "" {
 		tenantID = bodyTenant
 	}
-	if tenantID != "" && !validTenantSegment(tenantID) {
-		return "", http.StatusBadRequest, "invalid tenant_id"
+	if tenantID == "" {
+		return "", http.StatusForbidden, "tenant_id is required for credential custody"
 	}
-	if g.multiTenant && tenantID == "" {
-		return "", http.StatusForbidden, "tenant_id is required for credential custody in multi-tenant mode"
+	if !validTenantSegment(tenantID) {
+		return "", http.StatusBadRequest, "invalid tenant_id"
 	}
 	return tenantID, 0, ""
 }

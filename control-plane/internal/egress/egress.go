@@ -145,13 +145,6 @@ type Config struct {
 	// (used by ao-control --role=all or tests). When nil and ControlPlane is set,
 	// split --role=egress queries GET /api/v1/internal/provider-routes over HTTP.
 	ProviderRouteLookupFunc func(ctx context.Context, tenantID, alias string) ([]TenantProviderRoute, error)
-	// MultiTenant enforces fail-closed multi-tenant isolation: every admitted
-	// grant, forge registration, usage snapshot, and budget override MUST carry
-	// a non-empty TenantID.
-	MultiTenant bool
-	// DefaultTenantID optionally assigns a default tenant to grants and
-	// requests that omit tenant_id when MultiTenant is false.
-	DefaultTenantID string
 	// AllowedConnectHosts optionally enforces a defense-in-depth CONNECT target
 	// host allowlist (exact host, host:port, or *.domain wildcard) before
 	// dialing or tunneling to nono. Empty leaves host allowlisting to nono.
@@ -438,11 +431,8 @@ func (g *Gate) ApplyBudgetOverride(req BudgetOverrideRequest) (SubjectUsage, Ove
 	if g == nil || g.meter == nil || g.meter.store == nil {
 		return SubjectUsage{}, OverrideRecord{}, errors.New("LLM metering is not enabled")
 	}
-	if g.cfg.MultiTenant && strings.TrimSpace(req.TenantID) == "" {
-		return SubjectUsage{}, OverrideRecord{}, errors.New("tenant_id is required in multi-tenant mode")
-	}
-	if !g.cfg.MultiTenant && strings.TrimSpace(req.TenantID) == "" && strings.TrimSpace(g.cfg.DefaultTenantID) != "" {
-		req.TenantID = strings.TrimSpace(g.cfg.DefaultTenantID)
+	if strings.TrimSpace(req.TenantID) == "" {
+		return SubjectUsage{}, OverrideRecord{}, errors.New("tenant_id is required")
 	}
 	return g.meter.store.applyOverride(req)
 }
@@ -542,13 +532,7 @@ func (g *Gate) normalizeGrantTenant(grant *Grant) bool {
 		return false
 	}
 	grant.TenantID = strings.TrimSpace(grant.TenantID)
-	if g.cfg.MultiTenant {
-		return grant.TenantID != ""
-	}
-	if grant.TenantID == "" && strings.TrimSpace(g.cfg.DefaultTenantID) != "" {
-		grant.TenantID = strings.TrimSpace(g.cfg.DefaultTenantID)
-	}
-	return true
+	return grant.TenantID != ""
 }
 
 // ControlToken returns the configured control bearer secret.
@@ -700,28 +684,26 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	attrs := []any{slog.String("worker", worker), slog.String("job", grant.Job), slog.Uint64("attempt", grant.Attempt), slog.String("host", host)}
-	if grant.TenantID != "" {
-		attrs = append(attrs, slog.String("tenant_id", grant.TenantID))
-	}
+	tenantAttr := slog.String("tenant_id", grant.TenantID)
 	if !g.isConnectHostAllowed(host) {
-		g.log.Info("egress refused", append(attrs, slog.String("reason", "host not in connect allowlist"))...)
+		g.log.Info("egress refused", append(attrs, slog.String("reason", "host not in connect allowlist"), tenantAttr)...)
 		http.Error(w, "the target host is not allowed by egress policy", http.StatusForbidden)
 		return
 	}
 	if breach := g.checkWorkClassAdmission(grant); breach != nil {
-		g.log.Warn("egress workclass blocked", append(attrs, slog.String("workclass", grant.WorkClass), slog.String("reason", breach.Message))...)
+		g.log.Warn("egress workclass blocked", append(attrs, slog.String("workclass", grant.WorkClass), slog.String("reason", breach.Message), tenantAttr)...)
 		writeBreachResponse(w, breach)
 		return
 	}
 	if g.forge != nil && g.forge.isForgeHost(host) {
 		if err := g.ensureForgeHydrated(r.Context(), rawToken, grant); err != nil {
 			if errors.Is(err, errForgeTokenRevoked) {
-				g.log.Info("egress refused", append(attrs, slog.String("reason", "attempt token revoked during forge hydration"))...)
+				g.log.Info("egress refused", append(attrs, slog.String("reason", "attempt token revoked during forge hydration"), tenantAttr)...)
 				w.Header().Set("Proxy-Authenticate", `Bearer realm="sortie-job"`)
 				http.Error(w, "the job token does not admit the egress flow", http.StatusProxyAuthRequired)
 				return
 			}
-			g.log.Warn("forge token hydration failed", append(attrs, slog.String("error", err.Error()))...)
+			g.log.Warn("forge token hydration failed", append(attrs, slog.String("error", err.Error()), tenantAttr)...)
 			unavailable(w)
 			return
 		}
@@ -760,7 +742,7 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
 		_ = upstream.Close()
-		g.log.Info("egress refused", append(attrs, slog.Int("status", resp.StatusCode), slog.String("reason", "nono refused"))...)
+		g.log.Info("egress refused", append(attrs, slog.Int("status", resp.StatusCode), slog.String("reason", "nono refused"), tenantAttr)...)
 		if ct := resp.Header.Get("Content-Type"); ct != "" {
 			w.Header().Set("Content-Type", ct)
 		}
@@ -776,7 +758,7 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "the connection cannot be tunnelled", http.StatusInternalServerError)
 		return
 	}
-	g.log.Info("egress tunnel", attrs...)
+	g.log.Info("egress tunnel", append(attrs, tenantAttr)...)
 	if _, err := client.Write([]byte("HTTP/1.1 200 Connection established\r\n\r\n")); err != nil {
 		_ = client.Close()
 		_ = upstream.Close()

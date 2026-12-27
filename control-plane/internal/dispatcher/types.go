@@ -30,7 +30,6 @@ const (
 	DefaultBaseBranch   = "main"
 	DefaultMergeStrat   = "squash"
 	DefaultPollInterval = 15 * time.Second
-	DefaultTenantID     = "default"
 
 	// DefaultAdvisoryLockKey is the default PostgreSQL advisory lock key used
 	// to serialize HA story-dispatcher ticks across control-plane replicas.

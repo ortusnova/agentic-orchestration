@@ -90,14 +90,11 @@ type FactoryStateConfig struct {
 	MaxResponseBytes int
 	RequestTimeout   time.Duration
 	Authenticator    Authenticator
-	MultiTenant      bool   `json:"-"`
-	DefaultTenantID  string `json:"-"`
 	Logger           *slog.Logger
 	HTTPClient       *http.Client
 }
 
 type factoryClient struct {
-	multiTenant        bool
 	planningProvider   PlanningStateProvider
 	planningStoreURL   *url.URL
 	planningStoreToken string
@@ -183,7 +180,6 @@ func NewFactoryStateServer(cfg FactoryStateConfig) (*Server, error) {
 	}
 
 	fc := &factoryClient{
-		multiTenant:               cfg.MultiTenant,
 		planningProvider:          cfg.PlanningProvider,
 		planningStoreToken:        planToken,
 		forgeDefaultRepo:          strings.TrimSpace(cfg.ForgeDefaultRepo),
@@ -402,8 +398,6 @@ func NewFactoryStateServer(cfg FactoryStateConfig) (*Server, error) {
 		Version:          "1",
 		Instructions:     "Read-only factory state server spanning planning_store, Forgejo/GitHub, zot, Hatchet, and egress spend. All upstream credentials stay on the control plane.",
 		Authenticator:    cfg.Authenticator,
-		MultiTenant:      cfg.MultiTenant,
-		DefaultTenantID:  cfg.DefaultTenantID,
 		Redactor:         redactor,
 		MaxRequestBytes:  cfg.MaxRequestBytes,
 		MaxResponseBytes: maxResp,
@@ -628,8 +622,8 @@ func tenantHTTPHeaders(tid string) map[string]string {
 
 func (c *factoryClient) requireVerifiedTenant(id Identity) (string, error) {
 	tid := strings.TrimSpace(id.TenantID)
-	if c.multiTenant && tid == "" {
-		return "", fmt.Errorf("%w: verified tenant_id is required on factory-state in multi-tenant mode", ErrForbidden)
+	if tid == "" {
+		return "", fmt.Errorf("%w: verified tenant_id is required on factory-state", ErrForbidden)
 	}
 	return tid, nil
 }
@@ -644,10 +638,8 @@ func (c *factoryClient) resolveForgeRepo(ctx context.Context, id Identity, args 
 		return "", "", err
 	}
 	if repo == "" {
-		if c.multiTenant && len(c.tenantRepos[tid]) > 0 {
+		if len(c.tenantRepos[tid]) > 0 {
 			repo = c.tenantRepos[tid][0]
-		} else if !c.multiTenant {
-			repo = c.forgeDefaultRepo
 		}
 	}
 	if repo == "" {
@@ -656,14 +648,12 @@ func (c *factoryClient) resolveForgeRepo(ctx context.Context, id Identity, args 
 	if strings.Contains(repo, "..") || !reForgeRepo.MatchString(repo) {
 		return "", "", fmt.Errorf("%w: repo %q must match owner/repo", ErrBadArgs, repo)
 	}
-	if c.multiTenant {
-		allowed, err := c.isTenantRepoAllowed(ctx, tid, repo)
-		if err != nil {
-			return "", "", fmt.Errorf("verify tenant repository ownership: %w", err)
-		}
-		if !allowed {
-			return "", "", fmt.Errorf("%w: repository %q is not owned by tenant %q", ErrForbidden, repo, tid)
-		}
+	allowed, err := c.isTenantRepoAllowed(ctx, tid, repo)
+	if err != nil {
+		return "", "", fmt.Errorf("verify tenant repository ownership: %w", err)
+	}
+	if !allowed {
+		return "", "", fmt.Errorf("%w: repository %q is not owned by tenant %q", ErrForbidden, repo, tid)
 	}
 	owner, name, _ := strings.Cut(repo, "/")
 	return owner, name, nil
@@ -963,12 +953,9 @@ func (c *factoryClient) listZotDigests(ctx context.Context, id Identity, args ma
 	if err != nil {
 		return nil, err
 	}
-	var allowedPrefixes []string
-	if c.multiTenant {
-		allowedPrefixes = c.tenantZotPrefixes[tid]
-		if len(allowedPrefixes) == 0 {
-			return nil, fmt.Errorf("%w: zot registry access is not configured for tenant %q", ErrForbidden, tid)
-		}
+	allowedPrefixes := c.tenantZotPrefixes[tid]
+	if len(allowedPrefixes) == 0 {
+		return nil, fmt.Errorf("%w: zot registry access is not configured for tenant %q", ErrForbidden, tid)
 	}
 	repo, err := optString(args, "repository")
 	if err != nil {
@@ -978,7 +965,7 @@ func (c *factoryClient) listZotDigests(ctx context.Context, id Identity, args ma
 		if strings.Contains(repo, "..") || !reOCIRepo.MatchString(repo) {
 			return nil, fmt.Errorf("%w: invalid OCI repository %q", ErrBadArgs, repo)
 		}
-		if c.multiTenant && !ociRepoAllowed(repo, allowedPrefixes) {
+		if !ociRepoAllowed(repo, allowedPrefixes) {
 			return nil, fmt.Errorf("%w: OCI repository %q is outside tenant %q allowed prefixes", ErrForbidden, repo, tid)
 		}
 	}
@@ -1016,15 +1003,13 @@ func (c *factoryClient) listZotDigests(ctx context.Context, id Identity, args ma
 		if obj, ok := data.(map[string]any); ok {
 			repos, _ = obj["repositories"].([]any)
 		}
-		if c.multiTenant {
-			filtered := make([]any, 0, len(repos))
-			for _, rawRepo := range repos {
-				if s, ok := rawRepo.(string); ok && ociRepoAllowed(s, allowedPrefixes) {
-					filtered = append(filtered, s)
-				}
+		filtered := make([]any, 0, len(repos))
+		for _, rawRepo := range repos {
+			if s, ok := rawRepo.(string); ok && ociRepoAllowed(s, allowedPrefixes) {
+				filtered = append(filtered, s)
 			}
-			repos = filtered
 		}
+		repos = filtered
 		truncated := false
 		if len(repos) > limit {
 			repos = repos[:limit]
@@ -1137,23 +1122,13 @@ func (c *factoryClient) listHatchetRuns(ctx context.Context, id Identity, args m
 	}
 	// Never allow caller-supplied tenant overrides to pivot across tenants.
 	var hatchetTenant string
-	if c.multiTenant {
-		if callerTenant != "" && callerTenant != tid && callerTenant != c.tenantHatchetMap[tid] {
-			return nil, fmt.Errorf("%w: tenant override %q is forbidden in multi-tenant mode", ErrForbidden, callerTenant)
-		}
-		if mapped := c.tenantHatchetMap[tid]; mapped != "" {
-			hatchetTenant = mapped
-		} else {
-			hatchetTenant = c.hatchetTenant
-		}
+	if callerTenant != "" && callerTenant != tid && callerTenant != c.tenantHatchetMap[tid] {
+		return nil, fmt.Errorf("%w: tenant override %q is forbidden", ErrForbidden, callerTenant)
+	}
+	if mapped := c.tenantHatchetMap[tid]; mapped != "" {
+		hatchetTenant = mapped
 	} else {
-		if callerTenant != "" && c.hatchetTenant != "" && callerTenant != c.hatchetTenant {
-			return nil, fmt.Errorf("%w: tenant override %q does not match configured hatchet_tenant", ErrForbidden, callerTenant)
-		}
 		hatchetTenant = c.hatchetTenant
-		if hatchetTenant == "" {
-			hatchetTenant = callerTenant
-		}
 	}
 	workflowID, err := optString(args, "workflow_id")
 	if err != nil {
@@ -1192,9 +1167,7 @@ func (c *factoryClient) listHatchetRuns(ctx context.Context, id Identity, args m
 	q.Set("limit", strconv.Itoa(limit))
 	q.Set("since", time.Now().UTC().Add(-7*24*time.Hour).Format(time.RFC3339))
 	q.Set("only_tasks", "false")
-	if c.multiTenant {
-		q.Add("additional_metadata", "tenant_id:"+tid)
-	}
+	q.Add("additional_metadata", "tenant_id:"+tid)
 	if workflowID != "" {
 		q.Set("workflow_ids", workflowID)
 	}
@@ -1233,7 +1206,7 @@ func (c *factoryClient) listHatchetRuns(ctx context.Context, id Identity, args m
 		if !ok {
 			continue
 		}
-		if c.multiTenant && c.tenantHatchetMap[tid] == "" {
+		if c.tenantHatchetMap[tid] == "" {
 			// Defense in depth when sharing one Hatchet tenant: drop any run
 			// whose additionalMetadata does not match the caller's verified tenant.
 			if !hatchetRunMatchesTenant(m, tid) {

@@ -125,12 +125,17 @@ func TestIntakeHandler_Authentication(t *testing.T) {
 	// Sign wrongSANCert with the trusted pool? Let's test both untrusted CA and disallowed identity cleanly.
 	_ = wrongSANCert
 
+	newTenantReq := func(method, target string, body io.Reader) *http.Request {
+		req := httptest.NewRequest(method, target, body)
+		return req.WithContext(ContextWithTenantID(req.Context(), "tenant-test"))
+	}
+
 	t.Run("unconfigured auth fails closed 401", func(t *testing.T) {
 		h, err := NewIntakeHandler(IntakeConfig{Emitter: emitter})
 		if err != nil {
 			t.Fatal(err)
 		}
-		req := httptest.NewRequest(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"cron.triggered","schedule_name":"daily"}`))
+		req := newTenantReq(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"cron.triggered","schedule_name":"daily"}`))
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusUnauthorized {
@@ -149,7 +154,7 @@ func TestIntakeHandler_Authentication(t *testing.T) {
 		}
 
 		// Missing Authorization -> 401
-		req := httptest.NewRequest(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"cron.triggered","schedule_name":"s1"}`))
+		req := newTenantReq(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"cron.triggered","schedule_name":"s1"}`))
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
 		if rec.Code != http.StatusUnauthorized {
@@ -157,7 +162,7 @@ func TestIntakeHandler_Authentication(t *testing.T) {
 		}
 
 		// Wrong bearer -> 401
-		req = httptest.NewRequest(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"cron.triggered","schedule_name":"s1"}`))
+		req = newTenantReq(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"cron.triggered","schedule_name":"s1"}`))
 		req.Header.Set("Authorization", "Bearer wrong-token")
 		rec = httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -166,7 +171,7 @@ func TestIntakeHandler_Authentication(t *testing.T) {
 		}
 
 		// Duplicate Authorization headers -> 401
-		req = httptest.NewRequest(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"cron.triggered","schedule_name":"s1"}`))
+		req = newTenantReq(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"cron.triggered","schedule_name":"s1"}`))
 		req.Header.Add("Authorization", "Bearer "+validToken)
 		req.Header.Add("Authorization", "Bearer "+validToken)
 		rec = httptest.NewRecorder()
@@ -176,7 +181,7 @@ func TestIntakeHandler_Authentication(t *testing.T) {
 		}
 
 		// Valid primary bearer -> 202
-		req = httptest.NewRequest(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"cron.triggered","schedule_name":"s1","fingerprint":"fp-auth-1"}`))
+		req = newTenantReq(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"cron.triggered","schedule_name":"s1","fingerprint":"fp-auth-1"}`))
 		req.Header.Set("Authorization", "Bearer "+validToken)
 		rec = httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -185,7 +190,7 @@ func TestIntakeHandler_Authentication(t *testing.T) {
 		}
 
 		// Valid secondary (rotated) bearer -> 202
-		req = httptest.NewRequest(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"cron.triggered","schedule_name":"s2","fingerprint":"fp-auth-2"}`))
+		req = newTenantReq(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"cron.triggered","schedule_name":"s2","fingerprint":"fp-auth-2"}`))
 		req.Header.Set("Authorization", "Bearer rotated-token-2")
 		rec = httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -200,6 +205,7 @@ func TestIntakeHandler_Authentication(t *testing.T) {
 			AllowMTLS:             true,
 			ClientCAs:             pool,
 			AllowedMTLSIdentities: []string{"openobserve.internal"},
+			MTLSTenantMap:         map[string]string{"openobserve.internal": "tenant-test"},
 			Emitter:               emitter,
 		})
 		if err != nil {
@@ -207,7 +213,7 @@ func TestIntakeHandler_Authentication(t *testing.T) {
 		}
 
 		// Valid mTLS client cert without bearer -> 202
-		req := httptest.NewRequest(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"cron.triggered","schedule_name":"mtls-ok","fingerprint":"fp-mtls-1"}`))
+		req := newTenantReq(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"cron.triggered","schedule_name":"mtls-ok","fingerprint":"fp-mtls-1"}`))
 		req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{clientCert}}
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -216,7 +222,7 @@ func TestIntakeHandler_Authentication(t *testing.T) {
 		}
 
 		// Valid mTLS + invalid bearer must still return 401
-		req = httptest.NewRequest(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"cron.triggered","schedule_name":"mtls-bad-bearer","fingerprint":"fp-mtls-2"}`))
+		req = newTenantReq(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"cron.triggered","schedule_name":"mtls-bad-bearer","fingerprint":"fp-mtls-2"}`))
 		req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{clientCert}}
 		req.Header.Set("Authorization", "Bearer bad-token")
 		rec = httptest.NewRecorder()
@@ -226,7 +232,7 @@ func TestIntakeHandler_Authentication(t *testing.T) {
 		}
 
 		// Untrusted CA cert -> 401
-		req = httptest.NewRequest(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"cron.triggered","schedule_name":"mtls-untrusted","fingerprint":"fp-mtls-3"}`))
+		req = newTenantReq(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"cron.triggered","schedule_name":"mtls-untrusted","fingerprint":"fp-mtls-3"}`))
 		req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{untrustedCert}}
 		rec = httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -235,7 +241,7 @@ func TestIntakeHandler_Authentication(t *testing.T) {
 		}
 
 		// VerifiedChains with disallowed SAN -> 401
-		req = httptest.NewRequest(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"cron.triggered","schedule_name":"mtls-wrong-san","fingerprint":"fp-mtls-4"}`))
+		req = newTenantReq(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"cron.triggered","schedule_name":"mtls-wrong-san","fingerprint":"fp-mtls-4"}`))
 		req.TLS = &tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{wrongSANCert}}}
 		rec = httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -250,6 +256,7 @@ func TestIntakeHandler_Authentication(t *testing.T) {
 			RequireMTLS:           true,
 			ClientCAs:             pool,
 			AllowedMTLSIdentities: []string{"openobserve.internal"},
+			MTLSTenantMap:         map[string]string{"openobserve.internal": "tenant-test"},
 			Emitter:               emitter,
 		})
 		if err != nil {
@@ -257,7 +264,7 @@ func TestIntakeHandler_Authentication(t *testing.T) {
 		}
 
 		// Bearer alone fails when RequireMTLS=true
-		req := httptest.NewRequest(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"cron.triggered","schedule_name":"req-mtls"}`))
+		req := newTenantReq(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"cron.triggered","schedule_name":"req-mtls"}`))
 		req.Header.Set("Authorization", "Bearer "+validToken)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -266,7 +273,7 @@ func TestIntakeHandler_Authentication(t *testing.T) {
 		}
 
 		// mTLS alone fails when bearer token is also configured and RequireMTLS=true
-		req = httptest.NewRequest(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"cron.triggered","schedule_name":"req-mtls"}`))
+		req = newTenantReq(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"cron.triggered","schedule_name":"req-mtls"}`))
 		req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{clientCert}}
 		rec = httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -275,7 +282,7 @@ func TestIntakeHandler_Authentication(t *testing.T) {
 		}
 
 		// Both valid -> 202
-		req = httptest.NewRequest(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"cron.triggered","schedule_name":"req-mtls","fingerprint":"fp-both"}`))
+		req = newTenantReq(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"cron.triggered","schedule_name":"req-mtls","fingerprint":"fp-both"}`))
 		req.Header.Set("Authorization", "Bearer "+validToken)
 		req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{clientCert}}
 		rec = httptest.NewRecorder()
@@ -295,7 +302,7 @@ func TestIntakeHandler_Authentication(t *testing.T) {
 			t.Fatal(err)
 		}
 		// GET -> 405
-		req := httptest.NewRequest(http.MethodGet, EventIntakePath, nil)
+		req := newTenantReq(http.MethodGet, EventIntakePath, nil)
 		req.Header.Set("Authorization", "Bearer "+validToken)
 		rec := httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -304,7 +311,7 @@ func TestIntakeHandler_Authentication(t *testing.T) {
 		}
 
 		// Oversized -> 413
-		req = httptest.NewRequest(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"cron.triggered","schedule_name":"`+strings.Repeat("a", 100)+`"}`))
+		req = newTenantReq(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"cron.triggered","schedule_name":"`+strings.Repeat("a", 100)+`"}`))
 		req.Header.Set("Authorization", "Bearer "+validToken)
 		rec = httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -313,7 +320,7 @@ func TestIntakeHandler_Authentication(t *testing.T) {
 		}
 
 		// Unknown event_type -> 400
-		req = httptest.NewRequest(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"totally.unknown"}`))
+		req = newTenantReq(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"totally.unknown"}`))
 		req.Header.Set("Authorization", "Bearer "+validToken)
 		rec = httptest.NewRecorder()
 		h.ServeHTTP(rec, req)
@@ -340,6 +347,7 @@ func TestIntakeHandler_NormalizationAllSources(t *testing.T) {
 
 	post := func(headers map[string]string, body string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest(http.MethodPost, EventIntakePath, strings.NewReader(body))
+		req = req.WithContext(ContextWithTenantID(req.Context(), "tenant-test"))
 		req.Header.Set("Authorization", "Bearer "+tok)
 		for k, v := range headers {
 			req.Header.Set(k, v)
@@ -575,6 +583,13 @@ func TestIntakeHandler_AlertStormDedupeAndCooldownExpiry(t *testing.T) {
 		"labels": {"service": "cp-egress"}
 	}`
 
+	newStormReq := func(body string) *http.Request {
+		req := httptest.NewRequest(http.MethodPost, EventIntakePath, strings.NewReader(body))
+		req = req.WithContext(ContextWithTenantID(req.Context(), "tenant-test"))
+		req.Header.Set("Authorization", "Bearer "+tok)
+		return req
+	}
+
 	// Fire 40 identical alerts concurrently (alert storm under -race).
 	const stormSize = 40
 	var emittedCount, suppressedCount atomic.Int32
@@ -583,8 +598,7 @@ func TestIntakeHandler_AlertStormDedupeAndCooldownExpiry(t *testing.T) {
 	for range stormSize {
 		go func() {
 			defer wg.Done()
-			req := httptest.NewRequest(http.MethodPost, EventIntakePath, strings.NewReader(alertPayload))
-			req.Header.Set("Authorization", "Bearer "+tok)
+			req := newStormReq(alertPayload)
 			rec := httptest.NewRecorder()
 			h.ServeHTTP(rec, req)
 			if rec.Code != http.StatusAccepted {
@@ -620,8 +634,7 @@ func TestIntakeHandler_AlertStormDedupeAndCooldownExpiry(t *testing.T) {
 
 	// Still suppressed at 4m59s.
 	advance(4*time.Minute + 59*time.Second)
-	req := httptest.NewRequest(http.MethodPost, EventIntakePath, strings.NewReader(alertPayload))
-	req.Header.Set("Authorization", "Bearer "+tok)
+	req := newStormReq(alertPayload)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	var resp IntakeResponse
@@ -631,13 +644,12 @@ func TestIntakeHandler_AlertStormDedupeAndCooldownExpiry(t *testing.T) {
 	}
 
 	// Different source with same fingerprint is NOT suppressed.
-	otherSrcReq := httptest.NewRequest(http.MethodPost, EventIntakePath, strings.NewReader(`{
+	otherSrcReq := newStormReq(`{
 		"event_type": "ci.failed",
 		"source": "github",
-		"fingerprint": "`+emitter.list()[0].Fingerprint+`",
+		"fingerprint": "` + emitter.list()[0].Fingerprint + `",
 		"repo": "ortusnova/agentic-orchestration"
-	}`))
-	otherSrcReq.Header.Set("Authorization", "Bearer "+tok)
+	}`)
 	otherRec := httptest.NewRecorder()
 	h.ServeHTTP(otherRec, otherSrcReq)
 	var otherResp IntakeResponse
@@ -648,8 +660,7 @@ func TestIntakeHandler_AlertStormDedupeAndCooldownExpiry(t *testing.T) {
 
 	// After cooldown expires (+2s -> 5m01s), alert emits again.
 	advance(2 * time.Second)
-	req = httptest.NewRequest(http.MethodPost, EventIntakePath, strings.NewReader(alertPayload))
-	req.Header.Set("Authorization", "Bearer "+tok)
+	req = newStormReq(alertPayload)
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	var afterResp IntakeResponse
@@ -660,15 +671,14 @@ func TestIntakeHandler_AlertStormDedupeAndCooldownExpiry(t *testing.T) {
 
 	// Transient emitter error rolls back dedupe so retry immediately succeeds.
 	emitter.setFail(errors.New("hatchet temporarily unavailable"))
-	failReq := httptest.NewRequest(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"pr.merged","source":"forgejo","fingerprint":"fp-retry","repo":"org/repo"}`))
-	failReq.Header.Set("Authorization", "Bearer "+tok)
+	failReq := newStormReq(`{"event_type":"pr.merged","source":"forgejo","fingerprint":"fp-retry","repo":"org/repo"}`)
 	failRec := httptest.NewRecorder()
 	h.ServeHTTP(failRec, failReq)
 	if failRec.Code != http.StatusBadGateway {
 		t.Fatalf("emitter failure status = %d, want 502", failRec.Code)
 	}
 	emitter.setFail(nil)
-	retryReq := httptest.NewRequest(http.MethodPost, EventIntakePath, strings.NewReader(`{"event_type":"pr.merged","source":"forgejo","fingerprint":"fp-retry","repo":"org/repo"}`))
+	retryReq := newStormReq(`{"event_type":"pr.merged","source":"forgejo","fingerprint":"fp-retry","repo":"org/repo"}`)
 	retryReq.Header.Set("Authorization", "Bearer "+tok)
 	retryRec := httptest.NewRecorder()
 	h.ServeHTTP(retryRec, retryReq)

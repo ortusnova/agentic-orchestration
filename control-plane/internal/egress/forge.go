@@ -294,12 +294,9 @@ func (g *Gate) serveForge(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(reg.TenantID) == "" {
 			reg.TenantID = strings.TrimSpace(r.Header.Get("X-Tenant-ID"))
 		}
-		if g.cfg.MultiTenant && strings.TrimSpace(reg.TenantID) == "" {
-			http.Error(w, "tenant_id is required in multi-tenant mode", http.StatusBadRequest)
+		if strings.TrimSpace(reg.TenantID) == "" {
+			http.Error(w, "tenant_id is required", http.StatusBadRequest)
 			return
-		}
-		if !g.cfg.MultiTenant && strings.TrimSpace(reg.TenantID) == "" && strings.TrimSpace(g.cfg.DefaultTenantID) != "" {
-			reg.TenantID = strings.TrimSpace(g.cfg.DefaultTenantID)
 		}
 		if err := reg.validate(); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -316,12 +313,9 @@ func (g *Gate) serveForge(w http.ResponseWriter, r *http.Request) {
 		if tenantID == "" {
 			tenantID = strings.TrimSpace(r.Header.Get("X-Tenant-ID"))
 		}
-		if g.cfg.MultiTenant && tenantID == "" {
-			http.Error(w, "tenant_id is required in multi-tenant mode", http.StatusBadRequest)
+		if tenantID == "" {
+			http.Error(w, "tenant_id is required", http.StatusBadRequest)
 			return
-		}
-		if !g.cfg.MultiTenant && tenantID == "" && strings.TrimSpace(g.cfg.DefaultTenantID) != "" {
-			tenantID = strings.TrimSpace(g.cfg.DefaultTenantID)
 		}
 		job := r.URL.Query().Get("job")
 		attempt, err := strconv.ParseUint(r.URL.Query().Get("attempt"), 10, 64)

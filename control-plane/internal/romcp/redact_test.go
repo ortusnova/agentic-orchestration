@@ -149,10 +149,11 @@ func TestReadOnlyMCP_CrossOriginRedirectAndNotificationForbidden(t *testing.T) {
 
 	auth := newTestAuth()
 	srv, err := NewOpenObserveServer(OpenObserveConfig{
-		BaseURL:       redirector.URL,
-		Token:         "oo-redirect-secret",
-		Authenticator: auth.authenticator(),
-		HTTPClient:    redirector.Client(),
+		BaseURL:             redirector.URL,
+		EnforceTenantFilter: true,
+		Token:               "oo-redirect-secret",
+		Authenticator:       auth.authenticator(),
+		HTTPClient:          redirector.Client(),
 	})
 	if err != nil {
 		t.Fatalf("NewOpenObserveServer: %v", err)
@@ -174,8 +175,9 @@ func TestReadOnlyMCP_CrossOriginRedirectAndNotificationForbidden(t *testing.T) {
 
 	// Default transport (no HTTPClient override) blocks loopback SSRF targets.
 	ssrfSrv, err := NewOpenObserveServer(OpenObserveConfig{
-		BaseURL:       otherHost.URL,
-		Authenticator: auth.authenticator(),
+		BaseURL:             otherHost.URL,
+		EnforceTenantFilter: true,
+		Authenticator:       auth.authenticator(),
 	})
 	if err != nil {
 		t.Fatalf("NewOpenObserveServer SSRF: %v", err)

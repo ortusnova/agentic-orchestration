@@ -201,6 +201,7 @@ func TestBillingModeCostUSDAndOTLPAcrossModes(t *testing.T) {
 	// Inspect raw /v1/usage JSON to verify cost_usd is present & non-null for api/legacy,
 	// and omitted/null (never 0 / $0.0000) for subscription and local.
 	req, _ := http.NewRequest(http.MethodGet, env.gate.URL+UsagePath, nil)
+	req.Header.Set("X-Tenant-ID", "tenant-test")
 	req.Header.Set("Authorization", "Bearer "+controlToken)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {

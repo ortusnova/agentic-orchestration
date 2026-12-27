@@ -19,9 +19,6 @@ import (
 const (
 	// DefaultIdentityHeader is Pomerium's worker identity header.
 	DefaultIdentityHeader = "X-Sortie-Worker-Identity"
-	// DefaultTenantID is the fallback tenant identifier used in single-tenant
-	// compatibility mode (MultiTenant == false).
-	DefaultTenantID = "default"
 
 	tokenIntrospectPath = "/api/v1/tokens/introspect" // #nosec G101 -- HTTP route path, not a credential
 )
@@ -51,21 +48,11 @@ func TenantIDFromContext(ctx context.Context) string {
 	return ""
 }
 
-func effectiveDefaultTenantID(defaultTenantID string) string {
-	if clean := strings.TrimSpace(defaultTenantID); clean != "" {
-		return clean
-	}
-	return DefaultTenantID
-}
-
-func resolveTenantID(candidate string, multiTenant bool, defaultTenantID string) (string, bool) {
+func resolveTenantID(candidate string) (string, bool) {
 	if clean := strings.TrimSpace(candidate); clean != "" {
 		return clean, true
 	}
-	if multiTenant {
-		return "", false
-	}
-	return effectiveDefaultTenantID(defaultTenantID), true
+	return "", false
 }
 
 // DefaultTunnelFlows lists the attempt-token flows admitted for outbound
@@ -108,22 +95,10 @@ func (g TokenGrant) Workstream() string {
 // TokenIntrospector validates worker attempt tokens against control-plane's
 // /api/v1/tokens/introspect endpoint using the control token.
 type TokenIntrospector struct {
-	baseURL         *url.URL
-	controlToken    string
-	client          *http.Client
-	allowedFlows    []string
-	multiTenant     bool
-	defaultTenantID string
-}
-
-// SetTenantConfig configures multi-tenant fail-closed enforcement and the
-// single-tenant fallback default on s.
-func (s *TokenIntrospector) SetTenantConfig(multiTenant bool, defaultTenantID string) {
-	if s == nil {
-		return
-	}
-	s.multiTenant = multiTenant
-	s.defaultTenantID = strings.TrimSpace(defaultTenantID)
+	baseURL      *url.URL
+	controlToken string
+	client       *http.Client
+	allowedFlows []string
 }
 
 // NewTokenIntrospector builds a control-plane token introspection client.
@@ -179,7 +154,7 @@ func (s *TokenIntrospector) Introspect(ctx context.Context, token string) (*Toke
 		if err := json.NewDecoder(io.LimitReader(resp.Body, 64<<10)).Decode(&grant); err != nil {
 			return nil, fmt.Errorf("decode introspect response: %w", err)
 		}
-		tenantID, ok := resolveTenantID(grant.TenantID, s.multiTenant, s.defaultTenantID)
+		tenantID, ok := resolveTenantID(grant.TenantID)
 		if !ok {
 			return nil, ErrMissingTenantID
 		}

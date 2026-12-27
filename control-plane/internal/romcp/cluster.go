@@ -34,8 +34,6 @@ type ClusterConfig struct {
 	MaxResponseBytes int                 `json:"-"`
 	RequestTimeout   time.Duration
 	Authenticator    Authenticator
-	MultiTenant      bool   `json:"-"`
-	DefaultTenantID  string `json:"-"`
 	Logger           *slog.Logger
 	HTTPClient       *http.Client
 	allowLoopback    bool
@@ -44,7 +42,6 @@ type ClusterConfig struct {
 type clusterClient struct {
 	baseURL          *url.URL
 	defaultNamespace string
-	multiTenant      bool
 	tenantNamespaces map[string][]string
 	bearerToken      string
 	httpClient       *http.Client
@@ -272,7 +269,6 @@ func NewClusterServer(cfg ClusterConfig) (*Server, error) {
 	cc := &clusterClient{
 		baseURL:          baseURL,
 		defaultNamespace: strings.TrimSpace(cfg.DefaultNamespace),
-		multiTenant:      cfg.MultiTenant,
 		tenantNamespaces: cloneStringSliceMap(cfg.TenantNamespaces),
 		bearerToken:      token,
 		httpClient:       httpClient,
@@ -379,8 +375,6 @@ func NewClusterServer(cfg ClusterConfig) (*Server, error) {
 		Version:          "1",
 		Instructions:     "Read-only Kubernetes cluster observability server. Strictly HTTP GET only; Kubernetes Secret resources are unconditionally refused.",
 		Authenticator:    cfg.Authenticator,
-		MultiTenant:      cfg.MultiTenant,
-		DefaultTenantID:  cfg.DefaultTenantID,
 		Redactor:         redactor,
 		MaxRequestBytes:  cfg.MaxRequestBytes,
 		MaxResponseBytes: maxResp,
@@ -407,25 +401,21 @@ func (c *clusterClient) resolveNamespace(id Identity, args map[string]any, requi
 	if err != nil {
 		return "", err
 	}
-	if c.multiTenant {
-		tid := strings.TrimSpace(id.TenantID)
-		if tid == "" {
-			return "", fmt.Errorf("%w: verified tenant_id is required on cluster-ro in multi-tenant mode", ErrForbidden)
-		}
-		allowed := c.tenantNamespaces[tid]
-		if len(allowed) == 0 {
-			return "", fmt.Errorf("%w: no Kubernetes namespaces configured for tenant %q", ErrForbidden, tid)
-		}
-		if allNS {
-			return "", fmt.Errorf("%w: all_namespaces is forbidden in multi-tenant mode", ErrForbidden)
-		}
-		if ns == "" {
-			ns = allowed[0]
-		} else if !containsCaseFold(allowed, ns) {
-			return "", fmt.Errorf("%w: namespace %q is not allowed for tenant %q", ErrForbidden, ns, tid)
-		}
-	} else if ns == "" && !allNS {
-		ns = c.defaultNamespace
+	tid := strings.TrimSpace(id.TenantID)
+	if tid == "" {
+		return "", fmt.Errorf("%w: verified tenant_id is required on cluster-ro", ErrForbidden)
+	}
+	allowed := c.tenantNamespaces[tid]
+	if len(allowed) == 0 {
+		return "", fmt.Errorf("%w: no Kubernetes namespaces configured for tenant %q", ErrForbidden, tid)
+	}
+	if allNS {
+		return "", fmt.Errorf("%w: all_namespaces is forbidden", ErrForbidden)
+	}
+	if ns == "" {
+		ns = allowed[0]
+	} else if !containsCaseFold(allowed, ns) {
+		return "", fmt.Errorf("%w: namespace %q is not allowed for tenant %q", ErrForbidden, ns, tid)
 	}
 	if required && ns == "" {
 		return "", fmt.Errorf("%w: missing required %q", ErrBadArgs, "namespace")

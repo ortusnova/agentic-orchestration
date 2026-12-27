@@ -361,10 +361,10 @@ func (g *Gateway) serveACPSession(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusForbidden, "sandbox registration belongs to a different tenant")
 		return
 	}
-	tenantID, ok := resolveTenantID(cmp.Or(pc.TenantID, leaseTenant), g.multiTenant, g.defaultTenantID)
+	tenantID, ok := resolveTenantID(cmp.Or(pc.TenantID, leaseTenant))
 	if !ok {
 		lease.Detach()
-		writeJSONError(w, http.StatusForbidden, "session lacks required tenant_id in multi-tenant mode")
+		writeJSONError(w, http.StatusForbidden, "session lacks required tenant_id")
 		return
 	}
 	pc.TenantID = tenantID
@@ -590,15 +590,7 @@ func (g *Gateway) writeBreakerOpen(w http.ResponseWriter, key SandboxKey, workst
 func (g *Gateway) checkBreaker(tenantID string, resolved ResolvedPolicy, ownerUID string, countBlocked bool) (bool, BreakerStatus) {
 	scopeTenant := g.openBaoTenant(tenantID)
 	if open, snap := g.scopedBreakers.CheckForTenant(scopeTenant, resolved.Provider, ownerUID, countBlocked); open {
-		if !g.multiTenant && ownerUID == "" && resolved.Adapter == AdapterTypeACPSub && countBlocked {
-			g.breaker.Check(true)
-		}
 		return true, snap
-	}
-	if !g.multiTenant && ownerUID == "" && resolved.Adapter == AdapterTypeACPSub {
-		if open, snap := g.breaker.Check(countBlocked); open {
-			return true, snap
-		}
 	}
 	return false, BreakerStatus{TenantID: scopeTenant, State: BreakerStateClosed}
 }
@@ -981,10 +973,6 @@ func (s *acpBridgeSession) handleFallback(reqID json.RawMessage, cause string, e
 
 	scopeTenant := s.gw.openBaoTenant(s.tenantID)
 	tripped, _ := s.gw.scopedBreakers.TripForTenant(scopeTenant, s.resolved.Provider, s.credAccess.CredentialOwnerUID, cause, err.Error(), cooldown)
-	if !s.gw.multiTenant && s.credAccess.CredentialOwnerUID == "" && s.resolved.Adapter == AdapterTypeACPSub {
-		globalTripped, _ := s.gw.breaker.Trip(cause, err.Error(), cooldown)
-		tripped = tripped || globalTripped
-	}
 	s.gw.fallbackSessions.Add(1)
 	if cause == StopQuotaExceeded {
 		observedCooldown := ParseQuotaCooldown(err, s.gw.now().UTC(), cooldown)

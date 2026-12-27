@@ -41,7 +41,6 @@ func TestGatewayRefusal_TenantRouteLookupErrorFailsClosed(t *testing.T) {
 	_, srv := newTestGateMultiTenant(t, Config{
 		LLMGateway:  gwCfg,
 		LLMMetering: &LLMMetering{},
-		MultiTenant: true,
 		IntrospectFunc: func(_ context.Context, tok string) (*Grant, error) {
 			if tok == "tok-err" {
 				return &Grant{TenantID: "tenant-err", Job: "job-1", Attempt: 1, Flow: GatewayFlow}, nil
@@ -109,7 +108,6 @@ func TestServeGatewayModels_TenantAwareAndFailClosed(t *testing.T) {
 	_, srv := newTestGateMultiTenant(t, Config{
 		LLMGateway:  gwCfg,
 		LLMMetering: &LLMMetering{},
-		MultiTenant: true,
 		IntrospectFunc: func(_ context.Context, tok string) (*Grant, error) {
 			switch tok {
 			case "tok-a":

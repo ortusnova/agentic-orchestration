@@ -164,19 +164,22 @@ func TestFactoryState_AllSevenToolsWithFakeBackends(t *testing.T) {
 	router, err := NewRouter(Config{
 		Authenticator: auth.authenticator(),
 		FactoryState: FactoryStateConfig{
-			PlanningProvider: inProcPlanning,
-			ForgeURL:         fakeForgejo.URL,
-			ForgeKind:        "forgejo",
-			ForgeDefaultRepo: "ortus/factory",
-			ForgeToken:       forgeToken,
-			ZotURL:           fakeZot.URL,
-			ZotToken:         zotToken,
-			HatchetURL:       fakeHatchet.URL,
-			HatchetTenant:    "tenant-prod",
-			HatchetToken:     hatchetToken,
-			EgressUsageURL:   fakeUsage.URL,
-			EgressUsageToken: usageToken,
-			HTTPClient:       fakeForgejo.Client(),
+			PlanningProvider:  inProcPlanning,
+			ForgeURL:          fakeForgejo.URL,
+			ForgeKind:         "forgejo",
+			ForgeDefaultRepo:  "ortus/factory",
+			TenantRepos:       map[string][]string{"tenant-test": {"ortus/factory"}},
+			ForgeToken:        forgeToken,
+			ZotURL:            fakeZot.URL,
+			TenantZotPrefixes: map[string][]string{"tenant-test": {"ortus/"}},
+			ZotToken:          zotToken,
+			HatchetURL:        fakeHatchet.URL,
+			HatchetTenant:     "tenant-prod",
+			TenantHatchetMap:  map[string]string{"tenant-test": "tenant-prod"},
+			HatchetToken:      hatchetToken,
+			EgressUsageURL:    fakeUsage.URL,
+			EgressUsageToken:  usageToken,
+			HTTPClient:        fakeForgejo.Client(),
 		},
 	})
 	if err != nil {
@@ -358,6 +361,7 @@ func TestFactoryState_GitHubHTTPPlanningStoreAndUnconfiguredDegradation(t *testi
 		ForgeURL:         fakeGH.URL,
 		ForgeKind:        "github",
 		ForgeDefaultRepo: "ortus/core",
+		TenantRepos:      map[string][]string{"tenant-test": {"ortus/core"}},
 		ForgeToken:       ghToken,
 		EgressUsageProvider: func(_ context.Context, job, _ string) (any, error) {
 			return map[string]any{"job": job, "total_tokens": 500, "cost_usd": 0.01}, nil
@@ -402,7 +406,12 @@ func TestFactoryState_GitHubHTTPPlanningStoreAndUnconfiguredDegradation(t *testi
 	}
 
 	// Completely unconfigured factory-state degrades gracefully across all 7 tools!
-	emptySrv, err := NewFactoryStateServer(FactoryStateConfig{Authenticator: auth.authenticator()})
+	emptySrv, err := NewFactoryStateServer(FactoryStateConfig{
+		Authenticator:     auth.authenticator(),
+		TenantRepos:       map[string][]string{"tenant-test": {"a/b"}},
+		TenantZotPrefixes: map[string][]string{"tenant-test": {"a/"}},
+		TenantHatchetMap:  map[string]string{"tenant-test": "t1"},
+	})
 	if err != nil {
 		t.Fatalf("empty NewFactoryStateServer: %v", err)
 	}

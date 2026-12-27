@@ -459,6 +459,7 @@ func runSimpleSessionTurn(t *testing.T, gwURL, controlToken, dispatchID, jobID s
 
 	hdr := http.Header{
 		"Authorization":    {"Bearer " + controlToken},
+		HeaderTenantID:     {"tenant-test"},
 		HeaderWorkstreamID: {"ws-alpha"},
 	}
 	u := fmt.Sprintf("%s%s?dispatch_id=%s&job_id=%s&attempt=%d", gwURL, PathACPSession, dispatchID, jobID, attempt)
@@ -579,8 +580,8 @@ func TestGatewayReverseTunnelEndToEndAndLiveModelReload(t *testing.T) {
 	)
 
 	introspect := startMockTokenIntrospect(t, controlToken, map[string]TokenGrant{
-		jobToken1: {Job: "ONS-42", Attempt: 1, Flow: "sandbox", WorkstreamID: "ws-alpha"},
-		jobToken2: {Job: "ONS-42", Attempt: 2, Flow: "sandbox", WorkstreamID: "ws-alpha"},
+		jobToken1: {TenantID: "tenant-test", Job: "ONS-42", Attempt: 1, Flow: "sandbox", WorkstreamID: "ws-alpha"},
+		jobToken2: {TenantID: "tenant-test", Job: "ONS-42", Attempt: 2, Flow: "sandbox", WorkstreamID: "ws-alpha"},
 	})
 	defer introspect.Close()
 
@@ -866,6 +867,7 @@ func TestGatewayGVisorHTTPRegistrationAndDelete(t *testing.T) {
 	postReg := func(body string) *http.Response {
 		req, _ := http.NewRequest(http.MethodPost, gwSrv.URL+PathSandboxRegister, strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer "+controlToken)
+		req.Header.Set(HeaderTenantID, "tenant-test")
 		req.Header.Set("Content-Type", "application/json")
 		r, rerr := http.DefaultClient.Do(req)
 		if rerr != nil {
@@ -910,6 +912,7 @@ func TestGatewayGVisorHTTPRegistrationAndDelete(t *testing.T) {
 	}
 	delReq, _ := http.NewRequest(http.MethodDelete, gwSrv.URL+PathSandboxRegister+"?dispatch_id=gdisp-del&job_id=ONS-51&attempt=1", nil)
 	delReq.Header.Set("Authorization", "Bearer "+controlToken)
+	delReq.Header.Set(HeaderTenantID, "tenant-test")
 	delResp, err := http.DefaultClient.Do(delReq)
 	if err != nil {
 		t.Fatal(err)
@@ -918,7 +921,7 @@ func TestGatewayGVisorHTTPRegistrationAndDelete(t *testing.T) {
 	if delResp.StatusCode != http.StatusOK {
 		t.Fatalf("DELETE status = %d, want 200", delResp.StatusCode)
 	}
-	if gw.sandboxes.HasActive(SandboxKey{DispatchID: "gdisp-del", JobID: "ONS-51", Attempt: 1}) {
+	if gw.sandboxes.HasActive(SandboxKey{TenantID: "tenant-test", DispatchID: "gdisp-del", JobID: "ONS-51", Attempt: 1}) {
 		t.Fatal("registration remained active after DELETE")
 	}
 }
@@ -979,6 +982,7 @@ func TestGatewayCentralQuotaBreakerProcessGroupTeardownAndReset(t *testing.T) {
 		body := fmt.Sprintf(`{"dispatch_id":%q,"job_id":%q,"attempt":%d,"endpoint_url":"%s/mcp","sandbox_token":%q}`, dispatchID, jobID, attempt, mcpSrv.URL, sandboxTok)
 		req, _ := http.NewRequest(http.MethodPost, gwSrv.URL+PathSandboxRegister, strings.NewReader(body))
 		req.Header.Set("Authorization", "Bearer "+controlToken)
+		req.Header.Set(HeaderTenantID, "tenant-test")
 		req.Header.Set("Content-Type", "application/json")
 		r, rerr := http.DefaultClient.Do(req)
 		if rerr != nil {
@@ -996,6 +1000,7 @@ func TestGatewayCentralQuotaBreakerProcessGroupTeardownAndReset(t *testing.T) {
 	defer cancel()
 	sc, err := DialSession(ctx, gwSrv.URL+PathACPSession+"?dispatch_id=q-disp-1&job_id=ONS-77&attempt=1", http.Header{
 		"Authorization":    {"Bearer " + controlToken},
+		HeaderTenantID:     {"tenant-test"},
 		HeaderWorkstreamID: {"ws-quota"},
 	}, nil)
 	if err != nil {
@@ -1051,14 +1056,15 @@ func TestGatewayCentralQuotaBreakerProcessGroupTeardownAndReset(t *testing.T) {
 		}
 	}
 
-	// Check /healthz and /v1/acp/status reflect open breaker.
+	// Check unauthenticated /healthz remains 200 OK without leaking tenant-specific
+	// breaker state, while tenant-scoped /v1/acp/status reflects the open breaker.
 	hzResp, err := http.Get(gwSrv.URL + PathHealthz)
 	if err != nil {
 		t.Fatal(err)
 	}
 	hzBody, _ := io.ReadAll(hzResp.Body)
 	_ = hzResp.Body.Close()
-	if hzResp.StatusCode != http.StatusOK || !strings.Contains(string(hzBody), `"open"`) {
+	if hzResp.StatusCode != http.StatusOK || !strings.Contains(string(hzBody), `"ok"`) {
 		t.Fatalf("/healthz = %d %s", hzResp.StatusCode, hzBody)
 	}
 
@@ -1067,6 +1073,7 @@ func TestGatewayCentralQuotaBreakerProcessGroupTeardownAndReset(t *testing.T) {
 		t.Fatal(err)
 	}
 	stReq.Header.Set("Authorization", "Bearer "+controlToken)
+	stReq.Header.Set(HeaderTenantID, "tenant-test")
 	stResp, err := http.DefaultClient.Do(stReq)
 	if err != nil {
 		t.Fatal(err)
@@ -1087,6 +1094,7 @@ func TestGatewayCentralQuotaBreakerProcessGroupTeardownAndReset(t *testing.T) {
 	registerHTTP("q-disp-2", "ONS-88", 1)
 	_, err = DialSession(ctx, gwSrv.URL+PathACPSession+"?dispatch_id=q-disp-2&job_id=ONS-88&attempt=1", http.Header{
 		"Authorization":    {"Bearer " + controlToken},
+		HeaderTenantID:     {"tenant-test"},
 		HeaderWorkstreamID: {"ws-other"},
 	}, nil)
 	ref, ok := errors.AsType[*SessionRefusedError](err)
@@ -1110,6 +1118,7 @@ func TestGatewayCentralQuotaBreakerProcessGroupTeardownAndReset(t *testing.T) {
 	// Authenticated breaker reset succeeds and closes the breaker.
 	resetReq, _ := http.NewRequest(http.MethodPost, gwSrv.URL+PathACPBreakerReset, nil)
 	resetReq.Header.Set("Authorization", "Bearer "+controlToken)
+	resetReq.Header.Set(HeaderTenantID, "tenant-test")
 	resetResp, err := http.DefaultClient.Do(resetReq)
 	if err != nil {
 		t.Fatal(err)
@@ -1141,6 +1150,7 @@ func TestGatewayCentralQuotaBreakerProcessGroupTeardownAndReset(t *testing.T) {
 	registerHTTP("q-disp-auth", "ONS-89", 1)
 	scAuth, err := DialSession(ctx, gwSrv.URL+PathACPSession+"?dispatch_id=q-disp-auth&job_id=ONS-89&attempt=1", http.Header{
 		"Authorization":    {"Bearer " + controlToken},
+		HeaderTenantID:     {"tenant-test"},
 		HeaderWorkstreamID: {"ws-auth"},
 	}, nil)
 	if err != nil {
@@ -1170,8 +1180,16 @@ func TestGatewayCentralQuotaBreakerProcessGroupTeardownAndReset(t *testing.T) {
 	if !sawAuthFallback {
 		t.Fatal("expected auth_required fallback signaling on 401")
 	}
-	if st := gw.breaker.Status(); st.State != BreakerStateOpen || st.StopCause != StopAuthRequired {
-		t.Fatalf("after 401, breaker = %+v, want open/auth_required", st)
+	scopedAuth := gw.scopedBreakers.StatusForTenant("tenant-test")
+	var authTripped bool
+	for _, st := range scopedAuth {
+		if st.State == BreakerStateOpen && st.StopCause == StopAuthRequired {
+			authTripped = true
+			break
+		}
+	}
+	if !authTripped {
+		t.Fatalf("after 401, scoped breakers = %+v, want open/auth_required", scopedAuth)
 	}
 
 	gw.Close()
@@ -1202,9 +1220,9 @@ func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.
 	var failIntrospect bool
 	var introspectMu sync.Mutex
 	grants := map[string]TokenGrant{
-		goodSandbox: {Job: "ONS-101", Attempt: 2, Flow: "sandbox", WorkstreamID: "ws-flow"},
-		goodEgress:  {Job: "ONS-102", Attempt: 1, Flow: "egress", WorkstreamID: "ws-flow"},
-		badFlow:     {Job: "ONS-101", Attempt: 2, Flow: "bundles", WorkstreamID: "ws-flow"},
+		goodSandbox: {TenantID: "tenant-test", Job: "ONS-101", Attempt: 2, Flow: "sandbox", WorkstreamID: "ws-flow"},
+		goodEgress:  {TenantID: "tenant-test", Job: "ONS-102", Attempt: 1, Flow: "egress", WorkstreamID: "ws-flow"},
+		badFlow:     {TenantID: "tenant-test", Job: "ONS-101", Attempt: 2, Flow: "bundles", WorkstreamID: "ws-flow"},
 	}
 	introspect := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v1/tokens/introspect" || r.Method != http.MethodPost {
@@ -1396,7 +1414,7 @@ func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.
 	}, ""); st != http.StatusOK {
 		t.Fatalf("matching flow DELETE = %d, want 200", st)
 	}
-	if gw.sandboxes.HasActive(SandboxKey{DispatchID: "d-flow-1", JobID: "ONS-101", Attempt: 2}) {
+	if gw.sandboxes.HasActive(SandboxKey{TenantID: "tenant-test", DispatchID: "d-flow-1", JobID: "ONS-101", Attempt: 2}) {
 		t.Fatal("registration still active after flow-token DELETE")
 	}
 
@@ -1414,6 +1432,7 @@ func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.
 		defer cancel()
 		sc, derr := DialSession(ctx, fmt.Sprintf("%s%s?dispatch_id=%s&job_id=%s&attempt=%d", gwSrv.URL, PathACPSession, dispatchID, jobID, attempt), http.Header{
 			"Authorization": {"Bearer " + controlToken},
+			HeaderTenantID:  {"tenant-test"},
 		}, nil)
 		if derr != nil {
 			t.Fatalf("DialSession: %v", derr)
@@ -1490,7 +1509,7 @@ func TestGatewaySandboxRegisterWorkerFlowTokenAuthAndGuestMCPForward(t *testing.
 	// Verify reverse tunnel ALSO forwards http://127.0.0.1:47802/mcp cleanly via /sortie-mcp/mcp!
 	tunnelMCP, getTunPaths := startCombinedSandbox(t, tunnelTok)
 	tunnelAddr := strings.TrimPrefix(tunnelMCP.URL, "http://")
-	grants["tunnel-egress"] = TokenGrant{Job: "ONS-103", Attempt: 1, Flow: "egress", WorkstreamID: "ws-flow"}
+	grants["tunnel-egress"] = TokenGrant{TenantID: "tenant-test", Job: "ONS-103", Attempt: 1, Flow: "egress", WorkstreamID: "ws-flow"}
 	mux, err := DialTunnel(context.Background(), gwSrv.URL+PathSandboxTunnel+"?dispatch_id=d-tun-fwd&job_id=ONS-103&attempt=1", http.Header{
 		DefaultIdentityHeader: {"p1"},
 		"Authorization":       {"Bearer tunnel-egress"},
@@ -1562,6 +1581,7 @@ func TestGatewayTunnelDialImmediateSessionNo404(t *testing.T) {
 	dupMux, err := DialTunnel(context.Background(), dupURL, http.Header{
 		DefaultIdentityHeader: {"p1"},
 		"Authorization":       {"Bearer " + controlToken},
+		HeaderTenantID:        {"tenant-test"},
 		HeaderSandboxToken:    {"dup-sandbox-tok"},
 	}, nil)
 	if err != nil {
@@ -1570,6 +1590,7 @@ func TestGatewayTunnelDialImmediateSessionNo404(t *testing.T) {
 	_, dupErr := DialTunnel(context.Background(), dupURL, http.Header{
 		DefaultIdentityHeader: {"p1"},
 		"Authorization":       {"Bearer " + controlToken},
+		HeaderTenantID:        {"tenant-test"},
 		HeaderSandboxToken:    {"dup-sandbox-tok-2"},
 	}, nil)
 	_ = dupMux.Close()
@@ -1595,6 +1616,7 @@ func TestGatewayTunnelDialImmediateSessionNo404(t *testing.T) {
 				mux, derr := DialTunnel(context.Background(), tunURL, http.Header{
 					DefaultIdentityHeader: {"p1"},
 					"Authorization":       {"Bearer " + controlToken},
+					HeaderTenantID:        {"tenant-test"},
 					HeaderSandboxToken:    {fmt.Sprintf("sb-tok-%d-%d", workerIdx, iter)},
 				}, nil)
 				if derr != nil {
@@ -1606,6 +1628,7 @@ func TestGatewayTunnelDialImmediateSessionNo404(t *testing.T) {
 				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 				sc, serr := DialSession(ctx, sessURL, http.Header{
 					"Authorization":    {"Bearer " + controlToken},
+					HeaderTenantID:     {"tenant-test"},
 					HeaderWorkstreamID: {"ws-imm"},
 				}, nil)
 				cancel()

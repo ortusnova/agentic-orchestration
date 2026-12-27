@@ -370,6 +370,7 @@ func TestGatewayUsageExposureSubscriptionQuotasBillingModesAnd429FailoverCalibra
 
 	// Inspect raw GET /v1/usage JSON.
 	req, _ := http.NewRequest(http.MethodGet, env.gate.URL+UsagePath, nil)
+	req.Header.Set("X-Tenant-ID", "tenant-test")
 	req.Header.Set("Authorization", "Bearer "+controlToken)
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {

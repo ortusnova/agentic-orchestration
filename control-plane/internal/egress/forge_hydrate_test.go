@@ -184,9 +184,10 @@ func TestTwoReplicaHAForgeHydrationWithoutPush(t *testing.T) {
 	tok := "ao_tok_ha_attempt_1"
 	cp.mu.Lock()
 	cp.grants[tok] = Grant{
-		Job:     "ONS-HA-1",
-		Attempt: 1,
-		Flow:    Flow,
+		TenantID: "tenant-test",
+		Job:      "ONS-HA-1",
+		Attempt:  1,
+		Flow:     Flow,
 		Forge: &GrantForge{
 			Repositories: []ForgeRepository{
 				{Repository: "acme/specs", Access: ForgeAccessRead, Permissions: map[string]string{"contents": "read"}},
@@ -285,9 +286,10 @@ func TestForgeHydrationTTLRefreshAndUpstreamFailureFailsClosed(t *testing.T) {
 	setToken := func(ghTok string) {
 		cp.mu.Lock()
 		cp.grants[tok] = Grant{
-			Job:     "ONS-HA-TTL",
-			Attempt: 1,
-			Flow:    Flow,
+			TenantID: "tenant-test",
+			Job:      "ONS-HA-TTL",
+			Attempt:  1,
+			Flow:     Flow,
 			Forge: &GrantForge{
 				Repositories: []ForgeRepository{
 					{Repository: "acme/app", Access: ForgeAccessRead, Permissions: map[string]string{"contents": "read"}},

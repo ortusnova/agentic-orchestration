@@ -148,7 +148,7 @@ type mockNonoAuthKey struct{}
 func (f *fakeSortie) mintWithWorkstream(job, workstreamID string) string {
 	tok := "tok-" + Flow + "-" + rand.Text()
 	f.mu.Lock()
-	f.grants[tok] = Grant{Job: job, Attempt: 2, Flow: Flow, WorkstreamID: workstreamID}
+	f.grants[tok] = Grant{TenantID: "tenant-test", Job: job, Attempt: 2, Flow: Flow, WorkstreamID: workstreamID}
 	f.mu.Unlock()
 	return tok
 }
@@ -220,6 +220,7 @@ func (e *llmTestEnv) agentClient(token string) *http.Client {
 func (e *llmTestEnv) getUsage(t *testing.T, token string) (int, UsageSnapshot) {
 	t.Helper()
 	req, _ := http.NewRequest(http.MethodGet, e.gate.URL+UsagePath, nil)
+	req.Header.Set("X-Tenant-ID", "tenant-test")
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -239,9 +240,13 @@ func (e *llmTestEnv) getUsage(t *testing.T, token string) (int, UsageSnapshot) {
 
 func (e *llmTestEnv) postOverride(t *testing.T, token string, body BudgetOverrideRequest) (int, map[string]any) {
 	t.Helper()
+	if strings.TrimSpace(body.TenantID) == "" {
+		body.TenantID = "tenant-test"
+	}
 	raw, _ := json.Marshal(body)
 	req, _ := http.NewRequest(http.MethodPost, e.gate.URL+BudgetOverridePath, bytes.NewReader(raw))
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Tenant-ID", body.TenantID)
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}

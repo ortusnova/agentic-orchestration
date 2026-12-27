@@ -185,7 +185,6 @@ func TestGatewayServeStatus_TenantFilteredCounters(t *testing.T) {
 		ControlToken:            "ctrl-status-secret",
 		EgressURL:               "http://127.0.0.1:1/v1/llm",
 		AllowLoopbackSandboxURL: true,
-		MultiTenant:             true,
 		RequireStatusAuth:       true,
 	}, nil)
 	if err != nil {

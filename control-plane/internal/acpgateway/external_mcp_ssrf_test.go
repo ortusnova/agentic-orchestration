@@ -239,11 +239,12 @@ func TestSessionNewRejectsDisallowedExternalMCPFailClosed(t *testing.T) {
 			disp := "ssrf-disp-" + tc.name
 			job := "JOB-SSRF"
 			attempt := uint64(i + 1)
-			if err := gw.sandboxes.RegisterHTTP(SandboxKey{DispatchID: disp, JobID: job, Attempt: attempt}, sandboxSrv.URL+"/mcp", sandboxTok, time.Hour); err != nil {
+			if err := gw.sandboxes.RegisterHTTP(SandboxKey{TenantID: "tenant-test", DispatchID: disp, JobID: job, Attempt: attempt}, sandboxSrv.URL+"/mcp", sandboxTok, time.Hour); err != nil {
 				t.Fatalf("RegisterHTTP: %v", err)
 			}
 			conn, err := DialSession(context.Background(), gwSrv.URL+PathACPSession, http.Header{
 				"Authorization":    {"Bearer " + controlToken},
+				HeaderTenantID:     {"tenant-test"},
 				HeaderDispatchID:   {disp},
 				HeaderJobID:        {job},
 				HeaderAttempt:      {string(rune('1' + i))},

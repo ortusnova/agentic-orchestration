@@ -885,8 +885,8 @@ func (g *Gate) serveUsage(w http.ResponseWriter, r *http.Request) {
 	if tenantID == "" {
 		tenantID = strings.TrimSpace(r.Header.Get("X-Tenant-ID"))
 	}
-	if g.cfg.MultiTenant && tenantID == "" {
-		http.Error(w, "tenant_id is required in multi-tenant mode", http.StatusBadRequest)
+	if tenantID == "" {
+		http.Error(w, "tenant_id is required", http.StatusBadRequest)
 		return
 	}
 	snap := g.meter.store.snapshotForTenant(tenantID, q.Get("job"), q.Get("workstream_id"), q.Get("principal"), q.Get("session_id"))
@@ -917,12 +917,9 @@ func (g *Gate) serveBudgetOverride(w http.ResponseWriter, r *http.Request) {
 	if strings.TrimSpace(req.TenantID) == "" {
 		req.TenantID = strings.TrimSpace(r.Header.Get("X-Tenant-ID"))
 	}
-	if g.cfg.MultiTenant && strings.TrimSpace(req.TenantID) == "" {
-		http.Error(w, "tenant_id is required in multi-tenant mode", http.StatusBadRequest)
+	if strings.TrimSpace(req.TenantID) == "" {
+		http.Error(w, "tenant_id is required", http.StatusBadRequest)
 		return
-	}
-	if !g.cfg.MultiTenant && strings.TrimSpace(req.TenantID) == "" && strings.TrimSpace(g.cfg.DefaultTenantID) != "" {
-		req.TenantID = strings.TrimSpace(g.cfg.DefaultTenantID)
 	}
 	subject, rec, err := g.meter.store.applyOverride(req)
 	if err != nil {

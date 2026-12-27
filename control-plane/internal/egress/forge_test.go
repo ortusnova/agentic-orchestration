@@ -132,6 +132,7 @@ func (fh *forgeHarness) send(method, query string, body any, token string) int {
 		rd = bytes.NewReader(b)
 	}
 	req, _ := http.NewRequest(method, fh.gate.URL+ForgeTokensPath+query, rd)
+	req.Header.Set("X-Tenant-ID", "tenant-test")
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -246,7 +247,7 @@ func TestGitHubWithoutTheAttemptsTokensIsRefused(t *testing.T) {
 			t.Errorf("the refusal is not in the gate's journal; want %s in:\n%s", want, fh.log)
 		}
 	}
-	if _, ok := fh.nonos["ONS-9#1"]; ok {
+	if _, ok := fh.nonos[attemptKey("tenant-test", "ONS-9", 1)]; ok {
 		t.Error("the gate started a nono for ONS-9, which it holds no tokens for")
 	}
 	for _, c := range []struct{ url, want string }{
@@ -306,7 +307,7 @@ func TestUnregisteringLeavesNothing(t *testing.T) {
 		}
 		return nil
 	})
-	if _, err := net.Dial("tcp", fh.nonos["ONS-7#1"].l.Addr().String()); err == nil {
+	if _, err := net.Dial("tcp", fh.nonos[attemptKey("tenant-test", "ONS-7", 1)].l.Addr().String()); err == nil {
 		t.Error("ONS-7's nono still listens")
 	}
 	if st := fh.connect("api.github.com:443", "Bearer "+fh.sortie.mint("ONS-7", Flow)); st != http.StatusForbidden {
@@ -371,7 +372,7 @@ func TestRegistrationsOutliveTheGateNotTheirHour(t *testing.T) {
 	fh := newForgeHarness(t)
 	fh.register("ONS-7", map[string]string{"ortusnova": "ghs_seven"})
 	fh.register("ONS-8", map[string]string{"ortusnova": "ghs_eight"})
-	eight := fh.g.forge.reg["ONS-8#1"]
+	eight := fh.g.forge.reg[attemptKey("tenant-test", "ONS-8", 1)]
 	fh.g.forge.close()
 	old := time.Now().Add(-forgeIdle - time.Minute)
 	if err := os.Chtimes(filepath.Join(eight.dir, "tokens", "ortusnova"), old, old); err != nil {

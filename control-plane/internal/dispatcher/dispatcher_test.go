@@ -182,6 +182,7 @@ func validApproval() *ApprovalAttestation {
 
 func validStory(id string) StoryRecord {
 	return StoryRecord{
+		TenantID:           "tenant-test",
 		StoryID:            id,
 		WorkstreamID:       "ws-" + id,
 		Title:              "Implement story " + id,

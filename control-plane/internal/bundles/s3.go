@@ -46,9 +46,6 @@ type S3StoreConfig struct {
 	UsePathStyle *bool
 	// MaxBytes bounds a single uploaded object (defaults to DefaultMaxObjectBytes).
 	MaxBytes int64
-	// RequireTenant fails closed with ErrInvalidKey when ContextWithTenant is
-	// missing or empty on Store operations.
-	RequireTenant bool
 	// HTTPClient optionally overrides the HTTP client.
 	HTTPClient *http.Client
 	// Now optionally overrides the clock for deterministic SigV4 tests.
@@ -58,18 +55,17 @@ type S3StoreConfig struct {
 // S3Store stores Git seed bundles and interactive checkpoints in an
 // S3/MinIO-compatible object store with SHA-256 integrity metadata.
 type S3Store struct {
-	endpoint      *url.URL
-	bucket        string
-	region        string
-	prefix        string
-	accessKey     string
-	secretKey     string
-	sessionToken  string
-	usePathStyle  bool
-	maxBytes      int64
-	requireTenant bool
-	client        *http.Client
-	nowFn         func() time.Time
+	endpoint     *url.URL
+	bucket       string
+	region       string
+	prefix       string
+	accessKey    string
+	secretKey    string
+	sessionToken string
+	usePathStyle bool
+	maxBytes     int64
+	client       *http.Client
+	nowFn        func() time.Time
 }
 
 // NewS3Store validates cfg and constructs a ready S3Store.
@@ -125,18 +121,17 @@ func NewS3Store(cfg S3StoreConfig) (*S3Store, error) {
 		nowFn = time.Now
 	}
 	return &S3Store{
-		endpoint:      u,
-		bucket:        bucket,
-		region:        region,
-		prefix:        prefix,
-		accessKey:     ak,
-		secretKey:     sk,
-		sessionToken:  strings.TrimSpace(cfg.SessionToken),
-		usePathStyle:  usePathStyle,
-		maxBytes:      maxBytes,
-		requireTenant: cfg.RequireTenant,
-		client:        client,
-		nowFn:         nowFn,
+		endpoint:     u,
+		bucket:       bucket,
+		region:       region,
+		prefix:       prefix,
+		accessKey:    ak,
+		secretKey:    sk,
+		sessionToken: strings.TrimSpace(cfg.SessionToken),
+		usePathStyle: usePathStyle,
+		maxBytes:     maxBytes,
+		client:       client,
+		nowFn:        nowFn,
 	}, nil
 }
 
@@ -148,14 +143,12 @@ func (s *S3Store) objectURL(ctx context.Context, ns Namespace, rawKey string) (c
 	if err != nil {
 		return "", "", err
 	}
-	objPath := string(ns) + "/" + key
-	if rawTenant, hasTenant := TenantFromContext(ctx); hasTenant || s.requireTenant {
-		cleanTenant, terr := SanitizeTenantID(rawTenant)
-		if terr != nil {
-			return "", "", terr
-		}
-		objPath = "tenants/" + cleanTenant + "/" + objPath
+	rawTenant, _ := TenantFromContext(ctx)
+	cleanTenant, terr := SanitizeTenantID(rawTenant)
+	if terr != nil {
+		return "", "", terr
 	}
+	objPath := "tenants/" + cleanTenant + "/" + string(ns) + "/" + key
 	if s.prefix != "" {
 		objPath = s.prefix + "/" + objPath
 	}

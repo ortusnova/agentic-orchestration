@@ -18,6 +18,7 @@ func TestControlPlaneURLIntrospectionFullClaims(t *testing.T) {
 			return
 		}
 		_ = json.NewEncoder(w).Encode(TokenGrant{
+			TenantID:     "tenant-test",
 			Job:          "ONS-99",
 			Attempt:      3,
 			Flow:         "acp",

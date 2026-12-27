@@ -38,8 +38,6 @@ type OpenObserveConfig struct {
 	MaxResponseBytes    int                 `json:"-"`
 	RequestTimeout      time.Duration
 	Authenticator       Authenticator
-	MultiTenant         bool   `json:"-"`
-	DefaultTenantID     string `json:"-"`
 	Logger              *slog.Logger
 	HTTPClient          *http.Client
 }
@@ -49,7 +47,6 @@ type openObserveClient struct {
 	org                 string
 	logsStream          string
 	tracesStream        string
-	multiTenant         bool
 	tenantOrgs          map[string][]string
 	tenantStreams       map[string][]string
 	tenantLabelField    string
@@ -298,7 +295,6 @@ func NewOpenObserveServer(cfg OpenObserveConfig) (*Server, error) {
 		org:                 org,
 		logsStream:          logsStream,
 		tracesStream:        tracesStream,
-		multiTenant:         cfg.MultiTenant,
 		tenantOrgs:          cloneStringSliceMap(cfg.TenantOrgs),
 		tenantStreams:       cloneStringSliceMap(cfg.TenantStreams),
 		tenantLabelField:    tenantLabelField,
@@ -394,8 +390,6 @@ func NewOpenObserveServer(cfg OpenObserveConfig) (*Server, error) {
 		Version:          "1",
 		Instructions:     "Read-only OpenObserve observability server (PromQL, logs, traces, alerts). Mutating, delete, and admin endpoints are strictly prohibited.",
 		Authenticator:    cfg.Authenticator,
-		MultiTenant:      cfg.MultiTenant,
-		DefaultTenantID:  cfg.DefaultTenantID,
 		Redactor:         redactor,
 		MaxRequestBytes:  cfg.MaxRequestBytes,
 		MaxResponseBytes: maxResp,
@@ -437,12 +431,9 @@ func containsCaseFold(items []string, target string) bool {
 }
 
 func (c *openObserveClient) requireTenantScope(id Identity) (string, error) {
-	if !c.multiTenant {
-		return strings.TrimSpace(id.TenantID), nil
-	}
 	tid := strings.TrimSpace(id.TenantID)
 	if tid == "" {
-		return "", fmt.Errorf("%w: verified tenant_id is required on openobserve-ro in multi-tenant mode", ErrForbidden)
+		return "", fmt.Errorf("%w: verified tenant_id is required on openobserve-ro", ErrForbidden)
 	}
 	if err := validateSafeIdentifier(tid, "tenant_id"); err != nil {
 		return "", err
@@ -458,24 +449,20 @@ func (c *openObserveClient) resolveOrg(id Identity, args map[string]any) (string
 	if err != nil {
 		return "", err
 	}
-	if c.multiTenant {
-		tid, err := c.requireTenantScope(id)
-		if err != nil {
-			return "", err
+	tid, err := c.requireTenantScope(id)
+	if err != nil {
+		return "", err
+	}
+	if allowed := c.tenantOrgs[tid]; len(allowed) > 0 {
+		if org == "" {
+			org = allowed[0]
+		} else if !containsCaseFold(allowed, org) {
+			return "", fmt.Errorf("%w: org %q is not allowed for tenant %q", ErrForbidden, org, tid)
 		}
-		if allowed := c.tenantOrgs[tid]; len(allowed) > 0 {
-			if org == "" {
-				org = allowed[0]
-			} else if !containsCaseFold(allowed, org) {
-				return "", fmt.Errorf("%w: org %q is not allowed for tenant %q", ErrForbidden, org, tid)
-			}
-		} else {
-			if org != "" && !strings.EqualFold(org, c.org) {
-				return "", fmt.Errorf("%w: org override %q is forbidden for tenant %q", ErrForbidden, org, tid)
-			}
-			org = c.org
+	} else {
+		if org != "" && !strings.EqualFold(org, c.org) {
+			return "", fmt.Errorf("%w: org override %q is forbidden for tenant %q", ErrForbidden, org, tid)
 		}
-	} else if org == "" {
 		org = c.org
 	}
 	if err := validateSafeIdentifier(org, "org"); err != nil {
@@ -489,17 +476,15 @@ func (c *openObserveClient) resolveStream(id Identity, defaultStream string, arg
 	if err != nil {
 		return "", err
 	}
-	if c.multiTenant {
-		tid, err := c.requireTenantScope(id)
-		if err != nil {
-			return "", err
-		}
-		if allowed := c.tenantStreams[tid]; len(allowed) > 0 {
-			if stream == "" {
-				stream = allowed[0]
-			} else if !containsCaseFold(allowed, stream) {
-				return "", fmt.Errorf("%w: stream %q is not allowed for tenant %q", ErrForbidden, stream, tid)
-			}
+	tid, err := c.requireTenantScope(id)
+	if err != nil {
+		return "", err
+	}
+	if allowed := c.tenantStreams[tid]; len(allowed) > 0 {
+		if stream == "" {
+			stream = allowed[0]
+		} else if !containsCaseFold(allowed, stream) {
+			return "", fmt.Errorf("%w: stream %q is not allowed for tenant %q", ErrForbidden, stream, tid)
 		}
 	}
 	if stream == "" {
@@ -511,18 +496,18 @@ func (c *openObserveClient) resolveStream(id Identity, defaultStream string, arg
 	return stream, nil
 }
 
-// enforcePromQLTenantPredicate parses and rewrites PromQL queries in
-// multi-tenant mode so EVERY vector selector (metric{...}, {...}, and bare
-// metric names) is bound to exact `<tenantLabelField>="<tenantID>"` and any
-// conflicting/cross-tenant/regex/negated matcher (including single-quoted and
-// backtick strings) is rejected fail-closed.
+// enforcePromQLTenantPredicate parses and rewrites PromQL queries so EVERY
+// vector selector (metric{...}, {...}, and bare metric names) is bound to
+// exact `<tenantLabelField>="<tenantID>"` and any conflicting/cross-tenant/
+// regex/negated matcher (including single-quoted and backtick strings) is
+// rejected fail-closed.
 func (c *openObserveClient) enforcePromQLTenantPredicate(query, tenantID string) (string, error) {
-	if !c.multiTenant || tenantID == "" {
-		return query, nil
+	if strings.TrimSpace(tenantID) == "" {
+		return "", fmt.Errorf("%w: verified tenant_id is required for PromQL", ErrForbidden)
 	}
 	tokens, err := tokenizePromQL(query)
 	if err != nil {
-		return "", fmt.Errorf("%w: invalid PromQL in multi-tenant mode: %w", ErrForbidden, err)
+		return "", fmt.Errorf("%w: invalid PromQL: %w", ErrForbidden, err)
 	}
 	if len(tokens) == 0 {
 		return "", fmt.Errorf("%w: empty PromQL query", ErrBadArgs)
@@ -983,8 +968,8 @@ func validatePromQLLabelMatchers(inner []promToken, tenantLabelField, tenantID s
 }
 
 func (c *openObserveClient) enforceSQLTenantPredicate(sqlQuery, tenantID string) (string, error) {
-	if !c.multiTenant || tenantID == "" {
-		return sqlQuery, nil
+	if strings.TrimSpace(tenantID) == "" {
+		return "", fmt.Errorf("%w: verified tenant_id is required for SQL search", ErrForbidden)
 	}
 	// In multi-tenant shared-org mode, arbitrary raw SQL cannot be safely
 	// isolated via subquery wrapping (e.g. alias spoofing `SELECT 'tenant-a' AS
@@ -1209,10 +1194,7 @@ func (c *openObserveClient) executeSearch(ctx context.Context, id Identity, sear
 			return nil, err
 		}
 	} else {
-		tenantFilter := ""
-		if c.multiTenant {
-			tenantFilter = fmt.Sprintf(`"%s" = '%s'`, strings.ReplaceAll(c.tenantLabelField, `"`, `""`), escapeSQLString(tid))
-		}
+		tenantFilter := fmt.Sprintf(`"%s" = '%s'`, strings.ReplaceAll(c.tenantLabelField, `"`, `""`), escapeSQLString(tid))
 		sqlQuery, err = buildSafeSearchSQL(searchType, stream, args, limit, tenantFilter)
 		if err != nil {
 			return nil, err
@@ -1364,10 +1346,8 @@ func (c *openObserveClient) listAlerts(ctx context.Context, id Identity, args ma
 	if err != nil {
 		return nil, err
 	}
-	if c.multiTenant {
-		if allowed := c.tenantStreams[tid]; len(allowed) > 0 && stream != "" && !containsCaseFold(allowed, stream) {
-			return nil, fmt.Errorf("%w: stream %q is not allowed for tenant %q", ErrForbidden, stream, tid)
-		}
+	if allowed := c.tenantStreams[tid]; len(allowed) > 0 && stream != "" && !containsCaseFold(allowed, stream) {
+		return nil, fmt.Errorf("%w: stream %q is not allowed for tenant %q", ErrForbidden, stream, tid)
 	}
 	if err := validateSafeIdentifier(stream, "stream"); err != nil {
 		return nil, err
@@ -1418,8 +1398,8 @@ func (c *openObserveClient) listAlerts(ctx context.Context, id Identity, args ma
 	case []any:
 		list = v
 	}
-	if c.multiTenant && len(c.tenantOrgs[tid]) == 0 {
-		// Shared org in multi-tenant mode: filter alerts to those belonging to tid.
+	if len(c.tenantOrgs[tid]) == 0 {
+		// Shared org: filter alerts to those belonging to tid.
 		filtered := make([]any, 0, len(list))
 		for _, item := range list {
 			m, ok := item.(map[string]any)

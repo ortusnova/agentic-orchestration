@@ -60,6 +60,9 @@ func startCATLSServer(t *testing.T, ca *testCA, h http.Handler) *httptest.Server
 }
 
 func mintGrant(sortie *fakeSortie, token string, grant Grant) string {
+	if strings.TrimSpace(grant.TenantID) == "" {
+		grant.TenantID = "tenant-test"
+	}
 	sortie.mu.Lock()
 	sortie.grants[token] = grant
 	sortie.mu.Unlock()
@@ -538,7 +541,7 @@ func TestProtocolNativeMultiProviderPassthroughAndTelemetry(t *testing.T) {
 	}
 
 	// H. Inspect GET /v1/usage filtered by principal & session_id.
-	usageReq, _ := http.NewRequest(http.MethodGet, gateSrv.URL+UsagePath+"?principal=alice@example.com&session_id=sess-interactive-1", nil)
+	usageReq, _ := http.NewRequest(http.MethodGet, gateSrv.URL+UsagePath+"?tenant_id=tenant-test&principal=alice@example.com&session_id=sess-interactive-1", nil)
 	usageReq.Header.Set("Authorization", "Bearer "+controlToken)
 	usageResp, err := http.DefaultClient.Do(usageReq)
 	if err != nil {
@@ -776,6 +779,7 @@ func TestPerPrincipalAndPerSessionBudgetsFailClosed(t *testing.T) {
 		Reason:    "approved interactive extension",
 	})
 	ovReq, _ := http.NewRequest(http.MethodPost, gateSrv.URL+BudgetOverridePath, bytes.NewReader(ovBody))
+	ovReq.Header.Set("X-Tenant-ID", "tenant-test")
 	ovReq.Header.Set("Authorization", "Bearer "+controlToken)
 	ovReq.Header.Set("Content-Type", "application/json")
 	ovResp, err := http.DefaultClient.Do(ovReq)
@@ -801,7 +805,7 @@ func TestPerPrincipalAndPerSessionBudgetsFailClosed(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rsnap := reloaded.snapshotFiltered("", "", "alice@example.com", "")
+	rsnap := reloaded.snapshotForTenant("tenant-test", "", "", "alice@example.com", "")
 	if got := rsnap.Principals["alice@example.com"]; got.TotalTokens != 1_500_000 || got.OverrideUSD != 2.00 {
 		t.Fatalf("reloaded principal state = %+v, want 1500000 tokens and 2.00 override", got)
 	}

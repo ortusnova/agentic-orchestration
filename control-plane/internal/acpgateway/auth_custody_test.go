@@ -85,6 +85,7 @@ func TestAuthProviderConnectAndRevokeWithOpenBaoCustody(t *testing.T) {
 	// Before connect, alice's catalog does not list claude-sub.
 	catReq, _ := http.NewRequest(http.MethodGet, srv.URL+PathProviders, nil)
 	catReq.Header.Set("Authorization", "Bearer "+ctrlToken)
+	catReq.Header.Set(HeaderTenantID, "tenant-test")
 	catReq.Header.Set(HeaderPrincipal, "user:alice")
 	catResp, err := http.DefaultClient.Do(catReq)
 	if err != nil {
@@ -103,6 +104,7 @@ func TestAuthProviderConnectAndRevokeWithOpenBaoCustody(t *testing.T) {
 	connectBody := `{"principal":"user:alice","provider":"claude-sub","credential":"` + secretCred + `","account":"alice-pro","opt_in_autonomous":true,"scopes":["chat","code"]}`
 	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/auth/providers/claude-sub/connect", strings.NewReader(connectBody))
 	req.Header.Set("Authorization", "Bearer "+ctrlToken)
+	req.Header.Set(HeaderTenantID, "tenant-test")
 	req.Header.Set(HeaderPrincipal, "user:alice")
 	req.Header.Set("Content-Type", "application/json")
 	resp, err := http.DefaultClient.Do(req)
@@ -133,10 +135,10 @@ func TestAuthProviderConnectAndRevokeWithOpenBaoCustody(t *testing.T) {
 		t.Fatalf("unexpected connect receipt: %+v", receipt)
 	}
 
-	// Verify stored in fake OpenBao KV v2 at users/alice/claude-sub.
-	entry, ok := bao.Get("alice", "claude-sub")
+	// Verify stored in fake OpenBao KV v2 at tenants/tenant-test/users/alice/claude-sub.
+	entry, ok := bao.GetForTenant("tenant-test", "alice", "claude-sub")
 	if !ok {
-		t.Fatal("expected credential to be stored in OpenBao at alice/claude-sub")
+		t.Fatal("expected credential to be stored in OpenBao at tenants/tenant-test/users/alice/claude-sub")
 	}
 	if entry.data["credential"] != secretCred {
 		t.Fatal("stored OpenBao credential mismatch")
@@ -146,7 +148,7 @@ func TestAuthProviderConnectAndRevokeWithOpenBaoCustody(t *testing.T) {
 	}
 
 	// Verify Hydrate succeeds immediately after connect.
-	hydrated, err := gw.openBaoStore().Hydrate(context.Background(), "alice", "claude-sub")
+	hydrated, err := gw.openBaoStore().HydrateForTenant(context.Background(), "tenant-test", "alice", "claude-sub")
 	if err != nil {
 		t.Fatalf("Hydrate after connect: %v", err)
 	}
@@ -165,6 +167,7 @@ func TestAuthProviderConnectAndRevokeWithOpenBaoCustody(t *testing.T) {
 	} {
 		r, _ := http.NewRequest(http.MethodGet, srv.URL+PathProviders, nil)
 		r.Header.Set("Authorization", "Bearer "+ctrlToken)
+		r.Header.Set(HeaderTenantID, "tenant-test")
 		r.Header.Set(HeaderPrincipal, tc.principal)
 		cResp, err := http.DefaultClient.Do(r)
 		if err != nil {
@@ -181,10 +184,11 @@ func TestAuthProviderConnectAndRevokeWithOpenBaoCustody(t *testing.T) {
 		}
 	}
 
-	// Also verify credential_provider mapping: agy-sub stores under users/alice/agy.
+	// Also verify credential_provider mapping: agy-sub stores under tenants/tenant-test/users/alice/agy.
 	agyReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/auth/providers/agy-sub/connect",
 		strings.NewReader(`{"user_id":"alice","credential":"{\"access_token\":\"tok-a\",\"refresh_token\":\"ref-a\"}"}`))
 	agyReq.Header.Set("Authorization", "Bearer "+ctrlToken)
+	agyReq.Header.Set(HeaderTenantID, "tenant-test")
 	agyResp, err := http.DefaultClient.Do(agyReq)
 	if err != nil {
 		t.Fatal(err)
@@ -193,7 +197,7 @@ func TestAuthProviderConnectAndRevokeWithOpenBaoCustody(t *testing.T) {
 	if agyResp.StatusCode != http.StatusOK {
 		t.Fatalf("POST agy-sub connect status = %d, want 200", agyResp.StatusCode)
 	}
-	if _, ok := bao.Get("alice", "agy"); !ok {
+	if _, ok := bao.GetForTenant("tenant-test", "alice", "agy"); !ok {
 		t.Fatal("expected agy-sub credential to be stored under credential_provider=agy")
 	}
 
@@ -201,6 +205,7 @@ func TestAuthProviderConnectAndRevokeWithOpenBaoCustody(t *testing.T) {
 	revReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/auth/providers/claude-sub/revoke",
 		strings.NewReader(`{"principal":"user:alice","provider":"claude-sub"}`))
 	revReq.Header.Set("Authorization", "Bearer "+ctrlToken)
+	revReq.Header.Set(HeaderTenantID, "tenant-test")
 	revReq.Header.Set(HeaderPrincipal, "user:alice")
 	revResp, err := http.DefaultClient.Do(revReq)
 	if err != nil {
@@ -214,13 +219,14 @@ func TestAuthProviderConnectAndRevokeWithOpenBaoCustody(t *testing.T) {
 	if !strings.Contains(string(revBody), `"revoked":true`) || !strings.Contains(string(revBody), `"status":"revoked"`) {
 		t.Fatalf("unexpected revoke response: %s", revBody)
 	}
-	if _, ok := bao.Get("alice", "claude-sub"); ok {
+	if _, ok := bao.GetForTenant("tenant-test", "alice", "claude-sub"); ok {
 		t.Fatal("expected credential to be deleted from OpenBao on revoke")
 	}
 
 	// Idempotent second revoke (empty body with header principal) still returns 200.
 	rev2Req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/auth/providers/claude-sub/revoke", nil)
 	rev2Req.Header.Set("Authorization", "Bearer "+ctrlToken)
+	rev2Req.Header.Set(HeaderTenantID, "tenant-test")
 	rev2Req.Header.Set(HeaderPrincipal, "user:alice")
 	rev2Resp, err := http.DefaultClient.Do(rev2Req)
 	if err != nil {
@@ -333,6 +339,7 @@ func TestAuthProviderCustodyAuthValidationAndFailClosed(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			req, _ := http.NewRequest(http.MethodPost, srv.URL+tc.path, strings.NewReader(tc.body))
 			req.Header.Set("Authorization", "Bearer "+ctrlToken)
+			req.Header.Set(HeaderTenantID, "tenant-test")
 			if tc.headerPri != "" {
 				req.Header.Set(HeaderPrincipal, tc.headerPri)
 			}
@@ -357,6 +364,7 @@ func TestAuthProviderCustodyAuthValidationAndFailClosed(t *testing.T) {
 	req, _ := http.NewRequest(http.MethodPost, uncfgSrv.URL+"/v1/auth/providers/claude-sub/connect",
 		strings.NewReader(`{"principal":"user:alice","credential":"`+secretProbe+`"}`))
 	req.Header.Set("Authorization", "Bearer "+uncfgTok)
+	req.Header.Set(HeaderTenantID, "tenant-test")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -373,7 +381,7 @@ func TestAuthProviderCustodyAuthValidationAndFailClosed(t *testing.T) {
 
 func TestAuthProviderRevokeEvictsWarmPoolProcess(t *testing.T) {
 	bao := newFakeOpenBaoServer(t, "s.bao-evict-token")
-	bao.Put("alice", "claude-sub", map[string]any{
+	bao.PutForTenant("tenant-test", "alice", "claude-sub", map[string]any{
 		"files": map[string]any{
 			"oauth_creds.json": `{"access_token":"tok-1"}`,
 		},
@@ -387,7 +395,7 @@ func TestAuthProviderRevokeEvictsWarmPoolProcess(t *testing.T) {
 	if !ok {
 		t.Fatal("missing fake claude driver")
 	}
-	lease, err := gw.ACPSubPool().Acquire(context.Background(), "alice", agentCfg, drv, gw.ProxyURL())
+	lease, err := gw.ACPSubPool().AcquireForTenant(context.Background(), "tenant-test", "alice", agentCfg, drv, gw.ProxyURL())
 	if err != nil {
 		t.Fatalf("Acquire: %v", err)
 	}
@@ -400,6 +408,7 @@ func TestAuthProviderRevokeEvictsWarmPoolProcess(t *testing.T) {
 
 	revReq, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/auth/providers/claude-sub/revoke", nil)
 	revReq.Header.Set("Authorization", "Bearer "+ctrlToken)
+	revReq.Header.Set(HeaderTenantID, "tenant-test")
 	revReq.Header.Set(HeaderPrincipal, "user:alice")
 	revResp, err := http.DefaultClient.Do(revReq)
 	if err != nil {
@@ -417,7 +426,7 @@ func TestAuthProviderRevokeEvictsWarmPoolProcess(t *testing.T) {
 		t.Fatalf("expected hydrated credential dir %s to be deleted on revoke, err=%v", credDir, err)
 	}
 	// Ensure revoke did NOT write the deleted credential back to OpenBao.
-	if _, exists := bao.Get("alice", "claude-sub"); exists {
+	if _, exists := bao.GetForTenant("tenant-test", "alice", "claude-sub"); exists {
 		t.Fatal("revoked credential was unexpectedly written back to OpenBao")
 	}
 }
@@ -452,7 +461,7 @@ func TestACPStatusBearerAuthEnforcement(t *testing.T) {
 	}
 
 	// Valid bearer token -> 200 with StatusResponse JSON.
-	okReq, _ := http.NewRequest(http.MethodGet, srvStrict.URL+PathACPStatus, nil)
+	okReq, _ := http.NewRequest(http.MethodGet, srvStrict.URL+PathACPStatus+"?tenant_id=tenant-test", nil)
 	okReq.Header.Set("Authorization", "Bearer "+ctrlToken)
 	okResp, err := http.DefaultClient.Do(okReq)
 	if err != nil {

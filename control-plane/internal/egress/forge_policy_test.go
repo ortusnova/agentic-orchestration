@@ -299,7 +299,7 @@ func TestForgePerRepoValidationAndRestoreAndCleanup(t *testing.T) {
 		t.Fatalf("register restore attempt: %d, want 204", st)
 	}
 	// Direct Credential check: undeclared repo and non-repo scope fail closed even at capture level.
-	attemptDir := fh.g.forge.reg["ONS-RESTORE#1"].dir
+	attemptDir := fh.g.forge.reg[attemptKey("tenant-test", "ONS-RESTORE", 1)].dir
 	var buf bytes.Buffer
 	if err := Credential(attemptDir, "bearer", "ortusnova/undeclared", &buf); err == nil {
 		t.Errorf("Credential granted token for undeclared repo: %q", buf.String())

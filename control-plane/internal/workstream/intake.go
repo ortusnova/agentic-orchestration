@@ -114,15 +114,10 @@ type IntakeConfig struct {
 	// no dedicated intake bearer token or mTLS policy was configured.
 	UseControlToken bool
 	// Introspect optionally validates tenant-scoped bearer tokens via control-plane
-	// token introspection (required for tenant-scoped bearer intake in multi-tenant mode).
+	// token introspection (required for tenant-scoped bearer intake).
 	Introspect IntrospectFunc
 	// AllowedFlows optionally restricts introspected tokens to specific flows.
 	AllowedFlows []string
-	// MultiTenant enables fail-closed tenant enforcement on intake requests.
-	MultiTenant bool
-	// DefaultTenantID is the fallback tenant identifier used when MultiTenant == false
-	// (defaults to DefaultTenantID = "default").
-	DefaultTenantID string
 
 	// AllowMTLS enables verifying peer TLS client certificates as an authentication
 	// mechanism.
@@ -197,25 +192,23 @@ type dedupeEntry struct {
 // authentication, payload normalization, per-(source, fingerprint) deduplication,
 // and forwarding into HatchetEventEmitter.
 type IntakeHandler struct {
-	tokenHashes     [][32]byte
-	introspect      IntrospectFunc
-	allowedFlows    []string
-	multiTenant     bool
-	defaultTenantID string
-	allowMTLS       bool
-	requireMTLS     bool
-	clientCAs       *x509.CertPool
-	allowedMTLSIDs  []string
-	mtlsTenantMap   map[string]string
-	cooldown        time.Duration
-	maxDedupe       int
-	maxBodyBytes    int64
-	deployEnv       string
-	emitter         HatchetEventEmitter
-	onEvent         func(ctx context.Context, ev NormalizedEvent)
-	nowFn           func() time.Time
-	log             *slog.Logger
-	redactor        *secretRedactor
+	tokenHashes    [][32]byte
+	introspect     IntrospectFunc
+	allowedFlows   []string
+	allowMTLS      bool
+	requireMTLS    bool
+	clientCAs      *x509.CertPool
+	allowedMTLSIDs []string
+	mtlsTenantMap  map[string]string
+	cooldown       time.Duration
+	maxDedupe      int
+	maxBodyBytes   int64
+	deployEnv      string
+	emitter        HatchetEventEmitter
+	onEvent        func(ctx context.Context, ev NormalizedEvent)
+	nowFn          func() time.Time
+	log            *slog.Logger
+	redactor       *secretRedactor
 
 	mu     sync.Mutex
 	dedupe map[dedupeKey]*dedupeEntry
@@ -285,26 +278,24 @@ func NewIntakeHandler(cfg IntakeConfig) (*IntakeHandler, error) {
 	}
 
 	return &IntakeHandler{
-		tokenHashes:     tokenHashes,
-		introspect:      cfg.Introspect,
-		allowedFlows:    slices.Clone(cfg.AllowedFlows),
-		multiTenant:     cfg.MultiTenant,
-		defaultTenantID: strings.TrimSpace(cfg.DefaultTenantID),
-		allowMTLS:       cfg.AllowMTLS || cfg.RequireMTLS || cfg.ClientCAs != nil || len(allowedIDs) > 0 || len(mtlsTenantMap) > 0,
-		requireMTLS:     cfg.RequireMTLS,
-		clientCAs:       cfg.ClientCAs,
-		allowedMTLSIDs:  allowedIDs,
-		mtlsTenantMap:   mtlsTenantMap,
-		cooldown:        cooldown,
-		maxDedupe:       maxDedupe,
-		maxBodyBytes:    maxBody,
-		deployEnv:       strings.TrimSpace(cfg.DeployEnv),
-		emitter:         cfg.Emitter,
-		onEvent:         cfg.OnEvent,
-		nowFn:           nowFn,
-		log:             log,
-		redactor:        newSecretRedactor(secretsToScrub...),
-		dedupe:          make(map[dedupeKey]*dedupeEntry),
+		tokenHashes:    tokenHashes,
+		introspect:     cfg.Introspect,
+		allowedFlows:   slices.Clone(cfg.AllowedFlows),
+		allowMTLS:      cfg.AllowMTLS || cfg.RequireMTLS || cfg.ClientCAs != nil || len(allowedIDs) > 0 || len(mtlsTenantMap) > 0,
+		requireMTLS:    cfg.RequireMTLS,
+		clientCAs:      cfg.ClientCAs,
+		allowedMTLSIDs: allowedIDs,
+		mtlsTenantMap:  mtlsTenantMap,
+		cooldown:       cooldown,
+		maxDedupe:      maxDedupe,
+		maxBodyBytes:   maxBody,
+		deployEnv:      strings.TrimSpace(cfg.DeployEnv),
+		emitter:        cfg.Emitter,
+		onEvent:        cfg.OnEvent,
+		nowFn:          nowFn,
+		log:            log,
+		redactor:       newSecretRedactor(secretsToScrub...),
+		dedupe:         make(map[dedupeKey]*dedupeEntry),
 	}, nil
 }
 
@@ -413,9 +404,9 @@ func (h *IntakeHandler) authenticate(r *http.Request) (string, string, *TypedErr
 			return "", "", newTypedError(http.StatusUnauthorized, ErrCodeUnauthorized, "invalid Authorization header")
 		}
 		if hasStaticTokens && h.matchTokenConstantTime(tok) {
-			tid, tidOK := resolveTenantID(ctxTenant, h.multiTenant, h.defaultTenantID)
+			tid, tidOK := resolveTenantID(ctxTenant)
 			if !tidOK {
-				return "", "", newTypedError(http.StatusForbidden, ErrCodeUnauthorizedCaller, "unscoped static intake token is forbidden in multi-tenant mode without verified tenant context")
+				return "", "", newTypedError(http.StatusForbidden, ErrCodeUnauthorizedCaller, "unscoped static intake token requires verified tenant context")
 			}
 			bearerValid = true
 			bearerTenant = tid
@@ -430,7 +421,7 @@ func (h *IntakeHandler) authenticate(r *http.Request) (string, string, *TypedErr
 			if len(h.allowedFlows) > 0 && !slices.Contains(h.allowedFlows, grant.Flow) {
 				return "", "", newTypedError(http.StatusForbidden, ErrCodeForbiddenFlow, fmt.Sprintf("token flow %q is not permitted for event intake", grant.Flow))
 			}
-			tid, tidOK := resolveTenantID(grant.TenantID, h.multiTenant, h.defaultTenantID)
+			tid, tidOK := resolveTenantID(grant.TenantID)
 			if !tidOK {
 				return "", "", newTypedError(http.StatusForbidden, ErrCodeUnauthorizedCaller, "bearer token lacks required tenant_id")
 			}
@@ -459,9 +450,9 @@ func (h *IntakeHandler) authenticate(r *http.Request) (string, string, *TypedErr
 			}
 			return "mtls:" + mtlsPrincipal, bearerTenant, nil
 		}
-		tid, tidOK := resolveTenantID(firstNonEmpty(mtlsTenant, ctxTenant), h.multiTenant, h.defaultTenantID)
+		tid, tidOK := resolveTenantID(firstNonEmpty(mtlsTenant, ctxTenant))
 		if !tidOK {
-			return "", "", newTypedError(http.StatusForbidden, ErrCodeUnauthorizedCaller, "mTLS intake request lacks verified tenant identity in multi-tenant mode")
+			return "", "", newTypedError(http.StatusForbidden, ErrCodeUnauthorizedCaller, "mTLS intake request lacks verified tenant identity")
 		}
 		return "mtls:" + mtlsPrincipal, tid, nil
 	}
@@ -476,9 +467,9 @@ func (h *IntakeHandler) authenticate(r *http.Request) (string, string, *TypedErr
 		return bearerPrincipal, bearerTenant, nil
 	}
 	if h.allowMTLS && mtlsValid {
-		tid, tidOK := resolveTenantID(firstNonEmpty(mtlsTenant, ctxTenant), h.multiTenant, h.defaultTenantID)
+		tid, tidOK := resolveTenantID(firstNonEmpty(mtlsTenant, ctxTenant))
 		if !tidOK {
-			return "", "", newTypedError(http.StatusForbidden, ErrCodeUnauthorizedCaller, "mTLS intake request lacks verified tenant identity in multi-tenant mode")
+			return "", "", newTypedError(http.StatusForbidden, ErrCodeUnauthorizedCaller, "mTLS intake request lacks verified tenant identity")
 		}
 		return "mtls:" + mtlsPrincipal, tid, nil
 	}

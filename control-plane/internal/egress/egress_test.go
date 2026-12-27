@@ -71,7 +71,7 @@ func newFakeSortie(t *testing.T) *fakeSortie {
 func (f *fakeSortie) mint(job, flow string) string {
 	tok := "tok-" + flow + "-" + rand.Text()
 	f.mu.Lock()
-	f.grants[tok] = Grant{Job: job, Attempt: 1, Flow: flow}
+	f.grants[tok] = Grant{TenantID: "tenant-test", Job: job, Attempt: 1, Flow: flow}
 	f.mu.Unlock()
 	return tok
 }

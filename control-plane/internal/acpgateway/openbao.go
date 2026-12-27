@@ -66,7 +66,6 @@ type OpenBaoConfig struct {
 	Namespace        string
 	CAFile           string
 	AllowHTTP        bool
-	MultiTenant      bool
 	HydrationBaseDir string
 	HTTPClient       *http.Client
 }
@@ -274,10 +273,9 @@ func validTenantSegment(seg string) bool {
 func (s *OpenBaoCredentialStore) scopedPath(tenantID, uid, provider string) (string, error) {
 	tenantID = strings.TrimSpace(tenantID)
 	if tenantID == "" {
-		if s.cfg.MultiTenant {
-			return "", ErrMissingTenantID
-		}
-	} else if !validTenantSegment(tenantID) {
+		return "", ErrMissingTenantID
+	}
+	if !validTenantSegment(tenantID) {
 		return "", fmt.Errorf("acp-gateway openbao: invalid tenant_id %q", tenantID)
 	}
 	if !validUserSegment(uid) {
@@ -286,10 +284,7 @@ func (s *OpenBaoCredentialStore) scopedPath(tenantID, uid, provider string) (str
 	if provider != "" && !validCredentialSegment(provider) {
 		return "", fmt.Errorf("acp-gateway openbao: invalid provider %q", provider)
 	}
-	prefix := s.cfg.PathPrefix
-	if tenantID != "" {
-		prefix = "tenants/" + tenantID + "/" + s.cfg.PathPrefix
-	}
+	prefix := "tenants/" + tenantID + "/" + s.cfg.PathPrefix
 	if provider == "" {
 		return prefix + "/" + uid, nil
 	}
@@ -418,8 +413,7 @@ func (s *OpenBaoCredentialStore) InspectMetadata(ctx context.Context, uid, provi
 }
 
 // InspectMetadataForTenant reads non-secret metadata for
-// tenants/<tenant>/users/<uid>/<provider> (or legacy users/<uid>/<provider>
-// when tenantID is empty and MultiTenant is false).
+// tenants/<tenant>/users/<uid>/<provider>.
 func (s *OpenBaoCredentialStore) InspectMetadataForTenant(ctx context.Context, tenantID, uid, provider string) (*OpenBaoCredentialMetadata, error) {
 	if s == nil {
 		return nil, ErrOpenBaoNotConfigured

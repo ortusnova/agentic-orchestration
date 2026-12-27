@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -121,12 +122,6 @@ type Config struct {
 	// AllowUnauthenticatedStatus explicitly permits unauthenticated
 	// GET /v1/acp/status calls when RequireStatusAuth is false (dev/test only).
 	AllowUnauthenticatedStatus bool
-	// MultiTenant enables fail-closed tenant enforcement on token introspection
-	// and sandbox/session bindings.
-	MultiTenant bool
-	// DefaultTenantID is the fallback tenant identifier used when MultiTenant == false
-	// (defaults to DefaultTenantID = "default").
-	DefaultTenantID string
 	// CredentialBaseDir overrides the pod-local emptyDir base directory for
 	// OpenBao credential hydration.
 	CredentialBaseDir string
@@ -165,8 +160,6 @@ type Gateway struct {
 	openBao             *OpenBaoCredentialStore
 	custodian           ProviderSecretCustodian
 	requireStatusAuth   bool
-	multiTenant         bool
-	defaultTenantID     string
 	egressURL           string
 	egressToken         string
 	egressHTTPClient    *http.Client
@@ -254,7 +247,6 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 	if err != nil {
 		return nil, err
 	}
-	introspector.SetTenantConfig(cfg.MultiTenant, cfg.DefaultTenantID)
 
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	proxy, err := StartConnectProxy(baseCtx, store, cfg.ProxyDial, log)
@@ -318,9 +310,6 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 	if openBaoCfg.HydrationBaseDir == "" && strings.TrimSpace(cfg.CredentialBaseDir) != "" {
 		openBaoCfg.HydrationBaseDir = strings.TrimSpace(cfg.CredentialBaseDir)
 	}
-	if cfg.MultiTenant {
-		openBaoCfg.MultiTenant = true
-	}
 	openBaoStore, err := NewOpenBaoCredentialStore(openBaoCfg, log)
 	if err != nil {
 		baseCancel()
@@ -343,8 +332,6 @@ func New(cfg Config, log *slog.Logger) (*Gateway, error) {
 		openBao:             openBaoStore,
 		custodian:           custodian,
 		requireStatusAuth:   cfg.RequireStatusAuth || !cfg.AllowUnauthenticatedStatus,
-		multiTenant:         cfg.MultiTenant,
-		defaultTenantID:     strings.TrimSpace(cfg.DefaultTenantID),
 		egressURL:           strings.TrimRight(strings.TrimSpace(cfg.EgressURL), "/"),
 		egressToken:         egressToken,
 		egressHTTPClient:    cfg.EgressHTTPClient,
@@ -524,19 +511,9 @@ func usageSnapshotKey(tenantFilter string, u *billing.SubjectUsage) string {
 	return u.TenantID + "/" + u.ID
 }
 
-// openBaoTenant returns the tenant prefix to use for OpenBao KV v2 paths:
-// always non-empty in MultiTenant mode, or the explicit tenant when supplied,
-// preserving legacy users/<uid>/<provider> paths when single-tenant callers
-// omit an explicit tenant.
+// openBaoTenant returns the trimmed verified tenant prefix for OpenBao KV v2 paths.
 func (g *Gateway) openBaoTenant(tenantID string) string {
-	t := strings.TrimSpace(tenantID)
-	if g.multiTenant {
-		return t
-	}
-	if t == effectiveDefaultTenantID(g.defaultTenantID) {
-		return ""
-	}
-	return t
+	return strings.TrimSpace(tenantID)
 }
 
 // SessionStats summarizes ACP gateway session counts.
@@ -794,7 +771,7 @@ func (g *Gateway) resolveHijackedSessionTenant(r *http.Request) string {
 			g.sandboxes.mu.RUnlock()
 		}
 	}
-	resolved, _ := resolveTenantID(t, g.multiTenant, g.defaultTenantID)
+	resolved, _ := resolveTenantID(t)
 	return strings.TrimSpace(resolved)
 }
 
@@ -916,35 +893,32 @@ func (g *Gateway) serveStatus(w http.ResponseWriter, r *http.Request) {
 		requestTenantHeader(r),
 		strings.TrimSpace(r.URL.Query().Get("tenant_id")),
 	)
-	if g.multiTenant && tenantID == "" {
-		writeJSONError(w, http.StatusBadRequest, "tenant_id is required for status in multi-tenant mode")
+	if tenantID == "" {
+		writeJSONError(w, http.StatusBadRequest, "tenant_id is required for status")
 		return
 	}
 	pol := g.policy.Current()
 	usage := g.UsageSnapshotForTenant(tenantID)
-	var (
-		breaker        BreakerStatus
-		scopedBreakers map[string]BreakerStatus
-		sandboxStats   SandboxStats
-		proxyStats     ConnectProxyStats
-		sessionStats   SessionStats
-		poolStats      ACPSubPoolStats
-	)
-	if tenantID != "" {
-		scopedBreakers = g.scopedBreakers.StatusForTenant(tenantID)
-		breaker = BreakerStatus{TenantID: tenantID, State: BreakerStateClosed}
-		sandboxStats = g.sandboxStatsForTenant(tenantID)
-		// Proxy CONNECT metrics are process-global; never expose cross-tenant totals on tenant-scoped status.
-		proxyStats = ConnectProxyStats{}
-		sessionStats = g.sessionStatsForTenant(tenantID)
-		poolStats = g.acpSubPool.StatsForTenant(tenantID)
-	} else {
-		breaker = g.breaker.Status()
-		sandboxStats = g.sandboxes.Stats()
-		proxyStats = g.proxy.Stats()
-		sessionStats = g.sessionStatsForTenant("")
-		poolStats = g.acpSubPool.Stats()
+	scopedBreakers := g.scopedBreakers.StatusForTenant(tenantID)
+	breaker := BreakerStatus{TenantID: tenantID, State: BreakerStateClosed}
+	if len(scopedBreakers) > 0 {
+		keys := make([]string, 0, len(scopedBreakers))
+		for k := range scopedBreakers {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			if st := scopedBreakers[k]; st.State == BreakerStateOpen {
+				breaker = st
+				break
+			}
+		}
 	}
+	sandboxStats := g.sandboxStatsForTenant(tenantID)
+	// Proxy CONNECT metrics are process-global; never expose cross-tenant totals on tenant-scoped status.
+	proxyStats := ConnectProxyStats{}
+	sessionStats := g.sessionStatsForTenant(tenantID)
+	poolStats := g.acpSubPool.StatsForTenant(tenantID)
 	writeJSON(w, http.StatusOK, StatusResponse{
 		TenantID:           tenantID,
 		Policy:             pol.Summary(),
@@ -976,23 +950,16 @@ func (g *Gateway) serveBreakerReset(w http.ResponseWriter, r *http.Request) {
 		requestTenantHeader(r),
 		strings.TrimSpace(r.URL.Query().Get("tenant_id")),
 	)
-	if g.multiTenant && tenantID == "" {
-		writeJSONError(w, http.StatusBadRequest, "tenant_id is required to reset circuit breakers in multi-tenant mode")
+	if tenantID == "" {
+		writeJSONError(w, http.StatusBadRequest, "tenant_id is required to reset circuit breakers")
 		return
 	}
-	if tenantID != "" {
-		resetCount := g.scopedBreakers.ResetTenant(tenantID)
-		g.log.Info("acp-gateway: tenant circuit breakers reset by operator",
-			slog.String("tenant_id", tenantID),
-			slog.Int("reset_count", resetCount),
-		)
-		writeJSON(w, http.StatusOK, BreakerStatus{TenantID: tenantID, State: BreakerStateClosed})
-		return
-	}
-	snap := g.breaker.Reset()
-	g.scopedBreakers.ResetAll()
-	g.log.Info("acp-gateway: circuit breaker reset by operator")
-	writeJSON(w, http.StatusOK, snap)
+	resetCount := g.scopedBreakers.ResetTenant(tenantID)
+	g.log.Info("acp-gateway: tenant circuit breakers reset by operator",
+		slog.String("tenant_id", tenantID),
+		slog.Int("reset_count", resetCount),
+	)
+	writeJSON(w, http.StatusOK, BreakerStatus{TenantID: tenantID, State: BreakerStateClosed})
 }
 
 func (g *Gateway) serveSandboxTunnel(w http.ResponseWriter, r *http.Request) {
@@ -1074,9 +1041,9 @@ func (g *Gateway) serveSandboxTunnel(w http.ResponseWriter, r *http.Request) {
 	} else {
 		candidateTenant := cmp.Or(TenantIDFromContext(r.Context()), requestTenantHeader(r))
 		var ok bool
-		tenantID, ok = resolveTenantID(candidateTenant, g.multiTenant, g.defaultTenantID)
+		tenantID, ok = resolveTenantID(candidateTenant)
 		if !ok {
-			writeJSONError(w, http.StatusForbidden, "sandbox tunnel lacks required tenant_id in multi-tenant mode")
+			writeJSONError(w, http.StatusForbidden, "sandbox tunnel lacks required tenant_id")
 			return
 		}
 	}
@@ -1225,9 +1192,9 @@ func (g *Gateway) serveSandboxRegister(w http.ResponseWriter, r *http.Request) {
 				strings.TrimSpace(req.TenantID),
 			)
 			var ok bool
-			tenantID, ok = resolveTenantID(candidateTenant, g.multiTenant, g.defaultTenantID)
+			tenantID, ok = resolveTenantID(candidateTenant)
 			if !ok {
-				writeJSONError(w, http.StatusForbidden, "sandbox registration lacks required tenant_id in multi-tenant mode")
+				writeJSONError(w, http.StatusForbidden, "sandbox registration lacks required tenant_id")
 				return
 			}
 		}
@@ -1271,9 +1238,9 @@ func (g *Gateway) serveSandboxRegister(w http.ResponseWriter, r *http.Request) {
 		} else {
 			candidateTenant := cmp.Or(TenantIDFromContext(r.Context()), requestTenantHeader(r), key.TenantID)
 			var ok bool
-			deleteTenant, ok = resolveTenantID(candidateTenant, g.multiTenant, g.defaultTenantID)
+			deleteTenant, ok = resolveTenantID(candidateTenant)
 			if !ok {
-				writeJSONError(w, http.StatusForbidden, "sandbox deletion lacks required tenant_id in multi-tenant mode")
+				writeJSONError(w, http.StatusForbidden, "sandbox deletion lacks required tenant_id")
 				return
 			}
 		}

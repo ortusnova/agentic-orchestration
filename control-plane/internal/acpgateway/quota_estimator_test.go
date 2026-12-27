@@ -64,6 +64,7 @@ func runQuotaSessionPrompt(
 	t.Helper()
 	hdr := http.Header{}
 	hdr.Set("Authorization", "Bearer "+token)
+	hdr.Set(HeaderTenantID, "tenant-test")
 	hdr.Set(HeaderDispatchID, dispatchID)
 	hdr.Set(HeaderJobID, jobID)
 	hdr.Set(HeaderAttempt, fmt.Sprintf("%d", attempt))
@@ -224,6 +225,7 @@ func TestGatewayStatusUncalibratedSeedAndUnseededNullPct(t *testing.T) {
 		t.Fatal(err)
 	}
 	stReq.Header.Set("Authorization", "Bearer "+controlToken)
+	stReq.Header.Set(HeaderTenantID, "tenant-test")
 	resp, err := http.DefaultClient.Do(stReq)
 	if err != nil {
 		t.Fatal(err)
@@ -419,6 +421,7 @@ func TestGatewayMultiWindow429CalibrationRestartPersistenceAndBillingSummary(t *
 		t.Fatal(err)
 	}
 	reqBefore.Header.Set("Authorization", "Bearer "+controlToken)
+	reqBefore.Header.Set(HeaderTenantID, "tenant-test")
 	resp, err := http.DefaultClient.Do(reqBefore)
 	if err != nil {
 		t.Fatal(err)
@@ -458,6 +461,7 @@ func TestGatewayMultiWindow429CalibrationRestartPersistenceAndBillingSummary(t *
 		t.Fatal(err)
 	}
 	reqAfter.Header.Set("Authorization", "Bearer "+controlToken)
+	reqAfter.Header.Set(HeaderTenantID, "tenant-test")
 	resp2, err := http.DefaultClient.Do(reqAfter)
 	if err != nil {
 		t.Fatal(err)
@@ -534,6 +538,7 @@ func TestGatewayConcurrentQuotaRecordingAndStatusRace(t *testing.T) {
 				}
 				rReq, _ := http.NewRequest(http.MethodGet, srv.URL+PathACPStatus, nil)
 				rReq.Header.Set("Authorization", "Bearer ctrl-race")
+				rReq.Header.Set(HeaderTenantID, "tenant-test")
 				resp, rerr := http.DefaultClient.Do(rReq)
 				if rerr == nil {
 					_, _ = io.Copy(io.Discard, resp.Body)

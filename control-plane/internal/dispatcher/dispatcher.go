@@ -32,8 +32,6 @@ type Config struct {
 	Locker                  AdvisoryLocker
 	AdvisoryLockKey         int64
 	OnAttemptDispatched     func(ctx context.Context, tenantID string, story StoryRecord, outcome DispatchOutcome)
-	MultiTenant             bool
-	DefaultTenantID         string
 	WorkflowName            string
 	PollInterval            time.Duration
 	MaxConcurrent           int
@@ -64,8 +62,6 @@ type Dispatcher struct {
 	locker                  AdvisoryLocker
 	advisoryLockKey         int64
 	onAttemptDispatched     func(ctx context.Context, tenantID string, story StoryRecord, outcome DispatchOutcome)
-	multiTenant             bool
-	defaultTenantID         string
 	workflowName            string
 	pollInterval            time.Duration
 	maxConcurrent           int
@@ -132,10 +128,6 @@ func New(cfg Config) (*Dispatcher, error) {
 	if lockKey == 0 {
 		lockKey = DefaultAdvisoryLockKey
 	}
-	defaultTenant := strings.TrimSpace(cfg.DefaultTenantID)
-	if defaultTenant == "" {
-		defaultTenant = DefaultTenantID
-	}
 
 	return &Dispatcher{
 		deployEnv:               deployEnv,
@@ -149,8 +141,6 @@ func New(cfg Config) (*Dispatcher, error) {
 		locker:                  cfg.Locker,
 		advisoryLockKey:         lockKey,
 		onAttemptDispatched:     cfg.OnAttemptDispatched,
-		multiTenant:             cfg.MultiTenant,
-		defaultTenantID:         defaultTenant,
 		workflowName:            wf,
 		pollInterval:            poll,
 		maxConcurrent:           cfg.MaxConcurrent,
@@ -187,8 +177,8 @@ func (d *Dispatcher) Run(ctx context.Context) error {
 }
 
 // ReleaseStory releases the in-flight dedup and concurrency slot for storyID
-// once Hatchet reports completion or terminal failure. Prefer
-// ReleaseStoryForTenant in multi-tenant deployments.
+// when it uniquely identifies a single tenant's in-flight story. Prefer
+// ReleaseStoryForTenant with an explicit tenantID.
 func (d *Dispatcher) ReleaseStory(storyID string) {
 	id := strings.TrimSpace(storyID)
 	if id == "" {
@@ -196,12 +186,6 @@ func (d *Dispatcher) ReleaseStory(storyID string) {
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
-	defKey := tenantSlotKey{tenantID: d.defaultTenantID, id: id}
-	if wc, ok := d.inFlight[defKey]; ok {
-		delete(d.inFlight, defKey)
-		d.decrementWCLocked(d.defaultTenantID, wc)
-		return
-	}
 	var matchKey tenantSlotKey
 	matches := 0
 	for k := range d.inFlight {
@@ -221,12 +205,9 @@ func (d *Dispatcher) ReleaseStory(storyID string) {
 // (tenantID, storyID) once Hatchet reports completion or terminal failure.
 func (d *Dispatcher) ReleaseStoryForTenant(tenantID, storyID string) {
 	id := strings.TrimSpace(storyID)
-	if id == "" {
-		return
-	}
 	tid := strings.TrimSpace(tenantID)
-	if tid == "" {
-		tid = d.defaultTenantID
+	if id == "" || tid == "" {
+		return
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -257,7 +238,7 @@ func (d *Dispatcher) InFlightCount() int {
 func (d *Dispatcher) InFlightCountForTenant(tenantID string) int {
 	tid := strings.TrimSpace(tenantID)
 	if tid == "" {
-		tid = d.defaultTenantID
+		return 0
 	}
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -734,10 +715,7 @@ func (d *Dispatcher) resolveTenantID(ctx context.Context, story StoryRecord) (st
 	if tid := TenantIDFromContext(ctx); tid != "" {
 		return tid, nil
 	}
-	if d.multiTenant {
-		return "", fmt.Errorf("%w: story %s lacks verified tenant_id in multi-tenant mode", ErrPolicyDenied, story.StoryID)
-	}
-	return d.defaultTenantID, nil
+	return "", fmt.Errorf("%w: story %s lacks verified tenant_id", ErrPolicyDenied, story.StoryID)
 }
 
 func (d *Dispatcher) catalogForTenant(ctx context.Context, tenantID string) (*workclass.Catalog, *workclass.PolicyEvaluator, error) {
@@ -1129,7 +1107,7 @@ func (d *Dispatcher) revokeOrphanToken(ctx context.Context, storyID string, atte
 	}
 	revokeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), revokeTimeout)
 	defer cancel()
-	if _, err := d.tokens.Revoke(revokeCtx, tokens.RevokeRequest{Token: rawToken}); err != nil {
+	if _, err := d.tokens.Revoke(revokeCtx, tokens.RevokeRequest{TenantID: TenantIDFromContext(ctx), Token: rawToken}); err != nil {
 		d.log.Error("failed to revoke orphan attempt token after hatchet trigger error",
 			slog.String("story_id", storyID),
 			slog.Int("attempt", attempt),

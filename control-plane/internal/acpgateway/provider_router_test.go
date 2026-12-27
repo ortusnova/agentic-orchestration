@@ -51,10 +51,10 @@ func newFakeOpenBaoServer(t *testing.T, token string) *fakeOpenBaoServer {
 	return fb
 }
 
-func (f *fakeOpenBaoServer) Put(uid, provider string, data map[string]any) int {
+func (f *fakeOpenBaoServer) PutForTenant(tenantID, uid, provider string, data map[string]any) int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	key := uid + "/" + provider
+	key := tenantID + "/users/" + uid + "/" + provider
 	ver := 1
 	if cur, ok := f.secrets[key]; ok {
 		ver = cur.version + 1
@@ -65,10 +65,10 @@ func (f *fakeOpenBaoServer) Put(uid, provider string, data map[string]any) int {
 	return ver
 }
 
-func (f *fakeOpenBaoServer) Get(uid, provider string) (*fakeOpenBaoEntry, bool) {
+func (f *fakeOpenBaoServer) GetForTenant(tenantID, uid, provider string) (*fakeOpenBaoEntry, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	e, ok := f.secrets[uid+"/"+provider]
+	e, ok := f.secrets[tenantID+"/users/"+uid+"/"+provider]
 	if !ok {
 		return nil, false
 	}
@@ -82,9 +82,9 @@ func (f *fakeOpenBaoServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden", http.StatusForbidden)
 		return
 	}
-	// List: GET /v1/secret/metadata/users/<uid>?list=true
-	// Delete metadata (revoke): DELETE /v1/secret/metadata/users/<uid>/<provider>
-	if rawRest, ok := strings.CutPrefix(r.URL.Path, "/v1/secret/metadata/users/"); ok {
+	// List: GET /v1/secret/metadata/tenants/<tenant>/users/<uid>?list=true
+	// Delete metadata (revoke): DELETE /v1/secret/metadata/tenants/<tenant>/users/<uid>/<provider>
+	if rawRest, ok := strings.CutPrefix(r.URL.Path, "/v1/secret/metadata/tenants/"); ok {
 		rest := strings.Trim(rawRest, "/")
 		if r.Method == http.MethodDelete {
 			f.mu.Lock()
@@ -99,11 +99,11 @@ func (f *fakeOpenBaoServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if r.URL.Query().Get("list") == "true" {
-			uid := rest
+			prefix := rest + "/"
 			f.mu.Lock()
 			var keys []string
 			for k := range f.secrets {
-				if prov, ok := strings.CutPrefix(k, uid+"/"); ok {
+				if prov, ok := strings.CutPrefix(k, prefix); ok {
 					keys = append(keys, prov)
 				}
 			}
@@ -120,7 +120,7 @@ func (f *fakeOpenBaoServer) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	const dataPrefix = "/v1/secret/data/users/"
+	const dataPrefix = "/v1/secret/data/tenants/"
 	if !strings.HasPrefix(r.URL.Path, dataPrefix) {
 		http.NotFound(w, r)
 		return
@@ -307,7 +307,7 @@ func TestOpenBaoHydrationAndVersionedCASWriteBack(t *testing.T) {
 	}
 
 	bao := newFakeOpenBaoServer(t, "s.bao-test-token")
-	bao.Put("alice", "agy", map[string]any{
+	bao.PutForTenant("tenant-test", "alice", "agy", map[string]any{
 		"files": map[string]any{
 			".gemini/oauth_creds.json": `{"access_token":"tok-v1","refresh_token":"ref-v1"}`,
 		},
@@ -329,11 +329,11 @@ func TestOpenBaoHydrationAndVersionedCASWriteBack(t *testing.T) {
 	}
 
 	// Path traversal UIDs/providers fail closed.
-	if _, err := store.Hydrate(context.Background(), "../bob", "agy"); err == nil {
+	if _, err := store.HydrateForTenant(context.Background(), "tenant-test", "../bob", "agy"); err == nil {
 		t.Fatal("expected path traversal uid to fail closed")
 	}
 
-	cred, err := store.Hydrate(context.Background(), "alice", "agy")
+	cred, err := store.HydrateForTenant(context.Background(), "tenant-test", "alice", "agy")
 	if err != nil {
 		t.Fatalf("Hydrate(alice, agy): %v", err)
 	}
@@ -368,14 +368,14 @@ func TestOpenBaoHydrationAndVersionedCASWriteBack(t *testing.T) {
 	if cred.Version() != 2 {
 		t.Fatalf("version after CAS writeback = %d, want 2", cred.Version())
 	}
-	entry, ok := bao.Get("alice", "agy")
+	entry, ok := bao.GetForTenant("tenant-test", "alice", "agy")
 	if !ok || entry.version != 2 || entry.data["access_token"] != "tok-v2" || entry.data["refresh_token"] != "ref-v2" {
 		t.Fatalf("OpenBao entry after writeback = %+v", entry)
 	}
 
 	// Simulate concurrent sibling replica updating OpenBao to version 3 -> local
 	// write-back must fail closed with ErrOpenBaoCASConflict instead of clobbering.
-	bao.Put("alice", "agy", map[string]any{
+	bao.PutForTenant("tenant-test", "alice", "agy", map[string]any{
 		"files": map[string]any{
 			".gemini/oauth_creds.json": `{"access_token":"tok-v3-sibling","refresh_token":"ref-v3"}`,
 		},
@@ -399,10 +399,10 @@ func TestOpenBaoHydrationAndVersionedCASWriteBack(t *testing.T) {
 
 func TestACPSubMultiplexedPoolIsolationIdleReapAndRecycling(t *testing.T) {
 	bao := newFakeOpenBaoServer(t, "s.bao-pool-tok")
-	bao.Put("alice", "agy", map[string]any{
+	bao.PutForTenant("tenant-test", "alice", "agy", map[string]any{
 		"files": map[string]any{"oauth_creds.json": `{"access_token":"alice-v1"}`},
 	})
-	bao.Put("bob", "agy", map[string]any{
+	bao.PutForTenant("tenant-test", "bob", "agy", map[string]any{
 		"files": map[string]any{"oauth_creds.json": `{"access_token":"bob-v1"}`},
 	})
 
@@ -446,11 +446,11 @@ func TestACPSubMultiplexedPoolIsolationIdleReapAndRecycling(t *testing.T) {
 	}
 
 	// 1. Two concurrent sessions for (alice, agy) multiplex onto ONE subprocess.
-	l1, err := pool.Acquire(context.Background(), "alice", agentCfg, drv, "")
+	l1, err := pool.AcquireForTenant(context.Background(), "tenant-test", "alice", agentCfg, drv, "")
 	if err != nil {
 		t.Fatalf("Acquire alice #1: %v", err)
 	}
-	l2, err := pool.Acquire(context.Background(), "alice", agentCfg, drv, "")
+	l2, err := pool.AcquireForTenant(context.Background(), "tenant-test", "alice", agentCfg, drv, "")
 	if err != nil {
 		t.Fatalf("Acquire alice #2: %v", err)
 	}
@@ -482,7 +482,7 @@ func TestACPSubMultiplexedPoolIsolationIdleReapAndRecycling(t *testing.T) {
 	}
 
 	// 2. Concurrent session for (bob, agy) spawns an ISOLATED subprocess & emptyDir.
-	lb, err := pool.Acquire(context.Background(), "bob", agentCfg, drv, "")
+	lb, err := pool.AcquireForTenant(context.Background(), "tenant-test", "bob", agentCfg, drv, "")
 	if err != nil {
 		t.Fatalf("Acquire bob: %v", err)
 	}
@@ -503,13 +503,13 @@ func TestACPSubMultiplexedPoolIsolationIdleReapAndRecycling(t *testing.T) {
 	l1.Release(context.Background(), false)
 	l2.Release(context.Background(), false)
 
-	entry, ok := bao.Get("alice", "agy")
+	entry, ok := bao.GetForTenant("tenant-test", "alice", "agy")
 	if !ok || entry.version != 2 || entry.data["access_token"] != "alice-v2" {
 		t.Fatalf("expected OpenBao writeback on release, got %+v", entry)
 	}
 
 	// 3. A 3rd session for alice spawns a fresh recycled process.
-	l3, err := pool.Acquire(context.Background(), "alice", agentCfg, drv, "")
+	l3, err := pool.AcquireForTenant(context.Background(), "tenant-test", "alice", agentCfg, drv, "")
 	if err != nil {
 		t.Fatalf("Acquire alice #3: %v", err)
 	}
@@ -548,20 +548,20 @@ func TestUnifiedCatalogMultiUserIsolationAndDelegatedAutonomousOTLP(t *testing.T
 	const controlToken = "ctrl-multiuser-test"
 
 	bao := newFakeOpenBaoServer(t, "s.bao-multiuser")
-	bao.Put("alice", "agy", map[string]any{
+	bao.PutForTenant("tenant-test", "alice", "agy", map[string]any{
 		"files":            map[string]any{"oauth_creds.json": `{"access_token":"alice-agy"}`},
 		"allow_delegation": false,
 	})
-	bao.Put("alice", "claude-sub", map[string]any{
+	bao.PutForTenant("tenant-test", "alice", "claude-sub", map[string]any{
 		"files":            map[string]any{"oauth.json": `{"access_token":"alice-claude"}`},
 		"allow_delegation": false,
 	})
-	bao.Put("bob", "agy", map[string]any{
+	bao.PutForTenant("tenant-test", "bob", "agy", map[string]any{
 		"files":                map[string]any{"oauth_creds.json": `{"access_token":"bob-agy"}`},
 		"allow_delegation":     true,
 		"delegated_principals": []any{"service:ao-dispatcher"},
 	})
-	bao.Put("bob", "codex-sub", map[string]any{
+	bao.PutForTenant("tenant-test", "bob", "codex-sub", map[string]any{
 		"files":            map[string]any{"oauth.json": `{"access_token":"bob-codex"}`},
 		"allow_delegation": false,
 	})
@@ -677,6 +677,7 @@ func TestUnifiedCatalogMultiUserIsolationAndDelegatedAutonomousOTLP(t *testing.T
 	fetchCatalog := func(headers map[string]string) (int, CatalogResponse) {
 		req, _ := http.NewRequest(http.MethodGet, gwSrv.URL+PathProviders, nil)
 		req.Header.Set("Authorization", "Bearer "+controlToken)
+		req.Header.Set(HeaderTenantID, "tenant-test")
 		for k, v := range headers {
 			req.Header.Set(k, v)
 		}
@@ -749,13 +750,14 @@ func TestUnifiedCatalogMultiUserIsolationAndDelegatedAutonomousOTLP(t *testing.T
 	//    - autonomous service:other accessing bob's agy (not in delegated_principals) -> 403
 	//    - autonomous without delegated_by accessing personal agy -> 403
 	registerHTTP := func(dispatch, job string, attempt uint64) {
-		if err := gw.sandboxes.RegisterHTTP(SandboxKey{DispatchID: dispatch, JobID: job, Attempt: attempt}, sandboxSrv.URL, "sbx-tok-multi", time.Hour); err != nil {
+		if err := gw.sandboxes.RegisterHTTP(SandboxKey{TenantID: "tenant-test", DispatchID: dispatch, JobID: job, Attempt: attempt}, sandboxSrv.URL, "sbx-tok-multi", time.Hour); err != nil {
 			t.Fatalf("RegisterHTTP: %v", err)
 		}
 	}
 	dialWithHeaders := func(dispatch, job string, attempt uint64, extra map[string]string) (*SessionConn, error) {
 		h := http.Header{
 			"Authorization":  {"Bearer " + controlToken},
+			HeaderTenantID:   {"tenant-test"},
 			HeaderDispatchID: {dispatch},
 			HeaderJobID:      {job},
 			HeaderAttempt:    {fmt.Sprintf("%d", attempt)},
@@ -1111,12 +1113,13 @@ func TestMultiplexedPiHTTPWithFakeCPEgressAndSandboxMCP(t *testing.T) {
 			defer wg.Done()
 			disp := fmt.Sprintf("pi-disp-%d", idx+1)
 			job := fmt.Sprintf("JOB-PI-%d", idx+1)
-			if err := gw.sandboxes.RegisterHTTP(SandboxKey{DispatchID: disp, JobID: job, Attempt: 1}, sandboxSrv.URL, sandboxTok, time.Hour); err != nil {
+			if err := gw.sandboxes.RegisterHTTP(SandboxKey{TenantID: "tenant-test", DispatchID: disp, JobID: job, Attempt: 1}, sandboxSrv.URL, sandboxTok, time.Hour); err != nil {
 				errs <- err
 				return
 			}
 			conn, err := DialSession(context.Background(), gwSrv.URL+PathACPSession, http.Header{
 				"Authorization":    {"Bearer " + controlToken},
+				HeaderTenantID:     {"tenant-test"},
 				HeaderDispatchID:   {disp},
 				HeaderJobID:        {job},
 				HeaderAttempt:      {"1"},
@@ -1219,7 +1222,7 @@ func TestLiveSandboxMidSessionFallbackAcrossAdaptersWithCompactHandoff(t *testin
 	)
 
 	bao := newFakeOpenBaoServer(t, "s.bao-handoff")
-	bao.Put("alice", "agy", map[string]any{
+	bao.PutForTenant("tenant-test", "alice", "agy", map[string]any{
 		"files": map[string]any{"oauth_creds.json": `{"access_token":"alice-v1"}`},
 	})
 
@@ -1367,6 +1370,7 @@ func TestLiveSandboxMidSessionFallbackAcrossAdaptersWithCompactHandoff(t *testin
 	tunMux, err := DialTunnel(tunCtx, gwSrv.URL+PathSandboxTunnel, http.Header{
 		"Authorization":       {"Bearer " + controlToken},
 		DefaultIdentityHeader: {"smolvm-worker-1"},
+		HeaderTenantID:        {"tenant-test"},
 		HeaderDispatchID:      {"disp-live-1"},
 		HeaderJobID:           {"JOB-LIVE"},
 		HeaderAttempt:         {"1"},
@@ -1399,6 +1403,7 @@ func TestLiveSandboxMidSessionFallbackAcrossAdaptersWithCompactHandoff(t *testin
 	// signals gateway/fallback with fallback_provider=anthropic, sandbox_preserved=true.
 	conn1, err := DialSession(context.Background(), gwSrv.URL+PathACPSession, http.Header{
 		"Authorization":  {"Bearer " + controlToken},
+		HeaderTenantID:   {"tenant-test"},
 		HeaderDispatchID: {"disp-live-1"},
 		HeaderJobID:      {"JOB-LIVE"},
 		HeaderAttempt:    {"1"},
@@ -1450,7 +1455,7 @@ func TestLiveSandboxMidSessionFallbackAcrossAdaptersWithCompactHandoff(t *testin
 	}
 
 	// Verify the SAME live sandbox tunnel is STILL active and ready for immediate claim!
-	if !gw.sandboxes.HasActive(SandboxKey{DispatchID: "disp-live-1", JobID: "JOB-LIVE", Attempt: 1}) {
+	if !gw.sandboxes.HasActive(SandboxKey{TenantID: "tenant-test", DispatchID: "disp-live-1", JobID: "JOB-LIVE", Attempt: 1}) {
 		t.Fatal("expected live sandbox registration to stay active after fallback detach")
 	}
 
@@ -1458,6 +1463,7 @@ func TestLiveSandboxMidSessionFallbackAcrossAdaptersWithCompactHandoff(t *testin
 	// against the EXACT SAME live sandbox with a compact transcript handoff prompt!
 	conn2, err := DialSession(context.Background(), gwSrv.URL+PathACPSession, http.Header{
 		"Authorization":    {"Bearer " + controlToken},
+		HeaderTenantID:     {"tenant-test"},
 		HeaderDispatchID:   {"disp-live-1"},
 		HeaderJobID:        {"JOB-LIVE"},
 		HeaderAttempt:      {"1"},
@@ -1779,11 +1785,12 @@ func TestPiHTTPOpenAIResponsesAndAnthropicMultiToolCoalescing(t *testing.T) {
 	defer gwSrv.Close()
 
 	runTurn := func(dispatch, provider, model string) string {
-		if err := gw.sandboxes.RegisterHTTP(SandboxKey{DispatchID: dispatch, JobID: "JOB-P", Attempt: 1}, sandboxSrv.URL, "sbx-tok-proto", time.Hour); err != nil {
+		if err := gw.sandboxes.RegisterHTTP(SandboxKey{TenantID: "tenant-test", DispatchID: dispatch, JobID: "JOB-P", Attempt: 1}, sandboxSrv.URL, "sbx-tok-proto", time.Hour); err != nil {
 			t.Fatalf("RegisterHTTP: %v", err)
 		}
 		conn, err := DialSession(context.Background(), gwSrv.URL+PathACPSession, http.Header{
 			"Authorization":    {"Bearer ctrl-proto"},
+			HeaderTenantID:     {"tenant-test"},
 			HeaderDispatchID:   {dispatch},
 			HeaderJobID:        {"JOB-P"},
 			HeaderAttempt:      {"1"},
@@ -1854,7 +1861,7 @@ func TestPiHTTPOpenAIResponsesAndAnthropicMultiToolCoalescing(t *testing.T) {
 
 func TestPooledACPSubEvictsDeadProcessAndClosesLeakedSessionOnDisconnect(t *testing.T) {
 	bao := newFakeOpenBaoServer(t, "s.bao-evict")
-	bao.Put("alice", "agy", map[string]any{
+	bao.PutForTenant("tenant-test", "alice", "agy", map[string]any{
 		"files": map[string]any{"oauth_creds.json": `{"access_token":"alice-v1"}`},
 	})
 	sandboxSrv := newMockSandboxMCPServer(t, "sbx-tok-evict")
@@ -1924,11 +1931,12 @@ func TestPooledACPSubEvictsDeadProcessAndClosesLeakedSessionOnDisconnect(t *test
 	defer gwSrv.Close()
 
 	openAndPrompt := func(dispatch string, closeGracefully bool) string {
-		if err := gw.sandboxes.RegisterHTTP(SandboxKey{DispatchID: dispatch, JobID: "JOB-EV", Attempt: 1}, sandboxSrv.URL, "sbx-tok-evict", time.Hour); err != nil {
+		if err := gw.sandboxes.RegisterHTTP(SandboxKey{TenantID: "tenant-test", DispatchID: dispatch, JobID: "JOB-EV", Attempt: 1}, sandboxSrv.URL, "sbx-tok-evict", time.Hour); err != nil {
 			t.Fatalf("RegisterHTTP: %v", err)
 		}
 		conn, err := DialSession(context.Background(), gwSrv.URL+PathACPSession, http.Header{
 			"Authorization":  {"Bearer ctrl-evict"},
+			HeaderTenantID:   {"tenant-test"},
 			HeaderDispatchID: {dispatch},
 			HeaderJobID:      {"JOB-EV"},
 			HeaderAttempt:    {"1"},

@@ -19,9 +19,9 @@ import (
 func TestLocalStoreAndS3StoreTenantPrefixIsolationAndFailClosed(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. LocalStore with RequireTenant=true fails closed without tenant or with traversal tenant.
+	// 1. LocalStore always fails closed without tenant or with traversal tenant.
 	rootDir := filepath.Join(t.TempDir(), "local-bundles")
-	local, err := NewLocalStore(LocalStoreConfig{RootDir: rootDir, RequireTenant: true})
+	local, err := NewLocalStore(LocalStoreConfig{RootDir: rootDir})
 	if err != nil {
 		t.Fatalf("NewLocalStore: %v", err)
 	}
@@ -90,7 +90,6 @@ func TestLocalStoreAndS3StoreTenantPrefixIsolationAndFailClosed(t *testing.T) {
 		Bucket:          "ao-artifacts",
 		AccessKeyID:     "ak",
 		SecretAccessKey: "sk",
-		RequireTenant:   true,
 		HTTPClient:      s3Srv.Client(),
 	})
 	if err != nil {
@@ -119,7 +118,7 @@ func TestLocalStoreAndS3StoreTenantPrefixIsolationAndFailClosed(t *testing.T) {
 }
 
 func TestHandlerMultiTenantBundlesAndACPBrokerResumeIsolation(t *testing.T) {
-	local, err := NewLocalStore(LocalStoreConfig{RootDir: filepath.Join(t.TempDir(), "b"), RequireTenant: true})
+	local, err := NewLocalStore(LocalStoreConfig{RootDir: filepath.Join(t.TempDir(), "b")})
 	if err != nil {
 		t.Fatalf("NewLocalStore: %v", err)
 	}
@@ -132,8 +131,7 @@ func TestHandlerMultiTenantBundlesAndACPBrokerResumeIsolation(t *testing.T) {
 	}
 
 	h, err := NewHandler(HandlerConfig{
-		Store:       local,
-		MultiTenant: true,
+		Store: local,
 		IntrospectGrant: func(_ context.Context, token string) (GrantInfo, error) {
 			return grants[token], nil
 		},

@@ -22,23 +22,27 @@ func newTestAuth() *testAuth {
 	return &testAuth{
 		grants: map[string]*TokenGrant{
 			"valid-mcp-token": {
+				TenantID:     "tenant-test",
 				Job:          "ONS-42",
 				Attempt:      1,
 				Flow:         "mcp",
 				WorkstreamID: "ws-alpha",
 			},
 			"valid-egress-token": {
+				TenantID:     "tenant-test",
 				Job:          "ONS-42",
 				Attempt:      1,
 				Flow:         "egress",
 				WorkstreamID: "ws-alpha",
 			},
 			"wrong-flow-token": {
-				Job:     "ONS-42",
-				Attempt: 1,
-				Flow:    "stdio",
+				TenantID: "tenant-test",
+				Job:      "ONS-42",
+				Attempt:  1,
+				Flow:     "stdio",
 			},
 			"scoped-oo-only": {
+				TenantID:   "tenant-test",
 				Job:        "ONS-42",
 				Attempt:    1,
 				Flow:       "mcp",
@@ -182,13 +186,15 @@ func TestOpenObserveRO_MCPFlowAndTools(t *testing.T) {
 
 	auth := newTestAuth()
 	srv, err := NewOpenObserveServer(OpenObserveConfig{
-		BaseURL:       fakeOO.URL,
-		Org:           "prod",
-		LogsStream:    "factory_logs",
-		TracesStream:  "factory_traces",
-		Token:         ooToken,
-		Authenticator: auth.authenticator(),
-		HTTPClient:    fakeOO.Client(),
+		BaseURL:             fakeOO.URL,
+		Org:                 "prod",
+		LogsStream:          "factory_logs",
+		TracesStream:        "factory_traces",
+		TenantOrgs:          map[string][]string{"tenant-test": {"prod"}},
+		EnforceTenantFilter: true,
+		Token:               ooToken,
+		Authenticator:       auth.authenticator(),
+		HTTPClient:          fakeOO.Client(),
 	})
 	if err != nil {
 		t.Fatalf("NewOpenObserveServer: %v", err)
@@ -463,10 +469,11 @@ func TestOpenObserveRO_TruncationTimeoutAndUnconfigured(t *testing.T) {
 	auth := newTestAuth()
 	const maxBytes = 600
 	srv, err := NewOpenObserveServer(OpenObserveConfig{
-		BaseURL:          bigOO.URL,
-		MaxResponseBytes: maxBytes,
-		Authenticator:    auth.authenticator(),
-		HTTPClient:       bigOO.Client(),
+		BaseURL:             bigOO.URL,
+		EnforceTenantFilter: true,
+		MaxResponseBytes:    maxBytes,
+		Authenticator:       auth.authenticator(),
+		HTTPClient:          bigOO.Client(),
 	})
 	if err != nil {
 		t.Fatalf("NewOpenObserveServer: %v", err)
@@ -502,10 +509,11 @@ func TestOpenObserveRO_TruncationTimeoutAndUnconfigured(t *testing.T) {
 	defer slowOO.Close()
 
 	slowSrv, err := NewOpenObserveServer(OpenObserveConfig{
-		BaseURL:        slowOO.URL,
-		RequestTimeout: 80 * time.Millisecond,
-		Authenticator:  auth.authenticator(),
-		HTTPClient:     slowOO.Client(),
+		BaseURL:             slowOO.URL,
+		EnforceTenantFilter: true,
+		RequestTimeout:      80 * time.Millisecond,
+		Authenticator:       auth.authenticator(),
+		HTTPClient:          slowOO.Client(),
 	})
 	if err != nil {
 		t.Fatalf("NewOpenObserveServer slow: %v", err)
@@ -526,7 +534,8 @@ func TestOpenObserveRO_TruncationTimeoutAndUnconfigured(t *testing.T) {
 
 	// 3. Graceful degradation when unconfigured
 	unconfSrv, err := NewOpenObserveServer(OpenObserveConfig{
-		Authenticator: auth.authenticator(),
+		EnforceTenantFilter: true,
+		Authenticator:       auth.authenticator(),
 	})
 	if err != nil {
 		t.Fatalf("NewOpenObserveServer unconfigured: %v", err)
@@ -566,9 +575,10 @@ func TestOpenObserveRO_TruncationTimeoutAndUnconfigured(t *testing.T) {
 	defer prefixedOO.Close()
 
 	prefixedSrv, err := NewOpenObserveServer(OpenObserveConfig{
-		BaseURL:       prefixedOO.URL + "/openobserve",
-		Authenticator: auth.authenticator(),
-		HTTPClient:    prefixedOO.Client(),
+		BaseURL:             prefixedOO.URL + "/openobserve",
+		EnforceTenantFilter: true,
+		Authenticator:       auth.authenticator(),
+		HTTPClient:          prefixedOO.Client(),
 	})
 	if err != nil {
 		t.Fatalf("NewOpenObserveServer prefixed: %v", err)

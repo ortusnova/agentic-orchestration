@@ -138,8 +138,7 @@ func TestMultiTenantQuotaOverrideAndFailClosedAdmission(t *testing.T) {
 	}
 
 	g, srv := newTestGateMultiTenant(t, Config{
-		MultiTenant: true,
-		LLMGateway:  gwCfg,
+		LLMGateway: gwCfg,
 		LLMMetering: &LLMMetering{
 			Now: func() time.Time { return now },
 			Limits: QuotaLimits{
@@ -551,8 +550,7 @@ func TestFailClosedRollingWindowEnforcement(t *testing.T) {
 	}
 
 	_, srv := newTestGateMultiTenant(t, Config{
-		MultiTenant: true,
-		LLMGateway:  gwCfg,
+		LLMGateway: gwCfg,
 		LLMMetering: &LLMMetering{
 			Now: func() time.Time { return now },
 			Limits: QuotaLimits{
@@ -638,8 +636,7 @@ func TestRealtimeQuotasRunawayAndCorrelatedOTLP(t *testing.T) {
 	}`)
 
 	g, srv := newTestGateMultiTenant(t, Config{
-		MultiTenant: true,
-		LLMGateway:  gwCfg,
+		LLMGateway: gwCfg,
 		LLMMetering: &LLMMetering{
 			OTLPEndpoint: otlp.srv.URL,
 			DeployEnv:    "staging",
@@ -780,7 +777,6 @@ func TestRealtimeStripsAllCallerAuthAndIdentityHeaders(t *testing.T) {
 	}`)
 
 	_, srv := newTestGateMultiTenant(t, Config{
-		MultiTenant: true,
 		LLMGateway:  gwCfg,
 		LLMMetering: &LLMMetering{},
 		IntrospectFunc: func(_ context.Context, tok string) (*Grant, error) {
@@ -864,7 +860,6 @@ func TestInternalGatewayTokenEnforcesMultiTenantFailClosed(t *testing.T) {
 	}`)
 
 	_, srv := newTestGateMultiTenant(t, Config{
-		MultiTenant:           true,
 		GatewayInternalTokens: []string{"internal-svc-tok"},
 		LLMGateway:            gwCfg,
 		LLMMetering:           &LLMMetering{},
@@ -921,8 +916,7 @@ func TestRealtimeUpstreamErrorLoopTriggersRunawayLock(t *testing.T) {
 	}`)
 
 	g, srv := newTestGateMultiTenant(t, Config{
-		MultiTenant: true,
-		LLMGateway:  gwCfg,
+		LLMGateway: gwCfg,
 		LLMMetering: &LLMMetering{
 			Limits: QuotaLimits{
 				MaxIdenticalLoops: 2, // 2 identical 500s lock the job
@@ -1000,7 +994,6 @@ func TestMultiTenantInternalGatewayTenantHeaders(t *testing.T) {
 
 	const internalTok = "internal-gw-secret-123"
 	_, srv := newTestGateMultiTenant(t, Config{
-		MultiTenant:           true,
 		LLMGateway:            gwCfg,
 		LLMMetering:           &LLMMetering{},
 		GatewayInternalTokens: []string{internalTok},
@@ -1095,7 +1088,6 @@ func TestEgressTenantScopedProviderRoutesAndBreakerIsolation(t *testing.T) {
 	}
 
 	_, srv := newTestGateMultiTenant(t, Config{
-		MultiTenant: true,
 		LLMGateway:  gwCfg,
 		LLMMetering: &LLMMetering{},
 		IntrospectFunc: func(_ context.Context, tok string) (*Grant, error) {

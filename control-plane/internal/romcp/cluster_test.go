@@ -135,6 +135,7 @@ func TestClusterRO_MCPFlowAndAllTools(t *testing.T) {
 		APIServerURL:     fakeK8s.URL,
 		Token:            k8sToken,
 		DefaultNamespace: "factory",
+		TenantNamespaces: map[string][]string{"tenant-test": {"factory", "flux-system", "external-secrets"}},
 		Authenticator:    auth.authenticator(),
 		HTTPClient:       fakeK8s.Client(),
 	})
@@ -401,6 +402,7 @@ func TestClusterRO_LogTruncationTLSCAAndUnconfigured(t *testing.T) {
 		APIServerURL:     tlsK8s.URL,
 		CAFile:           caFile,
 		DefaultNamespace: "default",
+		TenantNamespaces: map[string][]string{"tenant-test": {"default"}},
 		MaxResponseBytes: maxBytes,
 		Authenticator:    auth.authenticator(),
 		allowLoopback:    true,
@@ -433,7 +435,10 @@ func TestClusterRO_LogTruncationTLSCAAndUnconfigured(t *testing.T) {
 	}
 
 	// 2. Unconfigured cluster-ro degrades gracefully while still refusing Secret reads.
-	unconf, err := NewClusterServer(ClusterConfig{Authenticator: auth.authenticator()})
+	unconf, err := NewClusterServer(ClusterConfig{
+		TenantNamespaces: map[string][]string{"tenant-test": {"default"}},
+		Authenticator:    auth.authenticator(),
+	})
 	if err != nil {
 		t.Fatalf("NewClusterServer unconfigured: %v", err)
 	}

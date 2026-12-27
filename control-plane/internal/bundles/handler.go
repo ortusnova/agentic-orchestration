@@ -27,23 +27,12 @@ type HandlerConfig struct {
 	AuthTokens []string
 	// AuthTokenFile optionally loads an additional control bearer secret.
 	AuthTokenFile string
-	// StaticTokenTenantID optionally pins static AuthTokens/AuthTokenFile to a
-	// specific tenant. Defaults to DefaultTenantID when MultiTenant is false.
-	// In MultiTenant mode, static tokens without StaticTokenTenantID fail closed.
+	// StaticTokenTenantID pins static AuthTokens/AuthTokenFile to a specific
+	// verified tenant. Static tokens without StaticTokenTenantID fail closed.
 	StaticTokenTenantID string
 	// IntrospectGrant validates dynamic worker attempt/session bearer tokens
-	// and returns verified grant metadata including TenantID.
+	// and returns verified grant metadata including a non-empty TenantID.
 	IntrospectGrant func(ctx context.Context, token string) (GrantInfo, error)
-	// Introspect optionally validates dynamic worker attempt/session bearer
-	// tokens (returning true when the token is live and authorized). Preserved
-	// for single-tenant backward compatibility; MultiTenant mode requires
-	// IntrospectGrant with a non-empty verified TenantID.
-	Introspect func(ctx context.Context, token string) (bool, error)
-	// MultiTenant enforces fail-closed tenant binding on every request.
-	MultiTenant bool
-	// DefaultTenantID is used when MultiTenant is false and a credential has no
-	// explicit tenant binding (defaults to DefaultTenantID).
-	DefaultTenantID string
 	// MaxUploadBytes bounds HTTP request upload size (defaults to DefaultMaxObjectBytes).
 	MaxUploadBytes int64
 	// SeedOnDemand optionally materializes a missing bundle object (such as
@@ -69,9 +58,6 @@ type Handler struct {
 	authDigests         [][sha256.Size]byte
 	staticTokenTenantID string
 	introspectGrant     func(ctx context.Context, token string) (GrantInfo, error)
-	introspect          func(ctx context.Context, token string) (bool, error)
-	multiTenant         bool
-	defaultTenantID     string
 	maxUploadBytes      int64
 	seedOnDemand        func(ctx context.Context, key string, query url.Values) (bool, error)
 	log                 *slog.Logger
@@ -103,25 +89,14 @@ func NewHandler(cfg HandlerConfig) (*Handler, error) {
 		}
 		digests = append(digests, sha256.Sum256([]byte(tok)))
 	}
-	if len(digests) == 0 && cfg.Introspect == nil && cfg.IntrospectGrant == nil {
+	if len(digests) == 0 && cfg.IntrospectGrant == nil {
 		return nil, errors.New("bundles: at least one auth token, auth_token_file, or introspect hook is required")
-	}
-	defaultTenant := strings.TrimSpace(cfg.DefaultTenantID)
-	if !cfg.MultiTenant && defaultTenant == "" {
-		defaultTenant = DefaultTenantID
-	}
-	if defaultTenant != "" {
-		if _, err := SanitizeTenantID(defaultTenant); err != nil {
-			return nil, fmt.Errorf("bundles: invalid default_tenant_id: %w", err)
-		}
 	}
 	staticTenant := strings.TrimSpace(cfg.StaticTokenTenantID)
 	if staticTenant != "" {
 		if _, err := SanitizeTenantID(staticTenant); err != nil {
 			return nil, fmt.Errorf("bundles: invalid static_token_tenant_id: %w", err)
 		}
-	} else if !cfg.MultiTenant {
-		staticTenant = defaultTenant
 	}
 	maxBytes := cfg.MaxUploadBytes
 	if maxBytes <= 0 {
@@ -136,9 +111,6 @@ func NewHandler(cfg HandlerConfig) (*Handler, error) {
 		authDigests:         digests,
 		staticTokenTenantID: staticTenant,
 		introspectGrant:     cfg.IntrospectGrant,
-		introspect:          cfg.Introspect,
-		multiTenant:         cfg.MultiTenant,
-		defaultTenantID:     defaultTenant,
 		maxUploadBytes:      maxBytes,
 		seedOnDemand:        cfg.SeedOnDemand,
 		log:                 log,
@@ -198,20 +170,16 @@ func (h *Handler) authenticate(w http.ResponseWriter, r *http.Request) (string, 
 		}
 		if matched == 1 {
 			tid := h.staticTokenTenantID
-			if tid == "" && !h.multiTenant {
-				tid = h.defaultTenantID
-			}
-			if h.multiTenant && tid == "" {
-				writeHandlerError(w, http.StatusForbidden, "tenant_required", "static bearer token is not bound to a verified tenant in multi-tenant mode")
+			if tid == "" {
+				writeHandlerError(w, http.StatusForbidden, "tenant_required", "static bearer token is not bound to a verified tenant")
 				return "", false
 			}
-			if tid != "" {
-				if _, err := SanitizeTenantID(tid); err != nil {
-					writeHandlerError(w, http.StatusForbidden, "invalid_tenant", "invalid tenant binding")
-					return "", false
-				}
+			clean, err := SanitizeTenantID(tid)
+			if err != nil {
+				writeHandlerError(w, http.StatusForbidden, "invalid_tenant", "invalid tenant binding")
+				return "", false
 			}
-			return tid, true
+			return clean, true
 		}
 	}
 	if h.introspectGrant != nil {
@@ -223,37 +191,16 @@ func (h *Handler) authenticate(w http.ResponseWriter, r *http.Request) (string, 
 		}
 		if grant.Active {
 			tid := strings.TrimSpace(grant.TenantID)
-			if tid == "" && !h.multiTenant {
-				tid = h.defaultTenantID
-			}
-			if h.multiTenant && tid == "" {
-				writeHandlerError(w, http.StatusForbidden, "tenant_required", "token grant missing verified tenant_id in multi-tenant mode")
+			if tid == "" {
+				writeHandlerError(w, http.StatusForbidden, "tenant_required", "token grant missing verified tenant_id")
 				return "", false
 			}
-			if tid != "" {
-				clean, err := SanitizeTenantID(tid)
-				if err != nil {
-					writeHandlerError(w, http.StatusForbidden, "invalid_tenant", "token grant carries invalid tenant_id")
-					return "", false
-				}
-				tid = clean
-			}
-			return tid, true
-		}
-	}
-	if h.introspect != nil {
-		ok, err := h.introspect(r.Context(), tok)
-		if err != nil {
-			w.Header().Set("Retry-After", "1")
-			writeHandlerError(w, http.StatusServiceUnavailable, "auth_unavailable", "token introspection unavailable")
-			return "", false
-		}
-		if ok {
-			if h.multiTenant {
-				writeHandlerError(w, http.StatusForbidden, "tenant_required", "tenant-unaware introspect hook cannot authorize multi-tenant requests")
+			clean, err := SanitizeTenantID(tid)
+			if err != nil {
+				writeHandlerError(w, http.StatusForbidden, "invalid_tenant", "token grant carries invalid tenant_id")
 				return "", false
 			}
-			return h.defaultTenantID, true
+			return clean, true
 		}
 	}
 	w.Header().Set("WWW-Authenticate", `Bearer realm="control-plane"`)
