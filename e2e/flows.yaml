@@ -33,7 +33,7 @@ profiles:
       - ci-rehearsal
 
 ratchet:
-  default: 90.0
+  default: 100.0
   local: 100.0
 
 flows:
