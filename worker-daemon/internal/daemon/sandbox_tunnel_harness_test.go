@@ -254,7 +254,7 @@ func (j *job) resolveSandboxTunnel() resolvedSandboxTunnel {
 		res.dispatchID = strings.TrimSpace(run.DispatchID)
 	}
 	if res.dispatchID == "" && run.Env != nil {
-		res.dispatchID = strings.TrimSpace(run.Env["SORTIE_DISPATCH_ID"])
+		res.dispatchID = strings.TrimSpace(run.Env["AO_DISPATCH_ID"])
 	}
 	if res.dispatchID == "" {
 		res.dispatchID = fmt.Sprintf("%s-%d", j.id(), j.attempt())
@@ -276,7 +276,7 @@ func newSandboxTokenBytes() ([]byte, error) {
 }
 
 // newSandboxTunnelHandler routes /mcp to the /workspace-confined sandboxmcp
-// server and optionally forwards /sortie-mcp/* (or /flows/mcp/*) to the job's
+// server and optionally forwards /ao-mcp/* (or /flows/mcp/*) to the job's
 // control-plane mcp flow after authenticating the same single-use sandbox_token.
 func newSandboxTunnelHandler(srv *sandboxmcp.Server, jobFlows *flows.Job, forwardMCP bool) http.Handler {
 	var mcpForward http.Handler
@@ -291,7 +291,7 @@ func newSandboxTunnelHandler(srv *sandboxmcp.Server, jobFlows *flows.Job, forwar
 			return
 		}
 		if mcpForward != nil {
-			if stripped, ok := stripSortieMCPPrefix(r.URL.Path); ok {
+			if stripped, ok := stripMCPPrefix(r.URL.Path); ok {
 				if len(r.Header.Values("Origin")) > 0 {
 					http.Error(w, "forbidden origin", http.StatusForbidden)
 					return
@@ -316,8 +316,8 @@ func newSandboxTunnelHandler(srv *sandboxmcp.Server, jobFlows *flows.Job, forwar
 	})
 }
 
-func stripSortieMCPPrefix(path string) (string, bool) {
-	for _, prefix := range []string{"/sortie-mcp", "/flows/mcp"} {
+func stripMCPPrefix(path string) (string, bool) {
+	for _, prefix := range []string{"/ao-mcp", "/flows/mcp"} {
 		if path == prefix {
 			return "/", true
 		}
@@ -742,10 +742,10 @@ func (j *job) runSandboxTunnelAgent(ctx context.Context, m machine.Machine, s se
 				return 1, false, fmt.Errorf("sandbox tunnel: %w", context.Cause(ctx))
 			}
 			return -1, true, nil
-		case typ == stdio.SortieFilesRequest:
+		case typ == stdio.ControlFilesRequest:
 			if conn.Files() {
 				filesWG.Go(func() {
-					_ = conn.WriteFrame(stdio.SortieFiles, j.sortieFiles(runCtx, m))
+					_ = conn.WriteFrame(stdio.ControlFiles, j.controlFiles(runCtx, m))
 				})
 			}
 		case typ == stdio.WorkspaceProbeRequest:
@@ -825,7 +825,7 @@ func (j *job) runSandboxTunnelFallback(ctx context.Context, m machine.Machine, s
 			conn,
 			stdinW,
 			&filesWG,
-			func() []byte { return j.sortieFiles(agentCtx, m) },
+			func() []byte { return j.controlFiles(agentCtx, m) },
 			func() []byte { return j.workspaceProbeJSON(agentCtx, m, s) },
 		)
 		if !closed {

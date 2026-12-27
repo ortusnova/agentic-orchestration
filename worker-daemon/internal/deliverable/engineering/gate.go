@@ -27,7 +27,7 @@ import (
 // CIGate collects CI Check Runs, Commit Statuses, neutral criteria/click-proof
 // verdicts, and human-approval evidence for a pull request head over the
 // egress-routed GitHub REST API (zero host gh CLI shelling, zero host
-// github-token files, and zero legacy sortie-* git notes).
+// github-token files, and zero legacy git notes).
 type CIGate struct {
 	// SCM is the egress-routed GitHub REST client used to query PR metadata,
 	// Check Runs, and Commit Statuses.

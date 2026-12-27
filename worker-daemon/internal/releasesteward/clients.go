@@ -170,7 +170,7 @@ func (c *MCPClient) CallTool(ctx context.Context, tool string, args any, out any
 	if wid := strings.TrimSpace(c.WorkerID); wid != "" {
 		idHdr := strings.TrimSpace(c.IdentityHeader)
 		if idHdr == "" {
-			idHdr = "X-Sortie-Worker-Identity"
+			idHdr = "X-AO-Worker-Identity"
 		}
 		req.Header.Set(idHdr, wid)
 	}

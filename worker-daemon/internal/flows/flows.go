@@ -226,11 +226,11 @@ type Result struct {
 	// Bundle is the bundle of the issue branch; nil when the machine
 	// has no issue branch, and the part is then left out.
 	Bundle io.Reader
-	// PR is the agent's .sortie/pr.json; nil leaves the part out.
+	// PR is the agent's .ao/pr.json; nil leaves the part out.
 	PR []byte
-	// Status is the agent's .sortie/status; nil leaves the part out.
+	// Status is the agent's .ao/status; nil leaves the part out.
 	Status []byte
-	// Criteria is a criteria review's .sortie/criteria.json; nil leaves
+	// Criteria is a criteria review's .ao/criteria.json; nil leaves
 	// the part out.
 	Criteria []byte
 	// WIPPatch is a bounded git-apply-compatible unified diff of uncommitted
@@ -373,9 +373,9 @@ func (j *Job) PostUsage(ctx context.Context, u protocol.Usage) error {
 }
 
 // DialStdio opens the job's stdio stream: GET
-// /jobs/{job}/attempts/{attempt} with Upgrade: sortie-stdio/3, falling
+// /jobs/{job}/attempts/{attempt} with Upgrade: ao-stdio/3, falling
 // back cleanly on HTTP 426 (or HTTP 403 from an older proxy allow_upgrades
-// list) to sortie-stdio/2 and sortie-stdio/1. A ws or
+// list) to ao-stdio/2 and ao-stdio/1. A ws or
 // wss flow URL is dialled as http or https.
 func (j *Job) DialStdio(ctx context.Context) (*stdio.Conn, error) {
 	a := j.Flows[protocol.FlowStdio]

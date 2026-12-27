@@ -208,7 +208,7 @@ func seedBundle(t *testing.T) engineering.BundleFetcher {
 	gitRun(t, src, "commit", "--quiet", "-m", "initial")
 	gitRun(t, src, "checkout", "--quiet", "-b", "sortie/ONS-501")
 	writeFileIn(t, filepath.Join(src, "story.md"), "the story\n")
-	writeFileIn(t, filepath.Join(src, ".sortie", "status"), "done\n")
+	writeFileIn(t, filepath.Join(src, ".ao", "status"), "done\n")
 	gitRun(t, src, "add", "-A")
 	gitRun(t, src, "commit", "--quiet", "-m", "story")
 	bundle := filepath.Join(t.TempDir(), "seed.bundle")

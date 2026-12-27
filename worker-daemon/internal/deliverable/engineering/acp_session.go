@@ -100,7 +100,7 @@ type ACPGatewayExecutor struct {
 
 // RunSession exposes the prepared workspace via sandboxmcp, executes the story's
 // ACP session on acp-gateway (falling back to opencode/Fallback when quota or
-// auth fails centrally), reads .sortie/status, commits changes, and exports the branch.
+// auth fails centrally), reads .ao/status, commits changes, and exports the branch.
 func (e *ACPGatewayExecutor) RunSession(ctx context.Context, ws deliverable.WorkstreamContext, spec StorySpec, space deliverable.Workspace) (ExecutionOutput, error) {
 	if space.RootDir == "" {
 		return ExecutionOutput{}, errors.New("engineering: the workspace is not prepared")
@@ -865,7 +865,7 @@ func buildEngineeringPrompt(ws deliverable.WorkstreamContext, spec StorySpec) st
 	if strings.TrimSpace(spec.AcceptanceCriteria) != "" {
 		fmt.Fprintf(&b, "\nAcceptance Criteria:\n%s\n", strings.TrimSpace(spec.AcceptanceCriteria))
 	}
-	b.WriteString("\nWhen complete, update files inside /workspace, commit or leave changes ready, and write 'done' to .sortie/status.\n")
+	b.WriteString("\nWhen complete, update files inside /workspace, commit or leave changes ready, and write 'done' to .ao/status.\n")
 	return b.String()
 }
 
@@ -1018,8 +1018,8 @@ func readBoundedACPLine(br *bufio.Reader) ([]byte, error) {
 // workspace directory rootDir using a streaming tar.gz archive over m.Exec.
 func syncWorkspaceToMachine(ctx context.Context, m machine.Machine, rootDir string, spec StorySpec) error {
 	if dotGit, err := os.Lstat(filepath.Join(rootDir, ".git")); err == nil && dotGit.IsDir() && dotGit.Mode()&os.ModeSymlink == 0 {
-		if err := appendGitExclude(rootDir, "/.sortie"); err != nil {
-			return fmt.Errorf("exclude .sortie: %w", err)
+		if err := appendGitExclude(rootDir, "/.ao"); err != nil {
+			return fmt.Errorf("exclude .ao: %w", err)
 		}
 	}
 
@@ -1145,11 +1145,11 @@ func writeWorkspaceTarGz(w io.Writer, rootDir string) error {
 	return gw.Close()
 }
 
-// syncWorkspaceFromMachine copies .sortie/status and any new commits or dirty
+// syncWorkspaceFromMachine copies .ao/status and any new commits or dirty
 // changes produced inside an isolated sandbox's /workspace back into host
 // rootDir via a Git bundle (never extracting untrusted tar archives on the host).
 func syncWorkspaceFromMachine(ctx context.Context, m machine.Machine, spec StorySpec, rootDir, gitBin string) error {
-	if err := syncSortieStatusFromMachine(ctx, m, rootDir); err != nil {
+	if err := syncAOStatusFromMachine(ctx, m, rootDir); err != nil {
 		return err
 	}
 	dotGit, err := os.Lstat(filepath.Join(rootDir, ".git"))
@@ -1178,7 +1178,7 @@ ws="$1"
 msg="$2"
 [ -d "$ws/.git" ] || exit 0
 mkdir -p "$ws/.git/info"
-grep -qxF '/.sortie' "$ws/.git/info/exclude" 2>/dev/null || printf '/.sortie\n' >> "$ws/.git/info/exclude"
+grep -qxF '/.ao' "$ws/.git/info/exclude" 2>/dev/null || printf '/.ao\n' >> "$ws/.git/info/exclude"
 git -c safe.directory='*' -C "$ws" add -A
 if ! git -c safe.directory='*' -C "$ws" diff --cached --quiet; then
   git -c safe.directory='*' -C "$ws" -c user.name=worker-daemon -c user.email=worker-daemon@localhost commit --quiet --no-verify -m "$msg"
@@ -1270,8 +1270,8 @@ cat -- "$tmp"`
 	return nil
 }
 
-func syncSortieStatusFromMachine(ctx context.Context, m machine.Machine, rootDir string) error {
-	const readStatusScript = `p="$1/.sortie/status"
+func syncAOStatusFromMachine(ctx context.Context, m machine.Machine, rootDir string) error {
+	const readStatusScript = `p="$1/.ao/status"
 if [ -L "$p" ] || [ ! -f "$p" ]; then
   exit 3
 fi
@@ -1284,29 +1284,29 @@ head -c 4096 -- "$p"`
 		Stderr:  &errBuf,
 	})
 	if err != nil {
-		return fmt.Errorf("read guest .sortie/status: %w", err)
+		return fmt.Errorf("read guest .ao/status: %w", err)
 	}
 	if code == 3 {
 		return nil
 	}
 	if code != 0 {
-		return fmt.Errorf("read guest .sortie/status exited %d: %s", code, strings.TrimSpace(errBuf.String()))
+		return fmt.Errorf("read guest .ao/status exited %d: %s", code, strings.TrimSpace(errBuf.String()))
 	}
-	sortieDir := filepath.Join(rootDir, ".sortie")
-	if info, lerr := os.Lstat(sortieDir); lerr == nil {
+	aoDir := filepath.Join(rootDir, ".ao")
+	if info, lerr := os.Lstat(aoDir); lerr == nil {
 		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			return errors.New("host .sortie is not a real directory")
+			return errors.New("host .ao is not a real directory")
 		}
 	} else if errors.Is(lerr, os.ErrNotExist) {
-		if err := os.MkdirAll(sortieDir, 0o700); err != nil {
-			return fmt.Errorf("mkdir host .sortie: %w", err)
+		if err := os.MkdirAll(aoDir, 0o700); err != nil {
+			return fmt.Errorf("mkdir host .ao: %w", err)
 		}
 	} else {
-		return fmt.Errorf("stat host .sortie: %w", lerr)
+		return fmt.Errorf("stat host .ao: %w", lerr)
 	}
-	statusPath := filepath.Join(sortieDir, "status")
+	statusPath := filepath.Join(aoDir, "status")
 	if info, lerr := os.Lstat(statusPath); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
-		return errors.New("host .sortie/status is a symlink")
+		return errors.New("host .ao/status is a symlink")
 	}
 	return os.WriteFile(statusPath, out.Bytes(), 0o600)
 }

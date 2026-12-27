@@ -130,7 +130,7 @@ func TestOneJobEndToEnd(t *testing.T) {
 		t.Fatalf("result = %+v, %v; want a multipart result", res, ok)
 	}
 	if string(res.PR) != testPR {
-		t.Errorf("pr part = %q, want the agent's .sortie/pr.json", res.PR)
+		t.Errorf("pr part = %q, want the agent's .ao/pr.json", res.PR)
 	}
 	var sawModel bool
 	for _, e := range ev {
@@ -168,8 +168,8 @@ func TestOneJobEndToEnd(t *testing.T) {
 		t.Errorf("workspace log = %q, %v; want the agent's commit on the seed", log, err)
 	}
 	files, err := exec.Command("git", "-C", ws, "show", "--name-only", "--format=", "sortie/ONS-7").Output()
-	if err != nil || !strings.Contains(string(files), "work.txt") || strings.Contains(string(files), ".sortie") {
-		t.Errorf("the agent's commit holds %q, %v; want work.txt, never .sortie", files, err)
+	if err != nil || !strings.Contains(string(files), "work.txt") || strings.Contains(string(files), ".ao") {
+		t.Errorf("the agent's commit holds %q, %v; want work.txt, never .ao", files, err)
 	}
 	if !h.machine("ONS-7", 1).Deleted() {
 		t.Error("the machine was not deleted after the report")
@@ -288,7 +288,7 @@ func TestSortieFilesBetweenTurns(t *testing.T) {
 		j.KeepInputOpen, j.AskFilesAfter = true, "waiting for input"
 	})
 	res := resultOf(t, h)
-	files, ok := h.fake.SortieFiles("ONS-7", 1)
+	files, ok := h.fake.ControlFiles("ONS-7", 1)
 	if !ok {
 		t.Fatalf("no files answer: %s", h.describe())
 	}

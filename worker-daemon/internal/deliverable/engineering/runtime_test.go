@@ -217,27 +217,27 @@ func TestSandboxExecutorMapsQuotaAndReadsStatus(t *testing.T) {
 	if err != nil || out.HeadSHA == "" || out.StopReason != "" {
 		t.Fatalf("a finished session commits and names its head: %+v %v", out, err)
 	}
-	// Uncommitted .sortie/status overrides committed HEAD:.sortie/status.
+	// Uncommitted .ao/status overrides committed HEAD:.ao/status.
 	uncommittedWS := seededWorkspace(t, "done")
-	writeFile(t, filepath.Join(uncommittedWS, ".sortie", "status"), "quota_exceeded\n")
+	writeFile(t, filepath.Join(uncommittedWS, ".ao", "status"), "quota_exceeded\n")
 	out, err = (&SandboxExecutor{}).RunSession(context.Background(), ws, spec, deliverable.Workspace{RootDir: uncommittedWS})
 	if err != nil || out.StopReason != "quota_exceeded" || out.HeadSHA != "" {
 		t.Fatalf("uncommitted status must override committed done: %+v %v", out, err)
 	}
-	// Symlink .sortie/status pointing to host secrets must be rejected cleanly.
+	// Symlink .ao/status pointing to host secrets must be rejected cleanly.
 	symWS := seededWorkspace(t, "done")
 	secretFile := filepath.Join(t.TempDir(), "host-secret")
 	writeFile(t, secretFile, "TOP_SECRET_VALUE\n")
-	_ = os.Remove(filepath.Join(symWS, ".sortie", "status"))
-	if err := os.Symlink(secretFile, filepath.Join(symWS, ".sortie", "status")); err != nil {
+	_ = os.Remove(filepath.Join(symWS, ".ao", "status"))
+	if err := os.Symlink(secretFile, filepath.Join(symWS, ".ao", "status")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := (&SandboxExecutor{}).RunSession(context.Background(), ws, spec, deliverable.Workspace{RootDir: symWS}); err == nil || strings.Contains(err.Error(), "TOP_SECRET_VALUE") {
-		t.Fatalf("symlink .sortie/status must fail without leaking target contents: %v", err)
+		t.Fatalf("symlink .ao/status must fail without leaking target contents: %v", err)
 	}
 }
 
-// seededWorkspace is a bundle's checkout with the agent's .sortie/status
+// seededWorkspace is a bundle's checkout with the agent's .ao/status
 // committed.
 func seededWorkspace(t *testing.T, status string) string {
 	t.Helper()
@@ -251,7 +251,7 @@ func seededWorkspace(t *testing.T, status string) string {
 		t.Fatal(err)
 	}
 	wsDir := filepath.Join(root, "ONS-1")
-	writeFile(t, filepath.Join(wsDir, ".sortie", "status"), status+"\n")
+	writeFile(t, filepath.Join(wsDir, ".ao", "status"), status+"\n")
 	git(t, wsDir, "add", "-A")
 	git(t, wsDir, "commit", "--quiet", "-m", "status")
 	return wsDir

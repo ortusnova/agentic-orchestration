@@ -941,7 +941,7 @@ func TestHatchetWorkstreamSpawnerRoutingAndStorySpecPayload(t *testing.T) {
 	}
 }
 
-func TestParseWorkflowsYAMLControlPlaneAndLegacySortieAlias(t *testing.T) {
+func TestParseWorkflowsYAMLControlPlaneRejectsLegacySortieKey(t *testing.T) {
 	cfg, err := ParseWorkflowsYAML([]byte(`
 version: v1
 deploy_env: dev
@@ -956,18 +956,14 @@ control_plane:
 		t.Fatalf("unexpected ControlPlane: %+v", cfg.ControlPlane)
 	}
 
-	// Legacy sortie: key remains accepted as a deprecated alias while deploy manifests migrate.
-	legacy, err := ParseWorkflowsYAML([]byte(`
+	// Retired sortie: key must be rejected fail-closed.
+	if _, err := ParseWorkflowsYAML([]byte(`
 version: v1
 deploy_env: dev
 sortie:
   url: http://ao-control.ao-dev.svc.cluster.local:8793
   token_file: /run/secrets/control-token
-`))
-	if err != nil {
-		t.Fatalf("ParseWorkflowsYAML(legacy sortie alias): %v", err)
-	}
-	if legacy.ControlPlane.URL != "http://ao-control.ao-dev.svc.cluster.local:8793" || legacy.ControlPlane.TokenFile != "/run/secrets/control-token" {
-		t.Fatalf("unexpected ControlPlane from legacy sortie alias: %+v", legacy.ControlPlane)
+`)); err == nil {
+		t.Fatal("ParseWorkflowsYAML accepted retired sortie key, want error")
 	}
 }

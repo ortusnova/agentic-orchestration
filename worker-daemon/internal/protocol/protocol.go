@@ -1,7 +1,6 @@
 // Package protocol holds the wire types of worker API protocol 1
-// (agent-platform/worker-api), as Sortie serves it under
-// environment.kind remote, and the paths the daemon uses on each
-// data-plane flow.
+// (agent-platform/worker-api), as the control plane serves it, and the
+// paths the daemon uses on each data-plane flow.
 package protocol
 
 import (
@@ -26,17 +25,17 @@ var Versions = []int{Version}
 // Header names.
 const (
 	// ProtocolHeader carries the protocol version on every request.
-	ProtocolHeader = "X-Sortie-Worker-Protocol"
+	ProtocolHeader = "X-AO-Worker-Protocol"
 	// DefaultIdentityHeader names the worker when the configuration
 	// names no other header.
-	DefaultIdentityHeader = "X-Sortie-Worker-Identity"
+	DefaultIdentityHeader = "X-AO-Worker-Identity"
 	// JobHeader names the job on each CONNECT of the egress forwarder.
 	// It is a claim: the egress gate admits by the job token, and logs
 	// the claim only beside a refusal, as the job it was meant for.
-	JobHeader = "X-Sortie-Job"
-	// DispatchIDHeader carries the Sortie dispatch identifier on outbound
+	JobHeader = "X-AO-Job"
+	// DispatchIDHeader carries the dispatch identifier on outbound
 	// control-plane ACP gateway reverse tunnels and registrations.
-	DispatchIDHeader = "X-Sortie-Dispatch-ID"
+	DispatchIDHeader = "X-AO-Dispatch-ID"
 	// OrtusDispatchIDHeader, OrtusJobIDHeader, OrtusAttemptHeader, and
 	// OrtusSandboxTokenHeader carry acp-gateway sandbox tunnel metadata.
 	OrtusDispatchIDHeader   = "X-Ortus-Dispatch-ID"
@@ -79,7 +78,7 @@ type Free struct {
 // Declaration is the check-in body. Every field up to Free is
 // required. Used and Unmanaged say what the workbench shows of the
 // worker (agent-platform/run-supervision); a control plane that does not
-// know them ignores them, as Sortie ignores every unknown member.
+// know them ignores them.
 type Declaration struct {
 	OS       string   `json:"os"`
 	Arch     string   `json:"arch"`
@@ -277,9 +276,9 @@ type Run struct {
 	// control-plane acp-gateway when non-nil (D1, D2, D4). It holds no
 	// credentials.
 	SandboxTunnel *SandboxTunnel `json:"sandbox_tunnel,omitempty"`
-	// Forge is the job's GitHub access as Sortie read it
+	// Forge is the job's GitHub access as the control plane read it
 	// (agent-platform/forge-access): repositories and permissions by
-	// owner, never a token. Absent from a Sortie that sends none.
+	// owner, never a token. Absent when the control plane sends none.
 	Forge *Forge `json:"forge,omitempty"`
 	// Repositories optionally declares multi-repo sandbox checkouts (primary
 	// at /workspace plus sibling repositories at /workspace/.repos/<name> or a
@@ -288,7 +287,7 @@ type Run struct {
 	// single-repo runs for 100% backward compatibility.
 	Repositories []RunRepository `json:"repositories,omitempty"`
 	// WIPExclude optionally lists additional path or glob patterns (beyond
-	// .git/, .sortie/, binaries, and standard build artifacts) to exclude
+	// .git/, .ao/, binaries, and standard build artifacts) to exclude
 	// from pre-teardown uncommitted WIP patch capture.
 	WIPExclude []string `json:"wip_exclude,omitempty"`
 }
@@ -330,7 +329,7 @@ type SandboxTunnel struct {
 	// AdvertiseHost optionally sets the cluster-internal IP or DNS hostname
 	// placed in endpoint_url when ListenAddr binds an ephemeral port.
 	AdvertiseHost string `json:"advertise_host,omitempty"`
-	// ForwardMCP enables sandbox_token-authenticated Sortie mcp flow
+	// ForwardMCP enables sandbox_token-authenticated control-plane mcp flow
 	// forwarding over the reverse tunnel alongside /mcp.
 	ForwardMCP bool `json:"forward_mcp,omitempty"`
 	// TTLSeconds optionally overrides the registration lease TTL in
@@ -338,15 +337,15 @@ type SandboxTunnel struct {
 	TTLSeconds int64 `json:"ttl_seconds,omitempty"`
 }
 
-// Forge is run.forge: where Sortie read the job's GitHub access, and the
-// access grouped by owner, since a GitHub token reaches one owner.
+// Forge is run.forge: where the control plane read the job's GitHub access,
+// and the access grouped by owner, since a GitHub token reaches one owner.
 type Forge struct {
 	Source ForgeSource  `json:"source"`
 	Owners []ForgeOwner `json:"owners"`
 }
 
-// ForgeSource names where Sortie read the declaration. Declared is false
-// when the commit holds no file and the job has the default access.
+// ForgeSource names where the control plane read the declaration. Declared is
+// false when the commit holds no file and the job has the default access.
 type ForgeSource struct {
 	Repository string `json:"repository"`
 	Branch     string `json:"branch"`
@@ -380,8 +379,8 @@ type Egress struct {
 	CredentialHosts []string      `json:"credential_hosts,omitempty"`
 }
 
-// EgressSource names where Sortie read the repository's policy: the
-// repository's name, its base branch, the commit read and the file.
+// EgressSource names where the control plane read the repository's policy:
+// the repository's name, its base branch, the commit read and the file.
 type EgressSource struct {
 	Repository string `json:"repository"`
 	Branch     string `json:"branch"`
@@ -389,7 +388,7 @@ type EgressSource struct {
 	File       string `json:"file"`
 }
 
-// EgressPolicy is one policy in the format of .sortie/egress.yaml. An
+// EgressPolicy is one policy in the format of .ao/egress.yaml. An
 // offer carries it without its version, its lists empty, never null.
 type EgressPolicy struct {
 	// Version, when sent, is 1.
@@ -523,8 +522,8 @@ const (
 )
 
 // Report is the report body. Every member past Machine is optional: a
-// control plane that does not know it ignores it, as Sortie ignores
-// every unknown member, so the report stays protocol 1 compatible.
+// control plane that does not know it ignores it, so the report stays
+// protocol 1 compatible.
 type Report struct {
 	Outcome string `json:"outcome"`
 	Reason  string `json:"reason"`
@@ -562,7 +561,7 @@ type Report struct {
 }
 
 // WorkspaceState is a lightweight, bounded snapshot of /workspace inside the
-// job's machine, returned in answer to a sortie-stdio/3 workspace probe
+// job's machine, returned in answer to an ao-stdio/3 workspace probe
 // (W -> P frame) and summarized before teardown.
 type WorkspaceState struct {
 	// Branch is the job's issue branch name, when known.
@@ -576,25 +575,25 @@ type WorkspaceState struct {
 	// seed tip (newest first, at most MaxWorkspaceProbeCommits).
 	RecentCommits []string `json:"recent_commits,omitempty"`
 	// DirtyFiles holds bounded paths of modified, staged, or deleted tracked
-	// files in /workspace (excluding .git/ and .sortie/, at most
+	// files in /workspace (excluding .git/ and .ao/, at most
 	// MaxWorkspaceProbeFiles).
 	DirtyFiles []string `json:"dirty_files,omitempty"`
 	// DirtyCount is the total number of dirty tracked files observed before
 	// bounding DirtyFiles.
 	DirtyCount int `json:"dirty_count"`
 	// UntrackedFiles holds bounded paths of untracked non-ignored files in
-	// /workspace (excluding .git/ and .sortie/, at most
+	// /workspace (excluding .git/ and .ao/, at most
 	// MaxWorkspaceProbeFiles).
 	UntrackedFiles []string `json:"untracked_files,omitempty"`
 	// UntrackedCount is the total number of untracked files observed before
 	// bounding UntrackedFiles.
 	UntrackedCount int `json:"untracked_count"`
-	// HasPR reports whether .sortie/pr.json exists and is a regular file.
+	// HasPR reports whether .ao/pr.json exists and is a regular file.
 	HasPR bool `json:"has_pr"`
-	// HasCriteria reports whether .sortie/criteria.json exists and is a
+	// HasCriteria reports whether .ao/criteria.json exists and is a
 	// regular file.
 	HasCriteria bool `json:"has_criteria"`
-	// HasStatus reports whether .sortie/status exists and is a regular file.
+	// HasStatus reports whether .ao/status exists and is a regular file.
 	HasStatus bool `json:"has_status"`
 	// ProbeError records a non-fatal error when probing /workspace failed
 	// partially or completely; empty on a clean probe.
@@ -602,7 +601,7 @@ type WorkspaceState struct {
 }
 
 // HasUncommittedWork reports whether /workspace contains any dirty tracked or
-// untracked files (excluding .git/ and .sortie/).
+// untracked files (excluding .git/ and .ao/).
 func (w WorkspaceState) HasUncommittedWork() bool {
 	return w.DirtyCount > 0 || w.UntrackedCount > 0 || len(w.DirtyFiles) > 0 || len(w.UntrackedFiles) > 0
 }
@@ -688,15 +687,15 @@ func RepoSeedPath(job string, attempt int, repo string) string {
 const (
 	// ResultBundlePart holds the bundle of the issue branch.
 	ResultBundlePart = "bundle"
-	// ResultPRPart holds the agent's .sortie/pr.json.
+	// ResultPRPart holds the agent's .ao/pr.json.
 	ResultPRPart = "pr"
 	// MaxPRFile bounds the pr part.
 	MaxPRFile = 64 << 10
-	// ResultStatusPart holds the agent's .sortie/status.
+	// ResultStatusPart holds the agent's .ao/status.
 	ResultStatusPart = "status"
 	// MaxStatusFile bounds the status part.
 	MaxStatusFile = 4 << 10
-	// ResultCriteriaPart holds a criteria review's .sortie/criteria.json,
+	// ResultCriteriaPart holds a criteria review's .ao/criteria.json,
 	// its verdict on each acceptance criterion.
 	ResultCriteriaPart = "criteria"
 	// MaxCriteriaFile bounds the criteria part.

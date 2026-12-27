@@ -95,6 +95,16 @@ type job struct {
 func (j *job) id() string   { return j.offer.Job.ID }
 func (j *job) attempt() int { return j.offer.Job.Attempt }
 
+func (j *job) requires() protocol.Requires { return j.offer.Job.Requires }
+
+func (j *job) cancelForShutdown(isK8s bool) {
+	if isK8s {
+		j.cancel(errDaemonShutdown)
+	} else {
+		j.cancel(errLeave)
+	}
+}
+
 func (j *job) machine() machine.Machine {
 	j.mu.Lock()
 	defer j.mu.Unlock()
@@ -998,9 +1008,9 @@ func (j *job) seedWorkspace(ctx context.Context, m machine.Machine, repos []prot
 		{"git", "-C", ws, "-c", "maintenance.auto=0", "-c", "gc.auto=0", "fetch", "-q", "--update-head-ok", bundle, "+refs/*:refs/*"},
 		{"git", "-C", ws, "symbolic-ref", "HEAD", "refs/heads/" + s.Branch},
 		{"git", "-C", ws, "reset", "-q", "--hard"},
-		// The agent's control directory, with .sortie/pr.json, is
+		// The agent's control directory, with .ao/pr.json, is
 		// returned beside the bundle, never committed by git add -A.
-		{"sh", "-c", `mkdir -p "$1/.git/info" && echo /.sortie >> "$1/.git/info/exclude"`, "sh", ws},
+		{"sh", "-c", `mkdir -p "$1/.git/info" && echo /.ao >> "$1/.git/info/exclude"`, "sh", ws},
 	} {
 		if _, err := j.guest(ctx, m, argv...); err != nil {
 			return seed{}, err
@@ -1424,7 +1434,7 @@ func (j *job) runAgentOnce(ctx context.Context, m machine.Machine, s seed, conn 
 			conn,
 			stdinW,
 			&probeWG,
-			func() []byte { return j.sortieFiles(agentCtx, m) },
+			func() []byte { return j.controlFiles(agentCtx, m) },
 			func() []byte { return j.workspaceProbeJSON(agentCtx, m, s) },
 		)
 		if !closed {
@@ -1526,9 +1536,9 @@ func pumpStdin(c *stdio.Conn, w *io.PipeWriter, wg *sync.WaitGroup, files, works
 			return false, err
 		case typ == stdio.StdinClosed:
 			return true, nil
-		case typ == stdio.SortieFilesRequest && c.Files():
+		case typ == stdio.ControlFilesRequest && c.Files():
 			if files != nil {
-				launch(func() { _ = c.WriteFrame(stdio.SortieFiles, files()) })
+				launch(func() { _ = c.WriteFrame(stdio.ControlFiles, files()) })
 			}
 			continue
 		case typ == stdio.WorkspaceProbeRequest && c.WorkspaceProbe():
@@ -1556,13 +1566,13 @@ func (l lenient) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// guestSortieDir is the agent's control directory, whose pull request
+// guestControlDir is the agent's control directory, whose pull request
 // suggestion, status and criteria verdict are returned beside the bundle.
-const guestSortieDir = machine.GuestWorkspace + "/.sortie/"
+const guestControlDir = machine.GuestWorkspace + "/.ao/"
 
-// exportBundleAndSortieFiles exports the issue branch bundle (if present) and
-// reads .sortie/{pr.json,status,criteria.json} from the running machine.
-func (j *job) exportBundleAndSortieFiles(ctx context.Context, m machine.Machine, share string, s seed) (res flows.Result, bundlePath, note string, hasNewCommits bool, err error) {
+// exportBundleAndControlFiles exports the issue branch bundle (if present) and
+// reads .ao/{pr.json,status,criteria.json} from the running machine.
+func (j *job) exportBundleAndControlFiles(ctx context.Context, m machine.Machine, share string, s seed) (res flows.Result, bundlePath, note string, hasNewCommits bool, err error) {
 	ws := machine.GuestWorkspace
 	var out bytes.Buffer
 	code, err := m.Exec(ctx, machine.Exec{Argv: []string{"git", "-C", ws, "rev-parse", "-q", "--verify", "refs/heads/" + s.Branch + "^{commit}"},
@@ -1601,15 +1611,15 @@ func (j *job) exportBundleAndSortieFiles(ctx context.Context, m machine.Machine,
 		}
 		bundlePath = filepath.Join(share, "result.bundle")
 	}
-	pr, err := j.readSortieFile(ctx, m, "pr.json", protocol.MaxPRFile)
+	pr, err := j.readControlFile(ctx, m, "pr.json", protocol.MaxPRFile)
 	if err != nil {
 		return flows.Result{}, "", "", false, err
 	}
 	res.PR = pr
-	if res.Status, err = j.readSortieFile(ctx, m, "status", protocol.MaxStatusFile); err != nil {
+	if res.Status, err = j.readControlFile(ctx, m, "status", protocol.MaxStatusFile); err != nil {
 		return flows.Result{}, "", "", false, err
 	}
-	if res.Criteria, err = j.readSortieFile(ctx, m, "criteria.json", protocol.MaxCriteriaFile); err != nil {
+	if res.Criteria, err = j.readControlFile(ctx, m, "criteria.json", protocol.MaxCriteriaFile); err != nil {
 		return flows.Result{}, "", "", false, err
 	}
 	return res, bundlePath, note, hasNewCommits, nil
@@ -1624,7 +1634,7 @@ func (j *job) exportBundleAndSortieFiles(ctx context.Context, m machine.Machine,
 // preserves any uncommitted modified/untracked files as a bounded WIP patch
 // part (wip_patch) before teardown.
 func (j *job) returnResult(ctx context.Context, m machine.Machine, share string, s seed, exitCode int, runErr error) (string, error) {
-	res, bundle, note, hasNewCommits, err := j.exportBundleAndSortieFiles(ctx, m, share, s)
+	res, bundle, note, hasNewCommits, err := j.exportBundleAndControlFiles(ctx, m, share, s)
 	if err != nil {
 		return "", err
 	}
@@ -1689,7 +1699,7 @@ func (j *job) returnResult(ctx context.Context, m machine.Machine, share string,
 		slog.Bool("status", res.Status != nil), slog.Bool("criteria", res.Criteria != nil), slog.Bool("wip_patch", uploadOutcome.WIPPatchUploaded))
 	for name, data := range map[string][]byte{"pr.json": pr, "status": res.Status, "criteria.json": res.Criteria} {
 		if data != nil {
-			note += ", with .sortie/" + name
+			note += ", with .ao/" + name
 		}
 	}
 	if uploadOutcome.WIPPatchUploaded {
@@ -1729,7 +1739,7 @@ func (j *job) preserveWIPOnTimeout(ctx context.Context, m machine.Machine, share
 		return
 	}
 
-	res, bundle, _, _, exportErr := j.exportBundleAndSortieFiles(pctx, m, share, s)
+	res, bundle, _, _, exportErr := j.exportBundleAndControlFiles(pctx, m, share, s)
 	if exportErr != nil {
 		j.log.Warn("pre-teardown bundle export on timeout failed; uploading wip_patch alone", slog.String("error", exportErr.Error()))
 		res = flows.Result{}
@@ -1764,16 +1774,16 @@ func (j *job) preserveWIPOnTimeout(ctx context.Context, m machine.Machine, share
 	j.setFinalWorkspaceAndWIP(&wsCopy, &wipCopy)
 }
 
-// sortieFiles is the answer to sortie-stdio/2's S frame: the agent's
-// .sortie files the result returns, as they are now, by file name. A
+// controlFiles is the answer to ao-stdio/2's S frame: the agent's
+// .ao files the result returns, as they are now, by file name. A
 // file that cannot be read is left out, as one the agent has not written;
 // the result reads it again.
-func (j *job) sortieFiles(ctx context.Context, m machine.Machine) []byte {
+func (j *job) controlFiles(ctx context.Context, m machine.Machine) []byte {
 	files := map[string][]byte{}
 	for name, limit := range map[string]int{"pr.json": protocol.MaxPRFile, "status": protocol.MaxStatusFile, "criteria.json": protocol.MaxCriteriaFile} {
-		data, err := j.readSortieFile(ctx, m, name, limit)
+		data, err := j.readControlFile(ctx, m, name, limit)
 		if err != nil {
-			j.log.Warn("a .sortie file asked for between turns is left out", slog.String("file", name), slog.String("error", err.Error()))
+			j.log.Warn("an .ao file asked for between turns is left out", slog.String("file", name), slog.String("error", err.Error()))
 			continue
 		}
 		if data != nil {
@@ -1784,23 +1794,23 @@ func (j *job) sortieFiles(ctx context.Context, m machine.Machine) []byte {
 	return b
 }
 
-// readSortieFile returns the agent's .sortie/<name>, or nil when it
+// readControlFile returns the agent's .ao/<name>, or nil when it
 // wrote none. One over limit fails the return, as the control plane
 // would refuse it.
-func (j *job) readSortieFile(ctx context.Context, m machine.Machine, name string, limit int) ([]byte, error) {
+func (j *job) readControlFile(ctx context.Context, m machine.Machine, name string, limit int) ([]byte, error) {
 	var out bytes.Buffer
 	script := `test -f "$1" || exit 3; exec cat "$1"`
-	code, err := m.Exec(ctx, machine.Exec{Argv: []string{"sh", "-c", script, "sh", guestSortieDir + name},
+	code, err := m.Exec(ctx, machine.Exec{Argv: []string{"sh", "-c", script, "sh", guestControlDir + name},
 		Stdout: &limited{w: &out, n: limit + 1}, Stderr: io.Discard})
 	switch {
 	case err != nil:
-		return nil, fmt.Errorf("reading .sortie/%s: %w", name, err)
+		return nil, fmt.Errorf("reading .ao/%s: %w", name, err)
 	case code == 3:
 		return nil, nil
 	case code != 0:
-		return nil, fmt.Errorf("reading .sortie/%s: exit status %d", name, code)
+		return nil, fmt.Errorf("reading .ao/%s: exit status %d", name, code)
 	case out.Len() > limit:
-		return nil, fmt.Errorf(".sortie/%s exceeds %d bytes", name, limit)
+		return nil, fmt.Errorf(".ao/%s exceeds %d bytes", name, limit)
 	}
 	return out.Bytes(), nil
 }

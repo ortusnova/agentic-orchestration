@@ -17,7 +17,7 @@ import (
 // JSON object {"step", "phase"}. The last line written counts. Each
 // heartbeat carries it to the control plane.
 const (
-	StepFileEnv = "SORTIE_STEP_FILE"
+	StepFileEnv = "AO_STEP_FILE"
 	StepFile    = "step"
 	// MaxStep bounds a reported step or phase, in characters.
 	MaxStep = 200

@@ -26,7 +26,7 @@ const (
 	maxWIPCandidates      = 4096
 	maxWIPSummaryPaths    = 32
 	wipExecBatchSize      = 150
-	wipExcludeEnvVar      = "SORTIE_WIP_EXCLUDE"
+	wipExcludeEnvVar      = "AO_WIP_EXCLUDE"
 )
 
 // workspaceProbeScript runs read-only checks inside machine.GuestWorkspace
@@ -46,10 +46,10 @@ seed_tip="${1:-}"
 branch="${2:-}"
 max_commits="${3:-16}"
 
-has_pr=0; [ -f .sortie/pr.json ] && has_pr=1
-has_criteria=0; [ -f .sortie/criteria.json ] && has_criteria=1
-has_status=0; [ -f .sortie/status ] && has_status=1
-printf 'SORTIE=%s,%s,%s\n' "$has_pr" "$has_criteria" "$has_status"
+has_pr=0; [ -f .ao/pr.json ] && has_pr=1
+has_criteria=0; [ -f .ao/criteria.json ] && has_criteria=1
+has_status=0; [ -f .ao/status ] && has_status=1
+printf 'AO=%s,%s,%s\n' "$has_pr" "$has_criteria" "$has_status"
 
 head_sha="$(git rev-parse -q --verify HEAD 2>/dev/null || true)"
 printf 'HEAD=%s\n' "$head_sha"
@@ -96,8 +96,8 @@ export GIT_LITERAL_PATHSPECS=1
 max_bytes="${1:-0}"
 shift
 
-tmpidx="$(mktemp /tmp/sortie-wip-index.XXXXXX)"
-tmpdiff="$(mktemp /tmp/sortie-wip-diff.XXXXXX)"
+tmpidx="$(mktemp /tmp/ao-wip-index.XXXXXX)"
+tmpdiff="$(mktemp /tmp/ao-wip-diff.XXXXXX)"
 trap 'rm -f "$tmpidx" "$tmpdiff"' EXIT
 rm -f "$tmpidx"
 export GIT_INDEX_FILE="$tmpidx"
@@ -226,8 +226,8 @@ func parseWorkspaceProbeOutput(raw []byte, branch string) (protocol.WorkspaceSta
 	for line := range strings.SplitSeq(string(headerBytes), "\n") {
 		line = strings.TrimSuffix(line, "\r")
 		switch {
-		case strings.HasPrefix(line, "SORTIE="):
-			parts := strings.Split(strings.TrimPrefix(line, "SORTIE="), ",")
+		case strings.HasPrefix(line, "AO="):
+			parts := strings.Split(strings.TrimPrefix(line, "AO="), ",")
 			if len(parts) >= 3 {
 				st.HasPR = parts[0] == "1"
 				st.HasCriteria = parts[1] == "1"
@@ -325,12 +325,12 @@ func truncateUTF8(s string, maxBytes int) string {
 	return s[:n]
 }
 
-// isControlPath reports whether p is inside .git/ or .sortie/.
+// isControlPath reports whether p is inside .git/ or .ao/.
 func isControlPath(p string) bool {
 	p = strings.TrimPrefix(strings.ReplaceAll(p, "\\", "/"), "./")
 	p = strings.TrimSuffix(p, "/")
 	return p == ".git" || strings.HasPrefix(p, ".git/") ||
-		p == ".sortie" || strings.HasPrefix(p, ".sortie/")
+		p == ".ao" || strings.HasPrefix(p, ".ao/")
 }
 
 var standardArtifactDirs = map[string]struct{}{

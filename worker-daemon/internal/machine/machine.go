@@ -212,7 +212,7 @@ func (rm RepoMount) ResolvedGuestPath() string {
 
 // ValidateRepoMounts checks that every RepoMount stays strictly inside
 // [GuestWorkspace], rejects ".." traversal, reserved control paths (.git,
-// .sortie), forbidden characters (':', '\', NUL), and duplicate or overlapping
+// .ao), forbidden characters (':', '\', NUL), and duplicate or overlapping
 // mounts fail-closed.
 func ValidateRepoMounts(mounts []RepoMount) error {
 	if len(mounts) == 0 {
@@ -246,7 +246,7 @@ func ValidateRepoMounts(mounts []RepoMount) error {
 		if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") || strings.HasPrefix(clean, "/") {
 			return fmt.Errorf("repo_mounts[%d]: mount path %q escapes %s", i, raw, GuestWorkspace)
 		}
-		if clean == ".git" || strings.HasPrefix(clean, ".git/") || clean == ".sortie" || strings.HasPrefix(clean, ".sortie/") {
+		if clean == ".git" || strings.HasPrefix(clean, ".git/") || clean == ".ao" || strings.HasPrefix(clean, ".ao/") {
 			return fmt.Errorf("repo_mounts[%d]: mount path %q targets reserved workspace control path", i, raw)
 		}
 		if rm.RelPath != "" {
@@ -321,9 +321,9 @@ const (
 	LabelJob = "worker-daemon.job"
 	// LabelWorker names the worker whose daemon created the machine.
 	LabelWorker = protocol.LabelWorker
-	// LabelSortieManaged is on every machine a Sortie's smolvm
-	// environment creates on its own host.
-	LabelSortieManaged = "sortie.managed"
+	// LabelWorkerManaged is on every machine created by an AO smolvm
+	// environment on its host.
+	LabelWorkerManaged = "ao.managed"
 )
 
 // Listed is one machine a backend has on this host, whoever made it.
@@ -335,12 +335,12 @@ type Listed struct {
 	State   string
 }
 
-// Unmanaged reports whether no Sortie started the machine: it carries
-// neither the daemon's job label nor a Sortie's.
+// Unmanaged reports whether no worker started the machine: it carries
+// neither the daemon's job label nor the AO managed label.
 func (l Listed) Unmanaged() bool {
 	_, job := l.Labels[LabelJob]
-	_, sortie := l.Labels[LabelSortieManaged]
-	return !job && !sortie
+	_, managed := l.Labels[LabelWorkerManaged]
+	return !job && !managed
 }
 
 // Reopener is a backend that takes again a machine it created before,

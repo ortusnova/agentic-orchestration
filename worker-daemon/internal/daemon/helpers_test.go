@@ -85,7 +85,7 @@ func fakeAgent() int {
 	if steps := os.Getenv("AGENT_STEPS"); steps != "" {
 		d, _ := time.ParseDuration(os.Getenv("AGENT_DELAY"))
 		for s := range strings.SplitSeq(steps, ",") {
-			f, err := os.OpenFile(os.Getenv("SORTIE_STEP_FILE"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+			f, err := os.OpenFile(os.Getenv("AO_STEP_FILE"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "step file:", err)
 				return 8
@@ -133,13 +133,13 @@ func fakeAgent() int {
 	if err := os.WriteFile("work.txt", []byte("done by the agent\n"), 0o600); err != nil {
 		return 6
 	}
-	if err := os.MkdirAll(".sortie", 0o700); err != nil {
+	if err := os.MkdirAll(".ao", 0o700); err != nil {
 		return 6
 	}
-	if err := os.WriteFile(".sortie/pr.json", []byte(testPR), 0o600); err != nil {
+	if err := os.WriteFile(".ao/pr.json", []byte(testPR), 0o600); err != nil {
 		return 6
 	}
-	for env, file := range map[string]string{"AGENT_STATUS": ".sortie/status", "AGENT_CRITERIA": ".sortie/criteria.json"} {
+	for env, file := range map[string]string{"AGENT_STATUS": ".ao/status", "AGENT_CRITERIA": ".ao/criteria.json"} {
 		if v := os.Getenv(env); v != "" {
 			if err := os.WriteFile(file, []byte(v), 0o600); err != nil {
 				return 6
@@ -452,16 +452,15 @@ func newHarness(t *testing.T, s setup) *harness {
 		runSlots = 1
 	}
 	doc := map[string]any{
-		"worker_id":             workerID,
-		"control_plane":         map[string]any{"url": fake.URL()},
-		"run_slots":             runSlots,
-		"reserve":               map[string]any{"mem_gib": s.reserveMem},
-		"floor":                 map[string]any{"disk_gib": s.floorDisk},
-		"smallest_job":          s.smallest,
-		"state_dir":             state,
-		"smolvm":                map[string]any{"packs": map[string]string{testImage: pack}, "images": s.images, "nested": s.nested},
-		"log_level":             "debug",
-		"enable_sortie_polling": true,
+		"worker_id":     workerID,
+		"control_plane": map[string]any{"url": fake.URL()},
+		"run_slots":     runSlots,
+		"reserve":       map[string]any{"mem_gib": s.reserveMem},
+		"floor":         map[string]any{"disk_gib": s.floorDisk},
+		"smallest_job":  s.smallest,
+		"state_dir":     state,
+		"smolvm":        map[string]any{"packs": map[string]string{testImage: pack}, "images": s.images, "nested": s.nested},
+		"log_level":     "debug",
 	}
 	if s.autoSlots {
 		delete(doc, "run_slots")
@@ -528,8 +527,8 @@ func (h *harness) start() {
 	h.cancel = cancel
 	go func() {
 		defer close(h.done)
-		if err := h.d.Run(ctx); err != nil {
-			h.t.Errorf("Run: %v", err)
+		if err := h.d.RunWorkerAPIForTest(ctx); err != nil {
+			h.t.Errorf("RunWorkerAPIForTest: %v", err)
 		}
 	}()
 }

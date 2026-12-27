@@ -862,10 +862,10 @@ func (e *gate3SessionExecutor) RunSession(ctx context.Context, ws deliverable.Wo
 			return engineering.ExecutionOutput{}, fmt.Errorf("egress probe: %w", err)
 		}
 		if code == http.StatusTooManyRequests {
-			if err := os.MkdirAll(filepath.Join(space.RootDir, ".sortie"), 0o700); err != nil {
+			if err := os.MkdirAll(filepath.Join(space.RootDir, ".ao"), 0o700); err != nil {
 				return engineering.ExecutionOutput{}, err
 			}
-			if err := os.WriteFile(filepath.Join(space.RootDir, ".sortie", "status"), []byte("quota_exceeded\n"), 0o600); err != nil {
+			if err := os.WriteFile(filepath.Join(space.RootDir, ".ao", "status"), []byte("quota_exceeded\n"), 0o600); err != nil {
 				return engineering.ExecutionOutput{}, err
 			}
 			return e.sandbox.RunSession(ctx, ws, spec, space)
@@ -881,10 +881,10 @@ func (e *gate3SessionExecutor) RunSession(ctx context.Context, ws deliverable.Wo
 		if err := os.WriteFile(filepath.Join(space.RootDir, "phase1.txt"), []byte("built-by-"+e.workerID+"\n"), 0o600); err != nil {
 			return engineering.ExecutionOutput{}, err
 		}
-		if err := os.MkdirAll(filepath.Join(space.RootDir, ".sortie"), 0o700); err != nil {
+		if err := os.MkdirAll(filepath.Join(space.RootDir, ".ao"), 0o700); err != nil {
 			return engineering.ExecutionOutput{}, err
 		}
-		if err := os.WriteFile(filepath.Join(space.RootDir, ".sortie", "status"), []byte("done\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(space.RootDir, ".ao", "status"), []byte("done\n"), 0o600); err != nil {
 			return engineering.ExecutionOutput{}, err
 		}
 	case 2:
@@ -900,10 +900,10 @@ func (e *gate3SessionExecutor) RunSession(ctx context.Context, ws deliverable.Wo
 		if err := os.WriteFile(filepath.Join(space.RootDir, "phase2.txt"), []byte("finished-by-"+e.workerID+"\n"), 0o600); err != nil {
 			return engineering.ExecutionOutput{}, err
 		}
-		if err := os.MkdirAll(filepath.Join(space.RootDir, ".sortie"), 0o700); err != nil {
+		if err := os.MkdirAll(filepath.Join(space.RootDir, ".ao"), 0o700); err != nil {
 			return engineering.ExecutionOutput{}, err
 		}
-		if err := os.WriteFile(filepath.Join(space.RootDir, ".sortie", "status"), []byte("done\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(space.RootDir, ".ao", "status"), []byte("done\n"), 0o600); err != nil {
 			return engineering.ExecutionOutput{}, err
 		}
 	case 3:
@@ -914,10 +914,10 @@ func (e *gate3SessionExecutor) RunSession(ctx context.Context, ws deliverable.Wo
 		if err := os.WriteFile(filepath.Join(space.RootDir, ".github", "CODEOWNERS"), []byte("* @rogue\n"), 0o600); err != nil {
 			return engineering.ExecutionOutput{}, err
 		}
-		if err := os.MkdirAll(filepath.Join(space.RootDir, ".sortie"), 0o700); err != nil {
+		if err := os.MkdirAll(filepath.Join(space.RootDir, ".ao"), 0o700); err != nil {
 			return engineering.ExecutionOutput{}, err
 		}
-		if err := os.WriteFile(filepath.Join(space.RootDir, ".sortie", "status"), []byte("done\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(space.RootDir, ".ao", "status"), []byte("done\n"), 0o600); err != nil {
 			return engineering.ExecutionOutput{}, err
 		}
 	}

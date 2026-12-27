@@ -77,7 +77,7 @@ func TestClientCertificate(t *testing.T) {
 
 	seen := make(chan string, 4)
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		seen <- r.TLS.PeerCertificates[0].Subject.CommonName + " " + r.Header.Get(protocol.ProtocolHeader) + " " + r.Header.Get("X-Sortie-Worker-Identity")
+		seen <- r.TLS.PeerCertificates[0].Subject.CommonName + " " + r.Header.Get(protocol.ProtocolHeader) + " " + r.Header.Get("X-AO-Worker-Identity")
 		_, _ = w.Write([]byte(`{"heartbeat_ms":1000,"lease_ms":3000}`))
 	}))
 	pair, err := tls.X509KeyPair(srvCert, srvKey)
@@ -94,7 +94,7 @@ func TestClientCertificate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	c := &Client{BaseURL: srv.URL, WorkerID: "worker-gpu-1", IdentityHeader: "X-Sortie-Worker-Identity", HTTP: HTTPClient(cfg)}
+	c := &Client{BaseURL: srv.URL, WorkerID: "worker-gpu-1", IdentityHeader: "X-AO-Worker-Identity", HTTP: HTTPClient(cfg)}
 	tm, err := c.CheckIn(context.Background(), protocol.Declaration{})
 	if err != nil {
 		t.Fatal(err)
@@ -126,7 +126,7 @@ func TestAnswers(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	c := &Client{BaseURL: srv.URL, WorkerID: "w", IdentityHeader: "X-Sortie-Worker-Identity", HTTP: HTTPClient(nil)}
+	c := &Client{BaseURL: srv.URL, WorkerID: "w", IdentityHeader: "X-AO-Worker-Identity", HTTP: HTTPClient(nil)}
 	ctx := context.Background()
 	if _, err := c.Poll(ctx); !errors.Is(err, ErrNotCheckedIn) {
 		t.Errorf("poll 409 = %v", err)
@@ -159,7 +159,7 @@ func TestJobGoneAnswers(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	c := &Client{BaseURL: srv.URL, WorkerID: "w", IdentityHeader: "X-Sortie-Worker-Identity", HTTP: HTTPClient(nil)}
+	c := &Client{BaseURL: srv.URL, WorkerID: "w", IdentityHeader: "X-AO-Worker-Identity", HTTP: HTTPClient(nil)}
 	ctx := context.Background()
 	_, err := c.Heartbeat(ctx, "ONS-19", 1, protocol.Beat{})
 	var se *StatusError

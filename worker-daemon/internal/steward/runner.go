@@ -244,21 +244,6 @@ func ParseWorkflowsYAML(raw []byte) (WorkflowsFileConfig, error) {
 				return WorkflowsFileConfig{}, err
 			}
 			cfg.ControlPlane = ep
-		case "sortie":
-			// Deprecated alias for control_plane preserved while deploy manifests migrate.
-			ep, err := decodeEndpointYAML(node, "sortie")
-			if err != nil {
-				return WorkflowsFileConfig{}, err
-			}
-			if cfg.ControlPlane.URL == "" {
-				cfg.ControlPlane.URL = ep.URL
-			}
-			if cfg.ControlPlane.TokenFile == "" {
-				cfg.ControlPlane.TokenFile = ep.TokenFile
-			}
-			if cfg.ControlPlane.Timeout == 0 {
-				cfg.ControlPlane.Timeout = ep.Timeout
-			}
 		case "inbox":
 			ep, err := decodeEndpointYAML(node, "inbox")
 			if err != nil {

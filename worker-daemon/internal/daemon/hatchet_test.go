@@ -237,59 +237,7 @@ func hatchetConfig(e *hatchetEngine, dir string) map[string]any {
 }
 
 // TestDaemonLeavesSortiePollingAloneWhenHatchetIsUnset starts a daemon whose
-// configuration names no Hatchet and explicitly enables legacy Sortie polling:
-// it builds no Hatchet runtime, and its Sortie check-in runs as opted in.
-func TestDaemonLeavesSortiePollingAloneWhenHatchetIsUnset(t *testing.T) {
-	t.Parallel()
-	fake := fakecp.New()
-	t.Cleanup(fake.Close)
-	cfg := parseConfig(t, map[string]any{
-		"worker_id":             "worker-legacy",
-		"control_plane":         map[string]any{"url": fake.URL()},
-		"run_slots":             1,
-		"reserve":               map[string]any{"mem_gib": 16},
-		"floor":                 map[string]any{"disk_gib": 10},
-		"state_dir":             t.TempDir(),
-		"deploy_env":            "dev",
-		"smolvm":                map[string]any{"packs": map[string]string{"ghcr.io/example/agent:1": "/packs/agent.smolmachine"}},
-		"enable_sortie_polling": true,
-	})
-	var built int
-	d, err := New(Options{
-		Config:  cfg,
-		Probe:   &fakeProbe{s: hostinfo.Snapshot{OS: "linux", Arch: "amd64", CPUs: 8, MemAvailableGiB: 40, DiskAvailableGiB: 200}},
-		Backend: &fakemachine.Backend{Dir: t.TempDir()},
-		Log:     quietLog(),
-		HatchetRuntimeFactory: func(config.Config) (*HatchetRuntime, error) {
-			built++
-			return nil, nil
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- d.Run(ctx) }()
-	defer func() {
-		cancel()
-		if err := <-done; err != nil {
-			t.Errorf("Run: %v", err)
-		}
-	}()
-	waitFor(t, "the Sortie check-in", func() bool { return fake.Count("checkin", "", 0) > 0 })
-	if built != 0 {
-		t.Fatal("a daemon without Hatchet builds no Hatchet runtime")
-	}
-	if d.HatchetRuntime() != nil {
-		t.Fatal("a daemon without Hatchet has no Hatchet worker")
-	}
-	if err := ctx.Err(); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// TestDaemonDisablesSortiePollingByDefaultWithHatchet proves that default
+// TestDaemonRunsHatchetOnlyWithZeroControlPlanePolling proves that default
 // worker-daemon mode runs Hatchet as the single orchestrator and issues zero
 // legacy Sortie /api/v1/workers/checkin or /api/v1/workers/poll calls.
 func TestDaemonDisablesSortiePollingByDefaultWithHatchet(t *testing.T) {
@@ -316,9 +264,6 @@ func TestDaemonDisablesSortiePollingByDefaultWithHatchet(t *testing.T) {
 		"hatchet":    map[string]any{"url": "https://" + engine.addr, "token_file": engine.tokenFile, "tenant_id": "tenant-prod", "sticky": true},
 	}
 	cfg := parseConfig(t, doc)
-	if cfg.EnableSortiePolling {
-		t.Fatal("default config unexpectedly enabled legacy Sortie polling")
-	}
 	mtlsCfg, err := New(Options{
 		Config:  parseConfig(t, hatchetConfig(engine, t.TempDir())),
 		Probe:   &fakeProbe{s: hostinfo.Snapshot{OS: "linux", Arch: "amd64", CPUs: 8, MemAvailableGiB: 40, DiskAvailableGiB: 200}},

@@ -1,5 +1,5 @@
 // Package stdio is the framed stream of the stdio flow, as the control plane serves
-// it: an HTTP/1.1 request upgraded to sortie-stdio/1, then frames both
+// it: an HTTP/1.1 request upgraded to ao-stdio/1, then frames both
 // ways. A frame is one type byte, a four-byte big-endian payload length
 // of at most 1 MiB, and the payload. The control plane sends I (the
 // agent's standard input) and C (input closed); the worker sends O
@@ -7,17 +7,17 @@
 // its exit status as a four-byte big-endian signed integer). A stream
 // that ends before X is broken.
 //
-// On sortie-stdio/2 the control plane also sends S (no payload) between
+// On ao-stdio/2 the control plane also sends S (no payload) between
 // the agent's turns, and the worker answers F: a JSON object of the
-// agent's .sortie files as they are, by file name, base64-encoded.
+// agent's .ao files as they are, by file name, base64-encoded.
 //
-// On sortie-stdio/3 the control plane also sends W (no payload) between
+// On ao-stdio/3 the control plane also sends W (no payload) between
 // turns, and the worker answers P: a JSON protocol.WorkspaceState
 // snapshot of /workspace inside the machine. The worker asks for
-// sortie-stdio/3 first and falls back cleanly on HTTP 426 (or HTTP 403
+// ao-stdio/3 first and falls back cleanly on HTTP 426 (or HTTP 403
 // from a reverse proxy such as Pomerium/Envoy whose allow_upgrades list
-// does not yet include the newer token) to sortie-stdio/2 and then
-// sortie-stdio/1.
+// does not yet include the newer token) to ao-stdio/2 and then
+// ao-stdio/1.
 package stdio
 
 import (
@@ -36,15 +36,15 @@ import (
 )
 
 // Protocol is the Upgrade token of the stdio flow.
-const Protocol = "sortie-stdio/1"
+const Protocol = "ao-stdio/1"
 
 // ProtocolFiles is the Upgrade token of the stdio flow with the S and F
 // frames.
-const ProtocolFiles = "sortie-stdio/2"
+const ProtocolFiles = "ao-stdio/2"
 
 // ProtocolWorkspace is the Upgrade token of the stdio flow with the S/F
-// (.sortie files) and W/P (workspace state probe) frames.
-const ProtocolWorkspace = "sortie-stdio/3"
+// (.ao files) and W/P (workspace state probe) frames.
+const ProtocolWorkspace = "ao-stdio/3"
 
 // Frame types.
 const (
@@ -53,11 +53,11 @@ const (
 	Stdout      byte = 'O'
 	Stderr      byte = 'E'
 	Exit        byte = 'X'
-	// SortieFilesRequest and SortieFiles are sortie-stdio/2+'s request for
-	// the agent's .sortie files and its answer.
-	SortieFilesRequest byte = 'S'
-	SortieFiles        byte = 'F'
-	// WorkspaceProbeRequest and WorkspaceProbe are sortie-stdio/3's
+	// ControlFilesRequest and ControlFiles are ao-stdio/2+'s request for
+	// the agent's .ao files and its answer.
+	ControlFilesRequest byte = 'S'
+	ControlFiles        byte = 'F'
+	// WorkspaceProbeRequest and WorkspaceProbe are ao-stdio/3's
 	// request for a lightweight /workspace state snapshot and its JSON
 	// protocol.WorkspaceState answer.
 	WorkspaceProbeRequest byte = 'W'
@@ -154,10 +154,10 @@ func (c *Conn) Protocol() string {
 	return c.protocol
 }
 
-// Files reports whether the stream speaks sortie-stdio/2 or newer (S/F frames).
+// Files reports whether the stream speaks ao-stdio/2 or newer (S/F frames).
 func (c *Conn) Files() bool { return c.files }
 
-// WorkspaceProbe reports whether the stream speaks sortie-stdio/3 (W/P frames).
+// WorkspaceProbe reports whether the stream speaks ao-stdio/3 (W/P frames).
 func (c *Conn) WorkspaceProbe() bool { return c.workspace }
 
 // Close closes the stream.
@@ -195,10 +195,10 @@ func (e *RefusedError) Error() string {
 
 // Dial opens the stream at rawURL (http or https) with header added to
 // the request. tlsConfig, when not nil, configures an https connection.
-// It asks for sortie-stdio/3 first and falls back cleanly on HTTP 426
+// It asks for ao-stdio/3 first and falls back cleanly on HTTP 426
 // (or HTTP 403 when a reverse proxy such as Pomerium/Envoy disallows an
 // upgrade token not yet listed in its route's allow_upgrades) to
-// sortie-stdio/2 and then sortie-stdio/1. A worker that is forbidden on
+// ao-stdio/2 and then ao-stdio/1. A worker that is forbidden on
 // every token still receives the HTTP 403 refusal.
 func Dial(ctx context.Context, rawURL string, header http.Header, tlsConfig *tls.Config) (*Conn, error) {
 	var lastErr error

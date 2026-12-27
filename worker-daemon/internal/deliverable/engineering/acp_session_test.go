@@ -309,7 +309,7 @@ func TestACPGatewayExecutorTunnelAndHTTPEndToEnd(t *testing.T) {
 				if err := callSandboxWrite(client, endpointURL, sandboxToken, "../escape.txt", "nope"); err == nil {
 					t.Error("expected workspace escape write to fail")
 				}
-				if err := callSandboxWrite(client, endpointURL, sandboxToken, ".sortie/status", "done\n"); err != nil {
+				if err := callSandboxWrite(client, endpointURL, sandboxToken, ".ao/status", "done\n"); err != nil {
 					t.Errorf("write status: %v", err)
 				}
 				return []string{"wrote feature.txt"}, ""
@@ -378,7 +378,7 @@ func TestACPGatewayExecutorQuotaFallbackAndCommandReplay(t *testing.T) {
 		}
 
 		// Fake fallback ACP executable reading initialize -> session/new -> session/prompt
-		// over stdin and writing completed.txt + .sortie/status in the same workspace.
+		// over stdin and writing completed.txt + .ao/status in the same workspace.
 		fbScript := filepath.Join(t.TempDir(), "fake-agent-acp")
 		writeFile(t, fbScript, `#!/bin/sh
 set -eu
@@ -388,8 +388,8 @@ while IFS= read -r line; do
     *'"session/new"'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"opencode-fb-1"}}' ;;
     *'"session/prompt"'*)
       echo "continued in opencode fallback" > after-fallback.txt
-      mkdir -p .sortie
-      echo "done" > .sortie/status
+      mkdir -p .ao
+      echo "done" > .ao/status
       printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}'
       exit 0 ;;
   esac
@@ -537,8 +537,8 @@ func TestACPGatewayExecutorIsolatedSandboxHydratesAndSyncsWorkspace(t *testing.T
 			if err := callSandboxWrite(client, endpointURL, sandboxToken, "sandbox-feature.txt", "from isolated gvisor pod\n"); err != nil {
 				t.Errorf("write_file sandbox-feature.txt: %v", err)
 			}
-			if err := callSandboxWrite(client, endpointURL, sandboxToken, ".sortie/status", "done\n"); err != nil {
-				t.Errorf("write_file .sortie/status: %v", err)
+			if err := callSandboxWrite(client, endpointURL, sandboxToken, ".ao/status", "done\n"); err != nil {
+				t.Errorf("write_file .ao/status: %v", err)
 			}
 			return []string{"wrote sandbox-feature.txt"}, ""
 		}
@@ -565,8 +565,8 @@ func TestACPGatewayExecutorIsolatedSandboxHydratesAndSyncsWorkspace(t *testing.T
 		if err != nil || string(got) != "from isolated gvisor pod\n" {
 			t.Fatalf("synced host file = %q, err=%v", got, err)
 		}
-		if tracked := strings.TrimSpace(git(t, space.RootDir, "ls-files", ".sortie/status")); tracked != "" {
-			t.Fatalf(".sortie/status must not be tracked in git, got %q", tracked)
+		if tracked := strings.TrimSpace(git(t, space.RootDir, "ls-files", ".ao/status")); tracked != "" {
+			t.Fatalf(".ao/status must not be tracked in git, got %q", tracked)
 		}
 		diff, err := InspectLocalGitDiff(context.Background(), "", space.RootDir, baseSHA, out.HeadSHA, defaultMaxPRPatchBytes)
 		if err != nil {
@@ -639,7 +639,7 @@ func TestACPGatewayExecutorForwardsSubagentProviderModelAndDelegation(t *testing
 		t.Run(tc.name, func(t *testing.T) {
 			gw := startFakeEngGateway(t, "test-control-token")
 			gw.onPrompt = func(t *testing.T, client *http.Client, endpointURL, sandboxToken string) ([]string, string) {
-				if err := callSandboxWrite(client, endpointURL, sandboxToken, ".sortie/status", "done\n"); err != nil {
+				if err := callSandboxWrite(client, endpointURL, sandboxToken, ".ao/status", "done\n"); err != nil {
 					t.Errorf("write status: %v", err)
 				}
 				return []string{"subagent completed on " + tc.provider}, ""

@@ -123,8 +123,8 @@ func TestStdio3NegotiationAndFallbackInDaemon(t *testing.T) {
 		h.fake.StdioMaxProtocol = stdio.ProtocolFiles
 		script := `
 read line
-mkdir -p .sortie
-printf '{"title":"s2","body":"ok"}' > .sortie/pr.json
+mkdir -p .ao
+printf '{"title":"s2","body":"ok"}' > .ao/pr.json
 echo "ready-for-s"
 cat >/dev/null
 `
@@ -136,7 +136,7 @@ cat >/dev/null
 		if got := h.fake.StdioProtocol("ONS-S2", 1); got != stdio.ProtocolFiles {
 			t.Errorf("negotiated protocol = %q, want %q", got, stdio.ProtocolFiles)
 		}
-		files, ok := h.fake.SortieFiles("ONS-S2", 1)
+		files, ok := h.fake.ControlFiles("ONS-S2", 1)
 		if !ok || string(files["pr.json"]) != `{"title":"s2","body":"ok"}` {
 			t.Errorf("sortie files = %q (%v), want pr.json over sortie-stdio/2", files, ok)
 		}
@@ -160,7 +160,7 @@ func TestBetweenTurnWorkspaceProbeOverStdio3(t *testing.T) {
 	t.Parallel()
 	h := newHarness(t, defaults())
 	// Create > MaxWorkspaceProbeCommits commits, > MaxWorkspaceProbeFiles
-	// untracked files, a dirty tracked file, and .sortie/{pr.json,criteria.json}
+	// untracked files, a dirty tracked file, and .ao/{pr.json,criteria.json}
 	// (no status), then wait for a second stdin turn to prove W/P does not
 	// block agent stdin.
 	script := `
@@ -172,12 +172,12 @@ for i in $(seq 1 18); do
 	git -c user.name=agent -c user.email=agent@example.invalid commit -q -m "feat: commit number ${i}"
 done
 echo "dirty edit" >> README.md
-mkdir -p untracked_many .sortie
+mkdir -p untracked_many .ao
 for i in $(seq 1 70); do
 	printf "u %d\n" "$i" > "untracked_many/u_$(printf '%03d' "$i").txt"
 done
-printf '{"title":"probe","body":"ok"}' > .sortie/pr.json
-printf '{"criteria":[]}' > .sortie/criteria.json
+printf '{"title":"probe","body":"ok"}' > .ao/pr.json
+printf '{"criteria":[]}' > .ao/criteria.json
 echo "turn-1-done"
 read second_turn
 echo "got-second:$second_turn"
@@ -224,7 +224,7 @@ echo "got-second:$second_turn"
 		t.Errorf("len(UntrackedFiles) = %d, want bounded %d", len(ws.UntrackedFiles), protocol.MaxWorkspaceProbeFiles)
 	}
 	for _, p := range append(slices.Clone(ws.DirtyFiles), ws.UntrackedFiles...) {
-		if strings.HasPrefix(p, ".git") || strings.HasPrefix(p, ".sortie") {
+		if strings.HasPrefix(p, ".git") || strings.HasPrefix(p, ".ao") {
 			t.Errorf("control path %q leaked into workspace probe file list", p)
 		}
 	}
@@ -254,13 +254,13 @@ func TestWIPPreservationOnTimeoutExclusionsIndexSafetyAndGitApply(t *testing.T) 
 	// Agent modifies README.md, creates untracked files (including nested dir
 	// with spaces), stages one file (so we prove .git/index is NOT mutated),
 	// writes binaries + standard build artifacts + configured WIPExclude file +
-	// .sortie files, prints the .git/index SHA-256, and sleeps past
+	// .ao files, prints the .git/index SHA-256, and sleeps past
 	// StallTimeoutMS.
 	script := `
 set -eu
 read line
 echo "wip change to readme" >> README.md
-mkdir -p "pkg/sub dir" node_modules/leftpad dist build generated .sortie
+mkdir -p "pkg/sub dir" node_modules/leftpad dist build generated .ao
 printf "package sub\n\nconst Answer = 42\n" > "pkg/sub dir/answer.go"
 printf "staged content\n" > staged.txt
 git add staged.txt
@@ -270,7 +270,7 @@ printf "console.log('dist');\n" > dist/bundle.js
 printf "build output\n" > build/artifact.txt
 printf "object bytes\n" > main.o
 printf "// Code generated.\npackage gen\n" > generated/schema.gen.go
-printf "should never enter patch\n" > .sortie/notes.txt
+printf "should never enter patch\n" > .ao/notes.txt
 sha256sum .git/index | awk '{print "INDEX_SHA=" $1}'
 sleep 60
 `
@@ -331,7 +331,7 @@ sleep 60
 	}
 
 	// Prove the captured WIP patch applies cleanly onto a fresh checkout and
-	// excludes .git/, .sortie/, binaries, standard build artifacts, and
+	// excludes .git/, .ao/, binaries, standard build artifacts, and
 	// configured WIPExclude artifacts.
 	appliedDir := applyWIPPatchToBundle(t, seed, res.Bundle, res.WIPPatch, "sortie/ONS-TIMEOUT")
 	readme, err := os.ReadFile(filepath.Join(appliedDir, "README.md"))
@@ -353,7 +353,7 @@ sleep 60
 		"build/artifact.txt",
 		"main.o",
 		"generated/schema.gen.go",
-		".sortie/notes.txt",
+		".ao/notes.txt",
 	} {
 		if _, err := os.Stat(filepath.Join(appliedDir, excluded)); !os.IsNotExist(err) {
 			t.Errorf("excluded path %q appeared in applied WIP tree", excluded)
@@ -451,8 +451,8 @@ exit 2
 		}
 	})
 
-	// Prove SORTIE_WIP_EXCLUDE env var and tracked binary changes are also excluded cleanly.
-	t.Run("SORTIE_WIP_EXCLUDE env and tracked binary modification excluded", func(t *testing.T) {
+	// Prove AO_WIP_EXCLUDE env var and tracked binary changes are also excluded cleanly.
+	t.Run("AO_WIP_EXCLUDE env and tracked binary modification excluded", func(t *testing.T) {
 		h := newHarness(t, defaults())
 		seed := seedBundle(t, "sortie/ONS-BIN")
 		script := `
@@ -468,7 +468,7 @@ printf "keep me\n" > real_work.go
 `
 		offerShellJob(t, h, "ONS-BIN", script, func(j *fakecp.Job) {
 			j.Seed = seed
-			j.Run.Env["SORTIE_WIP_EXCLUDE"] = "**/*.gen.go"
+			j.Run.Env["AO_WIP_EXCLUDE"] = "**/*.gen.go"
 		})
 		h.waitFor("report", 20*time.Second, func() bool { return h.fake.Count("report", "ONS-BIN", 1) > 0 })
 
@@ -557,8 +557,8 @@ func TestWIPCleanTreeNoOpAndNormalCommitSuccessUnchanged(t *testing.T) {
 		script := `
 set -eu
 read line
-mkdir -p .sortie
-printf "no-change-needed\nalready satisfied\n" > .sortie/status
+mkdir -p .ao
+printf "no-change-needed\nalready satisfied\n" > .ao/status
 `
 		offerShellJob(t, h, "ONS-CLEAN0", script, nil)
 		h.waitFor("report", 20*time.Second, func() bool { return h.fake.Count("report", "ONS-CLEAN0", 1) > 0 })
@@ -607,8 +607,8 @@ read line
 printf "done\n" > feature.go
 git add feature.go
 git -c user.name=agent -c user.email=agent@example.invalid commit -q -m "feat: implement feature"
-mkdir -p .sortie
-printf '{"title":"feat","body":"done"}' > .sortie/pr.json
+mkdir -p .ao
+printf '{"title":"feat","body":"done"}' > .ao/pr.json
 `
 		offerShellJob(t, h, "ONS-OK", script, nil)
 		h.waitFor("report", 20*time.Second, func() bool { return h.fake.Count("report", "ONS-OK", 1) > 0 })
@@ -638,8 +638,8 @@ func TestWIPPatchHTTP400FallbackForOlderControlPlane(t *testing.T) {
 set -eu
 read line
 printf "uncommitted edits\n" > wip.go
-mkdir -p .sortie
-printf '{"title":"wip","body":"not committed"}' > .sortie/pr.json
+mkdir -p .ao
+printf '{"title":"wip","body":"not committed"}' > .ao/pr.json
 `
 	offerShellJob(t, h, "ONS-OLDCP", script, nil)
 	h.waitFor("report", 20*time.Second, func() bool { return h.fake.Count("report", "ONS-OLDCP", 1) > 0 })

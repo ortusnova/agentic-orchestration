@@ -658,11 +658,11 @@ type SandboxTunnelDialOptions struct {
 	// bearer token; empty selects sandbox, sandbox-tunnel, or acp.
 	Flow string
 	// TunnelURL optionally overrides the gateway base or tunnel URL (used
-	// when --acp-gateway-url is passed by a frozen Sortie workflow).
+	// when --acp-gateway-url is passed by a workflow).
 	TunnelURL string
 	// AllowEgressFallback admits the job's egress flow token (and derived
 	// /acp-tunnel URL on Pomerium when TunnelURL and SandboxFlow are empty)
-	// when frozen Sortie omits an explicit sandbox flow.
+	// when a workflow omits an explicit sandbox flow.
 	AllowEgressFallback bool
 	// DispatchID binds the reverse tunnel to one control-plane dispatch.
 	DispatchID string
@@ -677,7 +677,7 @@ type SandboxTunnelDialOptions struct {
 
 // DialSandboxTunnel opens the job's outbound Pomerium mTLS reverse tunnel
 // (Upgrade: ortus-sandbox-tunnel/1) authenticated with the job's flow token,
-// X-Sortie-Dispatch-ID, X-Ortus-Dispatch-ID, and X-Ortus-Sandbox-Token.
+// X-AO-Dispatch-ID, X-Ortus-Dispatch-ID, and X-Ortus-Sandbox-Token.
 func (j *Job) DialSandboxTunnel(ctx context.Context, opts SandboxTunnelDialOptions) (*TunnelMux, error) {
 	if strings.TrimSpace(opts.DispatchID) == "" {
 		return nil, errors.New("flows: sandbox tunnel: dispatch_id is required")

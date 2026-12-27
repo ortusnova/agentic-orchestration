@@ -527,9 +527,9 @@ func TestSandboxTunnelOutboundMTLSAndMultiplexedWorkspaceMCP(t *testing.T) {
 
 	// Write .sortie files and commit via sandboxmcp run_command.
 	for path, data := range map[string]string{
-		".sortie/pr.json":       `{"title":"Tunnel work","body":"Done over reverse tunnel."}`,
-		".sortie/status":        "needs-human-review\ncheck tunnel",
-		".sortie/criteria.json": `{"criteria":[{"id":"c1","pass":true}]}`,
+		".ao/pr.json":       `{"title":"Tunnel work","body":"Done over reverse tunnel."}`,
+		".ao/status":        "needs-human-review\ncheck tunnel",
+		".ao/criteria.json": `{"criteria":[{"id":"c1","pass":true}]}`,
 	} {
 		st, resp := gw.callSandboxTool(t, entry, entry.sandboxToken, "write_file", map[string]any{"path": path, "content": data})
 		if st != http.StatusOK || resp.Error != nil || resp.Result.IsError {
@@ -547,60 +547,60 @@ func TestSandboxTunnelOutboundMTLSAndMultiplexedWorkspaceMCP(t *testing.T) {
 	{
 		cli := gw.clientFor(entry)
 		// Unauthorized without sandbox_token.
-		unauthReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://sandboxmcp.tunnel/sortie-mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+		unauthReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://sandboxmcp.tunnel/ao-mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
 		unauthResp, err := cli.Do(unauthReq)
 		if err != nil {
-			t.Fatalf("unauth /sortie-mcp: %v", err)
+			t.Fatalf("unauth /ao-mcp: %v", err)
 		}
 		_ = unauthResp.Body.Close()
 		if unauthResp.StatusCode != http.StatusUnauthorized {
-			t.Fatalf("unauth /sortie-mcp status = %d, want 401", unauthResp.StatusCode)
+			t.Fatalf("unauth /ao-mcp status = %d, want 401", unauthResp.StatusCode)
 		}
-		// Path traversal and browser Origin on /sortie-mcp must be rejected.
-		travReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://sandboxmcp.tunnel/sortie-mcp/..%2fsecret", strings.NewReader(`{}`))
+		// Path traversal and browser Origin on /ao-mcp must be rejected.
+		travReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://sandboxmcp.tunnel/ao-mcp/..%2fsecret", strings.NewReader(`{}`))
 		travReq.Header.Set("Authorization", "Bearer "+entry.sandboxToken)
 		travResp, err := cli.Do(travReq)
 		if err != nil {
-			t.Fatalf("traversal /sortie-mcp: %v", err)
+			t.Fatalf("traversal /ao-mcp: %v", err)
 		}
 		_ = travResp.Body.Close()
 		if travResp.StatusCode != http.StatusNotFound {
-			t.Fatalf("traversal /sortie-mcp status = %d, want 404", travResp.StatusCode)
+			t.Fatalf("traversal /ao-mcp status = %d, want 404", travResp.StatusCode)
 		}
-		origReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://sandboxmcp.tunnel/sortie-mcp", strings.NewReader(`{}`))
+		origReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://sandboxmcp.tunnel/ao-mcp", strings.NewReader(`{}`))
 		origReq.Header.Set("Authorization", "Bearer "+entry.sandboxToken)
 		origReq.Header.Set("Origin", "https://evil.example")
 		origResp, err := cli.Do(origReq)
 		if err != nil {
-			t.Fatalf("origin /sortie-mcp: %v", err)
+			t.Fatalf("origin /ao-mcp: %v", err)
 		}
 		_ = origResp.Body.Close()
 		if origResp.StatusCode != http.StatusForbidden {
-			t.Fatalf("origin /sortie-mcp status = %d, want 403", origResp.StatusCode)
+			t.Fatalf("origin /ao-mcp status = %d, want 403", origResp.StatusCode)
 		}
 		// Authorized with sandbox_token forwards to fakecp's mcp flow with job mcp token.
-		authReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://sandboxmcp.tunnel/sortie-mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sortie_status"}}`))
+		authReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://sandboxmcp.tunnel/ao-mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sortie_status"}}`))
 		authReq.Header.Set("Authorization", "Bearer "+entry.sandboxToken)
 		authReq.Header.Set("Content-Type", "application/json")
 		authResp, err := cli.Do(authReq)
 		if err != nil {
-			t.Fatalf("auth /sortie-mcp: %v", err)
+			t.Fatalf("auth /ao-mcp: %v", err)
 		}
 		mcpBody, _ := io.ReadAll(authResp.Body)
 		_ = authResp.Body.Close()
 		if authResp.StatusCode != http.StatusOK || !bytes.Contains(mcpBody, []byte("tool ok")) {
-			t.Fatalf("forwarded /sortie-mcp = %d %s, want 200 tool ok", authResp.StatusCode, mcpBody)
+			t.Fatalf("forwarded /ao-mcp = %d %s, want 200 tool ok", authResp.StatusCode, mcpBody)
 		}
 	}
 
 	// Verify sortie-stdio/2 S/F snapshot between turns.
-	if err := h.fake.RequestSortieFiles("ONS-7", 1); err != nil {
+	if err := h.fake.RequestControlFiles("ONS-7", 1); err != nil {
 		t.Fatalf("RequestSortieFiles: %v", err)
 	}
 	var snap map[string][]byte
 	h.waitFor("S/F sortie files snapshot", 10*time.Second, func() bool {
 		var ok bool
-		snap, ok = h.fake.SortieFiles("ONS-7", 1)
+		snap, ok = h.fake.ControlFiles("ONS-7", 1)
 		return ok
 	})
 	if !strings.Contains(string(snap["pr.json"]), "Tunnel work") ||
@@ -1407,19 +1407,19 @@ func TestSandboxTunnelFrozenSortieFlagAndFallback(t *testing.T) {
 			entry = gw.active(key)
 			return entry != nil
 		})
-		// Default forwardMCP when run.SandboxTunnel == nil routes /sortie-mcp.
+		// Default forwardMCP when run.SandboxTunnel == nil routes /ao-mcp.
 		cli := gw.clientFor(entry)
-		authReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://sandboxmcp.tunnel/sortie-mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sortie_status"}}`))
+		authReq, _ := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://sandboxmcp.tunnel/ao-mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sortie_status"}}`))
 		authReq.Header.Set("Authorization", "Bearer "+entry.sandboxToken)
 		authReq.Header.Set("Content-Type", "application/json")
 		authResp, err := cli.Do(authReq)
 		if err != nil {
-			t.Fatalf("/sortie-mcp: %v", err)
+			t.Fatalf("/ao-mcp: %v", err)
 		}
 		mcpBody, _ := io.ReadAll(authResp.Body)
 		_ = authResp.Body.Close()
 		if authResp.StatusCode != http.StatusOK || !bytes.Contains(mcpBody, []byte("tool ok")) {
-			t.Fatalf("forwarded /sortie-mcp = %d %s, want 200 tool ok", authResp.StatusCode, mcpBody)
+			t.Fatalf("forwarded /ao-mcp = %d %s, want 200 tool ok", authResp.StatusCode, mcpBody)
 		}
 
 		if err := h.fake.CloseStdioInput("ONS-7", 1); err != nil {

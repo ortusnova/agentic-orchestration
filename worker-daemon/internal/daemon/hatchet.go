@@ -710,7 +710,7 @@ func HatchetConfigured(cfg config.Config, stat func(string) (os.FileInfo, error)
 // MachineFactory bound to the configured smolvm or k8s-sandbox backend,
 // pkg/workclass resolver, GatewayAdversarialReviewer, egress-routed GitHub SCM
 // and PRDiffInspector (zero host-local /etc/worker-daemon/github-token),
-// neutral REST CIGate (zero gh CLI shelling or sortie-* git notes), real
+// neutral REST CIGate (zero gh CLI shelling or legacy git notes), real
 // interactive SandboxLeaser/ACPBrokerStarter/ControlPlaneCallbacks, and
 // workspace.WebDAVProvider (files://). It returns nil, nil when cfg names no
 // Hatchet.

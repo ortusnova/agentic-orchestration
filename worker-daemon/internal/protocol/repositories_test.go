@@ -89,7 +89,7 @@ func TestResolveRepositoriesRejectsTraversalAndInvalidSpecs(t *testing.T) {
 		"abs outside":      {{Repo: "ortusnova/homelab", Access: protocol.RepoAccessRead, Mount: "/etc/passwd"}},
 		"abs prefix trick": {{Repo: "ortusnova/homelab", Access: protocol.RepoAccessRead, Mount: "/workspace2/homelab"}},
 		"reserved .git":    {{Repo: "ortusnova/homelab", Access: protocol.RepoAccessRead, Mount: ".git/hooks"}},
-		"reserved .sortie": {{Repo: "ortusnova/homelab", Access: protocol.RepoAccessRead, Mount: ".sortie/sub"}},
+		"reserved .ao":     {{Repo: "ortusnova/homelab", Access: protocol.RepoAccessRead, Mount: ".ao/sub"}},
 		"colon in mount":   {{Repo: "ortusnova/homelab", Access: protocol.RepoAccessRead, Mount: ".repos/a:ro"}},
 		"backslash mount":  {{Repo: "ortusnova/homelab", Access: protocol.RepoAccessRead, Mount: `.repos\..\etc`}},
 		"invalid access":   {{Repo: "ortusnova/homelab", Access: "admin"}},

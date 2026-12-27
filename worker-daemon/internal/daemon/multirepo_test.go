@@ -146,8 +146,8 @@ fi
 # 4. Run real homelab.fleet_check & lib/fleet-baseline validation against mounted sibling tree.
 result="$(sh "$HOMELAB_DIR/homelab/fleet_check.sh" "$HOMELAB_DIR")"
 printf '%s\n' "$result" > estate-verified.txt
-mkdir -p .sortie
-printf '{"title":"Verified estate","body":"Checked against homelab."}\n' > .sortie/pr.json
+mkdir -p .ao
+printf '{"title":"Verified estate","body":"Checked against homelab."}\n' > .ao/pr.json
 git add -A
 git -c user.name=agent -c user.email=agent@example.invalid commit -q -m "verify estate against homelab"
 printf 'verified:%s\n' "$result"
@@ -317,8 +317,7 @@ func TestMultiRepoK8sSandboxEndToEndWithFakeK8sAPI(t *testing.T) {
 		"control_plane": {"url": %q},
 		"reserve": {"mem_gib": 4},
 		"floor": {"disk_gib": 10},
-		"state_dir": %q,
-		"enable_sortie_polling": true
+		"state_dir": %q
 	}`, fakeCP.URL(), state)))
 	if err != nil {
 		t.Fatal(err)
@@ -351,7 +350,7 @@ func TestMultiRepoK8sSandboxEndToEndWithFakeK8sAPI(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { defer close(done); _ = d.Run(ctx) }()
+	go func() { defer close(done); _ = d.RunWorkerAPIForTest(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
 
 	homelabSeed := seedBundleWithFiles(t, "main", map[string]string{
@@ -372,8 +371,8 @@ if [ "$(id -u)" -ne 0 ] && (echo "x" >> "$HOMELAB_DIR/lib/fleet-baseline/policy.
 fi
 out="$(sh "$HOMELAB_DIR/homelab/fleet_check.sh" "$HOMELAB_DIR")"
 printf '%s\n' "$out" > k8s-verified.txt
-mkdir -p .sortie
-printf '{"title":"K8s multi-repo","body":"Verified."}\n' > .sortie/pr.json
+mkdir -p .ao
+printf '{"title":"K8s multi-repo","body":"Verified."}\n' > .ao/pr.json
 git add -A
 git -c user.name=agent -c user.email=agent@example.invalid commit -q -m "k8s multi-repo verification"
 `,
@@ -531,7 +530,7 @@ func TestMultiRepoTraversalRejectedBeforeMachineStart(t *testing.T) {
 		"/workspace/../etc",
 		"/etc/passwd",
 		".git/hooks",
-		".sortie/evil",
+		".ao/evil",
 	}
 	for i, mount := range badMounts {
 		jobID := fmt.Sprintf("ONS-TRAV-%d", i)
@@ -736,8 +735,7 @@ func TestMultiRepoCleanTeardownOnCancellation(t *testing.T) {
 		"control_plane": {"url": %q},
 		"reserve": {"mem_gib": 4},
 		"floor": {"disk_gib": 10},
-		"state_dir": %q,
-		"enable_sortie_polling": true
+		"state_dir": %q
 	}`, fakeCP.URL(), state)))
 	if err != nil {
 		t.Fatal(err)
@@ -763,7 +761,7 @@ func TestMultiRepoCleanTeardownOnCancellation(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { defer close(done); _ = d.Run(ctx) }()
+	go func() { defer close(done); _ = d.RunWorkerAPIForTest(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
 
 	homelabSeed := seedBundleWithFiles(t, "main", map[string]string{"baseline.txt": "ok\n"})

@@ -243,7 +243,7 @@ func isReadOnlyMCPEndpoint(rawURL string) bool {
 	return strings.Contains(strings.TrimSpace(rawURL), "/mcp/ro/")
 }
 
-const defaultWorkerIdentityHeader = "X-Sortie-Worker-Identity"
+const defaultWorkerIdentityHeader = "X-AO-Worker-Identity"
 
 func callJSONRPCMCPTool(ctx context.Context, client *http.Client, endpoint, token, identityHeader, workerID, tool string, args any) (json.RawMessage, error) {
 	body, err := json.Marshal(map[string]any{

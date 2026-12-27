@@ -16,7 +16,7 @@ func TestParseDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.ControlPlane.URL != "http://127.0.0.1:7690" || c.ControlPlane.IdentityHeader != "X-Sortie-Worker-Identity" ||
+	if c.ControlPlane.URL != "http://127.0.0.1:7690" || c.ControlPlane.IdentityHeader != "X-AO-Worker-Identity" ||
 		c.RunSlots != 0 || c.DiskPath != c.StateDir || c.Smolvm.Binary != "smolvm" || c.LogLevel != "info" ||
 		c.ReserveMemGiB() != 16 || c.FloorDiskGiB() != 50 {
 		t.Errorf("defaults: %+v", c)
@@ -564,23 +564,15 @@ func TestHatchetExtraLabelsRejectsPackAndBaselinePrefixes(t *testing.T) {
 	}
 }
 
-func TestEnableSortiePollingDefaultsFalse(t *testing.T) {
+func TestEnableSortiePollingRejected(t *testing.T) {
 	base := `{"worker_id":"worker-a","deploy_env":"prod","control_plane":{"url":"https://cp.example"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/var/lib/wd","hatchet":{"token_file":"/run/worker/hatchet-token"}}`
-	cfg, err := Parse([]byte(base))
-	if err != nil {
+	if _, err := Parse([]byte(base)); err != nil {
 		t.Fatalf("Parse default: %v", err)
 	}
-	if cfg.EnableSortiePolling {
-		t.Fatal("EnableSortiePolling defaulted to true, want false")
-	}
 
-	optIn := `{"worker_id":"worker-a","deploy_env":"prod","control_plane":{"url":"https://cp.example"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/var/lib/wd","enable_sortie_polling":true}`
-	cfgOptIn, err := Parse([]byte(optIn))
-	if err != nil {
-		t.Fatalf("Parse opt-in: %v", err)
-	}
-	if !cfgOptIn.EnableSortiePolling {
-		t.Fatal("EnableSortiePolling opt-in parsed false, want true")
+	retired := `{"worker_id":"worker-a","deploy_env":"prod","control_plane":{"url":"https://cp.example"},"reserve":{"mem_gib":1},"floor":{"disk_gib":1},"state_dir":"/var/lib/wd","enable_sortie_polling":true}`
+	if _, err := Parse([]byte(retired)); err == nil {
+		t.Fatal("Parse accepted retired enable_sortie_polling field, want error")
 	}
 }
 

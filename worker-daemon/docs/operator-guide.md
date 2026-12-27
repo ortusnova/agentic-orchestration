@@ -78,7 +78,7 @@ it and exits. Unknown keys (including deprecated `agy_acp`) fail closed.
   "backend": "smolvm",
   "control_plane": {
     "url": "https://cp.example.org:8443",
-    "identity_header": "X-Sortie-Worker-Identity",
+    "identity_header": "X-AO-Worker-Identity",
     "tls": {
       "cert_file": "/etc/worker-daemon/worker.crt",
       "key_file": "/etc/worker-daemon/worker.key",
@@ -120,7 +120,7 @@ it and exits. Unknown keys (including deprecated `agy_acp`) fail closed.
 | `deploy_env` | recommended | | Environment tag (`dev`, `vm`, `prod`); Hatchet steps targeting another environment are refused fail-closed. |
 | `backend` | no | `smolvm` | Execution backend: `smolvm` (host microVMs) or `k8s-sandbox` (in-cluster gVisor pods configured via `k8s_sandbox`). |
 | `control_plane.url` | yes | | `ao-control` (or Pomerium mTLS) base URL (`http` or `https`). The daemon never reads `HTTP_PROXY`/`HTTPS_PROXY` from its own environment. |
-| `control_plane.identity_header` | no | `X-Sortie-Worker-Identity` | Worker identity header overwritten by Pomerium from the mTLS client certificate CN/SAN (legacy default header name preserved for control-plane/proxy compatibility). |
+| `control_plane.identity_header` | no | `X-AO-Worker-Identity` | Worker identity header overwritten by Pomerium from the mTLS client certificate CN/SAN. |
 | `control_plane.tls.*` | no | system roots | Client cert/key (PEM), server CA file, and optional `server_name` for mTLS to Pomerium / `ao-control` / Hatchet. |
 | `hatchet` | yes (Hatchet mode) | auto if `/run/worker/hatchet-token` exists | Hatchet v1 gRPC worker settings, GPU/extra labels, ACP gateway, bundles/egress URLs, and optional steward config. See [docs/hatchet.md](hatchet.md). |
 | `run_slots` | no | computed from host | Concurrent step slots. When `0`, computed from `(CPUs - reserve)` and `(MemTotal - reserve)` divided by `smallest_job`, at least `1`. |
@@ -136,7 +136,6 @@ it and exits. Unknown keys (including deprecated `agy_acp`) fail closed.
 | `usage_commands` | no | | Per-agent token usage probe commands run inside `/workspace` after execution. |
 | `machine_prefix` | no | `wd-` | Prefix for created `smolvm` machine names (`<prefix><job>-<attempt>`, truncated with hash if >63 bytes). |
 | `machine_label` | no | `worker-daemon.worker=<worker_id>` | Label scoping machine adoption and cleanup so multiple environments on one host do not interfere. |
-| `enable_sortie_polling` | no | `false` | Deprecated legacy flag; leave unset (`false`) since Hatchet is the single orchestrator. |
 | `log_level` | no | `info` | `debug`, `info`, `warn`, or `error` (structured logs to stderr, never logging tokens). |
 
 ### Host Inputs of an Image (`smolvm.images`)

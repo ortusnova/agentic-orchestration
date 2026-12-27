@@ -120,7 +120,7 @@ the snapshot on another eligible worker.
 | Action | Responsibility |
 |---|---|
 | `engineering:prepare_workspace` | Verifies the IdP RBAC `ApprovalAttestation` dispatched by `ao-control` (workers never clone spec stores or verify SSH commit signatures locally), seeds the Git bundle, or restores a snapshot. |
-| `engineering:execute_session` | Runs the sandboxed coding agent (or centralized ACP gateway session with fallback) and commits results / reads `.sortie/status`. |
+| `engineering:execute_session` | Runs the sandboxed coding agent (or centralized ACP gateway session with fallback) and commits results / reads `.ao/status`. |
 | `engineering:verify_gate` | Verifies CI checks, acceptance criteria, click-proofs, and review gates. |
 | `engineering:ship_deliverable` | Pushes branches, opens/updates PRs, and merges when policy and forge rules allow. |
 

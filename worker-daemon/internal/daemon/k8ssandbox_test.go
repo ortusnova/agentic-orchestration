@@ -71,8 +71,7 @@ func TestK8sSandboxDeclarationDeclaresNoKVMNoNested(t *testing.T) {
 		"control_plane": {"url": %q},
 		"reserve": {"mem_gib": 4},
 		"floor": {"disk_gib": 10},
-		"state_dir": %q,
-		"enable_sortie_polling": true
+		"state_dir": %q
 	}`, fake.URL(), state)))
 	if err != nil {
 		t.Fatal(err)
@@ -88,7 +87,7 @@ func TestK8sSandboxDeclarationDeclaresNoKVMNoNested(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { defer close(done); _ = d.Run(ctx) }()
+	go func() { defer close(done); _ = d.RunWorkerAPIForTest(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
 
 	deadline := time.Now().Add(5 * time.Second)
@@ -141,8 +140,7 @@ func TestK8sSandboxRefusesNestedOffersFailClosed(t *testing.T) {
 				"control_plane": {"url": %q},
 				"reserve": {"mem_gib": 4},
 				"floor": {"disk_gib": 10},
-				"state_dir": %q,
-				"enable_sortie_polling": true
+				"state_dir": %q
 			}`, fake.URL(), t.TempDir())))
 			if err != nil {
 				t.Fatal(err)
@@ -158,7 +156,7 @@ func TestK8sSandboxRefusesNestedOffersFailClosed(t *testing.T) {
 			}
 			ctx, cancel := context.WithCancel(context.Background())
 			done := make(chan struct{})
-			go func() { defer close(done); _ = d.Run(ctx) }()
+			go func() { defer close(done); _ = d.RunWorkerAPIForTest(ctx) }()
 			t.Cleanup(func() { cancel(); <-done })
 
 			fake.Offer(fakecp.Job{
@@ -237,8 +235,7 @@ func TestK8sSandboxWaivesSmolvmPackLookupAndPreservesSmolvmDefault(t *testing.T)
 		"control_plane": {"url": %q},
 		"reserve": {"mem_gib": 4},
 		"floor": {"disk_gib": 10},
-		"state_dir": %q,
-		"enable_sortie_polling": true
+		"state_dir": %q
 	}`, fake.URL(), state)))
 	if err != nil {
 		t.Fatal(err)
@@ -254,7 +251,7 @@ func TestK8sSandboxWaivesSmolvmPackLookupAndPreservesSmolvmDefault(t *testing.T)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { defer close(done); _ = d.Run(ctx) }()
+	go func() { defer close(done); _ = d.RunWorkerAPIForTest(ctx) }()
 	t.Cleanup(func() { cancel(); <-done })
 
 	fake.Offer(fakecp.Job{
@@ -408,8 +405,7 @@ func TestK8sSandboxEndToEndWithFakeK8sAPIServer(t *testing.T) {
 		"reserve": {"mem_gib": 4},
 		"floor": {"disk_gib": 10},
 		"state_dir": %q,
-		"usage_commands": {"*": [%q, "fake-usage"]},
-		"enable_sortie_polling": true
+		"usage_commands": {"*": [%q, "fake-usage"]}
 	}`, fakeCP.URL(), state, self)))
 	if err != nil {
 		t.Fatal(err)
@@ -462,7 +458,7 @@ func TestK8sSandboxEndToEndWithFakeK8sAPIServer(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
-	go func() { defer close(done); _ = d.Run(ctx) }()
+	go func() { defer close(done); _ = d.RunWorkerAPIForTest(ctx) }()
 	t.Cleanup(func() {
 		cancel()
 		<-done
