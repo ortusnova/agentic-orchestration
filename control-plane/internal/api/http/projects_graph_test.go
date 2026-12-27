@@ -319,3 +319,46 @@ func TestProjectsFromWorkClassCatalog(t *testing.T) {
 		t.Fatalf("ProjectsFromWorkClassCatalog unexpected: %+v", projects)
 	}
 }
+
+func TestProjectRegistry_ResolveForTenantUsesDBSpecStorePath(t *testing.T) {
+	ctx := authtest.ContextWithTenantID(context.Background(), testTenantID)
+	st, err := store.Open(ctx, store.Config{SQLitePath: filepath.Join(t.TempDir(), "test.db")})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	seedTenants(t, st, testTenantID)
+
+	if err := st.WithTx(ctx, testTenantID, func(repos store.Repos) error {
+		_, err := repos.Catalog.CreateProject(ctx, domain.ProjectRecord{
+			ID:            "proj-ortus-nova",
+			Slug:          "ortus-nova",
+			Name:          "Ortus Nova",
+			SpecStorePath: "/var/lib/ao-control/plan-store",
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+
+	reg, err := NewProjectRegistry(ProjectRegistryConfig{
+		Projects: []ProjectConfig{{
+			Slug:       "ortus-nova-specs",
+			Name:       "ortus-nova-specs",
+			StorePath:  "/var/lib/ao-control/plan-store",
+			Repository: "ortusnova/ortus-nova-specs",
+		}},
+		Store:         st,
+		PlanSyncStore: st,
+	})
+	if err != nil {
+		t.Fatalf("NewProjectRegistry: %v", err)
+	}
+	pc, ok := reg.ResolveForTenant(ctx, testTenantID, "")
+	if !ok {
+		t.Fatal("ResolveForTenant returned ok=false, want true")
+	}
+	if pc.Slug != "ortus-nova" || pc.StorePath != "/var/lib/ao-control/plan-store" {
+		t.Fatalf("ResolveForTenant = %+v, want Slug=ortus-nova StorePath=/var/lib/ao-control/plan-store", pc)
+	}
+}

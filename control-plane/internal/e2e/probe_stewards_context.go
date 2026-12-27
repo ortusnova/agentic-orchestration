@@ -291,10 +291,15 @@ func probeContextOrgContextEmbeddings(ctx context.Context, r *Runner, _ FlowSpec
 		beforeEmbedCount = countEmbeddingRequests(reqs)
 	}
 
-	// Discover active tenant ID for multi-tenant org-context deployments.
+	// Discover active tenant ID for multi-tenant org-context & egress deployments.
 	var orgHdrs map[string]string
 	if approver, aerr := r.ResolveActor(ctx, "approver"); aerr == nil {
 		if tid := r.discoverActorTenantID(ctx, approver); tid != "" {
+			orgHdrs = map[string]string{"X-Tenant-ID": tid}
+		}
+	}
+	if orgHdrs == nil {
+		if tid := r.discoverActorTenantID(ctx, actor); tid != "" {
 			orgHdrs = map[string]string{"X-Tenant-ID": tid}
 		}
 	}
@@ -382,7 +387,7 @@ func probeContextOrgContextEmbeddings(ctx context.Context, r *Runner, _ FlowSpec
 		if egUnauthSt != http.StatusUnauthorized {
 			return ProbeResult{}, fmt.Errorf("unauthenticated POST %s expected HTTP 401, got %d", egressEmbedURL, egUnauthSt)
 		}
-		egAuthSt, egDoc, egRaw, aerr := r.doJSON(ctx, http.MethodPost, egressEmbedURL, ctrlActor, nil, embedBody)
+		egAuthSt, egDoc, egRaw, aerr := r.doJSON(ctx, http.MethodPost, egressEmbedURL, ctrlActor, orgHdrs, embedBody)
 		if aerr != nil {
 			return ProbeResult{}, fmt.Errorf("authenticated POST %s: %w", egressEmbedURL, aerr)
 		}
