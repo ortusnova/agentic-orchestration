@@ -12,14 +12,14 @@
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^7.3.3",
     "jsdom": "^31.3.0",
-    "svelte": "^5.61.0",
-    "svelte-check": "^4.8.0",
+    "svelte": "^5.62.0",
+    "svelte-check": "^4.8.1",
     "typescript": "~5.9",
-    "vite": "^8.4.2",
+    "vite": "^8.4.4",
     "vitest": "^5.1.2"
   },
   "dependencies": {
     "dompurify": "^3.5.1",
-    "marked": "^18.4.1"
+    "marked": "^18.4.2"
   }
 }
