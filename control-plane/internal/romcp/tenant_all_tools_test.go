@@ -628,3 +628,90 @@ func (f funcPlanningProvider) GetGoals(ctx context.Context, status string, limit
 func (f funcPlanningProvider) GetPlanStatus(ctx context.Context, change, story string, limit int) (any, error) {
 	return f.planFn(ctx, change, story, limit)
 }
+
+func TestOpenObserveDedicatedOrgSkipsRowTenantFilterWhenUnset(t *testing.T) {
+	var mu sync.Mutex
+	var lastPath, lastBody, lastQ string
+	ooSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		lastPath = r.URL.Path
+		lastBody = string(body)
+		lastQ = r.URL.RawQuery
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"hits":[],"data":{"result":[]}}`))
+	}))
+	defer ooSrv.Close()
+
+	auth := staticTenantAuth{tokens: map[string]Identity{
+		"tok-default": {TenantID: "default", Worker: "w1", Job: "j1"},
+	}}
+	srv, err := NewOpenObserveServer(OpenObserveConfig{
+		BaseURL:             ooSrv.URL,
+		TenantOrgs:          map[string][]string{"default": {"default-org"}},
+		EnforceTenantFilter: false,
+		Authenticator:       auth,
+		HTTPClient:          ooSrv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewOpenObserveServer: %v", err)
+	}
+	if _, isErr, msg := callMCPTool(t, srv, "tok-default", "search_logs", map[string]any{"limit": 10}); isErr {
+		t.Fatalf("dedicated-org search_logs failed: %s", msg)
+	}
+	mu.Lock()
+	if !strings.Contains(lastPath, "/api/default-org/") || strings.Contains(lastBody, "tenant_id") {
+		t.Fatalf("dedicated-org search_logs should scope by org without tenant_id column, got path=%s body=%s", lastPath, lastBody)
+	}
+	mu.Unlock()
+
+	if _, isErr, msg := callMCPTool(t, srv, "tok-default", "query_promql", map[string]any{"query": "up"}); isErr {
+		t.Fatalf("dedicated-org query_promql failed: %s", msg)
+	}
+	mu.Lock()
+	if !strings.Contains(lastPath, "/api/default-org/") || strings.Contains(lastQ, "tenant_id") {
+		t.Fatalf("dedicated-org query_promql should scope by org without tenant_id label, got path=%s q=%s", lastPath, lastQ)
+	}
+	mu.Unlock()
+
+	// Cross-org override is still strictly refused.
+	if _, isErr, _ := callMCPTool(t, srv, "tok-default", "search_logs", map[string]any{"org": "other-org"}); !isErr {
+		t.Fatal("dedicated-org cross-org override must still be refused")
+	}
+}
+
+func TestFactoryStateDefaultRepoFallbackRespectsTenantAllowFn(t *testing.T) {
+	var gotOwner, gotRepo string
+	auth := staticTenantAuth{tokens: map[string]Identity{
+		"tok-default": {TenantID: "default", Worker: "w1", Job: "j1"},
+		"tok-other":   {TenantID: "other", Worker: "w2", Job: "j2"},
+	}}
+	srv, err := NewFactoryStateServer(FactoryStateConfig{
+		Authenticator:    auth,
+		ForgeDefaultRepo: "ortusnova/agentic-orchestration",
+		TenantRepoAllowFn: func(_ context.Context, tenantID, repo string) (bool, error) {
+			return tenantID == "default" && repo == "ortusnova/agentic-orchestration", nil
+		},
+		ListPRsFn: func(_ context.Context, owner, repo, _ string, _ int) (any, error) {
+			gotOwner = owner
+			gotRepo = repo
+			return map[string]any{"configured": true, "available": true, "pulls": []any{}, "total": 0}, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewFactoryStateServer: %v", err)
+	}
+
+	if _, isErr, msg := callMCPTool(t, srv, "tok-default", "list_prs", map[string]any{"state": "open"}); isErr {
+		t.Fatalf("default tenant list_prs without explicit repo failed: %s", msg)
+	}
+	if gotOwner != "ortusnova" || gotRepo != "agentic-orchestration" {
+		t.Fatalf("got owner=%q repo=%q, want ortusnova/agentic-orchestration", gotOwner, gotRepo)
+	}
+
+	// Non-owning tenant must still fail closed when repo is omitted.
+	if _, isErr, _ := callMCPTool(t, srv, "tok-other", "list_prs", map[string]any{"state": "open"}); !isErr {
+		t.Fatal("non-owning tenant must not inherit ForgeDefaultRepo")
+	}
+}

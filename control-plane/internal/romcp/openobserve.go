@@ -446,6 +446,15 @@ func (c *openObserveClient) requireTenantScope(id Identity) (string, error) {
 	return tid, nil
 }
 
+// needsRowTenantFilter reports whether queries for tid must inject a row-level
+// tenant_id SQL/PromQL filter. Shared-org tenants (no dedicated TenantOrgs
+// mapping) and explicit EnforceTenantFilter deployments always require it;
+// dedicated per-tenant OpenObserve orgs without EnforceTenantFilter isolate at
+// the org boundary so standard OTel/K8s streams without a tenant_id column work.
+func (c *openObserveClient) needsRowTenantFilter(tid string) bool {
+	return c.enforceTenantFilter || len(c.tenantOrgs[tid]) == 0
+}
+
 func (c *openObserveClient) resolveOrg(id Identity, args map[string]any) (string, error) {
 	org, err := optString(args, "org")
 	if err != nil {
@@ -984,6 +993,9 @@ func (c *openObserveClient) enforceSQLTenantPredicate(sqlQuery, tenantID string)
 	if regexp.MustCompile(`(?i)\bunion\b`).MatchString(sqlQuery) {
 		return "", fmt.Errorf("%w: UNION SQL queries are forbidden in multi-tenant mode", ErrForbidden)
 	}
+	if !c.needsRowTenantFilter(tenantID) {
+		return strings.TrimSpace(sqlQuery), nil
+	}
 	// Wrap the read-only SELECT inside the tenant's dedicated org so the tenant
 	// predicate filters results consistently.
 	return fmt.Sprintf(`SELECT * FROM (%s) AS _ao_tenant_scope WHERE "%s" = '%s'`,
@@ -1072,11 +1084,13 @@ func (c *openObserveClient) queryPromQL(ctx context.Context, id Identity, args m
 	if err != nil {
 		return nil, err
 	}
-	scopedQuery, err := c.enforcePromQLTenantPredicate(query, tid)
-	if err != nil {
-		return nil, err
+	if c.needsRowTenantFilter(tid) {
+		scopedQuery, err := c.enforcePromQLTenantPredicate(query, tid)
+		if err != nil {
+			return nil, err
+		}
+		query = scopedQuery
 	}
-	query = scopedQuery
 	if c.baseURL == nil {
 		return c.unconfiguredResult(), nil
 	}
@@ -1196,7 +1210,10 @@ func (c *openObserveClient) executeSearch(ctx context.Context, id Identity, sear
 			return nil, err
 		}
 	} else {
-		tenantFilter := fmt.Sprintf(`"%s" = '%s'`, strings.ReplaceAll(c.tenantLabelField, `"`, `""`), escapeSQLString(tid))
+		var tenantFilter string
+		if c.needsRowTenantFilter(tid) {
+			tenantFilter = fmt.Sprintf(`"%s" = '%s'`, strings.ReplaceAll(c.tenantLabelField, `"`, `""`), escapeSQLString(tid))
+		}
 		sqlQuery, err = buildSafeSearchSQL(searchType, stream, args, limit, tenantFilter)
 		if err != nil {
 			return nil, err
