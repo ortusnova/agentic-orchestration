@@ -48,6 +48,19 @@ class CheckGolangciParityTests(unittest.TestCase):
             errors = PARITY.check_module_config(root, "new-mod")
             self.assertTrue(any("missing .golangci.yml" in e for e in errors), errors)
 
+    def test_bypass_dropping_contextcheck_or_spancheck_rejected(self) -> None:
+        base = self._real_cfg("org-context")
+        for linter in ("contextcheck", "spancheck"):
+            with self.subTest(linter=linter), tempfile.TemporaryDirectory() as tmp:
+                mutated = base.replace(f"    - {linter}\n", "", 1)
+                self.assertNotEqual(mutated, base)
+                root = self._write_module_cfg(tmp, "org-context", mutated)
+                errors = PARITY.check_module_config(root, "org-context")
+                self.assertTrue(
+                    any(linter in e for e in errors),
+                    f"expected dropping {linter} to fail parity, got: {errors}",
+                )
+
     def test_bypass_linters_disable_rejected(self) -> None:
         base = self._real_cfg("org-context")
         mutated = base.replace(

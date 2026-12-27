@@ -4,6 +4,7 @@ linters:
   default: standard
   enable:
     - bodyclose
+    - contextcheck
     - copyloopvar
     - depguard
     - errcheck
@@ -18,6 +19,7 @@ linters:
     - nolintlint
     - rowserrcheck
     - sloglint
+    - spancheck
     - sqlclosecheck
     - unconvert
     - unparam

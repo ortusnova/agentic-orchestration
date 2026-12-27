@@ -18,6 +18,7 @@ from typing import Any
 REQUIRED_BASELINE_LINTERS = frozenset(
     {
         "bodyclose",
+        "contextcheck",
         "copyloopvar",
         "errcheck",
         "errorlint",
@@ -31,6 +32,7 @@ REQUIRED_BASELINE_LINTERS = frozenset(
         "nolintlint",
         "rowserrcheck",
         "sloglint",
+        "spancheck",
         "sqlclosecheck",
         "unconvert",
         "unparam",
