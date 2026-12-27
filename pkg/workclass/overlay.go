@@ -98,7 +98,16 @@ func LoadOverlay(path string) (*Catalog, error) {
 	if strings.TrimSpace(path) == "" {
 		return nil, nil
 	}
-	raw, err := os.ReadFile(path) // #nosec G304 -- operator CLI flag specifies config path
+	f, err := os.Open(path) // #nosec G304 -- operator CLI flag specifies config path
+	if err != nil {
+		return nil, fmt.Errorf("workclass overlay: read %s: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+
+	if info, statErr := f.Stat(); statErr == nil && !info.IsDir() && info.Size() > maxOverlayConfigBytes {
+		return nil, fmt.Errorf("workclass overlay: %s exceeds %d bytes", path, maxOverlayConfigBytes)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxOverlayConfigBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("workclass overlay: read %s: %w", path, err)
 	}
