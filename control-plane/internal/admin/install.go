@@ -54,7 +54,18 @@ func RunInstall(ctx context.Context, args []string, stdout, stderr io.Writer) er
 		return fmt.Errorf("unexpected positional arguments: %v", fs.Args())
 	}
 
-	resolvedDBURL := firstNonEmpty(*dbURLAlias, *databaseURL)
+	explicitDatabaseURL := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "database-url" {
+			explicitDatabaseURL = true
+		}
+	})
+	var resolvedDBURL string
+	if explicitDatabaseURL {
+		resolvedDBURL = firstNonEmpty(*databaseURL, *dbURLAlias)
+	} else {
+		resolvedDBURL = firstNonEmpty(*dbURLAlias, *databaseURL)
+	}
 	resolvedSQLite := strings.TrimSpace(*sqlitePath)
 	if resolvedDBURL == "" && (resolvedSQLite == "" || resolvedSQLite == ":memory:") {
 		return domain.NewError(domain.ErrCodeValidation, "ao-control install requires -database-url (AO_DATABASE_URL / DATABASE_URL) or a persistent -sqlite-path (AO_SQLITE_PATH)")

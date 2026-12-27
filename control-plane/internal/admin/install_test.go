@@ -120,4 +120,43 @@ func TestRunInstall_DatabaseURLEnvAndFailClosedWithoutPersistence(t *testing.T) 
 	if err != nil || boot.ID != "tenant-a" || !boot.IsPlatformAdmin {
 		t.Fatalf("VerifyBootstrapped after AO_DATABASE_URL install = (%+v, %v), want tenant-a platform admin", boot, err)
 	}
+
+	// Explicit -database-url flag works as canonical primary flag and takes precedence over -db-url and env.
+	flagDBPath := filepath.Join(t.TempDir(), "flag-url.db")
+	aliasDBPath := filepath.Join(t.TempDir(), "alias-url.db")
+	if err := admin.RunInstall(ctx, []string{
+		"-database-url", "sqlite:///" + flagDBPath,
+		"-db-url", "sqlite:///" + aliasDBPath,
+		"-tenant-id", "tenant-flag",
+		"-tenant-name", "Tenant Flag",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("RunInstall via -database-url: %v (stderr=%s)", err, stderr.String())
+	}
+	stFlag, err := store.Open(ctx, store.Config{SQLitePath: flagDBPath})
+	if err != nil {
+		t.Fatalf("store.Open(flagDBPath): %v", err)
+	}
+	defer func() { _ = stFlag.Close() }()
+	bootFlag, err := admin.VerifyBootstrapped(ctx, stFlag)
+	if err != nil || bootFlag.ID != "tenant-flag" || !bootFlag.IsPlatformAdmin {
+		t.Fatalf("VerifyBootstrapped after -database-url install = (%+v, %v), want tenant-flag platform admin", bootFlag, err)
+	}
+
+	// Legacy -db-url alias still works when -database-url is not explicitly passed.
+	if err := admin.RunInstall(ctx, []string{
+		"-db-url", "sqlite:///" + aliasDBPath,
+		"-tenant-id", "tenant-alias",
+		"-tenant-name", "Tenant Alias",
+	}, &stdout, &stderr); err != nil {
+		t.Fatalf("RunInstall via -db-url alias: %v (stderr=%s)", err, stderr.String())
+	}
+	stAlias, err := store.Open(ctx, store.Config{SQLitePath: aliasDBPath})
+	if err != nil {
+		t.Fatalf("store.Open(aliasDBPath): %v", err)
+	}
+	defer func() { _ = stAlias.Close() }()
+	bootAlias, err := admin.VerifyBootstrapped(ctx, stAlias)
+	if err != nil || bootAlias.ID != "tenant-alias" || !bootAlias.IsPlatformAdmin {
+		t.Fatalf("VerifyBootstrapped after -db-url install = (%+v, %v), want tenant-alias platform admin", bootAlias, err)
+	}
 }
