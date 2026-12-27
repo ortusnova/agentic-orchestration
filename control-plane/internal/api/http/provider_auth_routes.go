@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/filespolicy"
 )
@@ -375,17 +376,18 @@ type AuthRevokeRequest struct {
 
 // ProviderAuthRouteDeps configures RegisterProviderAuthRoutes.
 type ProviderAuthRouteDeps struct {
-	Store        ProviderConnectionStore
-	ACPGateway   ACPGatewayClient
-	FilesPolicy  *filespolicy.Engine
-	DefaultModel string
-	Logger       *slog.Logger
+	Store               ProviderConnectionStore
+	ProviderAuthService *service.ProviderAuthService
+	ACPGateway          ACPGatewayClient
+	FilesPolicy         *filespolicy.Engine
+	DefaultModel        string
+	Logger              *slog.Logger
 }
 
 // ProviderAuthRouter serves GET /api/v1/models and /api/v1/auth/{providers,connect,revoke}.
 type ProviderAuthRouter struct {
 	auth         *Authenticator
-	store        ProviderConnectionStore
+	svc          *service.ProviderAuthService
 	gateway      ACPGatewayClient
 	filesPolicy  *filespolicy.Engine
 	defaultModel string
@@ -406,10 +408,14 @@ func NewProviderAuthRouter(auth *Authenticator, deps ProviderAuthRouteDeps) *Pro
 	if log == nil {
 		log = slog.New(slog.DiscardHandler)
 	}
+	svc := deps.ProviderAuthService
+	if svc == nil && deps.Store != nil {
+		svc = service.NewProviderAuthService(deps.Store)
+	}
 	defModel := strings.TrimSpace(deps.DefaultModel)
 	return &ProviderAuthRouter{
 		auth:         auth,
-		store:        deps.Store,
+		svc:          svc,
 		gateway:      deps.ACPGateway,
 		filesPolicy:  deps.FilesPolicy,
 		defaultModel: defModel,
@@ -465,17 +471,12 @@ func (rt *ProviderAuthRouter) ListModels(ctx context.Context, p domain.Principal
 
 	var connectedDTOs []ProviderConnectionDTO
 	connectedSet := make(map[string]struct{})
-	if rt.store != nil {
+	if rt.svc != nil {
 		tenantID, err := tenantIDFromPrincipal(p)
 		if err != nil {
 			return ModelsResponse{}, mapPolicyOrStoreErr(err)
 		}
-		var conns []domain.UserProviderConnection
-		err = rt.store.Read(ctx, tenantID, func(repos store.Repos) error {
-			var listErr error
-			conns, listErr = repos.Connections.ListProviderConnections(ctx, p.CanonicalID(), false)
-			return listErr
-		})
+		conns, err := rt.svc.ListConnections(ctx, tenantID, p.CanonicalID(), false)
 		if err != nil {
 			return ModelsResponse{}, mapPolicyOrStoreErr(err)
 		}
@@ -612,7 +613,7 @@ func (rt *ProviderAuthRouter) handleListProviders(w http.ResponseWriter, r *http
 	if !ok {
 		return
 	}
-	if rt.store == nil {
+	if rt.svc == nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"principal": p.CanonicalID(),
 			"providers": []ProviderConnectionDTO{},
@@ -621,12 +622,7 @@ func (rt *ProviderAuthRouter) handleListProviders(w http.ResponseWriter, r *http
 		return
 	}
 	includeRevoked := parseBoolParam(r.URL.Query().Get("include_revoked"))
-	var conns []domain.UserProviderConnection
-	err := rt.store.Read(r.Context(), tenantID, func(repos store.Repos) error {
-		var listErr error
-		conns, listErr = repos.Connections.ListProviderConnections(r.Context(), p.CanonicalID(), includeRevoked)
-		return listErr
-	})
+	conns, err := rt.svc.ListConnections(r.Context(), tenantID, p.CanonicalID(), includeRevoked)
 	if err != nil {
 		writeSessionErr(w, err)
 		return
@@ -679,22 +675,14 @@ func (rt *ProviderAuthRouter) handleConnectProvider(w http.ResponseWriter, r *ht
 	// Never persist raw credentials, files, or env secrets in Postgres; record metadata only.
 	account := firstNonEmpty(strings.TrimSpace(body.Account), asString(gwMeta["account"]), p.Username, p.Subject)
 	var connDTO any
-	if rt.store != nil {
-		var rec domain.UserProviderConnection
-		err := rt.store.WithTx(r.Context(), tenantID, func(repos store.Repos) error {
-			var txErr error
-			rec, txErr = repos.Connections.UpsertProviderConnection(r.Context(), domain.UserProviderConnection{
-				Principal:       p.CanonicalID(),
-				Provider:        prov,
-				Account:         account,
-				Status:          domain.ProviderConnectionConnected,
-				OptInAutonomous: body.OptInAutonomous,
-				Scopes:          slices.Clone(body.Scopes),
-				Metadata: map[string]any{
-					"gateway_synced": rt.gateway != nil,
-				},
-			})
-			return txErr
+	if rt.svc != nil {
+		rec, err := rt.svc.RecordConnection(r.Context(), tenantID, service.RecordProviderConnectionInput{
+			Principal:       p.CanonicalID(),
+			Provider:        prov,
+			Account:         account,
+			OptInAutonomous: body.OptInAutonomous,
+			Scopes:          body.Scopes,
+			GatewaySynced:   rt.gateway != nil,
 		})
 		if err != nil {
 			writeSessionErr(w, err)
@@ -746,19 +734,13 @@ func (rt *ProviderAuthRouter) handleRevokeProvider(w http.ResponseWriter, r *htt
 	}
 
 	var connDTO any
-	if rt.store != nil {
-		var rec domain.UserProviderConnection
-		err := rt.store.WithTx(r.Context(), tenantID, func(repos store.Repos) error {
-			var txErr error
-			rec, txErr = repos.Connections.RevokeProviderConnection(r.Context(), p.CanonicalID(), prov)
-			return txErr
-		})
+	if rt.svc != nil {
+		rec, found, err := rt.svc.RevokeConnection(r.Context(), tenantID, p.CanonicalID(), prov)
 		if err != nil {
-			if !domain.IsCode(err, domain.ErrCodeNotFound) {
-				writeSessionErr(w, err)
-				return
-			}
-		} else {
+			writeSessionErr(w, err)
+			return
+		}
+		if found {
 			connDTO = providerConnectionToDTO(rec)
 		}
 	}
@@ -777,7 +759,7 @@ func (rt *ProviderAuthRouter) handleRevokeProvider(w http.ResponseWriter, r *htt
 }
 
 func isValidProviderSlug(prov string) bool {
-	return prov != "" && !strings.Contains(prov, "..") && providerSlugRe.MatchString(prov)
+	return service.IsValidProviderSlug(prov)
 }
 
 func contextTenantString(ctx context.Context) string {
