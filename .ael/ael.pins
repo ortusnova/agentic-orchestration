@@ -133,7 +133,7 @@
         "control-plane::internal::api::store::store_test::TestCrossTenantIsolation": {
           "file": "control-plane/internal/api/store/store_test.go",
           "signature_hash": "b26ac0f263471e37dc21741566ab30f18318a669c8784d88e12224cc4bdabba3",
-          "body_hash": "f274543783de2fd00f267a03463b2a868d505d46974e67d3a7e3b038caef87a6"
+          "body_hash": "2503a7895788b763ccc79bed4048151aa2e3fa431da235690941f3d70959262c"
         },
         "control-plane::internal::archtest::arch_test::TestArch_PersistenceAndTransportBoundaries": {
           "file": "control-plane/internal/archtest/arch_test.go",
@@ -192,7 +192,7 @@
     "invariant.write_to_effect_control_plane_wiring": {
       "verifier_files": {
         "control-plane/features/steps_harness_test.go": {
-          "content_hash": "552b99f7941d0d5667b18a89d178a41cb663d1e01c44aa37aac8d7e0c00184af"
+          "content_hash": "3ddf79e6ebb61829c2b65df1135b6040711fa50e6c7f3ac721cef665307d1f8a"
         },
         "control-plane/features/write_to_effect_catalog.feature": {
           "content_hash": "680de8ba1cdf30ed54063ee31f8903215d3c9ee3ffb59feef1559aeb505682f0"
