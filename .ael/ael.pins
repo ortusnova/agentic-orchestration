@@ -71,7 +71,7 @@
         "control-plane::internal::egress::egress_test::TestHostNotAllowed": {
           "file": "control-plane/internal/egress/egress_test.go",
           "signature_hash": "fed5c482b4a9fc1347c07081a8d938d16b222c9169e6a4d8fe5945c902f1ee6f",
-          "body_hash": "a276b84fba19aecd601302a82bfa22f851002d7b8dbaf9cabc1b0ce8f43824dc"
+          "body_hash": "7c06ca3fda590aa418c73a8ac2313c2ae20d18fc4a0c2009527d0226ec3d3174"
         }
       }
     },
@@ -421,7 +421,7 @@
         "control-plane::internal::egress::egress_test::TestWorkClassPolicyWiring": {
           "file": "control-plane/internal/egress/egress_test.go",
           "signature_hash": "ead1fa4e764ee5736de4a7987521af8895a24ba8bd2641db704cf9774932116b",
-          "body_hash": "06d3d2bb212d6fbd122ff663ea816bf09c2dd193843476108863a6281c3e2be3"
+          "body_hash": "5fd626808403d4a1166436a636a5fb9e63adc5bee53862ac6622e32448540fc8"
         }
       }
     },
@@ -436,12 +436,12 @@
         "control-plane::internal::egress::egress_test::TestHostNotAllowed": {
           "file": "control-plane/internal/egress/egress_test.go",
           "signature_hash": "fed5c482b4a9fc1347c07081a8d938d16b222c9169e6a4d8fe5945c902f1ee6f",
-          "body_hash": "a276b84fba19aecd601302a82bfa22f851002d7b8dbaf9cabc1b0ce8f43824dc"
+          "body_hash": "7c06ca3fda590aa418c73a8ac2313c2ae20d18fc4a0c2009527d0226ec3d3174"
         },
         "control-plane::internal::egress::egress_test::TestModelRequestThroughNono": {
           "file": "control-plane/internal/egress/egress_test.go",
           "signature_hash": "80598147ab15a8c088dd59f4fed4046356c27fae3af8b023ab67f0d02ab8bdb1",
-          "body_hash": "54e0b4d24c63b6cc3b5f19e051d830b100f9bfa577de1ad92b9450cf3c1d2c88"
+          "body_hash": "0b1fba838aef5312f8a7baf755771f226b212553f8735e53ca3a87c507e0572c"
         }
       }
     },
