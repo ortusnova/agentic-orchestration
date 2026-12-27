@@ -421,16 +421,39 @@ func (rt *WorkLedgerRouter) handlePlanningStoreSnapshot(w http.ResponseWriter, r
 			return
 		}
 	} else {
-		r = rt.auth.ensureAuthenticated(r)
-		if p, ok := PrincipalFromContext(r.Context()); ok && p.CanOperate() {
-			tid, err := tenantIDFromPrincipal(p, rt.defaultTenantID)
-			if err != nil {
-				writeDomainError(w, err)
-				return
-			}
-			tenantID = tid
-			authorized = true
+		if rt.auth == nil {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+			return
 		}
+		r = rt.auth.ensureAuthenticated(r)
+		res, _ := authResultFromContext(r.Context())
+		if !res.principal.IsAuthenticated() {
+			status := res.errStatus
+			if status == 0 {
+				status = http.StatusUnauthorized
+			}
+			code := res.errCode
+			if code == "" {
+				code = "unauthorized"
+			}
+			msg := res.errMsg
+			if msg == "" {
+				msg = "authentication required"
+			}
+			writeError(w, status, code, msg)
+			return
+		}
+		if !res.principal.CanOperate() {
+			writeError(w, http.StatusForbidden, "role_required", "this action requires the operator role")
+			return
+		}
+		tid, err := tenantIDFromPrincipal(res.principal, rt.defaultTenantID)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		tenantID = tid
+		authorized = true
 	}
 	if !authorized {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")

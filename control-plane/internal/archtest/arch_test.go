@@ -80,22 +80,21 @@ var explicitNonCookieCSRFRoutes = map[string]string{
 // go/types + AST that each handler transitively invokes RequireOrigin,
 // RequireCSRF, or checkOrigin.
 var explicitInternalCSRFRoutes = map[string]string{
-	"POST /api/v1/sessions/{id}/commands": "dual-auth handler invokes auth.RequireOrigin for human callers",
-	"POST /api/v1/sessions/{id}/escalate": "dual-auth handler invokes auth.RequireOrigin for human callers",
-	"POST /api/v1/sessions/{id}/broker":   "dual-auth handler invokes auth.RequireOrigin for human callers",
-	"POST /mcp/remote":                    "JSON-RPC handler invokes auth.checkOrigin for browser/cookie callers",
-	"POST /mcp/workstream":                "dual worker/human handler invokes auth.checkOrigin for human callers",
+	"POST /api/v1/sessions/{id}/commands":    "dual-auth handler invokes auth.RequireOrigin for human callers",
+	"POST /api/v1/sessions/{id}/escalate":    "dual-auth handler invokes auth.RequireOrigin for human callers",
+	"POST /api/v1/sessions/{id}/broker":      "dual-auth handler invokes auth.RequireOrigin for human callers",
+	"POST /mcp/remote":                       "JSON-RPC handler invokes auth.checkOrigin for browser/cookie callers",
+	"POST /mcp/workstream":                   "dual worker/human handler invokes auth.checkOrigin for human callers",
+	"POST /api/v1/telemetry/otlp/v1/traces":  "dual control/grant/human handler invokes auth.checkOrigin for browser/cookie callers",
+	"POST /api/v1/telemetry/otlp/v1/metrics": "dual control/grant/human handler invokes auth.checkOrigin for browser/cookie callers",
+	"POST /api/v1/telemetry/otlp/v1/logs":    "dual control/grant/human handler invokes auth.checkOrigin for browser/cookie callers",
 }
 
 // trackedCSRFGaps is a fail-closed burn-down ratchet of mutating cookie-capable
 // routes in api/http currently missing CSRF origin checks. Adding any new gap
 // fails immediately, and fixing any tracked route without removing it from this
 // map fails immediately so Phase 1 tightens it monotonically to 0.
-var trackedCSRFGaps = map[string]string{
-	"POST /api/v1/telemetry/otlp/v1/traces":  "Phase 1.2: otlp_relay.go authenticateViaPrincipal omits checkOrigin/RequireOrigin",
-	"POST /api/v1/telemetry/otlp/v1/metrics": "Phase 1.2: otlp_relay.go authenticateViaPrincipal omits checkOrigin/RequireOrigin",
-	"POST /api/v1/telemetry/otlp/v1/logs":    "Phase 1.2: otlp_relay.go authenticateViaPrincipal omits checkOrigin/RequireOrigin",
-}
+var trackedCSRFGaps = map[string]string{}
 
 // explicitNonAPIHTTPRoutes is the strict fail-closed exact allowlist of every
 // (*http.ServeMux).Handle / HandleFunc registration across all control-plane

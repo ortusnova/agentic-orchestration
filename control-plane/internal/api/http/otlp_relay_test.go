@@ -664,3 +664,112 @@ func TestOTLPRelay_LogsOperatorAuthGzipAndMediaType(t *testing.T) {
 		t.Fatalf("gzip bomb status = %d, want 413; body=%s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestOTLPRelay_CookieCSRFFailsClosedAndSameOriginOrBearerSucceeds(t *testing.T) {
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	hash, err := HashScryptPassword("pw")
+	if err != nil {
+		t.Fatalf("HashScryptPassword: %v", err)
+	}
+	auth, err := NewAuthenticator(AuthConfig{
+		SessionSecret: "otlp-csrf-test-secret",
+		Local: LocalAuthConfig{
+			Enabled:      true,
+			PasswordHash: hash,
+		},
+		BearerTokens: []BearerTokenConfig{
+			{
+				Token:    "op-bearer-tok",
+				TenantID: "tenant-a",
+				Subject:  "alice",
+				Username: "alice",
+				Roles:    []domain.Role{domain.RoleOperator},
+			},
+		},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+	sessToken, err := auth.signer.issueSession(domain.Principal{
+		TenantID:   "tenant-a",
+		Issuer:     LocalIssuer,
+		Subject:    "alice",
+		Username:   "alice",
+		Roles:      []domain.Role{domain.RoleOperator},
+		AuthMethod: domain.AuthMethodLocalScrypt,
+	})
+	if err != nil {
+		t.Fatalf("issueSession: %v", err)
+	}
+	sessCookie := &http.Cookie{Name: DefaultSessionCookieName, Value: sessToken}
+
+	mux := http.NewServeMux()
+	RegisterOTLPRelayRoutes(mux, OTLPRelayConfig{
+		Authenticator: auth,
+		MultiTenant:   true,
+	})
+
+	endpoints := []struct {
+		path string
+		body string
+	}{
+		{OTLPRelayTracesPath, `{"resourceSpans":[]}`},
+		{OTLPRelayMetricsPath, `{"resourceMetrics":[]}`},
+		{OTLPRelayLogsPath, `{"resourceLogs":[]}`},
+	}
+
+	for _, ep := range endpoints {
+		t.Run("cross_origin_cookie_rejected_"+ep.path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "http://ao.example.com"+ep.path, strings.NewReader(ep.body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Origin", "https://evil.example.net")
+			req.AddCookie(sessCookie)
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("cross-origin cookie POST %s = %d, want 403; body=%s", ep.path, rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), "csrf_forbidden") {
+				t.Fatalf("expected csrf_forbidden error code, got body=%s", rec.Body.String())
+			}
+		})
+
+		t.Run("missing_origin_cookie_rejected_"+ep.path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "http://ao.example.com"+ep.path, strings.NewReader(ep.body))
+			req.Header.Set("Content-Type", "application/json")
+			req.AddCookie(sessCookie)
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusForbidden {
+				t.Fatalf("missing-origin cookie POST %s = %d, want 403; body=%s", ep.path, rec.Code, rec.Body.String())
+			}
+			if !strings.Contains(rec.Body.String(), "csrf_forbidden") {
+				t.Fatalf("expected csrf_forbidden error code, got body=%s", rec.Body.String())
+			}
+		})
+
+		t.Run("same_origin_cookie_allowed_"+ep.path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "http://ao.example.com"+ep.path, strings.NewReader(ep.body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Origin", "http://ao.example.com")
+			req.AddCookie(sessCookie)
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusAccepted {
+				t.Fatalf("same-origin cookie POST %s = %d, want 202; body=%s", ep.path, rec.Code, rec.Body.String())
+			}
+		})
+
+		t.Run("bearer_token_allowed_without_origin_"+ep.path, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "http://ao.example.com"+ep.path, strings.NewReader(ep.body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer op-bearer-tok")
+			rec := httptest.NewRecorder()
+			mux.ServeHTTP(rec, req)
+			if rec.Code != http.StatusAccepted {
+				t.Fatalf("bearer POST %s = %d, want 202; body=%s", ep.path, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}

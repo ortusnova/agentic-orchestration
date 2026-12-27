@@ -228,6 +228,9 @@ func (h *otlpRelayHandler) authenticate(r *http.Request) (OTLPRelayGrant, int, s
 
 func (h *otlpRelayHandler) authenticateViaPrincipal(r *http.Request) (OTLPRelayGrant, int, string, string) {
 	authedReq := h.auth.ensureAuthenticated(r)
+	if csrfMsg := h.auth.checkOrigin(authedReq); csrfMsg != "" {
+		return OTLPRelayGrant{}, http.StatusForbidden, "csrf_forbidden", csrfMsg
+	}
 	res, _ := authResultFromContext(authedReq.Context())
 	if !res.principal.IsAuthenticated() {
 		status := res.errStatus

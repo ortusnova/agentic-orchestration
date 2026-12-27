@@ -284,3 +284,66 @@ func TestPlanningRoutes_GoalsPlanStatusInboxDeliveriesWorkstreamsTelemetry(t *te
 		t.Fatalf("in-process GetPlanStatus: %v", err)
 	}
 }
+
+func TestPlanningStoreSnapshot_NilAuthAndRoleRequiredStatus(t *testing.T) {
+	ctx := context.Background()
+	storeRoot := writeMinimalValidOpenSpecStore(t)
+	st, err := store.Open(ctx, store.Config{})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	seedTenants(t, st, domain.DefaultTenantID)
+
+	projects, err := NewProjectRegistry(ProjectRegistryConfig{
+		Projects:      []ProjectConfig{{Slug: "demo", Name: "Demo", StorePath: storeRoot}},
+		Store:         st,
+		PlanSyncStore: st,
+	})
+	if err != nil {
+		t.Fatalf("NewProjectRegistry: %v", err)
+	}
+
+	t.Run("nil auth fails closed with 401 without panicking", func(t *testing.T) {
+		rt := &WorkLedgerRouter{
+			store:           st,
+			projects:        projects,
+			defaultTenantID: domain.DefaultTenantID,
+		}
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/planning-store/snapshot", http.NoBody)
+		rec := httptest.NewRecorder()
+		rt.handlePlanningStoreSnapshot(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("nil-auth snapshot status = %d, want 401; body=%s", rec.Code, rec.Body.String())
+		}
+	})
+
+	t.Run("authenticated principal without operator role returns 403 role_required", func(t *testing.T) {
+		auth, err := NewAuthenticator(AuthConfig{
+			BearerTokens: []BearerTokenConfig{
+				{Token: "norole-token", Subject: "viewer", Username: "viewer", Roles: []domain.Role{}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewAuthenticator: %v", err)
+		}
+		mux := http.NewServeMux()
+		if _, err := RegisterWorkLedgerRoutes(mux, WorkLedgerConfig{
+			Auth:     auth,
+			Store:    st,
+			Projects: projects,
+		}); err != nil {
+			t.Fatalf("RegisterWorkLedgerRoutes: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/planning-store/snapshot", http.NoBody)
+		req.Header.Set("Authorization", "Bearer norole-token")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("no-role snapshot status = %d, want 403; body=%s", rec.Code, rec.Body.String())
+		}
+		if !strings.Contains(rec.Body.String(), "role_required") {
+			t.Fatalf("expected role_required code, got body=%s", rec.Body.String())
+		}
+	})
+}
