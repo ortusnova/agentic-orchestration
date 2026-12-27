@@ -3,6 +3,8 @@ package apihttp
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -68,7 +70,7 @@ func FuzzAuthHeaderAndOriginParsing(f *testing.F) {
 			refererHdr:   "file:///etc/passwd",
 			secFetchSite: "CROSS-SITE",
 			reqHost:      "ao.example.test:80",
-			endpointURL:  "http://idp.example.test/token",
+			endpointURL:  "https://[::1]/token",
 			issuerURL:    "https://idp.example.test",
 		},
 		{
@@ -81,6 +83,18 @@ func FuzzAuthHeaderAndOriginParsing(f *testing.F) {
 			secFetchSite: "same-site",
 			reqHost:      "localhost:8080",
 			endpointURL:  "https://[::ffff:127.0.0.1]/jwks",
+			issuerURL:    "https://idp.example.test",
+		},
+		{
+			authHeader:   "",
+			proxyUser:    "   ",
+			proxyGroups:  "approvers",
+			proxyTenant:  "tenant-a",
+			originHeader: "https://evil.example.test",
+			refererHdr:   "",
+			secFetchSite: "",
+			reqHost:      "ao.example.test",
+			endpointURL:  "https://sub.localhost/jwks",
 			issuerURL:    "https://idp.example.test",
 		},
 	}
@@ -171,7 +185,7 @@ func FuzzAuthHeaderAndOriginParsing(f *testing.F) {
 			t.Fatalf("untrusted peer %q authenticated via forward-auth headers (user=%q)", reqUntrusted.RemoteAddr, proxyUser)
 		}
 
-		// 2. Trusted proxy peer exercises forward-auth header + group + tenant parsing.
+		// 2. Trusted proxy peer invariants: empty/whitespace proxyUser MUST NEVER authenticate.
 		reqTrusted := httptest.NewRequest(http.MethodPost, "https://ao.example.test/api/v1/stories", http.NoBody)
 		reqTrusted.RemoteAddr = "10.42.1.7:54321"
 		reqTrusted.Host = reqHost
@@ -180,7 +194,10 @@ func FuzzAuthHeaderAndOriginParsing(f *testing.F) {
 		reqTrusted.Header.Set(DefaultProxyTenantIDHeader, proxyTenant)
 		reqTrusted.Header.Set("X-Forwarded-Proto", "https")
 		reqTrusted.Header.Set("X-Forwarded-Host", reqHost)
-		_ = auth.resolveRequest(reqTrusted)
+		resTrusted := auth.resolveRequest(reqTrusted)
+		if strings.TrimSpace(proxyUser) == "" && resTrusted.principal.IsAuthenticated() {
+			t.Fatalf("trusted proxy authenticated with empty proxyUser %q (principal=%+v)", proxyUser, resTrusted.principal)
+		}
 		_ = ParseGroupList(proxyGroups)
 		_ = firstForwardedValue(reqHost)
 
@@ -216,9 +233,10 @@ func FuzzAuthHeaderAndOriginParsing(f *testing.F) {
 			t.Fatalf("checkOrigin allowed cross-site cookie POST (origin=%q, referer=%q)", originHeader, refererHdr)
 		}
 
-		// WebSocket upgrade CSRF check.
+		// Cookie-authenticated WebSocket upgrade CSRF check against fixed host ao.example.test:
+		// only exact same-origin (https://ao.example.test) or explicit allowlist (https://allowed.example.test) may pass.
 		reqWS := httptest.NewRequest(http.MethodGet, "https://ao.example.test/api/v1/acp", http.NoBody)
-		reqWS.Host = reqHost
+		reqWS.Host = "ao.example.test"
 		reqWS.Header.Set("Connection", "Upgrade")
 		reqWS.Header.Set("Upgrade", "websocket")
 		reqWS.AddCookie(&http.Cookie{Name: DefaultSessionCookieName, Value: cookieVal})
@@ -226,22 +244,33 @@ func FuzzAuthHeaderAndOriginParsing(f *testing.F) {
 			reqWS.Header.Set("Origin", originHeader)
 		}
 		reqWS = auth.ensureAuthenticated(reqWS)
-		_ = auth.checkOrigin(reqWS)
+		wsErr := auth.checkOrigin(reqWS)
+		if wsErr == "" {
+			normOrigin, ok := normalizeOrigin(originHeader)
+			if !ok || (normOrigin != "https://ao.example.test" && normOrigin != "https://allowed.example.test") {
+				t.Fatalf("checkOrigin allowed cookie WebSocket upgrade with disallowed Origin %q (norm=%q)", originHeader, normOrigin)
+			}
+		}
 		_ = isWebSocketUpgrade(reqWS)
 
 		// 4. OIDC discovery endpoint validation against SSRF & scheme downgrade.
 		_ = validateOIDCDiscoveryEndpoint("token_endpoint", endpointURL, issuerURL)
 		_ = isLoopbackHostname(reqHost)
 
-		// Strict invariant against a public HTTPS issuer: http://, loopback, and metadata IPs MUST fail.
+		// Strict invariant against a public HTTPS issuer: must use https, no userinfo,
+		// no localhost/*.localhost, and no blocked loopback/private/link-local/metadata IP.
 		const publicIssuer = "https://idp.example.test"
 		if err := validateOIDCDiscoveryEndpoint("jwks_uri", endpointURL, publicIssuer); err == nil {
-			low := strings.ToLower(strings.TrimSpace(endpointURL))
-			if strings.HasPrefix(low, "http://") {
-				t.Fatalf("validateOIDCDiscoveryEndpoint allowed http:// downgrade %q for https issuer", endpointURL)
+			u, parseErr := url.Parse(strings.TrimSpace(endpointURL))
+			if parseErr != nil || u.Scheme != "https" || u.User != nil {
+				t.Fatalf("validateOIDCDiscoveryEndpoint accepted non-https/userinfo URL %q", endpointURL)
 			}
-			if strings.Contains(low, "169.254.169.254") {
-				t.Fatalf("validateOIDCDiscoveryEndpoint allowed metadata IP %q", endpointURL)
+			host := strings.ToLower(strings.TrimRight(strings.TrimSpace(u.Hostname()), "."))
+			if host == "" || host == "localhost" || strings.HasSuffix(host, ".localhost") {
+				t.Fatalf("validateOIDCDiscoveryEndpoint accepted loopback host %q (%q)", host, endpointURL)
+			}
+			if ip, ipErr := netip.ParseAddr(host); ipErr == nil && isBlockedOutboundIP(ip, false) {
+				t.Fatalf("validateOIDCDiscoveryEndpoint accepted blocked IP %q (%q)", ip, endpointURL)
 			}
 		}
 	})

@@ -5,6 +5,9 @@ import (
 	"compress/gzip"
 	"encoding/binary"
 	"hash/crc32"
+	"math"
+	"net"
+	"net/netip"
 	"strings"
 	"testing"
 )
@@ -12,17 +15,24 @@ import (
 const maxFuzzEgressBytes = 64 << 10
 
 func makeValidEventStreamSeed(eventType string, payload []byte) []byte {
+	const name = ":event-type"
+	if len(eventType) > math.MaxUint16 {
+		panic("eventType seed too large")
+	}
 	var hdr bytes.Buffer
-	name := ":event-type"
 	hdr.WriteByte(byte(len(name)))
 	hdr.WriteString(name)
 	hdr.WriteByte(eventStreamTypeString)
-	_ = binary.Write(&hdr, binary.BigEndian, uint16(len(eventType))) // #nosec G115 -- test seed small string
+	_ = binary.Write(&hdr, binary.BigEndian, uint16(len(eventType)))
 	hdr.WriteString(eventType)
 
 	headersBytes := hdr.Bytes()
-	totalLen := uint32(eventStreamPreludeLen + len(headersBytes) + len(payload) + eventStreamMessageCRCLen) // #nosec G115 -- test seed small frame
-	headersLen := uint32(len(headersBytes))                                                                 // #nosec G115 -- test seed small frame
+	totalInt := eventStreamPreludeLen + len(headersBytes) + len(payload) + eventStreamMessageCRCLen
+	if totalInt < 0 || totalInt > math.MaxUint32 || len(headersBytes) > math.MaxUint32 {
+		panic("eventstream seed frame too large")
+	}
+	totalLen := uint32(totalInt)
+	headersLen := uint32(len(headersBytes))
 
 	var prelude [eventStreamPreludeLen]byte
 	binary.BigEndian.PutUint32(prelude[0:4], totalLen)
@@ -44,6 +54,13 @@ func makeGzipSeed(raw []byte) []byte {
 	_, _ = gz.Write(raw)
 	_ = gz.Close()
 	return buf.Bytes()
+}
+
+func assertNonNegativeUsage(t *testing.T, label string, u UsageTokens) {
+	t.Helper()
+	if u.InputTokens < 0 || u.OutputTokens < 0 || u.CacheReadTokens < 0 || u.CacheWriteTokens < 0 {
+		t.Fatalf("%s returned negative token counts: %+v", label, u)
+	}
 }
 
 func FuzzEgressUsageAndRouteParsing(f *testing.F) {
@@ -83,8 +100,8 @@ func FuzzEgressUsageAndRouteParsing(f *testing.F) {
 			payload:         openaiSSE,
 			contentType:     "text/event-stream; charset=utf-8",
 			contentEncoding: "identity",
-			connectHost:     "evil-anthropic.com:443",
-			allowedPatterns: "*.anthropic.com",
+			connectHost:     "evil-example.com:443",
+			allowedPatterns: "*.example.com",
 			gatewayJSON:     `{"backends":{"bad":{"base_url":"http://127.0.0.1/v1"}}}`,
 		},
 		{
@@ -99,16 +116,16 @@ func FuzzEgressUsageAndRouteParsing(f *testing.F) {
 			payload:         bedrockJSON,
 			contentType:     "application/json",
 			contentEncoding: "",
-			connectHost:     "API.EXAMPLE.COM.:443",
-			allowedPatterns: "api.example.com",
+			connectHost:     "sub.example.com.:443",
+			allowedPatterns: "*.example.com",
 			gatewayJSON:     ``,
 		},
 		{
 			payload:         bedrockEvent,
 			contentType:     "application/vnd.amazon.eventstream",
 			contentEncoding: "",
-			connectHost:     "",
-			allowedPatterns: "api.openai.com",
+			connectHost:     ".example.com:443",
+			allowedPatterns: "*.example.com",
 			gatewayJSON:     `{"backends":{}}`,
 		},
 		{
@@ -131,6 +148,12 @@ func FuzzEgressUsageAndRouteParsing(f *testing.F) {
 		return s
 	}
 
+	strictGate := &Gate{
+		cfg: Config{
+			AllowedConnectHosts: []string{"*.example.com"},
+		},
+	}
+
 	f.Fuzz(func(
 		t *testing.T,
 		payload []byte,
@@ -145,13 +168,25 @@ func FuzzEgressUsageAndRouteParsing(f *testing.F) {
 		allowedPatterns = capStr(allowedPatterns, 1024)
 		gatewayJSON = capStr(gatewayJSON, maxFuzzEgressBytes)
 
-		// 1. Response usage parsers (SSE, JSON, gzip, Bedrock EventStream, error snippet).
-		_, _ = parseResponseUsage(bytes.NewReader(payload), contentType, contentEncoding, 200)
-		_, _ = parseResponseUsage(bytes.NewReader(payload), contentType, contentEncoding, 429)
-		_ = parseSSEUsage(bytes.NewReader(payload))
-		_ = parseJSONUsage(payload)
-		_, _ = parseEventStreamUsage(bytes.NewReader(payload))
-		_, _ = DecodeEventStreamFrame(bytes.NewReader(payload))
+		// 1. Response usage parsers: non-negative token counts & bounded error snippets.
+		u200, _ := parseResponseUsage(bytes.NewReader(payload), contentType, contentEncoding, 200)
+		assertNonNegativeUsage(t, "parseResponseUsage(200)", u200)
+
+		u429, snippet429 := parseResponseUsage(bytes.NewReader(payload), contentType, contentEncoding, 429)
+		assertNonNegativeUsage(t, "parseResponseUsage(429)", u429)
+		if len(snippet429) > 4<<10 {
+			t.Fatalf("parseResponseUsage(429) snippet exceeded 4 KiB: %d", len(snippet429))
+		}
+
+		assertNonNegativeUsage(t, "parseSSEUsage", parseSSEUsage(bytes.NewReader(payload)))
+		assertNonNegativeUsage(t, "parseJSONUsage", parseJSONUsage(payload))
+
+		uES, _ := parseEventStreamUsage(bytes.NewReader(payload))
+		assertNonNegativeUsage(t, "parseEventStreamUsage", uES)
+
+		if frame, err := DecodeEventStreamFrame(bytes.NewReader(payload)); err == nil && frame == nil {
+			t.Fatalf("DecodeEventStreamFrame returned nil frame with nil error")
+		}
 
 		// 2. Request inspection & header normalization.
 		_, _ = prepareLLMRequest(connectHost, "/v1/chat/completions", payload)
@@ -162,36 +197,57 @@ func FuzzEgressUsageAndRouteParsing(f *testing.F) {
 		}
 		_ = bearer(contentType)
 
-		// 3. CONNECT target allowlist & wildcard suffix-bypass invariants.
+		// 3. CONNECT target allowlist invariants on the fuzzed connectHost itself.
 		var patterns []string
 		for part := range strings.SplitSeq(allowedPatterns, ",") {
 			if p := strings.TrimSpace(part); p != "" {
 				patterns = append(patterns, p)
 			}
 		}
-		gate := &Gate{
-			cfg: Config{
-				AllowedConnectHosts: patterns,
-			},
-		}
-		_ = gate.isConnectHostAllowed(connectHost)
+		dynGate := &Gate{cfg: Config{AllowedConnectHosts: patterns}}
+		_ = dynGate.isConnectHostAllowed(connectHost)
 
-		// Non-empty allowlist MUST reject empty/whitespace targets and evil suffix bypasses.
-		strictGate := &Gate{
-			cfg: Config{
-				AllowedConnectHosts: []string{"*.example.com"},
-			},
-		}
-		if strictGate.isConnectHostAllowed("") || strictGate.isConnectHostAllowed("   ") {
-			t.Fatalf("isConnectHostAllowed allowed empty target")
-		}
-		if strictGate.isConnectHostAllowed("evil-example.com:443") || strictGate.isConnectHostAllowed("example.com:443") {
-			t.Fatalf("isConnectHostAllowed allowed wildcard suffix bypass")
+		if strictGate.isConnectHostAllowed(connectHost) {
+			raw := strings.ToLower(strings.TrimSpace(connectHost))
+			host := raw
+			if h, _, err := net.SplitHostPort(raw); err == nil {
+				host = h
+			}
+			host = strings.TrimSuffix(strings.TrimSpace(host), ".")
+			if host == "" || !strings.HasSuffix(host, ".example.com") || len(host) <= len(".example.com") {
+				t.Fatalf("strictGate(*.example.com) allowed non-subdomain host %q (norm=%q)", connectHost, host)
+			}
+			if _, ipErr := netip.ParseAddr(host); ipErr == nil {
+				t.Fatalf("strictGate(*.example.com) allowed IP literal %q", connectHost)
+			}
+			if host == "localhost" {
+				t.Fatalf("strictGate(*.example.com) allowed localhost %q", connectHost)
+			}
 		}
 
-		// 4. Gateway route/backend config parser & validators.
-		_, _ = ParseLLMGatewayConfig([]byte(gatewayJSON))
+		// 4. Gateway route/backend config parser & validator invariants.
+		if cfg, err := ParseLLMGatewayConfig([]byte(gatewayJSON)); err == nil {
+			if cfg == nil {
+				t.Fatalf("ParseLLMGatewayConfig returned nil config with nil error")
+			}
+			for _, alias := range cfg.Aliases() {
+				for _, target := range alias.Targets {
+					if _, ok := cfg.Lookup(target.Backend); !ok {
+						t.Fatalf("ParseLLMGatewayConfig alias %q references missing backend %q", alias.Name, target.Backend)
+					}
+				}
+			}
+		}
 		_ = validGatewayHostPort(connectHost)
-		_, _ = ValidateAccountLabel(connectHost)
+		if label, err := ValidateAccountLabel(connectHost); err == nil {
+			if len(label) > 128 || strings.TrimSpace(label) != label {
+				t.Fatalf("ValidateAccountLabel(%q) returned invalid label %q (len=%d)", connectHost, label, len(label))
+			}
+			for _, r := range label {
+				if r < 0x20 || r == 0x7f {
+					t.Fatalf("ValidateAccountLabel(%q) allowed control rune %q in %q", connectHost, r, label)
+				}
+			}
+		}
 	})
 }

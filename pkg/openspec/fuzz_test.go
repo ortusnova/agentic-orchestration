@@ -74,6 +74,11 @@ func FuzzParsePlanSpecs(f *testing.F) {
 		f.Fatalf("LoadSchemas: %v", err)
 	}
 
+	// Verify duplicate-key rejection once up front.
+	if _, dupErr := unmarshalStrictYAML([]byte("k: 1\nk: 2\n")); dupErr == nil {
+		f.Fatalf("unmarshalStrictYAML accepted duplicate root keys")
+	}
+
 	f.Fuzz(func(t *testing.T, planRaw, breakdownRaw, goalsRaw []byte) {
 		if len(planRaw) > maxFuzzOpenspecBytes {
 			planRaw = planRaw[:maxFuzzOpenspecBytes]
@@ -85,37 +90,31 @@ func FuzzParsePlanSpecs(f *testing.F) {
 			goalsRaw = goalsRaw[:maxFuzzOpenspecBytes]
 		}
 
-		// Direct strict YAML + schema checks (zero disk I/O).
+		// Pure in-memory strict YAML & Draft 2020-12 schema fuzzing (zero disk I/O in hot loop).
 		_, _ = unmarshalStrictYAML(planRaw)
 		_, _ = unmarshalStrictYAML(breakdownRaw)
 		_, _ = unmarshalStrictYAML(goalsRaw)
-		_, _ = parseAndCheck(schemas, "plan", planRaw, PlanFile, "")
-		_, _ = parseAndCheck(schemas, "breakdown", breakdownRaw, ChangesDir+"/fuzz-chg/"+BreakdownFile, "fuzz-chg")
 
-		// Bounded end-to-end store load + goals drift check against a tiny temp store.
-		root := t.TempDir()
-		chgDir := filepath.Join(root, "openspec", "changes", "fuzz-chg")
-		if mkErr := os.MkdirAll(chgDir, 0o750); mkErr != nil {
-			t.Fatalf("MkdirAll: %v", mkErr)
-		}
-		if wErr := os.WriteFile(filepath.Join(root, "openspec", "plan.yaml"), planRaw, 0o600); wErr != nil {
-			t.Fatalf("write plan.yaml: %v", wErr)
-		}
-		if wErr := os.WriteFile(filepath.Join(chgDir, "breakdown.yaml"), breakdownRaw, 0o600); wErr != nil {
-			t.Fatalf("write breakdown.yaml: %v", wErr)
-		}
-		if wErr := os.WriteFile(filepath.Join(root, "goals.yaml"), goalsRaw, 0o600); wErr != nil {
-			t.Fatalf("write goals.yaml: %v", wErr)
+		if planDoc, planErrs := parseAndCheck(schemas, "plan", planRaw, PlanFile, ""); len(planErrs) == 0 && planDoc != nil {
+			var plan PlanDoc
+			if decErr := decodeViaJSON(planDoc, &plan); decErr != nil {
+				t.Fatalf("schema-valid plan failed decodeViaJSON: %v", decErr)
+			}
+			if plan.SchemaVersion > SupportedVersion("plan") {
+				t.Fatalf("schema-valid plan exceeded SupportedVersion: %d > %d", plan.SchemaVersion, SupportedVersion("plan"))
+			}
 		}
 
-		loaded, loadErr := LoadStore(root, schemas)
-		if loadErr != nil {
-			t.Fatalf("LoadStore unexpected fatal error: %v", loadErr)
+		if bdDoc, bdErrs := parseAndCheck(schemas, "breakdown", breakdownRaw, ChangesDir+"/fuzz-chg/"+BreakdownFile, "fuzz-chg"); len(bdErrs) == 0 && bdDoc != nil {
+			var bd BreakdownDoc
+			if decErr := decodeViaJSON(bdDoc, &bd); decErr != nil {
+				t.Fatalf("schema-valid breakdown failed decodeViaJSON: %v", decErr)
+			}
+			if bd.SchemaVersion > SupportedVersion("breakdown") {
+				t.Fatalf("schema-valid breakdown exceeded SupportedVersion: %d > %d", bd.SchemaVersion, SupportedVersion("breakdown"))
+			}
+			_ = extractRawDeliverables(bdDoc)
 		}
-		if loaded == nil {
-			t.Fatalf("LoadStore returned nil without error")
-		}
-		_ = DetectGoalsDrift(root, loaded.Changes)
 	})
 }
 
