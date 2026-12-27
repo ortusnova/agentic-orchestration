@@ -123,7 +123,6 @@ func (c Credentials) MarshalJSON() ([]byte, error) {
 	redacted.IDToken = redactTokenPresence(redacted.IDToken)
 	redacted.AccessToken = redactTokenPresence(redacted.AccessToken)
 	redacted.RefreshToken = redactTokenPresence(redacted.RefreshToken)
-	// #nosec G117 -- all token fields are explicitly replaced with [REDACTED] above
 	return json.Marshal(redacted)
 }
 
@@ -235,8 +234,7 @@ func SaveCredentials(path string, creds Credentials) error {
 	// #nosec G302 -- directory requires execute bit (0700) for owner traversal
 	_ = os.Chmod(dir, 0o700)
 
-	// #nosec G117 -- persisting operator OIDC credentials to an owner-only 0600 file via dedicated wire DTO
-	raw, err := json.MarshalIndent(creds.toWire(), "", "  ")
+	raw, err := json.MarshalIndent(creds.toWire(), "", "  ") //nolint:gosec // G117: persisting operator OIDC credentials to an owner-only 0600 file via dedicated wire DTO
 	if err != nil {
 		return fmt.Errorf("marshal credentials: %w", err)
 	}

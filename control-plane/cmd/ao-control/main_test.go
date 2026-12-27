@@ -920,3 +920,31 @@ func TestSpecStoreGitTokenHostScoping(t *testing.T) {
 		t.Fatalf("matching forgejo host token = %q, %v; want fj_secret_for_forgejo", got, err)
 	}
 }
+
+func TestParseFlagsRejectsRedactedPlaceholderFromEnvAndCLI(t *testing.T) {
+	t.Run("env var rejected", func(t *testing.T) {
+		t.Setenv("AO_SESSION_SECRET", secret.Redacted)
+		_, err := parseFlags(nil, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), secret.Redacted) {
+			t.Fatalf("parseFlags with AO_SESSION_SECRET=[REDACTED] = %v, want rejection error", err)
+		}
+	})
+
+	t.Run("cli flag rejected", func(t *testing.T) {
+		_, err := parseFlags([]string{"-session-secret=" + secret.Redacted}, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), secret.Redacted) {
+			t.Fatalf("parseFlags with -session-secret=[REDACTED] = %v, want rejection error", err)
+		}
+	})
+
+	t.Run("cli flag overrides redacted env var", func(t *testing.T) {
+		t.Setenv("AO_SESSION_SECRET", secret.Redacted)
+		cfg, err := parseFlags([]string{"-session-secret=real-session-secret"}, io.Discard)
+		if err != nil {
+			t.Fatalf("parseFlags override failed: %v", err)
+		}
+		if got := cfg.SessionSecret.Expose(); got != "real-session-secret" {
+			t.Fatalf("SessionSecret = %q, want real-session-secret", got)
+		}
+	})
+}

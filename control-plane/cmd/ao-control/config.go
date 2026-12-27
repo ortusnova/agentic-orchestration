@@ -404,6 +404,9 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	if err := fs.Parse(args); err != nil {
 		return Config{}, err
 	}
+	if err := validateParsedSecrets(cfg); err != nil {
+		return Config{}, err
+	}
 
 	role, err := ParseRole(roleRaw)
 	if err != nil {
@@ -544,6 +547,33 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	}
 
 	return cfg, nil
+}
+
+func validateParsedSecrets(cfg Config) error {
+	checks := []struct {
+		name string
+		val  secret.Secret
+	}{
+		{"control-token", cfg.ControlToken},
+		{"worker-token", cfg.WorkerToken},
+		{"session-secret", cfg.SessionSecret},
+		{"oidc-client-secret", cfg.OIDCClientSecret},
+		{"operator-token", cfg.OperatorToken},
+		{"files-signing-secret", cfg.FilesSigningSecret},
+		{"bundles-s3-access-key", cfg.BundlesS3Access},
+		{"bundles-s3-secret-key", cfg.BundlesS3Secret},
+		{"hatchet-token", cfg.HatchetToken},
+		{"forge-token", cfg.ForgeToken},
+		{"forge-webhook-secret", cfg.ForgeWebhookSecret},
+		{"escalation-token", cfg.EscalationToken},
+		{"nono-pass", cfg.Egress.NonoPass},
+	}
+	for _, c := range checks {
+		if strings.TrimSpace(c.val.Expose()) == secret.Redacted {
+			return fmt.Errorf("-%s: refusing to accept redacted placeholder %q", c.name, secret.Redacted)
+		}
+	}
+	return nil
 }
 
 func (c Config) buildAuthConfig() (apihttp.AuthConfig, error) {
