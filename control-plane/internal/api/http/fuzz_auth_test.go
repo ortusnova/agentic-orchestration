@@ -108,7 +108,6 @@ func FuzzAuthHeaderAndOriginParsing(f *testing.F) {
 
 	const validStaticToken = "valid-fuzz-token"
 	auth, err := NewAuthenticator(AuthConfig{
-		MultiTenant:       true,
 		SessionSecret:     "fuzz-session-secret-32-bytes-minimum-key",
 		TrustProxyHeaders: true,
 		TrustedProxyCIDRs: []string{"10.42.0.0/16"},

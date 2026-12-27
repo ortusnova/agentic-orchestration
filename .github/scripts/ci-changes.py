@@ -29,9 +29,17 @@ JOB_SPECS: dict[str, dict[str, object]] = {
         "check_name": "Go (pkg/workclass)",
         "paths": ["pkg/workclass", *GO_SHARED_PATHS],
     },
+    "pkg/httpx": {
+        "check_name": "Go (pkg/httpx)",
+        "paths": ["pkg/httpx", *GO_SHARED_PATHS],
+    },
+    "pkg/secret": {
+        "check_name": "Go (pkg/secret)",
+        "paths": ["pkg/secret", *GO_SHARED_PATHS],
+    },
     "acp-broker": {
         "check_name": "Go (acp-broker)",
-        "paths": ["acp-broker", *GO_SHARED_PATHS],
+        "paths": ["acp-broker", "pkg/secret", *GO_SHARED_PATHS],
     },
     "control-plane": {
         "check_name": "Go (control-plane)",
@@ -43,7 +51,7 @@ JOB_SPECS: dict[str, dict[str, object]] = {
     },
     "smol-builder": {
         "check_name": "Go (smol-builder)",
-        "paths": ["smol-builder", *GO_SHARED_PATHS],
+        "paths": ["smol-builder", "pkg/secret", *GO_SHARED_PATHS],
     },
     "worker-daemon": {
         "check_name": "Go (worker-daemon)",
@@ -68,6 +76,8 @@ JOB_SPECS: dict[str, dict[str, object]] = {
         "check_name": "Org context",
         "paths": [
             "org-context",
+            "pkg/httpx",
+            "pkg/secret",
             *GO_SHARED_PATHS,
         ],
     },
@@ -88,6 +98,8 @@ JOB_SPECS: dict[str, dict[str, object]] = {
         "paths": [
             "LICENSE",
             "pkg/workclass/LICENSE",
+            "pkg/httpx/LICENSE",
+            "pkg/secret/LICENSE",
             "acp-broker/LICENSE",
             "control-plane/LICENSE",
             "pkg/openspec/LICENSE",

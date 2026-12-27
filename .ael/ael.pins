@@ -28,7 +28,7 @@
         "control-plane::cmd::ao-control::multi_tenant_test::TestMultiTenantCLIFlagsAndValidation": {
           "file": "control-plane/cmd/ao-control/multi_tenant_test.go",
           "signature_hash": "4b561f263022524656c4c0fe6751c0802d67e3341bb3f864356e94edb275fb0d",
-          "body_hash": "385c09b2c38cd3bda685298d817a7c94a8e84def682010b0feda7f9a56a9965a"
+          "body_hash": "d217ce5552b7a9775cc0f9a0f2cac1f7911579fa0ad312c4a31b46819c33044f"
         },
         "control-plane::features::godog_test::TestControlPlaneBehavioralFeatures": {
           "file": "control-plane/features/godog_test.go",
@@ -104,17 +104,17 @@
         "control-plane::internal::api::http::ao_routes_test::TestAOGateDecisionRBACDualAuditAndHITLSettle": {
           "file": "control-plane/internal/api/http/ao_routes_test.go",
           "signature_hash": "845a24d919e636825b3ff60a0700e11e59d0ff76089ebe89944759114e756c3d",
-          "body_hash": "731bb5fc6f16c13d6ac080dad2dc50e7e0a1c9c0e64321d0745dff2a6d4b6865"
+          "body_hash": "b926dfe432f000f81a762213c48371ef58b22214c019a5506f574b6d24373c7c"
         },
         "control-plane::internal::api::http::auth_test::TestAuthentikForwardAuthAndUntrustedPeerSpoofing": {
           "file": "control-plane/internal/api/http/auth_test.go",
           "signature_hash": "55100c3fb6e7de695ae14446cbeb2fc4d1f4f2a88a5b3749607db23fae695e73",
-          "body_hash": "d90c595ff71256cd8c7ab68d2a93bba85db66c6239aa8f71ddd521a56e9d20e5"
+          "body_hash": "39a301c8591ea26ffb41581134cdd2027135911b5677d701726fa4f50a6d5075"
         },
         "control-plane::internal::api::http::stories_test::TestStories_CRUDAndRBACApprovalAudit": {
           "file": "control-plane/internal/api/http/stories_test.go",
           "signature_hash": "76123e350ebdd90042fcf6060f6625e3cfa39764f2ee10cdd8d5a01313ea2a93",
-          "body_hash": "c83cfe6a5407f20114dceaf0b6ade19250333ca03b07201b571d8188b7ccfcd4"
+          "body_hash": "8f8ec843b0dccfc73ec95b91bf19d18a21c8b037d1d932f1e192d679aef2d9d8"
         },
         "control-plane::internal::archtest::arch_test::TestArch_HTTPRoutesAuthCoverage": {
           "file": "control-plane/internal/archtest/arch_test.go",
@@ -147,17 +147,17 @@
         "control-plane::internal::acpgateway::multitenant_isolation_test::TestACPSubPoolAndScopedBreakerAndSandboxKeyTenantIsolation": {
           "file": "control-plane/internal/acpgateway/multitenant_isolation_test.go",
           "signature_hash": "d4661adc4f12239bdae60f520d49ae7eaaedb719baa9aefeb4ca3345f3d13b62",
-          "body_hash": "02350114761e59a0869ab27c0274c23ba05373096963eb21186722d353463f65"
+          "body_hash": "57f887d935072365e70838d5f1768f52d73195f5fa2bfec2b81bc380d24f5b2c"
         },
         "control-plane::internal::acpgateway::multitenant_isolation_test::TestOpenBaoMultiTenantPathIsolationAndFailClosed": {
           "file": "control-plane/internal/acpgateway/multitenant_isolation_test.go",
           "signature_hash": "56bf9477843a4d269a542916a3469f0110d11f3f03ad5b8072251eaec092e6e3",
-          "body_hash": "52418e02baa1d6ee25517af80bb7cac8eae82d14fae641f4d185d5dbf237d1bf"
+          "body_hash": "9fcb9f338eb0ce7bbc7fc260399d3c27202c81f95d59c5affd62f5469a4ba661"
         },
         "control-plane::internal::egress::security_multitenant_test::TestEgressTenantScopedProviderRoutesAndBreakerIsolation": {
           "file": "control-plane/internal/egress/security_multitenant_test.go",
           "signature_hash": "61f0ffe4a9d83288d2e91d823f2500b50984874f412e9e4b2b7928ac6d05d498",
-          "body_hash": "d23c3a0d3fdc2b96c74987999fa3e776c7260faad4f67537b783e0c5055e24a7"
+          "body_hash": "80075b0d3148985c6d07c4b5ee8927fd73e7d6ac33624c827e1a8fb9517da4f5"
         }
       }
     },
@@ -192,7 +192,7 @@
     "invariant.write_to_effect_control_plane_wiring": {
       "verifier_files": {
         "control-plane/features/steps_harness_test.go": {
-          "content_hash": "2e7bbca36d034530a28151d0361c5a77c8436ee6a797197c394acdfa2c674f2e"
+          "content_hash": "bfe552892e05c0f44cb78bbaebf0d3398d69724450e36c004787763ff6b81cc3"
         },
         "control-plane/features/write_to_effect_catalog.feature": {
           "content_hash": "680de8ba1cdf30ed54063ee31f8903215d3c9ee3ffb59feef1559aeb505682f0"
@@ -345,7 +345,7 @@
         "control-plane::internal::api::http::auth_test::TestAuthentikForwardAuthAndUntrustedPeerSpoofing": {
           "file": "control-plane/internal/api/http/auth_test.go",
           "signature_hash": "55100c3fb6e7de695ae14446cbeb2fc4d1f4f2a88a5b3749607db23fae695e73",
-          "body_hash": "d90c595ff71256cd8c7ab68d2a93bba85db66c6239aa8f71ddd521a56e9d20e5"
+          "body_hash": "39a301c8591ea26ffb41581134cdd2027135911b5677d701726fa4f50a6d5075"
         }
       }
     },
@@ -383,7 +383,7 @@
         "control-plane::internal::api::http::ao_routes_test::TestAOGateDecisionRBACDualAuditAndHITLSettle": {
           "file": "control-plane/internal/api/http/ao_routes_test.go",
           "signature_hash": "845a24d919e636825b3ff60a0700e11e59d0ff76089ebe89944759114e756c3d",
-          "body_hash": "731bb5fc6f16c13d6ac080dad2dc50e7e0a1c9c0e64321d0745dff2a6d4b6865"
+          "body_hash": "b926dfe432f000f81a762213c48371ef58b22214c019a5506f574b6d24373c7c"
         }
       }
     },
@@ -398,12 +398,12 @@
         "control-plane::internal::api::http::stories_test::TestStories_ApproverMFARequiredAndCSRFEnforced": {
           "file": "control-plane/internal/api/http/stories_test.go",
           "signature_hash": "8545d3d0b497f88951cd43663a73ec193d8698bf61bd498e189ffb750d8e48b8",
-          "body_hash": "8fcdf5aa78f732fee86e24aaa2f24074af5986f982e244674957c5b35de7b7f1"
+          "body_hash": "7c85b4a78be2dc2225d94e22ce7c455e8867ed39ea0ba1170748b027594c93a0"
         },
         "control-plane::internal::api::http::stories_test::TestStories_CRUDAndRBACApprovalAudit": {
           "file": "control-plane/internal/api/http/stories_test.go",
           "signature_hash": "76123e350ebdd90042fcf6060f6625e3cfa39764f2ee10cdd8d5a01313ea2a93",
-          "body_hash": "c83cfe6a5407f20114dceaf0b6ade19250333ca03b07201b571d8188b7ccfcd4"
+          "body_hash": "8f8ec843b0dccfc73ec95b91bf19d18a21c8b037d1d932f1e192d679aef2d9d8"
         }
       }
     },

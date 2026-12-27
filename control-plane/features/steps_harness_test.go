@@ -176,7 +176,6 @@ func (h *realHarness) setupMultiTenantControlPlane(ctx context.Context, tA, tB s
 	h.tokens[tB] = tokB
 
 	auth, err := apihttp.NewAuthenticator(apihttp.AuthConfig{
-		MultiTenant:       true,
 		SystemStore:       h.st,
 		TrustProxyHeaders: true,
 		TrustedProxyCIDRs: []string{"127.0.0.1/32"},
@@ -221,9 +220,8 @@ func (h *realHarness) setupMultiTenantControlPlane(ctx context.Context, tA, tB s
 		WorkClassResolver: func(ctx context.Context, tenantID string) (*workclass.Catalog, error) {
 			return h.wcResolver.ResolveCatalog(ctx, domain.TenantID(tenantID))
 		},
-		Budget:      storeQuotaBudgetProvider{st: h.st},
-		Submitter:   recordingSubmitter{},
-		MultiTenant: true,
+		Budget:    storeQuotaBudgetProvider{st: h.st},
+		Submitter: recordingSubmitter{},
 	})
 
 	// Real HTTP fake GitHub server recording which owner/repo paths ForgeSyncService actually polls.
@@ -248,7 +246,6 @@ func (h *realHarness) setupMultiTenantControlPlane(ctx context.Context, tA, tB s
 		Store:            h.st,
 		Client:           fc,
 		ForgeKind:        domain.ForgeKindGitHub,
-		MultiTenant:      true,
 		UseTenantCatalog: true,
 	})
 	if err != nil {
@@ -285,7 +282,6 @@ func (h *realHarness) setupMultiTenantControlPlane(ctx context.Context, tA, tB s
 		return err
 	}
 	h.egressGate, err = egress.New(egress.Config{
-		MultiTenant:  true,
 		ControlToken: "godog-ctrl-tok",
 		Nono:         "127.0.0.1:1",
 		NonoPass:     "unused-direct",

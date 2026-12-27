@@ -245,12 +245,10 @@ func (h *realHarness) initExtendedComponents(ctx context.Context, auth *apihttp.
 		EgressURL:               ext.acpEgressSrv.URL + "/v1/llm",
 		EgressToken:             "godog-acp-egress-tok",
 		EgressHTTPClient:        ext.acpEgressSrv.Client(),
-		MultiTenant:             true,
 		OpenBao: acpgateway.OpenBaoConfig{
 			Addr:             ext.openBao.srv.URL,
 			Token:            "godog-bao-tok",
 			AllowHTTP:        true,
-			MultiTenant:      true,
 			HydrationBaseDir: filepath.Join(h.tmpDir, "hydrated-creds"),
 		},
 		ProviderRouteLookupFunc: func(lookupCtx context.Context, tenantID string) ([]acpgateway.TenantProviderRoute, error) {
@@ -298,9 +296,8 @@ func (h *realHarness) initExtendedComponents(ctx context.Context, auth *apihttp.
 
 	// 2. Mount real ProviderAuthRoutes (/api/v1/models, /api/v1/auth/{providers,connect,revoke}).
 	apihttp.RegisterProviderAuthRoutes(h.mux, auth, apihttp.ProviderAuthRouteDeps{
-		Store:       h.st,
-		ACPGateway:  gwClient,
-		MultiTenant: true,
+		Store:      h.st,
+		ACPGateway: gwClient,
 	})
 
 	// 3. Mount real StoriesHandler with RequireMFA: true for RBAC + MFA + immutable approval_audit.
@@ -342,7 +339,6 @@ func (h *realHarness) initExtendedComponents(ctx context.Context, auth *apihttp.
 		Catalog:     baseCat,
 		Hatchet:     apihttp.NewLocalHatchetLeaseClient(),
 		DeployEnv:   "test",
-		MultiTenant: true,
 	})
 	if err != nil {
 		ext.cleanup()
@@ -356,8 +352,7 @@ func (h *realHarness) initExtendedComponents(ctx context.Context, auth *apihttp.
 
 	// 5. Mount real ForgeSyncRoutes with per-tenant HMAC webhook secrets.
 	whSvc, err := apihttp.NewForgeSyncService(apihttp.ForgeSyncConfig{
-		Store:       h.st,
-		MultiTenant: true,
+		Store: h.st,
 		TenantBindings: []apihttp.TenantForgeBinding{
 			{
 				TenantID:      domain.TenantID(tA),
