@@ -28,7 +28,6 @@ const (
 	defaultForgeHTTPTimeout      = forge.DefaultHTTPTimeout
 	maxForgeResponseBytes        = forge.MaxResponseBytes
 	storyBranchPrefix            = "ao/"
-	legacyStoryBranchPrefix      = "sortie/"
 )
 
 var (
@@ -120,10 +119,6 @@ func ExtractPRStoryAttributions(
 
 	headBranch := strings.TrimSpace(pr.HeadBranch)
 	if suffix, ok := strings.CutPrefix(headBranch, storyBranchPrefix); ok {
-		if pk := planKeyFromBranchSuffix(suffix); pk != "" {
-			add(pk, domain.AttributionBranch)
-		}
-	} else if suffix, ok := strings.CutPrefix(headBranch, legacyStoryBranchPrefix); ok {
 		if pk := planKeyFromBranchSuffix(suffix); pk != "" {
 			add(pk, domain.AttributionBranch)
 		}

@@ -592,7 +592,7 @@ func TestMultiTenantForgeSync_PerTenantWebhookSecretAndFailClosed(t *testing.T) 
 			"merged": true,
 			"merged_at": "2026-06-01T11:00:00Z",
 			"updated_at": "2026-06-01T11:00:00Z",
-			"head": {"ref": "sortie/chg-a--s1"}
+			"head": {"ref": "ao/chg-a--s1"}
 		}
 	}`)
 

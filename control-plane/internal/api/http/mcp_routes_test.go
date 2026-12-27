@@ -556,9 +556,9 @@ func TestMCPWorkstreamDefaultWorkerIdentityHeader(t *testing.T) {
 		t.Fatalf("X-AO-Worker-Identity routing = (%d, calls=%d), want (202, 1)", recAO.Code, workerCalled)
 	}
 
-	// Retired legacy X-Sortie-Worker-Identity header is no longer the default router key.
+	// Non-canonical worker identity headers are rejected by the default router key.
 	recLegacy := callMCP(t, mux, "/mcp/workstream", "", map[string]any{"jsonrpc": "2.0", "id": 2, "method": "initialize"}, map[string]string{
-		"X-Sortie-Worker-Identity": "worker-1",
+		"X-Legacy-Worker-Identity": "worker-1",
 	})
 	if recLegacy.Code != http.StatusUnauthorized || workerCalled != 1 {
 		t.Fatalf("legacy header routing = (%d, calls=%d), want (401, 1)", recLegacy.Code, workerCalled)

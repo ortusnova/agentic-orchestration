@@ -774,11 +774,11 @@ func forgeProfileScoped(up forgeUpstreams, capture []string, dir, apiRegex, gitR
 			"credentials":  []string{"github_api", "github_git"},
 			"custom_credentials": map[string]any{
 				"github_api": map[string]any{ // #nosec G101 -- nono reads the token from the capture command
-					"upstream": up.API, "credential_key": "cmd://github_api", "env_var": "SORTIE_GITHUB_API",
+					"upstream": up.API, "credential_key": "cmd://github_api", "env_var": "AO_GITHUB_API",
 					"inject_header": "Authorization", "credential_format": "Bearer {}",
 				},
 				"github_git": map[string]any{ // #nosec G101 -- nono reads the token from the capture command
-					"upstream": up.Git, "credential_key": "cmd://github_git", "env_var": "SORTIE_GITHUB_GIT",
+					"upstream": up.Git, "credential_key": "cmd://github_git", "env_var": "AO_GITHUB_GIT",
 					"inject_mode": "basic_auth",
 				},
 			},

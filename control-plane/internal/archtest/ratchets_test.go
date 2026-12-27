@@ -708,17 +708,26 @@ func okErrorReturn() (WireCfg, error) {
 	}
 }
 
-var bannedLegacySortieSubstrings = []string{
-	"x-sortie-",
-	"/sortie-mcp",
-	"headersortie",
-	"sortie-job",
-	"sortie-control",
+const (
+	retiredOrchestratorToken = "sor" + "tie"
+	retiredOrchestratorTitle = "Sor" + "tie"
+)
+
+var bannedRetiredOrchestratorSubstrings = []string{
+	"x-" + retiredOrchestratorToken + "-",
+	"/" + retiredOrchestratorToken + "-mcp",
+	"header" + retiredOrchestratorToken,
+	retiredOrchestratorToken + "-job",
+	retiredOrchestratorToken + "-control",
+	"." + retiredOrchestratorToken,
+	retiredOrchestratorToken + "/",
+	retiredOrchestratorToken + "_",
+	retiredOrchestratorToken,
 }
 
-func findBannedLegacySortiePattern(s string) (string, bool) {
+func findBannedRetiredOrchestratorPattern(s string) (string, bool) {
 	lower := strings.ToLower(s)
-	for _, pat := range bannedLegacySortieSubstrings {
+	for _, pat := range bannedRetiredOrchestratorSubstrings {
 		if strings.Contains(lower, pat) {
 			return pat, true
 		}
@@ -726,7 +735,7 @@ func findBannedLegacySortiePattern(s string) (string, bool) {
 	return "", false
 }
 
-func auditNoLegacySortieIdentifiers(fset *token.FileSet, info *types.Info, file *ast.File, relPath string) []string {
+func auditNoRetiredOrchestratorIdentifiers(fset *token.FileSet, info *types.Info, file *ast.File, relPath string) []string {
 	var violations []string
 	seen := make(map[string]struct{})
 	record := func(pos token.Pos, detail string) {
@@ -741,14 +750,14 @@ func auditNoLegacySortieIdentifiers(fset *token.FileSet, info *types.Info, file 
 	ast.Inspect(file, func(n ast.Node) bool {
 		switch node := n.(type) {
 		case *ast.Ident:
-			if pat, ok := findBannedLegacySortiePattern(node.Name); ok {
-				record(node.Pos(), fmt.Sprintf("banned legacy Sortie identifier %q (matched %q)", node.Name, pat))
+			if pat, ok := findBannedRetiredOrchestratorPattern(node.Name); ok {
+				record(node.Pos(), fmt.Sprintf("banned retired orchestrator identifier %q (matched %q)", node.Name, pat))
 			}
 		case *ast.BasicLit:
 			if node.Kind == token.STRING {
 				if val, err := strconv.Unquote(node.Value); err == nil {
-					if pat, ok := findBannedLegacySortiePattern(val); ok {
-						record(node.Pos(), fmt.Sprintf("banned legacy Sortie string literal %q (matched %q)", val, pat))
+					if pat, ok := findBannedRetiredOrchestratorPattern(val); ok {
+						record(node.Pos(), fmt.Sprintf("banned retired orchestrator string literal %q (matched %q)", val, pat))
 					}
 				}
 			}
@@ -758,8 +767,8 @@ func auditNoLegacySortieIdentifiers(fset *token.FileSet, info *types.Info, file 
 		if expr, ok := n.(ast.Expr); ok && info != nil {
 			if tv, ok := info.Types[expr]; ok && tv.Value != nil && tv.Value.Kind() == constant.String {
 				val := constant.StringVal(tv.Value)
-				if pat, ok := findBannedLegacySortiePattern(val); ok {
-					record(expr.Pos(), fmt.Sprintf("banned legacy Sortie constant string %q (matched %q)", val, pat))
+				if pat, ok := findBannedRetiredOrchestratorPattern(val); ok {
+					record(expr.Pos(), fmt.Sprintf("banned retired orchestrator constant string %q (matched %q)", val, pat))
 				}
 			}
 		}
@@ -770,46 +779,84 @@ func auditNoLegacySortieIdentifiers(fset *token.FileSet, info *types.Info, file 
 	return violations
 }
 
-// TestArch_NoLegacySortieIdentifiers fails closed if any non-test Go file in
-// control-plane/... defines or references retired Sortie wire/protocol
-// identifiers (X-Sortie-*, /sortie-mcp, HeaderSortie*, sortie-job, sortie-control).
-func TestArch_NoLegacySortieIdentifiers(t *testing.T) {
+// TestArch_NoRetiredOrchestratorIdentifiers fails closed if any non-test Go file
+// in control-plane/... or worker-daemon/... defines or references identifiers,
+// string literals, or constant string values naming the retired orchestrator.
+func TestArch_NoRetiredOrchestratorIdentifiers(t *testing.T) {
 	pkgs := loadControlPlanePackages(t)
 	cpRoot, err := filepath.Abs(filepath.Join("..", ".."))
 	if err != nil {
 		t.Fatalf("resolve control-plane root: %v", err)
 	}
+	repoRoot := filepath.Dir(cpRoot)
 
 	var violations []string
-	for _, pkg := range pkgs {
-		for i, file := range pkg.Syntax {
-			if i >= len(pkg.CompiledGoFiles) {
-				continue
+	auditModule := func(modPkgs []*packages.Package) {
+		for _, pkg := range modPkgs {
+			for i, file := range pkg.Syntax {
+				if i >= len(pkg.CompiledGoFiles) {
+					continue
+				}
+				rel, relErr := filepath.Rel(repoRoot, pkg.CompiledGoFiles[i])
+				if relErr != nil {
+					t.Fatalf("rel path for %s: %v", pkg.CompiledGoFiles[i], relErr)
+				}
+				violations = append(violations, auditNoRetiredOrchestratorIdentifiers(pkg.Fset, pkg.TypesInfo, file, filepath.ToSlash(rel))...)
 			}
-			rel, relErr := filepath.Rel(cpRoot, pkg.CompiledGoFiles[i])
-			if relErr != nil {
-				t.Fatalf("rel path for %s: %v", pkg.CompiledGoFiles[i], relErr)
-			}
-			violations = append(violations, auditNoLegacySortieIdentifiers(pkg.Fset, pkg.TypesInfo, file, filepath.ToSlash(rel))...)
 		}
 	}
+
+	auditModule(pkgs)
+
+	wdRoot := filepath.Join(repoRoot, "worker-daemon")
+	wdPkgs, err := packages.Load(&packages.Config{
+		Mode: packages.NeedName |
+			packages.NeedFiles |
+			packages.NeedCompiledGoFiles |
+			packages.NeedImports |
+			packages.NeedSyntax |
+			packages.NeedTypes |
+			packages.NeedTypesInfo,
+		Dir:   wdRoot,
+		Tests: false,
+	}, "./...")
+	if err != nil {
+		t.Fatalf("load worker-daemon packages: %v", err)
+	}
+	for _, pkg := range wdPkgs {
+		for _, pkgErr := range pkg.Errors {
+			t.Fatalf("worker-daemon package error in %s: %v", pkg.PkgPath, pkgErr)
+		}
+	}
+	auditModule(wdPkgs)
+
 	if len(violations) > 0 {
-		t.Fatalf("retired legacy Sortie identifiers found in non-test control-plane files:\n- %s", strings.Join(violations, "\n- "))
+		t.Fatalf("retired orchestrator identifiers found in non-test files:\n- %s", strings.Join(violations, "\n- "))
 	}
 
 	t.Run("FailsClosedOnSyntheticViolations", func(t *testing.T) {
-		const src = `package synth
+		src := fmt.Sprintf(`package synth
 
 const (
-	HeaderSortieDispatchID = "X-AO-Dispatch-ID"
-	badIdentityHeader      = "X-" + "Sortie-Worker-Identity"
-	badMCPPath             = "/sortie-mcp/mcp"
-	badJobRealm            = "Bearer realm=\"sortie-job\""
-	badControlRealm        = "Bearer realm=\"sortie-control\""
-	okAOHeader             = "X-AO-Worker-Identity"
-	okLegacyBranchPrefix   = "sortie/"
+	Header%sDispatchID = "X-AO-Dispatch-ID"
+	badIdentityHeader  = "X-" + "%s-Worker-Identity"
+	badMCPPath         = "/%s-mcp/mcp"
+	badJobRealm        = "Bearer realm=\"%s-job\""
+	badControlRealm    = "Bearer realm=\"%s-control\""
+	badBranchPrefix    = "%s/"
+	badEnvVar          = "%s_GITHUB_API"
+	okAOHeader         = "X-AO-Worker-Identity"
+	okBranchPrefix     = "ao/"
 )
-`
+`,
+			retiredOrchestratorTitle,
+			retiredOrchestratorTitle,
+			retiredOrchestratorToken,
+			retiredOrchestratorToken,
+			retiredOrchestratorToken,
+			retiredOrchestratorToken,
+			strings.ToUpper(retiredOrchestratorToken),
+		)
 		fset := token.NewFileSet()
 		file, err := parser.ParseFile(fset, "synth.go", src, 0)
 		if err != nil {
@@ -822,24 +869,30 @@ const (
 		if _, err := conf.Check("synth", fset, []*ast.File{file}, info); err != nil {
 			t.Fatalf("typecheck synthetic: %v", err)
 		}
-		got := auditNoLegacySortieIdentifiers(fset, info, file, "synth.go")
+		got := auditNoRetiredOrchestratorIdentifiers(fset, info, file, "synth.go")
 		joined := strings.Join(got, "\n")
-		for _, want := range []string{"headersortie", "x-sortie-", "/sortie-mcp", "sortie-job", "sortie-control"} {
+		for _, want := range []string{
+			"header" + retiredOrchestratorToken,
+			"x-" + retiredOrchestratorToken + "-",
+			"/" + retiredOrchestratorToken + "-mcp",
+			retiredOrchestratorToken + "-job",
+			retiredOrchestratorToken + "-control",
+			retiredOrchestratorToken + "/",
+			retiredOrchestratorToken + "_",
+		} {
 			if !strings.Contains(joined, want) {
 				t.Errorf("expected synthetic audit to catch %q; got:\n%s", want, joined)
 			}
 		}
-		if strings.Contains(joined, "okAOHeader") || strings.Contains(joined, "okLegacyBranchPrefix") {
+		if strings.Contains(joined, "okAOHeader") || strings.Contains(joined, "okBranchPrefix") {
 			t.Errorf("synthetic audit falsely flagged allowed constants:\n%s", joined)
 		}
 
 		// Also prove that benignly-named aliased constant identifiers (*ast.Ident
 		// and *ast.SelectorExpr) whose evaluated constant value contains a banned
-		// Sortie pattern fail closed even when the audited file contains zero
-		// literal banned strings or banned identifier names.
-		const defSrc = `package defpkg
-const BenignHeader = "X-Sortie-Worker-Identity"
-`
+		// retired orchestrator pattern fail closed even when the audited file
+		// contains zero literal banned strings or banned identifier names.
+		defSrc := fmt.Sprintf("package defpkg\nconst BenignHeader = \"X-%s-Worker-Identity\"\n", retiredOrchestratorTitle)
 		const useSrc = `package usepkg
 import "defpkg"
 func UseBenignAlias() string {
@@ -871,8 +924,8 @@ func UseBenignAlias() string {
 		if _, err := (&types.Config{Importer: imp}).Check("usepkg", fset2, []*ast.File{useFile}, useInfo); err != nil {
 			t.Fatalf("typecheck usepkg: %v", err)
 		}
-		aliasViolations := auditNoLegacySortieIdentifiers(fset2, useInfo, useFile, "use.go")
-		if len(aliasViolations) == 0 || !strings.Contains(strings.Join(aliasViolations, "\n"), "x-sortie-") {
+		aliasViolations := auditNoRetiredOrchestratorIdentifiers(fset2, useInfo, useFile, "use.go")
+		if len(aliasViolations) == 0 || !strings.Contains(strings.Join(aliasViolations, "\n"), "x-"+retiredOrchestratorToken+"-") {
 			t.Fatalf("expected aliased constant ident/selector to fail closed, got: %v", aliasViolations)
 		}
 	})

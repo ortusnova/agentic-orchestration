@@ -78,7 +78,7 @@ func TestLiveNono(t *testing.T) {
 		req.Header.Set("Authorization", "Bearer "+placeholder)
 		req.Header.Set("anthropic-version", "2023-06-01")
 		req.Header.Set("anthropic-beta", "oauth-2025-04-20")
-		resp, err := h.agent(h.sortie.mint("ONS-7", Flow)).Do(req)
+		resp, err := h.agent(h.cp.mint("ONS-7", Flow)).Do(req)
 		if err != nil {
 			t.Fatalf("%v\nnono:\n%s", err, out.String())
 		}
@@ -97,7 +97,7 @@ func TestLiveNono(t *testing.T) {
 	// gate records the refusal with its worker, job, attempt and host.
 	for _, host := range []string{"mcp.firecrawl.dev", "registry.npmjs.org", "api.github.com", "github.com", "pastebin.com"} {
 		t.Run("Another host "+host, func(t *testing.T) {
-			status := h.connect(host+":443", "Bearer "+h.sortie.mint("ONS-7", Flow))
+			status := h.connect(host+":443", "Bearer "+h.cp.mint("ONS-7", Flow))
 			if status == http.StatusOK {
 				t.Fatalf("nono let the job reach %s through the egress flow\nnono:\n%s", host, out.String())
 			}
@@ -184,11 +184,11 @@ func TestLiveForgeNono(t *testing.T) {
 	}
 	register("ONS-7", map[string]string{"ortusnova": "ghs_seven"})
 	register("ONS-8", map[string]string{"ortusnova": "ghs_eight", "example-org": "ghs_example"})
-	seven, eight, nine := h.sortie.mint("ONS-7", Flow), h.sortie.mint("ONS-8", Flow), h.sortie.mint("ONS-9", Flow)
+	seven, eight, nine := h.cp.mint("ONS-7", Flow), h.cp.mint("ONS-8", Flow), h.cp.mint("ONS-9", Flow)
 	do := func(token, rawURL string) (int, string) {
 		t.Helper()
 		req, _ := http.NewRequest(http.MethodGet, rawURL, nil)
-		req.Header.Set("Authorization", "Bearer sortie-credential-github-ortusnova")
+		req.Header.Set("Authorization", "Bearer ao-credential-github-ortusnova")
 		resp, err := h.agent(token).Do(req)
 		if err != nil {
 			t.Fatalf("%s: %v\n%s", rawURL, err, h.log)
@@ -217,7 +217,7 @@ func TestLiveForgeNono(t *testing.T) {
 	if st, _ := do(eight, apiURL+"/graphql"); st != http.StatusServiceUnavailable {
 		t.Errorf("two owners, /graphql: %d, want nono's 503", st)
 	}
-	if st, body := do(nine, apiURL+"/repos/ortusnova/fleet-vm"); st != http.StatusOK || body != "Bearer sortie-credential-github-ortusnova" {
+	if st, body := do(nine, apiURL+"/repos/ortusnova/fleet-vm"); st != http.StatusOK || body != "Bearer ao-credential-github-ortusnova" {
 		t.Errorf("an unregistered attempt: %d %q, want the shared nono and the placeholder", st, body)
 	}
 

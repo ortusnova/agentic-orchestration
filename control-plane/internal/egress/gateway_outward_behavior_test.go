@@ -97,7 +97,7 @@ func TestOutwardACPBridgeCapabilitySkip(t *testing.T) {
 		}
 		gatewayStreamHandler("cloud-build", "40", "8")(w, r)
 	}, nil)
-	tok := env.sortie.mintWithWorkstream("ONS-CAP", "ws-cap")
+	tok := env.cp.mintWithWorkstream("ONS-CAP", "ws-cap")
 
 	reply := env.post(tok, GatewayChatPath, toolsChatBody)
 	if reply.Status != http.StatusOK {
@@ -122,7 +122,7 @@ func TestOutwardACPBridgeCapabilitySkip(t *testing.T) {
 	  "aliases": {"agent": [{"backend": "agent", "model": "agent-model"}]}
 	}`), nil, nil)
 	before := acp.requests.Load()
-	limited := only.post(only.sortie.mintWithWorkstream("ONS-CAP2", "ws-cap2"), GatewayChatPath, strings.Replace(toolsChatBody, `"model":"build"`, `"model":"agent"`, 1))
+	limited := only.post(only.cp.mintWithWorkstream("ONS-CAP2", "ws-cap2"), GatewayChatPath, strings.Replace(toolsChatBody, `"model":"build"`, `"model":"agent"`, 1))
 	if limited.Status != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400 (body %s)", limited.Status, limited.Body)
 	}
@@ -151,7 +151,7 @@ func TestOutwardACPBridgeServesStreamedWithoutTools(t *testing.T) {
 	env := newGatewayEnv(t, testGatewayConfig(t, acpBridgeJSON(acp.url(), "")), nil, func(m *LLMMetering) {
 		m.OTLPEndpoint = collectorURL
 	})
-	tok := env.sortie.mintWithWorkstream("ONS-ACP", "ws-acp")
+	tok := env.cp.mintWithWorkstream("ONS-ACP", "ws-acp")
 
 	reply := env.post(tok, GatewayChatPath, `{"model":"build","stream":true,"messages":[{"role":"user","content":"say hello"}]}`)
 	if reply.Status != http.StatusOK {
@@ -236,7 +236,7 @@ func TestOutwardSubscriptionQuotaFailsOverToMetered(t *testing.T) {
 			m.OTLPEndpoint = collectorURL
 			m.PricingFile = pricing
 		})
-	tok := env.sortie.mintWithWorkstream("ONS-SUB", "ws-sub")
+	tok := env.cp.mintWithWorkstream("ONS-SUB", "ws-sub")
 
 	for i := range 2 {
 		reply := env.post(tok, GatewayChatPath, `{"model":"build","stream":false,"messages":[{"role":"user","content":"hello"}]}`)
@@ -347,7 +347,7 @@ func TestOutwardAuthConfigErrorFailsOverServing(t *testing.T) {
 	}
 	env := newGatewayEnv(t, cfg, nil, nil)
 
-	tok := env.sortie.mintWithWorkstream("ONS-OAUTH", "ws-oauth")
+	tok := env.cp.mintWithWorkstream("ONS-OAUTH", "ws-oauth")
 	reply := env.post(tok, GatewayChatPath, `{"model":"build","stream":false,"messages":[{"role":"user","content":"hello"}]}`)
 	if reply.Status != http.StatusOK || !strings.Contains(reply.Body, "local-model") {
 		t.Fatalf("status = %d, body %s; want the fallback", reply.Status, reply.Body)
@@ -381,7 +381,7 @@ func TestOutwardAuthConfigErrorServesThroughTheWire(t *testing.T) {
 		t.Fatal(err)
 	}
 	env := newGatewayEnv(t, cfg, nil, nil)
-	reply := env.post(env.sortie.mintWithWorkstream("ONS-OAUTH", "ws-oauth"), GatewayChatPath,
+	reply := env.post(env.cp.mintWithWorkstream("ONS-OAUTH", "ws-oauth"), GatewayChatPath,
 		`{"model":"build","stream":false,"messages":[{"role":"user","content":"hello"}]}`)
 	if reply.Status != http.StatusOK || !strings.Contains(reply.Body, "local-model") {
 		t.Fatalf("status = %d, body %s; want the fallback's answer", reply.Status, reply.Body)
@@ -408,7 +408,7 @@ func TestOutwardNonoOAuthServesSubscription(t *testing.T) {
 	}`), gatewayStreamHandler("subscribed-model", "30000", "20000"), func(m *LLMMetering) {
 		m.OTLPEndpoint = collectorURL
 	})
-	tok := env.sortie.mintWithWorkstream("ONS-OAUTH2", "ws-oauth2")
+	tok := env.cp.mintWithWorkstream("ONS-OAUTH2", "ws-oauth2")
 	reply := env.post(tok, GatewayChatPath, `{"model":"build","stream":false,"messages":[{"role":"user","content":"hi"}]}`)
 	if reply.Status != http.StatusOK {
 		t.Fatalf("status = %d, body %s", reply.Status, reply.Body)
@@ -448,7 +448,7 @@ func TestOutwardSubscriptionRunawayStillEnforced(t *testing.T) {
 	env := newGatewayEnv(t, testGatewayConfig(t, acpBridgeJSON(acp.url(), "")), nil, func(m *LLMMetering) {
 		m.Limits.MaxRequestsPerMin = 1
 	})
-	tok := env.sortie.mintWithWorkstream("ONS-RUNAWAY", "ws-runaway")
+	tok := env.cp.mintWithWorkstream("ONS-RUNAWAY", "ws-runaway")
 	first := env.post(tok, GatewayChatPath, `{"model":"build","stream":false,"messages":[{"role":"user","content":"one"}]}`)
 	if first.Status != http.StatusOK {
 		t.Fatalf("first status = %d, body %s", first.Status, first.Body)
@@ -485,7 +485,7 @@ func TestOutwardSubscriptionTokenQuotaStillEnforced(t *testing.T) {
 	env := newGatewayEnv(t, testGatewayConfig(t, acpBridgeJSON(acp.url(), "")), nil, func(m *LLMMetering) {
 		m.Limits.JobMaxTokens = 10
 	})
-	tok := env.sortie.mintWithWorkstream("ONS-TOKENS", "ws-tokens")
+	tok := env.cp.mintWithWorkstream("ONS-TOKENS", "ws-tokens")
 	first := env.post(tok, GatewayChatPath, `{"model":"build","stream":false,"messages":[{"role":"user","content":"hi"}]}`)
 	if first.Status != http.StatusOK {
 		t.Fatalf("first status = %d, body %s", first.Status, first.Body)
@@ -514,7 +514,7 @@ func TestOutwardFailoverToBridgeWhenFallbackIsSkips(t *testing.T) {
 	env := newGatewayEnv(t, testGatewayConfig(t, acpBridgeJSON(acp.url(), "llm.cloud.internal")), func(w http.ResponseWriter, r *http.Request) {
 		gatewayStreamHandler("cloud-build", "5", "5")(w, r)
 	}, nil)
-	tok := env.sortie.mintWithWorkstream("ONS-ORDER", "ws-order")
+	tok := env.cp.mintWithWorkstream("ONS-ORDER", "ws-order")
 
 	plain := env.post(tok, GatewayChatPath, `{"model":"build","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
 	if plain.Status != http.StatusOK || !strings.Contains(plain.Body, "bridge") {
@@ -546,7 +546,7 @@ func TestOutwardMITMPathSkipsToolLimitedTarget(t *testing.T) {
 		  "aliases": {"build": [{"backend": "cloud", "model": "build-model"}]}
 		}`)
 	})
-	tok := env.sortie.mintWithWorkstream("ONS-MITM", "ws-mitm")
+	tok := env.cp.mintWithWorkstream("ONS-MITM", "ws-mitm")
 	req, _ := http.NewRequest(http.MethodPost, "https://api.openai.com/v1/chat/completions",
 		strings.NewReader(`{"model":"build","tools":[{"type":"function","function":{"name":"read"}}],"messages":[]}`))
 	req.Header.Set("Authorization", "Bearer "+placeholder)
@@ -579,7 +579,7 @@ func TestOutwardMeteredDefaultTagsTelemetry(t *testing.T) {
 	}`), gatewayStreamHandler("cloud-build", "100", "50"), func(m *LLMMetering) {
 		m.OTLPEndpoint = collectorURL
 	})
-	reply := env.post(env.sortie.mintWithWorkstream("ONS-DEF", "ws-def"), GatewayChatPath,
+	reply := env.post(env.cp.mintWithWorkstream("ONS-DEF", "ws-def"), GatewayChatPath,
 		`{"model":"build","stream":false,"messages":[{"role":"user","content":"hi"}]}`)
 	if reply.Status != http.StatusOK {
 		t.Fatalf("status = %d, body %s", reply.Status, reply.Body)
@@ -770,7 +770,7 @@ func TestOutwardStreamOptionsInjectedOnlyWhenSupported(t *testing.T) {
 		gatewayStreamHandler("cloud-build", "10", "5")(w, r)
 	}, nil)
 
-	tok := env.sortie.mintWithWorkstream("ONS-SOPT", "ws-sopt")
+	tok := env.cp.mintWithWorkstream("ONS-SOPT", "ws-sopt")
 	localReply := env.post(tok, GatewayChatPath, `{"model":"local","stream":true,"messages":[{"role":"user","content":"`+strings.Repeat("a", 80)+`"}]}`)
 	if localReply.Status != http.StatusOK {
 		t.Fatalf("local stream status = %d, want 200 (body %s)", localReply.Status, localReply.Body)
@@ -814,7 +814,7 @@ func TestOutwardUpstream401OpensCircuitAndFailsOver(t *testing.T) {
 	  "aliases": {"build": [{"backend": "primary", "model": "m1"}, {"backend": "fallback", "model": "fallback-model"}]}
 	}`), nil, nil)
 
-	tok := env.sortie.mintWithWorkstream("ONS-401", "ws-401")
+	tok := env.cp.mintWithWorkstream("ONS-401", "ws-401")
 	for i := range 2 {
 		reply := env.post(tok, GatewayChatPath, `{"model":"build","stream":false,"messages":[{"role":"user","content":"hi"}]}`)
 		if reply.Status != http.StatusOK || !strings.Contains(reply.Body, "fallback-model") {
@@ -842,13 +842,13 @@ func TestGatewayOnlyStartsWithoutMITMCA(t *testing.T) {
 	local := httptest.NewServer(gatewayStreamHandler("local-model", "10", "5"))
 	t.Cleanup(local.Close)
 
-	sortie := newFakeSortie(t)
+	cp := newFakeControlPlane(t)
 	cfg := mustParseGateway(t, `{
 	  "backends": {"local": {"base_url": "`+local.URL+`", "transport": "direct", "allow_http": true}},
 	  "aliases": {"local": [{"backend": "local", "model": "local-model"}]}
 	}`)
 	g, err := New(Config{
-		ControlPlane:     sortie.URL,
+		ControlPlane:     cp.URL,
 		ControlTokenFile: ctrlFile,
 		Nono:             "127.0.0.1:7690",
 		NonoPassFile:     passFile,
@@ -863,7 +863,7 @@ func TestGatewayOnlyStartsWithoutMITMCA(t *testing.T) {
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(http.MethodGet, GatewayPath, nil)
 	req.Header.Set(DefaultIdentityHeader, "worker-1")
-	req.Header.Set("Authorization", "Bearer "+sortie.mint("ONS-NO-CA", Flow))
+	req.Header.Set("Authorization", "Bearer "+cp.mint("ONS-NO-CA", Flow))
 	g.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"local"`) {
 		t.Fatalf("GET %s = %d %s, want 200 with local alias", GatewayPath, rec.Code, rec.Body.String())

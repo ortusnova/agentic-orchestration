@@ -75,12 +75,8 @@ var errForgeTokenRevoked = errors.New("forge token revoked or expired")
 type Config struct {
 	// ControlPlane is the base URL of the control-plane token service on the
 	// internal network (for /api/v1/tokens/introspect and on-demand
-	// /api/v1/tokens/forge-token hydration). Takes precedence over deprecated
-	// Sortie when set.
+	// /api/v1/tokens/forge-token hydration).
 	ControlPlane string
-	// Sortie is a deprecated alias for ControlPlane retained while AEL-pinned
-	// verifier TestWorkClassPolicyWiring still references it.
-	Sortie string
 	// ControlToken optionally supplies the control bearer secret in memory
 	// (used in --role=all or tests). Takes precedence over ControlTokenFile.
 	ControlToken secret.Secret
@@ -260,9 +256,6 @@ type Gate struct {
 func New(cfg Config, log *slog.Logger) (*Gate, error) {
 	var u *url.URL
 	rawCP := strings.TrimSpace(cfg.ControlPlane)
-	if rawCP == "" {
-		rawCP = strings.TrimSpace(cfg.Sortie)
-	}
 	if rawCP != "" {
 		parsed, err := url.Parse(rawCP)
 		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {

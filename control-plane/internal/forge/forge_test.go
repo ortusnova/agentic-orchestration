@@ -124,7 +124,7 @@ func TestGitHubProvider_PaginationCommitAndRateLimit(t *testing.T) {
 					"updated_at":       "2026-06-01T12:00:00Z",
 					"html_url":         "https://github.com/acme/app/pull/30",
 					"merge_commit_sha": "sha-30",
-					"head":             map[string]any{"ref": "sortie/c1--s3"},
+					"head":             map[string]any{"ref": "ao/c1--s3"},
 				},
 			})
 		case r.URL.Path == "/repos/acme/app/pulls" && r.URL.Query().Get("page") == "2":
@@ -392,7 +392,7 @@ func TestParsePullRequestWebhook(t *testing.T) {
 			"updated_at": "2026-06-01T15:00:01Z",
 			"html_url": "https://github.com/acme/core/pull/99",
 			"merge_commit_sha": "deadbeef",
-			"head": {"ref": "sortie/chg--st1"},
+			"head": {"ref": "ao/chg--st1"},
 			"merge_commit": {"message": "Merge #99\n\nStory: chg/st1"}
 		}
 	}`)
@@ -405,7 +405,7 @@ func TestParsePullRequestWebhook(t *testing.T) {
 	if err != nil || !matched {
 		t.Fatalf("GitHub ParsePullRequestWebhook = (%+v, %v, %v)", ev, matched, err)
 	}
-	if ev.Forge != domain.ForgeKindGitHub || ev.Repository != "acme/core" || ev.DeliveryID != "gh-99" || ev.PR.Number != 99 || ev.PR.HeadBranch != "sortie/chg--st1" {
+	if ev.Forge != domain.ForgeKindGitHub || ev.Repository != "acme/core" || ev.DeliveryID != "gh-99" || ev.PR.Number != 99 || ev.PR.HeadBranch != "ao/chg--st1" {
 		t.Fatalf("unexpected GitHub WebhookPREvent: %+v", ev)
 	}
 

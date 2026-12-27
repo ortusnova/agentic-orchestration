@@ -335,17 +335,17 @@ func TestOTLPRelayScrubsNestedSpanEventScopeAndMetricDataPointTenantSpoofing(t *
 	}
 }
 
-func TestForgeSync_AOBranchPrefixAndLegacyFallback(t *testing.T) {
+func TestForgeSync_AOBranchPrefixOnly(t *testing.T) {
 	prAO := ForgePR{Number: 10, Merged: true, HeadBranch: "ao/auth-hardening--s1"}
 	attrsAO := ExtractPRStoryAttributions(prAO, "org/repo", "", nil)
 	if len(attrsAO) != 1 || attrsAO[0].PlanKey != "auth-hardening/s1" || attrsAO[0].Attribution != domain.AttributionBranch {
 		t.Fatalf("ao/ branch attribution = %+v, want auth-hardening/s1", attrsAO)
 	}
 
-	prLegacy := ForgePR{Number: 11, Merged: true, HeadBranch: "sortie/legacy-change--s2"}
-	attrsLegacy := ExtractPRStoryAttributions(prLegacy, "org/repo", "", nil)
-	if len(attrsLegacy) != 1 || attrsLegacy[0].PlanKey != "legacy-change/s2" || attrsLegacy[0].Attribution != domain.AttributionBranch {
-		t.Fatalf("legacy sortie/ branch attribution = %+v, want legacy-change/s2", attrsLegacy)
+	prOther := ForgePR{Number: 11, Merged: true, HeadBranch: "legacy/legacy-change--s2"}
+	attrsOther := ExtractPRStoryAttributions(prOther, "org/repo", "", nil)
+	if len(attrsOther) != 0 {
+		t.Fatalf("non-ao/ branch attribution = %+v, want empty", attrsOther)
 	}
 }
 

@@ -145,7 +145,7 @@ func (n *mockLLMNono) serve(c net.Conn) {
 type mockNonoAuthKey struct{}
 
 // mintWithWorkstream registers an egress job token with an authoritative workstream_id.
-func (f *fakeSortie) mintWithWorkstream(job, workstreamID string) string {
+func (f *fakeControlPlane) mintWithWorkstream(job, workstreamID string) string {
 	tok := "tok-" + Flow + "-" + rand.Text()
 	f.mu.Lock()
 	f.grants[tok] = Grant{TenantID: "tenant-test", Job: job, Attempt: 2, Flow: Flow, WorkstreamID: workstreamID}
@@ -155,7 +155,7 @@ func (f *fakeSortie) mintWithWorkstream(job, workstreamID string) string {
 
 type llmTestEnv struct {
 	t        *testing.T
-	sortie   *fakeSortie
+	cp       *fakeControlPlane
 	ca       *testCA
 	certFile string
 	keyFile  string
@@ -167,7 +167,7 @@ type llmTestEnv struct {
 
 func newLLMTestEnv(t *testing.T, nonoHandler http.HandlerFunc, configure func(*LLMMetering)) *llmTestEnv {
 	t.Helper()
-	sortie := newFakeSortie(t)
+	cp := newFakeControlPlane(t)
 	ca := newTestCA(t)
 	certFile, keyFile := writeTestCAPEM(t, ca)
 	nono := startMockLLMNono(t, ca, "sk-real-secret-never-in-cp-egress", nonoHandler)
@@ -183,7 +183,7 @@ func newLLMTestEnv(t *testing.T, nonoHandler http.HandlerFunc, configure func(*L
 	}
 	logBuf := &syncBuffer{}
 	g, err := New(Config{
-		ControlPlane:     sortie.URL,
+		ControlPlane:     cp.URL,
 		ControlTokenFile: writeSecret(t, "control-token", controlToken),
 		Nono:             nono.addr,
 		NonoPassFile:     writeSecret(t, "nono-pass", nono.pass),
@@ -199,7 +199,7 @@ func newLLMTestEnv(t *testing.T, nonoHandler http.HandlerFunc, configure func(*L
 	}))
 	t.Cleanup(srv.Close)
 	return &llmTestEnv{
-		t: t, sortie: sortie, ca: ca, certFile: certFile, keyFile: keyFile,
+		t: t, cp: cp, ca: ca, certFile: certFile, keyFile: keyFile,
 		nono: nono, gate: srv, g: g, log: logBuf,
 	}
 }
@@ -341,7 +341,7 @@ func TestLLMChainedMITM_AnthropicSSE_OpenAIGzip_NoSecretInGate(t *testing.T) {
 		}
 	}, nil)
 
-	tok := env.sortie.mintWithWorkstream("ONS-10", "ws-core")
+	tok := env.cp.mintWithWorkstream("ONS-10", "ws-core")
 	client := env.agentClient(tok)
 
 	// 1. Anthropic SSE request with unsupported Accept-Encoding: br -> normalized to identity.
@@ -427,7 +427,7 @@ func TestLLMHardQuotaCutoffAndBudgetOverrideResume(t *testing.T) {
 		m.Limits.JobSoftUSD = 1.00
 	})
 
-	tok := env.sortie.mintWithWorkstream("ONS-20", "ws-budget")
+	tok := env.cp.mintWithWorkstream("ONS-20", "ws-budget")
 	client := env.agentClient(tok)
 
 	call := func(prompt string) *http.Response {
@@ -509,8 +509,8 @@ func TestLLMTokenCapAndWorkstreamCap(t *testing.T) {
 	})
 
 	// Two different jobs share the same workstream "ws-shared".
-	tokA := env.sortie.mintWithWorkstream("ONS-A", "ws-shared")
-	tokB := env.sortie.mintWithWorkstream("ONS-B", "ws-shared")
+	tokA := env.cp.mintWithWorkstream("ONS-A", "ws-shared")
+	tokB := env.cp.mintWithWorkstream("ONS-B", "ws-shared")
 
 	send := func(tok, msg string) (int, string) {
 		req, _ := http.NewRequest(http.MethodPost, "https://api.openai.com/v1/chat/completions",
@@ -555,7 +555,7 @@ func TestLLMRunawayRateBurstAndIdenticalLoop(t *testing.T) {
 			m.Now = func() time.Time { return now }
 		})
 
-		tok := env.sortie.mintWithWorkstream("ONS-RATE", "ws-rate")
+		tok := env.cp.mintWithWorkstream("ONS-RATE", "ws-rate")
 		client := env.agentClient(tok)
 		for i := range 3 {
 			req, _ := http.NewRequest(http.MethodPost, "https://api.openai.com/v1/chat/completions",
@@ -615,7 +615,7 @@ func TestLLMRunawayRateBurstAndIdenticalLoop(t *testing.T) {
 		}, func(m *LLMMetering) {
 			m.Limits.MaxIdenticalLoops = 3
 		})
-		tok := env.sortie.mintWithWorkstream("ONS-LOOP", "ws-loop")
+		tok := env.cp.mintWithWorkstream("ONS-LOOP", "ws-loop")
 		client := env.agentClient(tok)
 		for i := range 2 {
 			req, _ := http.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages",
@@ -657,7 +657,7 @@ func TestLLMRunawayRateBurstAndIdenticalLoop(t *testing.T) {
 		}, func(m *LLMMetering) {
 			m.Limits.MaxIdenticalLoops = 2
 		})
-		tok := env.sortie.mintWithWorkstream("ONS-ERRLOOP", "ws-errloop")
+		tok := env.cp.mintWithWorkstream("ONS-ERRLOOP", "ws-errloop")
 		client := env.agentClient(tok)
 		// Send 2 distinct prompts that both get the exact same 400 error -> locks job.
 		for i := range 2 {
@@ -716,7 +716,7 @@ func TestLLMRestartStatePersistence(t *testing.T) {
 		m.PricingFile = pricingFile
 		m.Limits.JobMaxUSD = 2.00
 	})
-	tok1 := env1.sortie.mintWithWorkstream("ONS-PERSIST", "ws-persist")
+	tok1 := env1.cp.mintWithWorkstream("ONS-PERSIST", "ws-persist")
 	req1, _ := http.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages", strings.NewReader(`{"model":"custom-model"}`))
 	req1.Header.Set("Authorization", "Bearer "+placeholder)
 	resp1, err := env1.agentClient(tok1).Do(req1)
@@ -735,7 +735,7 @@ func TestLLMRestartStatePersistence(t *testing.T) {
 		m.PricingFile = pricingFile
 		m.Limits.JobMaxUSD = 2.00
 	})
-	tok2 := env2.sortie.mintWithWorkstream("ONS-PERSIST", "ws-persist")
+	tok2 := env2.cp.mintWithWorkstream("ONS-PERSIST", "ws-persist")
 	req2, _ := http.NewRequest(http.MethodPost, "https://api.anthropic.com/v1/messages", strings.NewReader(`{"model":"custom-model"}`))
 	req2.Header.Set("Authorization", "Bearer "+placeholder)
 	resp2, err := env2.agentClient(tok2).Do(req2)
@@ -784,7 +784,7 @@ func TestLLMOTLPExportToMockCollector(t *testing.T) {
 		m.Limits.JobMaxUSD = 1.00
 	})
 
-	tok := env.sortie.mintWithWorkstream("ONS-OTEL", "ws-otel")
+	tok := env.cp.mintWithWorkstream("ONS-OTEL", "ws-otel")
 	client := env.agentClient(tok)
 
 	// 1st call succeeds ($2.25 > $1.00).
@@ -851,7 +851,7 @@ func TestNonLLMHostStaysOnBlindConnectPipe(t *testing.T) {
 		_, _ = io.WriteString(w, "github-ok")
 	}, nil)
 
-	tok := env.sortie.mintWithWorkstream("ONS-GH", "ws-gh")
+	tok := env.cp.mintWithWorkstream("ONS-GH", "ws-gh")
 	req, _ := http.NewRequest(http.MethodGet, "https://api.github.com/repos/ortusnova/agentic-orchestration", nil)
 	req.Header.Set("Authorization", "Bearer "+placeholder)
 	resp, err := env.agentClient(tok).Do(req)

@@ -79,7 +79,7 @@ func TestGatewayRealtimeWebSocketProxy(t *testing.T) {
 	  }
 	}`)
 	env := newGatewayEnv(t, cfg, nil, nil)
-	tok := env.sortie.mintWithWorkstream("ONS-VOICE-1", "ws-voice")
+	tok := env.cp.mintWithWorkstream("ONS-VOICE-1", "ws-voice")
 
 	// 1. Unauthenticated request fails closed 401.
 	unauthReq, _ := http.NewRequest(http.MethodGet, env.gate.URL+GatewayRealtimePath+"?model=voice", nil)

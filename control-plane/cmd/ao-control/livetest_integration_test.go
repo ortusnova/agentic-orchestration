@@ -265,7 +265,7 @@ func TestAOControlLiveIntegrationSuite(t *testing.T) {
 					"updated_at": "2026-06-01T10:00:00Z",
 					"html_url": "https://github.com/example-org/demo/pull/10",
 					"merge_commit_sha": "sha10baseline",
-					"head": {"ref": "sortie/live-change--baseline-story"},
+					"head": {"ref": "ao/live-change--baseline-story"},
 					"body": "Baseline poll delivery."
 				}
 			]`))
@@ -484,7 +484,7 @@ func TestAOControlLiveIntegrationSuite(t *testing.T) {
 				"updated_at": "2026-06-01T15:30:00Z",
 				"html_url": "https://github.com/example-org/demo/pull/42",
 				"merge_commit_sha": "sha42webhook",
-				"head": {"ref": "sortie/live-change--webhook-story"},
+				"head": {"ref": "ao/live-change--webhook-story"},
 				"body": "Delivered via signed webhook."
 			}
 		}`)

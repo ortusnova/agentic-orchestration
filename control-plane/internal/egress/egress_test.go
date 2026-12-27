@@ -31,19 +31,19 @@ import (
 
 const (
 	controlToken = "control-token-of-the-test"
-	placeholder  = "sortie-credential-anthropic"
+	placeholder  = "ao-credential-anthropic"
 	credential   = "the-credential-nono-holds"
 )
 
-// fakeSortie answers token introspection as Sortie does.
-type fakeSortie struct {
+// fakeControlPlane answers token introspection as ao-control does.
+type fakeControlPlane struct {
 	*httptest.Server
 	mu     sync.Mutex
 	grants map[string]Grant
 }
 
-func newFakeSortie(t *testing.T) *fakeSortie {
-	f := &fakeSortie{grants: map[string]Grant{}}
+func newFakeControlPlane(t *testing.T) *fakeControlPlane {
+	f := &fakeControlPlane{grants: map[string]Grant{}}
 	f.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || r.URL.Path != introspectPath {
 			http.NotFound(w, r)
@@ -68,7 +68,7 @@ func newFakeSortie(t *testing.T) *fakeSortie {
 	return f
 }
 
-func (f *fakeSortie) mint(job, flow string) string {
+func (f *fakeControlPlane) mint(job, flow string) string {
 	tok := "tok-" + flow + "-" + rand.Text()
 	f.mu.Lock()
 	f.grants[tok] = Grant{TenantID: "tenant-test", Job: job, Attempt: 1, Flow: flow}
@@ -76,7 +76,7 @@ func (f *fakeSortie) mint(job, flow string) string {
 	return tok
 }
 
-func (f *fakeSortie) end(tok string) {
+func (f *fakeControlPlane) end(tok string) {
 	f.mu.Lock()
 	delete(f.grants, tok)
 	f.mu.Unlock()
@@ -250,13 +250,13 @@ func (s *syncBuffer) String() string {
 }
 
 type harness struct {
-	t      *testing.T
-	sortie *fakeSortie
-	nono   *fakeNono
-	ca     *testCA
-	gate   *httptest.Server
-	g      *Gate
-	log    *syncBuffer
+	t    *testing.T
+	cp   *fakeControlPlane
+	nono *fakeNono
+	ca   *testCA
+	gate *httptest.Server
+	g    *Gate
+	log  *syncBuffer
 }
 
 func writeSecret(t *testing.T, name, value string) string {
@@ -276,10 +276,10 @@ func newHarness(t *testing.T) *harness {
 // configure, when it is not nil, before the gate starts.
 func newHarnessWith(t *testing.T, configure func(*harness, *Config)) *harness {
 	t.Helper()
-	h := &harness{t: t, sortie: newFakeSortie(t), ca: newTestCA(t), log: &syncBuffer{}}
+	h := &harness{t: t, cp: newFakeControlPlane(t), ca: newTestCA(t), log: &syncBuffer{}}
 	h.nono = startFakeNono(t, h.ca)
 	cfg := Config{
-		Sortie:           h.sortie.URL,
+		ControlPlane:     h.cp.URL,
 		ControlTokenFile: writeSecret(t, "control-token", controlToken),
 		Nono:             h.nono.addr,
 		NonoPassFile:     writeSecret(t, "nono-pass", h.nono.pass),
@@ -334,7 +334,7 @@ func TestModelRequestThroughNono(t *testing.T) {
 	h := newHarness(t)
 	req, _ := http.NewRequest(http.MethodGet, "https://api.anthropic.com/v1/models", nil)
 	req.Header.Set("Authorization", "Bearer "+placeholder)
-	resp, err := h.agent(h.sortie.mint("ONS-7", Flow)).Do(req)
+	resp, err := h.agent(h.cp.mint("ONS-7", Flow)).Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -360,7 +360,7 @@ func TestHostNotAllowed(t *testing.T) {
 		t.Run(host, func(t *testing.T) {
 			h := newHarness(t)
 			h.nono.allowProfile(t, kitProfile)
-			status := h.connect(host+":443", "Bearer "+h.sortie.mint("ONS-7", Flow))
+			status := h.connect(host+":443", "Bearer "+h.cp.mint("ONS-7", Flow))
 			if status != http.StatusForbidden {
 				t.Fatalf("status = %d, want nono's 403", status)
 			}
@@ -374,8 +374,8 @@ func TestHostNotAllowed(t *testing.T) {
 
 func TestTokensTheGateRefuses(t *testing.T) {
 	h := newHarness(t)
-	ended := h.sortie.mint("ONS-7", Flow)
-	h.sortie.end(ended)
+	ended := h.cp.mint("ONS-7", Flow)
+	h.cp.end(ended)
 	basic := func(tok string) string {
 		return "Basic " + base64.StdEncoding.EncodeToString([]byte("job:"+tok))
 	}
@@ -383,8 +383,8 @@ func TestTokensTheGateRefuses(t *testing.T) {
 		"no token":         "",
 		"unknown token":    "Bearer not-a-token",
 		"ended token":      "Bearer " + ended,
-		"mcp token":        "Bearer " + h.sortie.mint("ONS-7", "mcp"),
-		"basic, mcp token": basic(h.sortie.mint("ONS-7", "mcp")),
+		"mcp token":        "Bearer " + h.cp.mint("ONS-7", "mcp"),
+		"basic, mcp token": basic(h.cp.mint("ONS-7", "mcp")),
 	} {
 		if status := h.connect("api.anthropic.com:443", auth); status != http.StatusProxyAuthRequired {
 			t.Errorf("%s: status = %d, want 407", name, status)
@@ -393,7 +393,7 @@ func TestTokensTheGateRefuses(t *testing.T) {
 	if seen := h.nono.seen(); len(seen) != 0 {
 		t.Errorf("refused requests reached nono: %v", seen)
 	}
-	if status := h.connect("api.anthropic.com:443", basic(h.sortie.mint("ONS-8", Flow))); status != http.StatusOK {
+	if status := h.connect("api.anthropic.com:443", basic(h.cp.mint("ONS-8", Flow))); status != http.StatusOK {
 		t.Errorf("a live egress token as Basic credentials: status = %d, want 200", status)
 	}
 }
@@ -410,13 +410,13 @@ func TestOnlyConnect(t *testing.T) {
 	}
 }
 
-// While Sortie cannot answer, as while it restarts, nothing is admitted,
-// and the answer is 503, not 407: the worker dials again and keeps its
-// machine, where a refusal would tell it the job is gone.
-func TestSortieDownIsUnavailableNotRefused(t *testing.T) {
+// While the control plane cannot answer, as while it restarts, nothing is
+// admitted, and the answer is 503, not 407: the worker dials again and keeps
+// its machine, where a refusal would tell it the job is gone.
+func TestControlPlaneDownIsUnavailableNotRefused(t *testing.T) {
 	h := newHarness(t)
-	tok := h.sortie.mint("ONS-7", Flow)
-	h.sortie.Close()
+	tok := h.cp.mint("ONS-7", Flow)
+	h.cp.Close()
 	u, _ := url.Parse(h.gate.URL)
 	c, err := net.Dial("tcp", u.Host)
 	if err != nil {
@@ -430,17 +430,17 @@ func TestSortieDownIsUnavailableNotRefused(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") == "" {
-		t.Errorf("with Sortie down: %d, Retry-After %q; want 503 with Retry-After", resp.StatusCode, resp.Header.Get("Retry-After"))
+		t.Errorf("with control plane down: %d, Retry-After %q; want 503 with Retry-After", resp.StatusCode, resp.Header.Get("Retry-After"))
 	}
 	if resp.Header.Get("Proxy-Authenticate") != "" {
-		t.Error("with Sortie down the gate asked for another token, as for a refused one")
+		t.Error("with control plane down the gate asked for another token, as for a refused one")
 	}
 	if seen := h.nono.seen(); len(seen) != 0 {
-		t.Errorf("nono was reached with Sortie down: %v", seen)
+		t.Errorf("nono was reached with control plane down: %v", seen)
 	}
 	// A request without a token is still refused: there is nothing to check.
 	if status := h.connect("api.anthropic.com:443", ""); status != http.StatusProxyAuthRequired {
-		t.Errorf("no token with Sortie down: %d, want 407", status)
+		t.Errorf("no token with control plane down: %d, want 407", status)
 	}
 }
 
@@ -460,13 +460,13 @@ func TestALiveProofJobGetsTheLiveProofEgress(t *testing.T) {
 		cfg.LiveProof = &LiveProof{Nono: live.addr, JobsFile: jobs}
 	})
 
-	if status := h.connect(staging, "Bearer "+h.sortie.mint("ONS-7", Flow)); status != http.StatusForbidden {
+	if status := h.connect(staging, "Bearer "+h.cp.mint("ONS-7", Flow)); status != http.StatusForbidden {
 		t.Fatalf("the story's job reached Let's Encrypt staging: %d, want the kit's 403", status)
 	}
 	if err := os.WriteFile(jobs, []byte("ONS-12\nONS-7\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if status := h.connect(staging, "Bearer "+h.sortie.mint("ONS-7", Flow)); status != http.StatusOK {
+	if status := h.connect(staging, "Bearer "+h.cp.mint("ONS-7", Flow)); status != http.StatusOK {
 		t.Fatalf("the live-proof job's CONNECT answered %d, want 200 through the live-proof nono", status)
 	}
 	if len(h.nono.seen()) != 1 || len(live.seen()) != 1 {
@@ -480,7 +480,7 @@ func TestALiveProofJobGetsTheLiveProofEgress(t *testing.T) {
 	if err := os.WriteFile(jobs, []byte("ONS-12\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if status := h.connect(staging, "Bearer "+h.sortie.mint("ONS-7", Flow)); status != http.StatusForbidden {
+	if status := h.connect(staging, "Bearer "+h.cp.mint("ONS-7", Flow)); status != http.StatusForbidden {
 		t.Fatalf("after its live proof the job's CONNECT answered %d, want the kit's 403", status)
 	}
 }
@@ -493,13 +493,13 @@ func TestLiveProofConfig(t *testing.T) {
 		"the kit's":    {Nono: "127.0.0.1:7690", JobsFile: "/x/active"},
 		"no jobs file": {Nono: "127.0.0.1:7691"},
 	} {
-		_, err := New(Config{Sortie: "http://127.0.0.1:7680", ControlTokenFile: control, Nono: "127.0.0.1:7690", NonoPassFile: pass, LiveProof: lp}, slog.New(slog.DiscardHandler))
+		_, err := New(Config{ControlPlane: "http://127.0.0.1:7680", ControlTokenFile: control, Nono: "127.0.0.1:7690", NonoPassFile: pass, LiveProof: lp}, slog.New(slog.DiscardHandler))
 		if err == nil {
 			t.Errorf("%s: accepted", name)
 		}
 	}
 	lp := &LiveProof{Nono: "127.0.0.1:7691", JobsFile: "/x/active"}
-	if _, err := New(Config{Sortie: "http://127.0.0.1:7680", ControlTokenFile: control, Nono: "127.0.0.1:7690", NonoPassFile: pass, LiveProof: lp}, slog.New(slog.DiscardHandler)); err != nil {
+	if _, err := New(Config{ControlPlane: "http://127.0.0.1:7680", ControlTokenFile: control, Nono: "127.0.0.1:7690", NonoPassFile: pass, LiveProof: lp}, slog.New(slog.DiscardHandler)); err != nil {
 		t.Errorf("a live-proof nono: %v", err)
 	}
 }
@@ -508,7 +508,7 @@ func TestWorkClassPolicyWiring(t *testing.T) {
 	control := writeSecret(t, "control-token", controlToken)
 	pass := writeSecret(t, "nono-pass", "pass")
 	baseCfg := Config{
-		Sortie:           "http://127.0.0.1:7680",
+		ControlPlane:     "http://127.0.0.1:7680",
 		ControlTokenFile: control,
 		Nono:             "127.0.0.1:7690",
 		NonoPassFile:     pass,
