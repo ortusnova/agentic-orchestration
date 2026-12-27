@@ -56,12 +56,12 @@ var nonSecretMetricKeys = map[string]struct{}{
 // SecretRedactor scrubs known literal secrets, secret patterns, and sensitive
 // JSON keys from logs, errors, and MCP responses via the shared pkg/secret.Redactor.
 type SecretRedactor struct {
-	inner *secret.Redactor
+	inner secret.Redactor
 }
 
 // NewSecretRedactor builds a SecretRedactor from explicit secret strings.
 func NewSecretRedactor(secrets ...string) *SecretRedactor {
-	r := &SecretRedactor{inner: secret.NewRedactor()}
+	r := &SecretRedactor{}
 	r.AddSecrets(secrets...)
 	return r
 }
@@ -110,9 +110,6 @@ func (r *SecretRedactor) AddSecrets(secrets ...string) {
 	if r == nil || len(secrets) == 0 {
 		return
 	}
-	if r.inner == nil {
-		r.inner = secret.NewRedactor()
-	}
 	filtered := make([]string, 0, len(secrets))
 	for _, raw := range secrets {
 		if s := strings.TrimSpace(raw); len(s) >= 4 {
@@ -141,7 +138,7 @@ func (r *SecretRedactor) ScrubText(text string) string {
 	if text == "" {
 		return ""
 	}
-	if r == nil || r.inner == nil {
+	if r == nil {
 		return secret.Scrub(text)
 	}
 	return r.inner.Scrub(text)

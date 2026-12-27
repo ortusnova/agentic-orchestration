@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/ortusnova/agentic-orchestration/pkg/secret"
@@ -70,9 +71,25 @@ func TestACLValidationAndCallerAccess(t *testing.T) {
 
 func TestSecretRedactorAndBoundedJSON(t *testing.T) {
 	red := NewSecretRedactor("super-secret-token-value")
-	raw := "Authorization: Bearer super-secret-token-value gh_tok=ghp_123456789012345678901234567890123456 dsn=postgres://user:pass123@db:5432/ctx"
+	raw := "Authorization: Bearer super-secret-token-value Forgejo: token deadbeef12345678 " +
+		"gh_tok=ghp_123456789012345678901234567890123456 gl=glpat-abcdefghijklmnop12 " +
+		"hf=hf_AbCdEfGhIjKlMnOpQr gsk=gsk_AbCdEfGhIjKlMnOpQr slack=xoxb-12345678-abcd " +
+		"jwt=eyJ12345678.abcdefgh.12345678 private_key=raw-priv-material authorization=raw-auth-val " +
+		"dsn=postgres://user:pass123@db:5432/ctx"
 	scrubbed := red.ScrubText(raw)
-	for _, leaked := range []string{"super-secret-token-value", "ghp_123456789012345678901234567890123456", "pass123"} {
+	for _, leaked := range []string{
+		"super-secret-token-value",
+		"deadbeef12345678",
+		"ghp_123456789012345678901234567890123456",
+		"glpat-abcdefghijklmnop12",
+		"hf_AbCdEfGhIjKlMnOpQr",
+		"gsk_AbCdEfGhIjKlMnOpQr",
+		"xoxb-12345678-abcd",
+		"eyJ12345678.abcdefgh.12345678",
+		"raw-priv-material",
+		"raw-auth-val",
+		"pass123",
+	} {
 		if strings.Contains(scrubbed, leaked) {
 			t.Fatalf("redactor leaked %q in %q", leaked, scrubbed)
 		}
@@ -124,4 +141,24 @@ func TestConfigSecretsSelfRedactOnFormat(t *testing.T) {
 			t.Fatalf("formatted config leaked raw secret %q: %s", raw, formatted)
 		}
 	}
+}
+
+func TestSecretRedactorZeroValueConcurrentSafe(t *testing.T) {
+	r := &SecretRedactor{}
+	var wg sync.WaitGroup
+	for i := range 16 {
+		wg.Add(2)
+		go func(id int) {
+			defer wg.Done()
+			r.AddSecrets(fmt.Sprintf("concurrent-zero-secret-%02d", id))
+		}(i)
+		go func(id int) {
+			defer wg.Done()
+			got := r.ScrubText(fmt.Sprintf("Authorization: token deadbeef%02d999999", id))
+			if strings.Contains(got, fmt.Sprintf("deadbeef%02d999999", id)) {
+				t.Errorf("concurrent zero-value ScrubText leaked token: %q", got)
+			}
+		}(i)
+	}
+	wg.Wait()
 }

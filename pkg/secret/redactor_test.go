@@ -127,6 +127,48 @@ func TestRedactorScrubLiteralsAndCanonicalPatterns(t *testing.T) {
 			leaked:   "secret123",
 			expected: "token=\n  [REDACTED]",
 		},
+		{
+			name:     "forgejo token auth scheme",
+			input:    "Authorization: token 0123456789abcdef0123456789abcdef",
+			leaked:   "0123456789abcdef0123456789abcdef",
+			expected: "Authorization: token [REDACTED]",
+		},
+		{
+			name:     "gitlab pat",
+			input:    "err glpat-abcdefghijklmnop1234 done",
+			leaked:   "glpat-abcdefghijklmnop1234",
+			expected: "err [REDACTED] done",
+		},
+		{
+			name:     "huggingface token",
+			input:    "err hf_AbCdEfGhIjKlMnOpQrSt done",
+			leaked:   "hf_AbCdEfGhIjKlMnOpQrSt",
+			expected: "err [REDACTED] done",
+		},
+		{
+			name:     "groq token",
+			input:    "err gsk_AbCdEfGhIjKlMnOpQrSt done",
+			leaked:   "gsk_AbCdEfGhIjKlMnOpQrSt",
+			expected: "err [REDACTED] done",
+		},
+		{
+			name:     "slack token",
+			input:    "err xoxb-12345678-abcdefgh done",
+			leaked:   "xoxb-12345678-abcdefgh",
+			expected: "err [REDACTED] done",
+		},
+		{
+			name:     "short jwt 8-char segments",
+			input:    "jwt=eyJ12345678.abcdefgh.12345678",
+			leaked:   "abcdefgh",
+			expected: "jwt=[REDACTED]",
+		},
+		{
+			name:     "kv private_key authorization and dsn",
+			input:    `private_key="my-priv-key-val" authorization=opaque-auth-val dsn=custom-dsn-secret`,
+			leaked:   "my-priv-key-val",
+			expected: `private_key="[REDACTED]" authorization=[REDACTED] dsn=[REDACTED]`,
+		},
 	}
 
 	for _, tc := range cases {

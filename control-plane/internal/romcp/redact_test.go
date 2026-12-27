@@ -46,6 +46,24 @@ func TestRedactor_HeadersPatternsAndNestedSecrets(t *testing.T) {
 	if out := r.String("pat=github_pat_11ABCDEF1234567890"); strings.Contains(out, "11ABCDEF") {
 		t.Errorf("GitHub PAT not redacted: %q", out)
 	}
+	// Forgejo token auth scheme, GitLab/HF/Groq/Slack tokens, short JWT, and private_key/authorization/dsn KV patterns.
+	extra := "Authorization: token deadbeef12345678 glpat-abcdefghijklmnop12 hf_AbCdEfGhIjKlMnOpQr gsk_AbCdEfGhIjKlMnOpQr xoxb-12345678-abcd eyJ12345678.abcdefgh.12345678 private_key=raw-pk-val authorization=raw-auth-val dsn=custom-dsn-val"
+	extraScrubbed := r.String(extra)
+	for _, leaked := range []string{
+		"deadbeef12345678",
+		"glpat-abcdefghijklmnop12",
+		"hf_AbCdEfGhIjKlMnOpQr",
+		"gsk_AbCdEfGhIjKlMnOpQr",
+		"xoxb-12345678-abcd",
+		"eyJ12345678.abcdefgh.12345678",
+		"raw-pk-val",
+		"raw-auth-val",
+		"custom-dsn-val",
+	} {
+		if strings.Contains(extraScrubbed, leaked) {
+			t.Errorf("pattern secret %q leaked in %q", leaked, extraScrubbed)
+		}
+	}
 	// Quoted and JSON-embedded secrets in free-form log strings, plus idempotency.
 	quoted := `slog msg="db connect" password="quoted-secret-value" api_key: 'single-quoted-key' body={"client_secret":"embedded-json-secret"}`
 	scrubbed := r.String(quoted)

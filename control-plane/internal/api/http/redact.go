@@ -27,13 +27,13 @@ import (
 // credential patterns via the shared pkg/secret.Redactor from strings and
 // arbitrary JSON-like values.
 type SecretRedactor struct {
-	inner *secret.Redactor
+	inner secret.Redactor
 }
 
 // NewSecretRedactor constructs a SecretRedactor seeded with optional literal
 // secret values (minimum 4 non-space bytes).
 func NewSecretRedactor(secrets ...string) *SecretRedactor {
-	r := &SecretRedactor{inner: secret.NewRedactor()}
+	r := &SecretRedactor{}
 	r.Add(secrets...)
 	return r
 }
@@ -42,9 +42,6 @@ func NewSecretRedactor(secrets ...string) *SecretRedactor {
 func (r *SecretRedactor) Add(secrets ...string) {
 	if r == nil || len(secrets) == 0 {
 		return
-	}
-	if r.inner == nil {
-		r.inner = secret.NewRedactor()
 	}
 	clean := make([]string, 0, len(secrets))
 	for _, raw := range secrets {
@@ -75,7 +72,7 @@ func (r *SecretRedactor) Scrub(text string) string {
 	if text == "" {
 		return text
 	}
-	if r == nil || r.inner == nil {
+	if r == nil {
 		return secret.Scrub(text)
 	}
 	return r.inner.Scrub(text)

@@ -130,24 +130,24 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 // credential patterns via pkg/secret.Redactor before any error message or
 // structured response leaves the control plane.
 type secretRedactor struct {
-	inner *secret.Redactor
+	inner secret.Redactor
 }
 
 func newSecretRedactor(secrets ...string) *secretRedactor {
-	inner := secret.NewRedactor()
+	r := &secretRedactor{}
 	for _, s := range secrets {
 		if trimmed := strings.TrimSpace(s); trimmed != "" {
-			inner.Add(trimmed)
+			r.inner.Add(trimmed)
 		}
 	}
-	return &secretRedactor{inner: inner}
+	return r
 }
 
 func (r *secretRedactor) scrub(s string) string {
 	if s == "" {
 		return s
 	}
-	if r == nil || r.inner == nil {
+	if r == nil {
 		return secret.Scrub(s)
 	}
 	return r.inner.Scrub(s)

@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -136,6 +138,26 @@ func TestSecretRedactorScrubValueDoesNotMutateInput(t *testing.T) {
 	if nested["k"] != "[REDACTED]" {
 		t.Fatalf("nested map value not scrubbed: %#v", nested)
 	}
+}
+
+func TestSecretRedactorZeroValueConcurrentSafe(t *testing.T) {
+	r := &SecretRedactor{}
+	var wg sync.WaitGroup
+	for i := range 16 {
+		wg.Add(2)
+		go func(id int) {
+			defer wg.Done()
+			r.Add(fmt.Sprintf("concurrent-http-secret-%02d", id))
+		}(i)
+		go func(id int) {
+			defer wg.Done()
+			got := r.Scrub(fmt.Sprintf("Authorization: token feedface%02d999999", id))
+			if strings.Contains(got, fmt.Sprintf("feedface%02d999999", id)) {
+				t.Errorf("concurrent zero-value Scrub leaked token: %q", got)
+			}
+		}(i)
+	}
+	wg.Wait()
 }
 
 func TestTraceContextResolutionAndOTLPExport(t *testing.T) {

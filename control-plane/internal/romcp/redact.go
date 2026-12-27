@@ -40,21 +40,21 @@ var nonSecretMetricKeys = map[string]bool{
 // JSON field values, and canonical secret patterns from all outbound MCP
 // payloads via the shared pkg/secret.Redactor.
 type Redactor struct {
-	inner *secret.Redactor
+	inner secret.Redactor
 }
 
 // NewRedactor creates a Redactor that scrubs every non-empty literal secret
 // (length >= 4) in addition to standard sensitive header/key/pattern rules.
 func NewRedactor(secrets ...string) *Redactor {
-	inner := secret.NewRedactor()
+	r := &Redactor{}
 	clean := make([]string, 0, len(secrets))
 	for _, s := range secrets {
 		if trimmed := strings.TrimSpace(s); len(trimmed) >= 4 {
 			clean = append(clean, trimmed)
 		}
 	}
-	inner.Add(clean...)
-	return &Redactor{inner: inner}
+	r.inner.Add(clean...)
+	return r
 }
 
 // String redacts configured upstream secrets and canonical credential patterns from s.
@@ -62,7 +62,7 @@ func (r *Redactor) String(s string) string {
 	if s == "" {
 		return ""
 	}
-	if r == nil || r.inner == nil {
+	if r == nil {
 		return secret.Scrub(s)
 	}
 	return r.inner.Scrub(s)
