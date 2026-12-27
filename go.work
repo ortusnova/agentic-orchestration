@@ -6,6 +6,7 @@ use (
 	./deploy/envfile
 	./deploy/workflow
 	./org-context
+	./pkg/httpx
 	./pkg/openspec
 	./pkg/workclass
 	./smol-builder

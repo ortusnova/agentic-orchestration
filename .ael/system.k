@@ -154,6 +154,7 @@ ext.Deployable("ao_control") {
         ref.interface("acp_tunnel"),
     ]
     uses = [
+        ael.Use(ref.component("pkg_httpx")) { purpose = "Enforce post-DNS SSRF IP filtering, redirect controls, TLS 1.2+, and hardened HTTP server/JSON decoding across control-plane modules." }
         ael.Use(ref.component("workclass_policy")) { purpose = "Evaluate canonical WorkClass admission, budget, and protected_paths policies fail-closed." }
         ael.Use(ref.component("openspec")) { purpose = "Validate and import optional Git-versioned OpenSpec plans, breakdowns, and story DAGs." }
         ael.Use(ref.component("idp")) { purpose = "Authenticate human principals, enforce RBAC roles (operator/planner/approver), and support optional MFA step-up." }
@@ -238,6 +239,18 @@ ext.Deployable("smol_builder") {
     ]
 }
 
+ext.Library("pkg_httpx") {
+    title = "Hardened HTTP Client, Server & JSON Library (Go pkg/httpx)"
+    statement = "Pure Go stdlib library enforcing post-DNS SSRF IP filtering, explicit redirect policies, TLS 1.2+ defaults, hardened http.Server constructors, and bounded JSON decoding."
+    runtime = "go_library"
+    forbids = [
+        ael.Forbid(ref.component("ao_control")) { reason = "pkg/httpx is a pure leaf library and never imports control-plane packages." }
+        ael.Forbid(ref.component("worker_daemon")) { reason = "pkg/httpx is a pure leaf library and never imports worker-daemon packages." }
+        ael.Forbid(ref.component("org_context")) { reason = "pkg/httpx has zero coupling to optional org-context." }
+        ael.Forbid(ref.component("hatchet")) { reason = "pkg/httpx is pure HTTP stdlib hardening with no orchestrator coupling." }
+    ]
+}
+
 ext.Library("openspec") {
     title = "OpenSpec Spec & DAG Parser (Go pkg/openspec)"
     statement = "Slim pure-Go OpenSpec YAML, Draft 2020-12 schema, markdown delta-spec, and DAG parser/validator shared by ao-control and CLI tools (zero Node.js, zero SSH-walk crypto, zero forge HTTP scraping)."
@@ -274,6 +287,7 @@ ext.Deployable("org_context") {
     runtime = "go_single_binary"
     implements = [ref.interface("org_context_mcp")]
     uses = [
+        ael.Use(ref.component("pkg_httpx")) { purpose = "Enforce post-DNS SSRF IP filtering, redirect controls, TLS 1.2+, and hardened HTTP server defaults for org-context." }
         ael.Use(ref.component("cnpg")) { purpose = "Store pgvector embeddings and FTS index." }
         ael.Use(ref.component("ao_control")) { via = [ref.interface("egress_proxy")], purpose = "Call embedding model alias through egress metering." }
     ]
@@ -300,6 +314,7 @@ ael.Constraint("deployment_agnostic_platform") {
     scope = [
         ref.component("ao_control"),
         ref.component("worker_daemon"),
+        ref.component("pkg_httpx"),
         ref.component("workclass_policy"),
         ref.component("openspec"),
         ref.component("acp_broker"),
@@ -316,6 +331,7 @@ ael.Constraint("ao_runtime_tool_agnostic") {
     scope = [
         ref.component("ao_control"),
         ref.component("worker_daemon"),
+        ref.component("pkg_httpx"),
         ref.component("workclass_policy"),
     ]
 }
@@ -697,6 +713,13 @@ impl.Bind(ref.component("smol_builder")) {
         impl.glob("smol-builder/layers/node/Dockerfile"),
         impl.glob("smol-builder/layers/python/Dockerfile"),
         impl.glob("smol-builder/layers/rust/Dockerfile"),
+    ]
+}
+
+impl.Bind(ref.component("pkg_httpx")) {
+    owns = [
+        impl.glob("pkg/httpx/Makefile"),
+        impl.glob("pkg/httpx/*.go"),
     ]
 }
 

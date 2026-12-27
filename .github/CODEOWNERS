@@ -18,6 +18,7 @@
 /deploy/kind/fixtures/fake-llm/.golangci.yml @briancappello
 /deploy/workflow/.golangci.yml @briancappello
 /org-context/.golangci.yml @briancappello
+/pkg/httpx/.golangci.yml @briancappello
 /pkg/openspec/.golangci.yml @briancappello
 /pkg/workclass/.golangci.yml @briancappello
 /smol-builder/.golangci.yml @briancappello
