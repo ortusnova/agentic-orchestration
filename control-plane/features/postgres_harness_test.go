@@ -17,6 +17,13 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 )
 
+var explicitPublicSystemTables = map[string]bool{
+	"schema_migrations":  true,
+	"tenants":            true,
+	"tenant_memberships": true,
+	"control_tokens":     true,
+}
+
 type godogPostgresCluster struct {
 	enabled    bool
 	baseURL    string
@@ -57,11 +64,12 @@ func postgresModeRequested() bool {
 // requested, so every Godog scenario in the suite runs against real PostgreSQL
 // with FORCE ROW LEVEL SECURITY under a NOSUPERUSER NOBYPASSRLS role.
 // If AO_REQUIRE_POSTGRES_TESTS=1 and PostgreSQL cannot be started, TestMain
-// fails closed immediately with a non-zero exit code.
+// cleans up any partial cluster state and fails closed with exit code 1.
 func TestMain(m *testing.M) {
 	if postgresModeRequested() {
 		if err := sharedPG.start(); err != nil {
 			sharedPG.initErr = err
+			sharedPG.stop()
 			if requirePostgresTestsEnabled() {
 				fmt.Fprintf(os.Stderr, "AO_REQUIRE_POSTGRES_TESTS=1 fail-closed: unable to start PostgreSQL for Godog suite: %v\n", err)
 				os.Exit(1)
@@ -138,7 +146,11 @@ func (c *godogPostgresCluster) start() error {
 	c.ephemeral = true
 	c.baseURL = u.String()
 	c.enabled = true
-	return c.verifyReachable()
+	if err := c.verifyReachable(); err != nil {
+		c.stop()
+		return err
+	}
+	return nil
 }
 
 func (c *godogPostgresCluster) verifyReachable() error {
@@ -172,27 +184,28 @@ func (c *godogPostgresCluster) stop() {
 
 // provisionScenarioStore creates a hermetic Store for one Godog scenario.
 // In PostgreSQL mode it creates a dedicated database + NOSUPERUSER NOBYPASSRLS
-// runtime role, runs migrations as admin, asserts FORCE ROW LEVEL SECURITY on
-// tenant tables, and returns a Store connected as the strict NOBYPASSRLS role.
+// runtime role, runs migrations as admin, dynamically verifies that EVERY
+// non-system table in public has ENABLE + FORCE ROW LEVEL SECURITY, and returns
+// a Store connected as the strict NOBYPASSRLS role along with its runtimeURL.
 // In default local mode it opens a SQLite store inside tmpDir.
-func provisionScenarioStore(ctx context.Context, tmpDir string) (*store.Store, func(), error) {
+func provisionScenarioStore(ctx context.Context, tmpDir string) (*store.Store, string, func(), error) {
 	if postgresModeRequested() {
 		if sharedPG.initErr != nil {
-			return nil, nil, fmt.Errorf("postgres required but unavailable: %w", sharedPG.initErr)
+			return nil, "", nil, fmt.Errorf("postgres required but unavailable: %w", sharedPG.initErr)
 		}
 		if !sharedPG.enabled {
-			return nil, nil, errors.New("postgres requested but cluster not initialized")
+			return nil, "", nil, errors.New("postgres requested but cluster not initialized")
 		}
 		return sharedPG.provisionRuntimeStore(ctx)
 	}
 	st, err := store.Open(ctx, store.Config{SQLitePath: filepath.Join(tmpDir, "ao.db")})
 	if err != nil {
-		return nil, nil, err
+		return nil, "", nil, err
 	}
-	return st, func() {}, nil
+	return st, "", func() {}, nil
 }
 
-func (c *godogPostgresCluster) provisionRuntimeStore(ctx context.Context) (*store.Store, func(), error) {
+func (c *godogPostgresCluster) provisionRuntimeStore(ctx context.Context) (*store.Store, string, func(), error) {
 	seq := c.dbSequence.Add(1)
 	suffix := fmt.Sprintf("%d_%d", time.Now().UnixNano()%1_000_000, seq)
 	dbName := "ao_godog_" + suffix
@@ -201,12 +214,12 @@ func (c *godogPostgresCluster) provisionRuntimeStore(ctx context.Context) (*stor
 
 	baseDB, err := sql.Open("pgx", c.baseURL)
 	if err != nil {
-		return nil, nil, fmt.Errorf("open base postgres: %w", err)
+		return nil, "", nil, fmt.Errorf("open base postgres: %w", err)
 	}
 	defer func() { _ = baseDB.Close() }()
 
 	if _, err := baseDB.ExecContext(ctx, fmt.Sprintf("CREATE DATABASE %s", dbName)); err != nil {
-		return nil, nil, fmt.Errorf("create scenario database %s: %w", dbName, err)
+		return nil, "", nil, fmt.Errorf("create scenario database %s: %w", dbName, err)
 	}
 
 	cleanup := func() {
@@ -225,7 +238,7 @@ func (c *godogPostgresCluster) provisionRuntimeStore(ctx context.Context) (*stor
 	parsedAdmin, err := url.Parse(c.baseURL)
 	if err != nil {
 		cleanup()
-		return nil, nil, fmt.Errorf("parse baseURL: %w", err)
+		return nil, "", nil, fmt.Errorf("parse baseURL: %w", err)
 	}
 	parsedAdmin.Path = "/" + dbName
 	adminURL := parsedAdmin.String()
@@ -234,24 +247,24 @@ func (c *godogPostgresCluster) provisionRuntimeStore(ctx context.Context) (*stor
 	adminStore, err := store.Open(ctx, store.Config{DatabaseURL: adminURL})
 	if err != nil {
 		cleanup()
-		return nil, nil, fmt.Errorf("run postgres migrations on %s: %w", dbName, err)
+		return nil, "", nil, fmt.Errorf("run postgres migrations on %s: %w", dbName, err)
 	}
 	if err := adminStore.Close(); err != nil {
 		cleanup()
-		return nil, nil, fmt.Errorf("close admin store: %w", err)
+		return nil, "", nil, fmt.Errorf("close admin store: %w", err)
 	}
 
 	adminDB, err := sql.Open("pgx", adminURL)
 	if err != nil {
 		cleanup()
-		return nil, nil, fmt.Errorf("open admin db %s: %w", dbName, err)
+		return nil, "", nil, fmt.Errorf("open admin db %s: %w", dbName, err)
 	}
 	defer func() { _ = adminDB.Close() }()
 
-	// Verify FORCE ROW LEVEL SECURITY is actually enabled on tenant tables.
+	// Dynamically verify EVERY non-system table in public has ENABLE + FORCE ROW LEVEL SECURITY.
 	if err := verifyForceRLSEnabled(ctx, adminDB); err != nil {
 		cleanup()
-		return nil, nil, err
+		return nil, "", nil, err
 	}
 
 	// Provision strict NOSUPERUSER NOBYPASSRLS runtime role (same model as postgres_rls_all_tables_test.go).
@@ -265,14 +278,14 @@ func (c *godogPostgresCluster) provisionRuntimeStore(ctx context.Context) (*stor
 	for _, stmt := range roleStmts {
 		if _, err := adminDB.ExecContext(ctx, stmt); err != nil {
 			cleanup()
-			return nil, nil, fmt.Errorf("provision runtime role (%s): %w", stmt, err)
+			return nil, "", nil, fmt.Errorf("provision runtime role (%s): %w", stmt, err)
 		}
 	}
 
 	parsedRuntime, err := url.Parse(adminURL)
 	if err != nil {
 		cleanup()
-		return nil, nil, fmt.Errorf("parse adminURL: %w", err)
+		return nil, "", nil, fmt.Errorf("parse adminURL: %w", err)
 	}
 	parsedRuntime.User = url.UserPassword(roleName, rolePass)
 	runtimeURL := parsedRuntime.String()
@@ -280,29 +293,119 @@ func (c *godogPostgresCluster) provisionRuntimeStore(ctx context.Context) (*stor
 	st, err := store.Open(ctx, store.Config{DatabaseURL: runtimeURL})
 	if err != nil {
 		cleanup()
-		return nil, nil, fmt.Errorf("open runtime NOBYPASSRLS store: %w", err)
+		return nil, "", nil, fmt.Errorf("open runtime NOBYPASSRLS store: %w", err)
 	}
-	return st, cleanup, nil
+	return st, runtimeURL, cleanup, nil
 }
 
+// verifyForceRLSEnabled queries pg_tables/pg_class dynamically and fails closed
+// if ANY non-system table in the public schema lacks ENABLE or FORCE RLS.
 func verifyForceRLSEnabled(ctx context.Context, adminDB *sql.DB) error {
-	var enforcedCount int
-	err := adminDB.QueryRowContext(ctx, `
-		SELECT COUNT(*)
-		FROM pg_class c
-		JOIN pg_namespace n ON n.oid = c.relnamespace
-		WHERE n.nspname = 'public'
+	rows, err := adminDB.QueryContext(ctx, `
+		SELECT t.tablename, c.relrowsecurity, c.relforcerowsecurity
+		FROM pg_tables t
+		JOIN pg_class c ON c.relname = t.tablename
+		JOIN pg_namespace n ON n.oid = c.relnamespace AND n.nspname = t.schemaname
+		WHERE t.schemaname = 'public'
 		  AND c.relkind = 'r'
-		  AND c.relrowsecurity = true
-		  AND c.relforcerowsecurity = true
-	`).Scan(&enforcedCount)
+		ORDER BY t.tablename
+	`)
 	if err != nil {
 		return fmt.Errorf("verify FORCE ROW LEVEL SECURITY: %w", err)
 	}
-	if enforcedCount < 20 {
-		return fmt.Errorf("expected >= 20 tables with FORCE ROW LEVEL SECURITY in public schema, got %d", enforcedCount)
+	defer func() { _ = rows.Close() }()
+
+	var checkedTenantTables int
+	var gaps []string
+	for rows.Next() {
+		var tbl string
+		var rls, forceRLS bool
+		if scanErr := rows.Scan(&tbl, &rls, &forceRLS); scanErr != nil {
+			return fmt.Errorf("scan pg_tables RLS state: %w", scanErr)
+		}
+		if explicitPublicSystemTables[tbl] {
+			continue
+		}
+		checkedTenantTables++
+		if !rls || !forceRLS {
+			gaps = append(gaps, fmt.Sprintf("%s(rls=%v,force=%v)", tbl, rls, forceRLS))
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate pg_tables RLS rows: %w", err)
+	}
+	if checkedTenantTables == 0 {
+		return errors.New("verify FORCE ROW LEVEL SECURITY: found 0 tenant tables in public schema")
+	}
+	if len(gaps) > 0 {
+		return fmt.Errorf("verify FORCE ROW LEVEL SECURITY: non-system tables missing ENABLE+FORCE RLS: %s", strings.Join(gaps, ", "))
 	}
 	return nil
+}
+
+// verifyPostgresApprovalAuditImmutable opens the scenario's NOSUPERUSER NOBYPASSRLS
+// runtime connection scoped to tenantID and asserts that both UPDATE and DELETE
+// against approval_audit fail closed via the append-only immutability trigger.
+func verifyPostgresApprovalAuditImmutable(ctx context.Context, runtimeURL, tenantID, storyID string) error {
+	if runtimeURL == "" {
+		return nil
+	}
+	db, err := sql.Open("pgx", runtimeURL)
+	if err != nil {
+		return fmt.Errorf("open runtime postgres for approval_audit check: %w", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin tx for approval_audit immutability check: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, "SELECT set_config('app.tenant_id', $1, true)", tenantID); err != nil {
+		return fmt.Errorf("set app.tenant_id: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, "SAVEPOINT sp_upd"); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "UPDATE approval_audit SET reason = 'tampered' WHERE story_id = $1", storyID); err == nil {
+		return errors.New("expected UPDATE on append-only approval_audit to fail closed, but it succeeded")
+	}
+	if _, err := tx.ExecContext(ctx, "ROLLBACK TO SAVEPOINT sp_upd"); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "SAVEPOINT sp_del"); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, "DELETE FROM approval_audit WHERE story_id = $1", storyID); err == nil {
+		return errors.New("expected DELETE on append-only approval_audit to fail closed, but it succeeded")
+	}
+	return nil
+}
+
+// countPostgresWebhookEvents returns the number of forge_webhook_events rows
+// visible to tenantID under the NOSUPERUSER NOBYPASSRLS runtime role.
+func countPostgresWebhookEvents(ctx context.Context, runtimeURL, tenantID string) (int, error) {
+	db, err := sql.Open("pgx", runtimeURL)
+	if err != nil {
+		return 0, fmt.Errorf("open runtime postgres for forge_webhook_events check: %w", err)
+	}
+	defer func() { _ = db.Close() }()
+
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, "SELECT set_config('app.tenant_id', $1, true)", tenantID); err != nil {
+		return 0, err
+	}
+	var count int
+	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM forge_webhook_events").Scan(&count); err != nil {
+		return 0, err
+	}
+	return count, nil
 }
 
 // installDBTarget abstracts a fresh unbootstrapped database for install_and_admin.feature

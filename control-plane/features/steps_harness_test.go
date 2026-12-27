@@ -93,8 +93,9 @@ type realHarness struct {
 	installTarget installDBTarget
 
 	// PostgreSQL / extended harness cleanup & dataplane components
-	storeCleanup func()
-	ext          *extendedHarness
+	runtimePostgresURL string
+	storeCleanup       func()
+	ext                *extendedHarness
 }
 
 func newRealHarness() *realHarness {
@@ -149,7 +150,7 @@ func (h *realHarness) setupMultiTenantControlPlane(ctx context.Context, tA, tB s
 	if err != nil {
 		return err
 	}
-	h.st, h.storeCleanup, err = provisionScenarioStore(ctx, h.tmpDir)
+	h.st, h.runtimePostgresURL, h.storeCleanup, err = provisionScenarioStore(ctx, h.tmpDir)
 	if err != nil {
 		return err
 	}

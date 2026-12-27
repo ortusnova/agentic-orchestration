@@ -90,7 +90,20 @@ func assertTenantIsolated(call apiCaller, spec tenantIsolationSpec) error {
 			return fmt.Errorf("tenancytest(%s): GET %s as %s returned HTTP %d (want 200); body=%v",
 				spec.ResourceName, spec.ListPath, spec.OtherTenant, code, doc)
 		}
-		items, _ := doc[spec.ListKey].([]any)
+		rawList, exists := doc[spec.ListKey]
+		if !exists {
+			return fmt.Errorf("tenancytest(%s): GET %s as %s missing expected list key %q (body=%v)",
+				spec.ResourceName, spec.ListPath, spec.OtherTenant, spec.ListKey, doc)
+		}
+		var items []any
+		if rawList != nil {
+			var ok bool
+			items, ok = rawList.([]any)
+			if !ok {
+				return fmt.Errorf("tenancytest(%s): GET %s as %s key %q has type %T, want array (body=%v)",
+					spec.ResourceName, spec.ListPath, spec.OtherTenant, spec.ListKey, rawList, doc)
+			}
+		}
 		for _, raw := range items {
 			m, ok := raw.(map[string]any)
 			if !ok {

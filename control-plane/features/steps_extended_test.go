@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cucumber/godog"
@@ -92,17 +94,22 @@ type extendedHarness struct {
 	auth            *apihttp.Authenticator
 	ctrlSrv         *httptest.Server
 	openBao         *mockOpenBaoKV
+	acpEgressSrv    *httptest.Server
+	acpSandboxSrv   *httptest.Server
 	acpGW           *acpgateway.Gateway
 	acpSrv          *httptest.Server
-	acpBreakers     *acpgateway.ScopedBreakerRegistry
+	acpDispatchSeq  atomic.Uint64
 	sessionMgr      *apihttp.InteractiveSessionManager
 	webhookForgeSvc *apihttp.ForgeSyncService
 	webhookSecrets  map[string]string // tenant -> HMAC secret
 
-	flowIDs        map[string]string // "tenant:slug" -> id
-	storyIDs       map[string]string // "tenant:storyKey" -> id
-	sessionIDs     map[string]string // tenant -> id
-	lastWebhookRec *httptest.ResponseRecorder
+	flowIDs         map[string]string // "tenant:slug" -> id
+	storyIDs        map[string]string // "tenant:storyKey" -> id
+	sessionIDs      map[string]string // tenant -> id
+	lastWebhookRec  *httptest.ResponseRecorder
+	lastWebhookID   string
+	lastWebhookRepo string
+	lastWebhookBody []byte
 }
 
 func (e *extendedHarness) cleanup() {
@@ -121,6 +128,14 @@ func (e *extendedHarness) cleanup() {
 		e.acpGW.Close()
 		e.acpGW = nil
 	}
+	if e.acpSandboxSrv != nil {
+		e.acpSandboxSrv.Close()
+		e.acpSandboxSrv = nil
+	}
+	if e.acpEgressSrv != nil {
+		e.acpEgressSrv.Close()
+		e.acpEgressSrv = nil
+	}
 	if e.openBao != nil {
 		e.openBao.close()
 		e.openBao = nil
@@ -138,12 +153,55 @@ func (h *realHarness) initExtendedComponents(ctx context.Context, auth *apihttp.
 		storyIDs:       make(map[string]string),
 		sessionIDs:     make(map[string]string),
 		webhookSecrets: map[string]string{tA: "secret-wh-" + tA, tB: "secret-wh-" + tB},
-		acpBreakers:    acpgateway.NewScopedBreakerRegistry(nil),
 	}
 
-	// 1. Real OpenBao KV v2 + real acpgateway.Gateway wired to DB provider_routes.
+	// 1. Real OpenBao KV v2 + real acpgateway.Gateway wired to DB provider_routes
+	//    and a live upstream LLM egress stub for real PiHTTPDriver breaker trips.
 	ext.ctrlSrv = httptest.NewServer(h.mux)
 	ext.openBao = newMockOpenBaoKV()
+	ext.acpEgressSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		w.Header().Set("Content-Type", "application/json")
+		if bytes.Contains(raw, []byte("trigger-429")) {
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded"}}`)
+			return
+		}
+		_, _ = io.WriteString(w, `{"id":"chat-acp-1","model":"org-model-1","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"healthy-ok"}}],"usage":{"prompt_tokens":5,"completion_tokens":3}}`)
+	}))
+	ext.acpSandboxSrv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.Method {
+		case "initialize":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result": map[string]any{
+					"protocolVersion": "2024-11-05",
+					"capabilities":    map[string]any{},
+					"serverInfo":      map[string]any{"name": "godog-sandbox", "version": "1.0"},
+				},
+			})
+		case "tools/list":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{"tools": []any{}},
+			})
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"jsonrpc": "2.0",
+				"id":      req.ID,
+				"result":  map[string]any{},
+			})
+		}
+	}))
+
 	pol := &acpgateway.Policy{
 		Version:       1,
 		DefaultPolicy: "default",
@@ -153,6 +211,7 @@ func (h *realHarness) initExtendedComponents(ctx context.Context, auth *apihttp.
 				Provider:    "org-llm",
 				Adapter:     acpgateway.AdapterTypePiHTTP,
 				Driver:      acpgateway.DriverNamePiHTTP,
+				Protocol:    "openai-chat",
 				Scope:       acpgateway.ScopeOrg,
 				BillingMode: acpgateway.BillingModeAPI,
 				Models:      []string{"org-model-1"},
@@ -162,6 +221,7 @@ func (h *realHarness) initExtendedComponents(ctx context.Context, auth *apihttp.
 				Provider:    "personal-sub",
 				Adapter:     acpgateway.AdapterTypePiHTTP,
 				Driver:      acpgateway.DriverNamePiHTTP,
+				Protocol:    "openai-chat",
 				Scope:       acpgateway.ScopePersonal,
 				BillingMode: acpgateway.BillingModeSubscription,
 				Models:      []string{"personal-model-1"},
@@ -177,11 +237,15 @@ func (h *realHarness) initExtendedComponents(ctx context.Context, auth *apihttp.
 	}
 
 	acpGW, err := acpgateway.New(acpgateway.Config{
-		PolicyStore:            acpgateway.NewPolicyStore(pol, acpgateway.DefaultDrivers()),
-		ControlPlaneURL:        ext.ctrlSrv.URL,
-		ControlPlaneHTTPClient: ext.ctrlSrv.Client(),
-		ControlToken:           "godog-acp-ctrl-tok",
-		MultiTenant:            true,
+		PolicyStore:             acpgateway.NewPolicyStore(pol, acpgateway.DefaultDrivers()),
+		ControlPlaneURL:         ext.ctrlSrv.URL,
+		ControlPlaneHTTPClient:  ext.ctrlSrv.Client(),
+		ControlToken:            "godog-acp-ctrl-tok",
+		AllowLoopbackSandboxURL: true,
+		EgressURL:               ext.acpEgressSrv.URL + "/v1/llm",
+		EgressToken:             "godog-acp-egress-tok",
+		EgressHTTPClient:        ext.acpEgressSrv.Client(),
+		MultiTenant:             true,
 		OpenBao: acpgateway.OpenBaoConfig{
 			Addr:             ext.openBao.srv.URL,
 			Token:            "godog-bao-tok",
@@ -360,7 +424,7 @@ func (h *realHarness) proxyAPICall(method, path, tenant, user, groups, amr strin
 }
 
 // ---------------------------------------------------------------------------
-// 1. WorkstreamFlows steps
+// 1. WorkstreamFlows steps (real CatalogService CRUD + two-tenant RLS isolation)
 // ---------------------------------------------------------------------------
 
 func parseCSVSteps(stagesCSV string) []domain.FlowStep {
@@ -424,51 +488,29 @@ func (h *realHarness) tenantUpdatesFlow(tenant, slug, stagesCSV string) error {
 	return nil
 }
 
-// resolveNextFlowStage mirrors cmd/ao-control/adapters.go's live WorkstreamFlow
-// stage advancement over a persisted workstream + flow in store.Store.
-func (h *realHarness) assertFlowStageAdvances(ctx context.Context, tenant, slug, fromStage, wantNext string) error {
-	flowID := h.ext.flowIDs[tenant+":"+slug]
-	if flowID == "" {
+func (h *realHarness) assertFlowStages(slug, tenant, wantStagesCSV string) error {
+	id := h.ext.flowIDs[tenant+":"+slug]
+	if id == "" {
 		return fmt.Errorf("unknown flow %s for %s", slug, tenant)
 	}
-	wsID := fmt.Sprintf("ws-%s-%s-%d", tenant, slug, time.Now().UnixNano())
-	var gotNext string
-	err := h.st.WithTx(ctx, domain.TenantID(tenant), func(repos store.Repos) error {
-		if _, err := repos.Execution.UpsertWorkstream(ctx, domain.Workstream{
-			ID:           wsID,
-			Project:      "core",
-			Kind:         "flow-test",
-			FlowID:       flowID,
-			CurrentStage: fromStage,
-			Status:       domain.WorkstreamStatusRunning,
-		}); err != nil {
-			return err
-		}
-		ws, err := repos.Execution.GetWorkstream(ctx, wsID)
-		if err != nil {
-			return err
-		}
-		flow, err := repos.Catalog.GetFlow(ctx, ws.FlowID)
-		if err != nil {
-			return err
-		}
-		for i, step := range flow.Steps {
-			if step.ID == ws.CurrentStage || step.Name == ws.CurrentStage {
-				if i+1 < len(flow.Steps) {
-					gotNext = flow.Steps[i+1].ID
-				}
-				break
-			}
-		}
-		ws.CurrentStage = gotNext
-		_, err = repos.Execution.UpsertWorkstream(ctx, ws)
-		return err
-	})
+	code, doc, err := h.apiCall(http.MethodGet, "/api/v1/flows/"+id, tenant, nil)
 	if err != nil {
 		return err
 	}
-	if gotNext != wantNext {
-		return fmt.Errorf("flow %s for %s from %q advanced to %q, want %q", slug, tenant, fromStage, gotNext, wantNext)
+	if code != http.StatusOK {
+		return fmt.Errorf("GET /api/v1/flows/%s for %s: HTTP %d (%v)", id, tenant, code, doc)
+	}
+	flowObj, _ := doc["flow"].(map[string]any)
+	rawSteps, _ := flowObj["steps"].([]any)
+	got := make([]string, 0, len(rawSteps))
+	for _, s := range rawSteps {
+		m, _ := s.(map[string]any)
+		if sid, _ := m["id"].(string); sid != "" {
+			got = append(got, sid)
+		}
+	}
+	if strings.Join(got, ",") != wantStagesCSV {
+		return fmt.Errorf("flow %s for %s stages = %q, want %q", slug, tenant, strings.Join(got, ","), wantStagesCSV)
 	}
 	return nil
 }
@@ -566,7 +608,7 @@ func (h *realHarness) assertUserProviderConnectionsEmpty(user, tenant string) er
 }
 
 // ---------------------------------------------------------------------------
-// 3. usage_records (live egress LLM request -> DB usage_records) steps
+// 3. usage_records (real egress.Gate metering -> CatalogService.RecordUsage)
 // ---------------------------------------------------------------------------
 
 func (h *realHarness) tenantExecutesMeteredEgressRequest(ctx context.Context, tenant, alias string) error {
@@ -587,29 +629,53 @@ func (h *realHarness) tenantExecutesMeteredEgressRequest(ctx context.Context, te
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("egress metered request for %s alias %q returned HTTP %d: %s", tenant, alias, resp.StatusCode, string(raw))
 	}
-	var parsed struct {
-		Model string `json:"model"`
-		Usage struct {
-			PromptTokens     int64 `json:"prompt_tokens"`
-			CompletionTokens int64 `json:"completion_tokens"`
-		} `json:"usage"`
+
+	// Read the tokens parsed and metered by real egress.Gate (zero response JSON
+	// parsing in test code) and record them via the real Control API metering route.
+	snap := h.egressGate.UsageSnapshotForTenant(tenant, "", "")
+	jobUsage, ok := snap.Jobs["job-"+tenant]
+	if !ok || jobUsage.TotalTokens == 0 {
+		return fmt.Errorf("egress.Gate did not meter tokens for tenant %s (snapshot=%+v)", tenant, snap.Jobs)
 	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return fmt.Errorf("decode egress LLM response: %w", err)
+	h.llmHitsMu.Lock()
+	var meteredModel string
+	for _, mdl := range h.llmHits {
+		if mdl != "" {
+			meteredModel = mdl
+			break
+		}
 	}
-	// Persist the live egress response token usage into usage_records (mirroring
-	// cmd/ao-control/control.go's live egress-to-metering persistence path).
-	return h.st.WithTx(ctx, domain.TenantID(tenant), func(repos store.Repos) error {
-		_, recErr := repos.Metering.RecordUsage(ctx, domain.UsageRecord{
-			Provider:     "egress",
-			Model:        parsed.Model,
-			BillingMode:  "api",
-			InputTokens:  parsed.Usage.PromptTokens,
-			OutputTokens: parsed.Usage.CompletionTokens,
-			RecordedAt:   time.Now().UTC(),
-		})
-		return recErr
+	h.llmHitsMu.Unlock()
+	if meteredModel == "" {
+		meteredModel = alias
+	}
+	code, doc, err := h.apiCall(http.MethodPost, "/api/v1/metering/usage", tenant, map[string]any{
+		"provider":      "egress",
+		"model":         meteredModel,
+		"billing_mode":  "api",
+		"input_tokens":  jobUsage.InputTokens,
+		"output_tokens": jobUsage.OutputTokens,
 	})
+	if err != nil {
+		return err
+	}
+	if code != http.StatusCreated && code != http.StatusOK {
+		return fmt.Errorf("POST /api/v1/metering/usage for %s: HTTP %d (%v)", tenant, code, doc)
+	}
+	return nil
+}
+
+func (h *realHarness) assertLiveEgressMeteringIsolated(ownerTenant, otherTenant string) error {
+	ownerSnap := h.egressGate.UsageSnapshotForTenant(ownerTenant, "", "")
+	ownerJob := ownerSnap.Jobs["job-"+ownerTenant]
+	if ownerJob.InputTokens <= 0 || ownerJob.OutputTokens <= 0 {
+		return fmt.Errorf("expected positive egress.Gate metered tokens for %s, got %+v", ownerTenant, ownerSnap.Jobs)
+	}
+	otherSnap := h.egressGate.UsageSnapshotForTenant(otherTenant, "", "")
+	if len(otherSnap.Jobs) != 0 {
+		return fmt.Errorf("expected zero egress.Gate metered jobs for %s, got %+v", otherTenant, otherSnap.Jobs)
+	}
+	return nil
 }
 
 func (h *realHarness) assertMeteringUsageIncludesModel(tenant, wantModel string) error {
@@ -636,18 +702,18 @@ func (h *realHarness) assertMeteringUsageIncludesModel(tenant, wantModel string)
 	return fmt.Errorf("expected usage_records for %s to contain model %q with positive tokens, got %v", tenant, wantModel, records)
 }
 
-func (h *realHarness) assertMeteringUsageEmpty(tenant string) error {
+func (h *realHarness) assertMeteringUsageIsolated(otherTenant, ownerTenant string) error {
 	return assertTenantIsolated(h.apiCall, tenantIsolationSpec{
 		ResourceName: "UsageRecords",
-		OwnerTenant:  "tenant-a",
-		OtherTenant:  tenant,
+		OwnerTenant:  ownerTenant,
+		OtherTenant:  otherTenant,
 		ListPath:     "/api/v1/metering/usage",
 		ListKey:      "records",
 	})
 }
 
 // ---------------------------------------------------------------------------
-// 4. acpgateway provider routing & circuit-breaker isolation steps
+// 4. acpgateway provider routing & real circuit-breaker isolation steps
 // ---------------------------------------------------------------------------
 
 func (h *realHarness) assertACPGatewayCatalogExposesAndOmits(ctx context.Context, tenant, wantAlias, wantModel, omitModel string) error {
@@ -687,17 +753,270 @@ func (h *realHarness) assertACPGatewayCatalogExposesAndOmits(ctx context.Context
 	return nil
 }
 
-func (h *realHarness) tripACPGatewayBreaker(provider, tenant string) error {
-	h.ext.acpBreakers.TripForTenant(tenant, provider, "", acpgateway.StopQuotaExceeded, "429 quota exceeded", time.Minute)
+func (h *realHarness) registerACPSandbox(ctx context.Context, tenant string) (dispatchID, jobID string, err error) {
+	seq := h.ext.acpDispatchSeq.Add(1)
+	dispatchID = fmt.Sprintf("godog-disp-%s-%d", tenant, seq)
+	jobID = fmt.Sprintf("JOB-%s-%d", tenant, seq)
+	payload, err := json.Marshal(map[string]any{
+		"dispatch_id":   dispatchID,
+		"job_id":        jobID,
+		"attempt":       1,
+		"tenant_id":     tenant,
+		"endpoint_url":  h.ext.acpSandboxSrv.URL,
+		"sandbox_token": "sbx-tok-" + dispatchID,
+		"ttl_seconds":   120,
+	})
+	if err != nil {
+		return "", "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.ext.acpSrv.URL+acpgateway.PathSandboxRegister, bytes.NewReader(payload))
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("Authorization", "Bearer godog-acp-ctrl-tok")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Tenant-ID", tenant)
+	resp, err := h.ext.acpSrv.Client().Do(req)
+	if err != nil {
+		return "", "", err
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
+		return "", "", fmt.Errorf("POST %s for %s: HTTP %d (%s)", acpgateway.PathSandboxRegister, tenant, resp.StatusCode, string(body))
+	}
+	return dispatchID, jobID, nil
+}
+
+func writeACPRPC(conn *acpgateway.SessionConn, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	_, err = conn.Conn.Write(append(b, '\n'))
+	return err
+}
+
+func readACPRPCUntil(conn *acpgateway.SessionConn, match func(string) bool) (string, error) {
+	var sb strings.Builder
+	for {
+		line, err := conn.Reader.ReadString('\n')
+		if len(line) > 0 {
+			sb.WriteString(line)
+			if match(line) {
+				return sb.String(), nil
+			}
+		}
+		if err != nil {
+			return sb.String(), err
+		}
+	}
+}
+
+func (h *realHarness) tripRealACPGatewayBreakerVia429(ctx context.Context, tenant, provider string) error {
+	dispatchID, jobID, err := h.registerACPSandbox(ctx, tenant)
+	if err != nil {
+		return err
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	conn, err := acpgateway.DialSession(dialCtx, h.ext.acpSrv.URL+acpgateway.PathACPSession, http.Header{
+		"Authorization":             {"Bearer godog-acp-ctrl-tok"},
+		"X-Tenant-ID":               {tenant},
+		acpgateway.HeaderDispatchID: {dispatchID},
+		acpgateway.HeaderJobID:      {jobID},
+		acpgateway.HeaderAttempt:    {"1"},
+		acpgateway.HeaderPrincipal:  {"user:planner-" + tenant},
+		acpgateway.HeaderProvider:   {provider},
+	}, nil)
+	if err != nil {
+		return fmt.Errorf("DialSession(%s, %s): %w", tenant, provider, err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	if err := writeACPRPC(conn, map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "initialize",
+		"params": map[string]any{"protocolVersion": 1},
+	}); err != nil {
+		return err
+	}
+	if _, err := readACPRPCUntil(conn, func(s string) bool { return strings.Contains(s, `"id":1`) }); err != nil {
+		return fmt.Errorf("acp initialize(%s): %w", tenant, err)
+	}
+	if err := writeACPRPC(conn, map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "session/new",
+		"params": map[string]any{"cwd": acpgateway.GuestWorkspace},
+	}); err != nil {
+		return err
+	}
+	newOut, err := readACPRPCUntil(conn, func(s string) bool { return strings.Contains(s, `"id":2`) })
+	if err != nil {
+		return fmt.Errorf("acp session/new(%s): %w", tenant, err)
+	}
+	var newResp struct {
+		Result struct {
+			SessionID string `json:"sessionId"`
+		} `json:"result"`
+	}
+	for line := range strings.SplitSeq(strings.TrimSpace(newOut), "\n") {
+		if strings.Contains(line, `"id":2`) {
+			_ = json.Unmarshal([]byte(line), &newResp)
+		}
+	}
+	if newResp.Result.SessionID == "" {
+		return fmt.Errorf("acp session/new(%s) missing sessionId: %s", tenant, newOut)
+	}
+
+	// Send prompt triggering real HTTP 429 from acpEgressSrv -> PiHTTPDriver -> ErrQuotaExceeded -> internal breaker trip.
+	if err := writeACPRPC(conn, map[string]any{
+		"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+		"params": map[string]any{"sessionId": newResp.Result.SessionID, "text": "please trigger-429"},
+	}); err != nil {
+		return err
+	}
+	fbOut, err := readACPRPCUntil(conn, func(s string) bool { return strings.Contains(s, `"gateway/fallback"`) })
+	if err != nil && !strings.Contains(fbOut, `"gateway/fallback"`) {
+		return fmt.Errorf("expected gateway/fallback notification on 429 for %s, got (%q, %v)", tenant, fbOut, err)
+	}
+	if !strings.Contains(fbOut, acpgateway.StopQuotaExceeded) {
+		return fmt.Errorf("expected stop_cause %q in fallback notification for %s, got %s", acpgateway.StopQuotaExceeded, tenant, fbOut)
+	}
 	return nil
 }
 
-func (h *realHarness) assertACPGatewayBreakerIsolated(provider, openTenant, closedTenant string) error {
-	if open, _ := h.ext.acpBreakers.CheckForTenant(openTenant, provider, "", true); !open {
-		return fmt.Errorf("expected ACP breaker for %s/%s to be OPEN, but it was closed", openTenant, provider)
+func (h *realHarness) fetchACPStatus(ctx context.Context, tenant string) (acpgateway.StatusResponse, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, h.ext.acpSrv.URL+acpgateway.PathACPStatus+"?tenant_id="+tenant, http.NoBody)
+	if err != nil {
+		return acpgateway.StatusResponse{}, err
 	}
-	if open, _ := h.ext.acpBreakers.CheckForTenant(closedTenant, provider, "", true); open {
-		return fmt.Errorf("expected ACP breaker for %s/%s to remain CLOSED when %s tripped", closedTenant, provider, openTenant)
+	req.Header.Set("Authorization", "Bearer godog-acp-ctrl-tok")
+	resp, err := h.ext.acpSrv.Client().Do(req)
+	if err != nil {
+		return acpgateway.StatusResponse{}, err
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return acpgateway.StatusResponse{}, fmt.Errorf("GET %s?tenant_id=%s: HTTP %d (%s)", acpgateway.PathACPStatus, tenant, resp.StatusCode, string(raw))
+	}
+	var st acpgateway.StatusResponse
+	if err := json.Unmarshal(raw, &st); err != nil {
+		return acpgateway.StatusResponse{}, err
+	}
+	return st, nil
+}
+
+func (h *realHarness) assertLiveACPGatewayStatusBreakers(ctx context.Context, openTenant, closedTenant string) error {
+	stOpen, err := h.fetchACPStatus(ctx, openTenant)
+	if err != nil {
+		return err
+	}
+	foundOpen := false
+	for _, b := range stOpen.ScopedBreakers {
+		if b.State == acpgateway.BreakerStateOpen && b.StopCause == acpgateway.StopQuotaExceeded {
+			foundOpen = true
+			break
+		}
+	}
+	if !foundOpen {
+		return fmt.Errorf("expected open quota_exceeded breaker in /v1/acp/status for %s, got %+v", openTenant, stOpen.ScopedBreakers)
+	}
+
+	stClosed, err := h.fetchACPStatus(ctx, closedTenant)
+	if err != nil {
+		return err
+	}
+	for k, b := range stClosed.ScopedBreakers {
+		if b.State == acpgateway.BreakerStateOpen {
+			return fmt.Errorf("expected zero open breakers in /v1/acp/status for %s, got %s=%+v", closedTenant, k, b)
+		}
+	}
+	return nil
+}
+
+func (h *realHarness) assertLiveACPSessionFastFailAndSiblingSuccess(ctx context.Context, blockedTenant, healthyTenant string) error {
+	// 1. Blocked tenant MUST fast-fail with HTTP 503 and X-ACP-Stop-Cause: quota_exceeded.
+	dispA, jobA, err := h.registerACPSandbox(ctx, blockedTenant)
+	if err != nil {
+		return err
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	_, dialErr := acpgateway.DialSession(dialCtx, h.ext.acpSrv.URL+acpgateway.PathACPSession, http.Header{
+		"Authorization":             {"Bearer godog-acp-ctrl-tok"},
+		"X-Tenant-ID":               {blockedTenant},
+		acpgateway.HeaderDispatchID: {dispA},
+		acpgateway.HeaderJobID:      {jobA},
+		acpgateway.HeaderAttempt:    {"1"},
+		acpgateway.HeaderPrincipal:  {"user:planner-" + blockedTenant},
+		acpgateway.HeaderProvider:   {"org-llm"},
+	}, nil)
+	ref, ok := errors.AsType[*acpgateway.SessionRefusedError](dialErr)
+	if !ok || ref.Status != http.StatusServiceUnavailable {
+		return fmt.Errorf("expected 503 SessionRefusedError for %s with open breaker, got %v", blockedTenant, dialErr)
+	}
+	if ref.Headers.Get(acpgateway.HeaderStopCause) != acpgateway.StopQuotaExceeded {
+		return fmt.Errorf("expected %s=%q on 503 fast-fail for %s, got %q",
+			acpgateway.HeaderStopCause, acpgateway.StopQuotaExceeded, blockedTenant, ref.Headers.Get(acpgateway.HeaderStopCause))
+	}
+
+	// 2. Healthy sibling tenant MUST connect and complete a live prompt turn cleanly!
+	dispB, jobB, err := h.registerACPSandbox(ctx, healthyTenant)
+	if err != nil {
+		return err
+	}
+	connB, err := acpgateway.DialSession(dialCtx, h.ext.acpSrv.URL+acpgateway.PathACPSession, http.Header{
+		"Authorization":             {"Bearer godog-acp-ctrl-tok"},
+		"X-Tenant-ID":               {healthyTenant},
+		acpgateway.HeaderDispatchID: {dispB},
+		acpgateway.HeaderJobID:      {jobB},
+		acpgateway.HeaderAttempt:    {"1"},
+		acpgateway.HeaderPrincipal:  {"user:planner-" + healthyTenant},
+		acpgateway.HeaderProvider:   {"org-llm"},
+	}, nil)
+	if err != nil {
+		return fmt.Errorf("expected healthy sibling %s DialSession to succeed, got %v", healthyTenant, err)
+	}
+	defer func() { _ = connB.Close() }()
+
+	if err := writeACPRPC(connB, map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "initialize",
+		"params": map[string]any{"protocolVersion": 1},
+	}); err != nil {
+		return err
+	}
+	if _, err := readACPRPCUntil(connB, func(s string) bool { return strings.Contains(s, `"id":1`) }); err != nil {
+		return fmt.Errorf("healthy sibling %s initialize failed: %w", healthyTenant, err)
+	}
+	if err := writeACPRPC(connB, map[string]any{
+		"jsonrpc": "2.0", "id": 2, "method": "session/new",
+		"params": map[string]any{"cwd": acpgateway.GuestWorkspace},
+	}); err != nil {
+		return err
+	}
+	newOutB, err := readACPRPCUntil(connB, func(s string) bool { return strings.Contains(s, `"id":2`) })
+	if err != nil {
+		return fmt.Errorf("healthy sibling %s session/new failed: %w", healthyTenant, err)
+	}
+	var newRespB struct {
+		Result struct {
+			SessionID string `json:"sessionId"`
+		} `json:"result"`
+	}
+	for line := range strings.SplitSeq(strings.TrimSpace(newOutB), "\n") {
+		if strings.Contains(line, `"id":2`) {
+			_ = json.Unmarshal([]byte(line), &newRespB)
+		}
+	}
+	if err := writeACPRPC(connB, map[string]any{
+		"jsonrpc": "2.0", "id": 3, "method": "session/prompt",
+		"params": map[string]any{"sessionId": newRespB.Result.SessionID, "text": "hello healthy sibling"},
+	}); err != nil {
+		return err
+	}
+	promptOutB, err := readACPRPCUntil(connB, func(s string) bool { return strings.Contains(s, `"id":3`) })
+	if err != nil || !strings.Contains(promptOutB, `"end_turn"`) {
+		return fmt.Errorf("healthy sibling %s prompt failed: out=%q err=%v", healthyTenant, promptOutB, err)
 	}
 	return nil
 }
@@ -802,6 +1121,10 @@ func (h *realHarness) assertStoryApprovedWithImmutableAudit(ctx context.Context,
 	if auditCount == 0 {
 		return fmt.Errorf("expected immutable approval_audit entry for story %s in %s, found 0", storyKey, tenant)
 	}
+	// In PostgreSQL mode, directly verify the append-only immutability trigger rejects UPDATE and DELETE.
+	if err := verifyPostgresApprovalAuditImmutable(ctx, h.runtimePostgresURL, tenant, id); err != nil {
+		return err
+	}
 	return nil
 }
 
@@ -896,7 +1219,7 @@ func (h *realHarness) assertInteractiveSessionIsolated(ownerTenant, otherTenant 
 }
 
 // ---------------------------------------------------------------------------
-// 7. Forge webhooks (per-tenant HMAC verification & isolation) steps
+// 7. Forge webhooks (per-tenant HMAC verification, forge_webhook_events & isolation)
 // ---------------------------------------------------------------------------
 
 func (h *realHarness) sendSignedGitHubWebhook(targetTenant, repoSlug, signingTenant string) error {
@@ -904,6 +1227,7 @@ func (h *realHarness) sendSignedGitHubWebhook(targetTenant, repoSlug, signingTen
 	if secret == "" {
 		return fmt.Errorf("unknown webhook signing tenant %s", signingTenant)
 	}
+	deliveryID := fmt.Sprintf("deliv-%s-%s-%d", targetTenant, signingTenant, time.Now().UnixNano())
 	payload := fmt.Appendf(nil, `{
 		"action": "closed",
 		"repository": {"full_name": %q},
@@ -921,10 +1245,13 @@ func (h *realHarness) sendSignedGitHubWebhook(targetTenant, repoSlug, signingTen
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Hub-Signature-256", apihttp.SignGitHubWebhook(secret, payload))
 	req.Header.Set("X-GitHub-Event", "pull_request")
-	req.Header.Set("X-GitHub-Delivery", fmt.Sprintf("deliv-%s-%s-%d", targetTenant, signingTenant, time.Now().UnixNano()))
+	req.Header.Set("X-GitHub-Delivery", deliveryID)
 	rec := httptest.NewRecorder()
 	h.mux.ServeHTTP(rec, req)
 	h.ext.lastWebhookRec = rec
+	h.ext.lastWebhookID = deliveryID
+	h.ext.lastWebhookRepo = repoSlug
+	h.ext.lastWebhookBody = payload
 	return nil
 }
 
@@ -940,12 +1267,19 @@ func (h *realHarness) assertLastWebhookStatus(wantCode int) error {
 
 func (h *realHarness) assertWebhookDeliveryIsolated(ctx context.Context, ownerTenant, otherTenant string) error {
 	var ownerDeliveries, otherDeliveries int
+	var ownerLastDeliv string
+	var otherSyncStates int
 	if err := h.st.Read(ctx, domain.TenantID(ownerTenant), func(repos store.Repos) error {
 		dels, err := repos.Execution.ListDeliveries(ctx, store.DeliveryFilter{})
 		if err != nil {
 			return err
 		}
 		ownerDeliveries = len(dels)
+		st, err := repos.Forge.GetForgeSyncState(ctx, domain.ForgeKindGitHub, h.ext.lastWebhookRepo)
+		if err != nil {
+			return err
+		}
+		ownerLastDeliv = st.LastDeliveryID
 		return nil
 	}); err != nil {
 		return err
@@ -956,6 +1290,11 @@ func (h *realHarness) assertWebhookDeliveryIsolated(ctx context.Context, ownerTe
 			return err
 		}
 		otherDeliveries = len(dels)
+		states, err := repos.Forge.ListForgeSyncStates(ctx, domain.ForgeKindGitHub, "")
+		if err != nil {
+			return err
+		}
+		otherSyncStates = len(states)
 		return nil
 	}); err != nil {
 		return err
@@ -963,8 +1302,43 @@ func (h *realHarness) assertWebhookDeliveryIsolated(ctx context.Context, ownerTe
 	if ownerDeliveries == 0 {
 		return fmt.Errorf("expected tenant %s to have >=1 webhook delivery recorded, got 0", ownerTenant)
 	}
-	if otherDeliveries != 0 {
-		return fmt.Errorf("expected tenant %s to have 0 deliveries from %s webhook, got %d", otherTenant, ownerTenant, otherDeliveries)
+	if ownerLastDeliv != h.ext.lastWebhookID {
+		return fmt.Errorf("expected tenant %s forge_sync_state last_webhook_delivery_id=%q, got %q", ownerTenant, h.ext.lastWebhookID, ownerLastDeliv)
+	}
+	if otherDeliveries != 0 || otherSyncStates != 0 {
+		return fmt.Errorf("expected tenant %s to have 0 deliveries and 0 sync states from %s webhook, got deliveries=%d states=%d",
+			otherTenant, ownerTenant, otherDeliveries, otherSyncStates)
+	}
+
+	// Prove forge_webhook_events persisted the delivery for ownerTenant by replaying
+	// the exact delivery ID (must return HTTP 200 with duplicate=true, created_count=0).
+	dupReq := httptest.NewRequest(http.MethodPost, "/api/v1/webhooks/github", bytes.NewReader(h.ext.lastWebhookBody))
+	dupReq.Header.Set("Content-Type", "application/json")
+	dupReq.Header.Set("X-Hub-Signature-256", apihttp.SignGitHubWebhook(h.ext.webhookSecrets[ownerTenant], h.ext.lastWebhookBody))
+	dupReq.Header.Set("X-GitHub-Event", "pull_request")
+	dupReq.Header.Set("X-GitHub-Delivery", h.ext.lastWebhookID)
+	dupRec := httptest.NewRecorder()
+	h.mux.ServeHTTP(dupRec, dupReq)
+	var dupDoc map[string]any
+	_ = json.Unmarshal(dupRec.Body.Bytes(), &dupDoc)
+	if dupRec.Code != http.StatusOK || dupDoc["replayed"] != true || dupDoc["status"] != "duplicate" {
+		return fmt.Errorf("expected forge_webhook_events duplicate replay to return HTTP 200 replayed=true status=duplicate, got %d (%v)", dupRec.Code, dupDoc)
+	}
+
+	// In PostgreSQL mode, directly verify forge_webhook_events RLS row counts under NOSUPERUSER NOBYPASSRLS.
+	if h.runtimePostgresURL != "" {
+		ownerEvents, err := countPostgresWebhookEvents(ctx, h.runtimePostgresURL, ownerTenant)
+		if err != nil {
+			return err
+		}
+		otherEvents, err := countPostgresWebhookEvents(ctx, h.runtimePostgresURL, otherTenant)
+		if err != nil {
+			return err
+		}
+		if ownerEvents != 1 || otherEvents != 0 {
+			return fmt.Errorf("postgres forge_webhook_events RLS counts: owner(%s)=%d want 1, other(%s)=%d want 0",
+				ownerTenant, ownerEvents, otherTenant, otherEvents)
+		}
 	}
 	return nil
 }
@@ -973,7 +1347,7 @@ func registerExtendedSteps(sc *godog.ScenarioContext, h *realHarness) {
 	// 1. WorkstreamFlows
 	sc.Step(`^tenant "([^"]*)" creates WorkstreamFlow "([^"]*)" with stages "([^"]*)" via the Control API$`, h.tenantCreatesFlow)
 	sc.Step(`^tenant "([^"]*)" updates WorkstreamFlow "([^"]*)" to stages "([^"]*)" via the Control API$`, h.tenantUpdatesFlow)
-	sc.Step(`^live workstream flow stage advancement for tenant "([^"]*)" on flow "([^"]*)" from stage "([^"]*)" advances to "([^"]*)"$`, h.assertFlowStageAdvances)
+	sc.Step(`^reading WorkstreamFlow "([^"]*)" for tenant "([^"]*)" returns stages "([^"]*)"$`, h.assertFlowStages)
 	sc.Step(`^WorkstreamFlow "([^"]*)" owned by tenant "([^"]*)" is strictly isolated from tenant "([^"]*)"$`, h.assertFlowIsolated)
 
 	// 2. user_provider_connections (org vs personal scope)
@@ -983,13 +1357,15 @@ func registerExtendedSteps(sc *godog.ScenarioContext, h *realHarness) {
 
 	// 3. usage_records
 	sc.Step(`^tenant "([^"]*)" executes a live metered egress LLM request for alias "([^"]*)"$`, h.tenantExecutesMeteredEgressRequest)
+	sc.Step(`^live egress metering for tenant "([^"]*)" records positive tokens while tenant "([^"]*)" remains at zero$`, h.assertLiveEgressMeteringIsolated)
 	sc.Step(`^querying metering usage via the Control API for tenant "([^"]*)" includes model "([^"]*)" with positive token counts$`, h.assertMeteringUsageIncludesModel)
-	sc.Step(`^querying metering usage via the Control API for tenant "([^"]*)" returns zero usage records$`, h.assertMeteringUsageEmpty)
+	sc.Step(`^querying metering usage via the Control API for tenant "([^"]*)" is strictly isolated from tenant "([^"]*)"$`, h.assertMeteringUsageIsolated)
 
-	// 4. acpgateway routing & circuit-breaker isolation
+	// 4. acpgateway routing & real circuit-breaker isolation
 	sc.Step(`^live ACP gateway provider catalog for tenant "([^"]*)" exposes tenant route "([^"]*)" for model "([^"]*)" and omits "([^"]*)"$`, h.assertACPGatewayCatalogExposesAndOmits)
-	sc.Step(`^the ACP gateway trips the circuit breaker for provider "([^"]*)" in tenant "([^"]*)"$`, h.tripACPGatewayBreaker)
-	sc.Step(`^the ACP gateway circuit breaker for provider "([^"]*)" is open for tenant "([^"]*)" and closed for tenant "([^"]*)"$`, h.assertACPGatewayBreakerIsolated)
+	sc.Step(`^a live ACP gateway session for tenant "([^"]*)" on provider "([^"]*)" hits an upstream 429 quota error$`, h.tripRealACPGatewayBreakerVia429)
+	sc.Step(`^live ACP gateway status reports an open breaker for tenant "([^"]*)" and no open breaker for tenant "([^"]*)"$`, h.assertLiveACPGatewayStatusBreakers)
+	sc.Step(`^a subsequent live ACP gateway session for tenant "([^"]*)" fast-fails with HTTP 503 while tenant "([^"]*)" succeeds$`, h.assertLiveACPSessionFastFailAndSiblingSuccess)
 
 	// 5. RBAC/MFA story approvals & immutable approval_audit
 	sc.Step(`^tenant "([^"]*)" creates story "([^"]*)" titled "([^"]*)" via the Control API$`, h.tenantCreatesStory)
