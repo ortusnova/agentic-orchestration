@@ -99,11 +99,9 @@ func probeMultitenantCrossTenantIsolation(ctx context.Context, r *Runner, _ Flow
 	if storyID == "" {
 		return ProbeResult{}, errors.New("tenant A POST /api/v1/stories missing story.id")
 	}
-	defer func() {
-		_, _, _, _ = r.doJSON(context.Background(), http.MethodPost, r.cfg.ControlURL+"/api/v1/stories/"+url.PathEscape(storyID)+"/cancel", apprA, nil, map[string]any{
-			"reason": "e2e cleanup " + r.runID,
-		})
-	}()
+	defer r.cleanupJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/stories/"+url.PathEscape(storyID)+"/cancel", apprA, map[string]any{
+		"reason": "e2e cleanup " + r.runID,
+	})
 
 	flowID := fmt.Sprintf("e2e-mt-flow-%s", r.runID)
 	st, _, raw, err = r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/flows", apprA, nil, map[string]any{
@@ -117,9 +115,7 @@ func probeMultitenantCrossTenantIsolation(ctx context.Context, r *Runner, _ Flow
 	if err != nil || st != http.StatusCreated {
 		return ProbeResult{}, formatProbeHTTPError("tenant A POST /api/v1/flows", st, err, raw)
 	}
-	defer func() {
-		_, _, _, _ = r.doJSON(context.Background(), http.MethodDelete, r.cfg.ControlURL+"/api/v1/flows/"+url.PathEscape(flowID), apprA, nil, nil)
-	}()
+	defer r.cleanupJSON(ctx, http.MethodDelete, r.cfg.ControlURL+"/api/v1/flows/"+url.PathEscape(flowID), apprA, nil)
 
 	quotaID := fmt.Sprintf("e2e-mt-quota-%s", r.runID)
 	now := time.Now().UTC()

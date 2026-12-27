@@ -86,14 +86,14 @@ func probeWorkclassGovernedBoundaryAndUpstream(ctx context.Context, r *Runner, _
 	}
 
 	resolved := false
-	defer func() {
+	defer func(parentCtx context.Context) {
 		if !resolved {
-			_, _, _, _ = r.doJSON(context.Background(), http.MethodPost, r.cfg.ControlURL+"/api/ao/gates/"+url.PathEscape(proposalID)+"/decision", approver, nil, map[string]any{
+			r.cleanupJSON(parentCtx, http.MethodPost, r.cfg.ControlURL+"/api/ao/gates/"+url.PathEscape(proposalID)+"/decision", approver, map[string]any{
 				"decision": "reject",
 				"reason":   "e2e cleanup " + r.runID,
 			})
 		}
-	}()
+	}(ctx)
 
 	listSt, listDoc, listRaw, err := r.doJSON(ctx, http.MethodGet, r.cfg.ControlURL+"/api/v1/boundary-proposals", operator, nil, nil)
 	if err != nil {
@@ -176,11 +176,9 @@ func probeWorkclassGovernedBoundaryAndUpstream(ctx context.Context, r *Runner, _
 		if storyID == "" {
 			return ProbeResult{}, errors.New("protected-path story missing story.id")
 		}
-		defer func() {
-			_, _, _, _ = r.doJSON(context.Background(), http.MethodPost, r.cfg.ControlURL+"/api/v1/stories/"+url.PathEscape(storyID)+"/cancel", approver, nil, map[string]any{
-				"reason": "e2e cleanup " + r.runID,
-			})
-		}()
+		defer r.cleanupJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/stories/"+url.PathEscape(storyID)+"/cancel", approver, map[string]any{
+			"reason": "e2e cleanup " + r.runID,
+		})
 
 		ast, _, araw, aerr := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/stories/"+url.PathEscape(storyID)+"/approve", approver, nil, map[string]any{
 			"reason": "e2e protected-path escalation check",

@@ -66,11 +66,9 @@ func probeWorkstreamGoalApproveEngineeringPR(ctx context.Context, r *Runner, _ F
 		}
 	}
 	if goalID != "" {
-		defer func() {
-			_, _, _, _ = r.doJSON(context.Background(), http.MethodPost, r.cfg.ControlURL+"/api/ao/goals/"+url.PathEscape(goalID)+"/pause", approver, nil, map[string]any{
-				"reason": "e2e cleanup " + r.runID,
-			})
-		}()
+		defer r.cleanupJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/ao/goals/"+url.PathEscape(goalID)+"/pause", approver, map[string]any{
+			"reason": "e2e cleanup " + r.runID,
+		})
 	}
 
 	// 2. Create a run-scoped engineering story targeting demo/sample-app.
@@ -99,11 +97,9 @@ func probeWorkstreamGoalApproveEngineeringPR(ctx context.Context, r *Runner, _ F
 	if storyID == "" {
 		return ProbeResult{}, errors.New("story creation response missing story.id")
 	}
-	defer func() {
-		_, _, _, _ = r.doJSON(context.Background(), http.MethodPost, r.cfg.ControlURL+"/api/v1/stories/"+url.PathEscape(storyID)+"/cancel", approver, nil, map[string]any{
-			"reason": "e2e cleanup " + r.runID,
-		})
-	}()
+	defer r.cleanupJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/stories/"+url.PathEscape(storyID)+"/cancel", approver, map[string]any{
+		"reason": "e2e cleanup " + r.runID,
+	})
 
 	// 3. Approve the story via `ao approve --story`.
 	outBuf.Reset()
@@ -135,13 +131,13 @@ func probeWorkstreamGoalApproveEngineeringPR(ctx context.Context, r *Runner, _ F
 		taskID string
 		prRef  string
 	)
-	defer func() {
+	defer func(parentCtx context.Context) {
 		if taskID != "" {
-			_, _, _, _ = r.doJSON(context.Background(), http.MethodPost, r.cfg.ControlURL+"/api/v1/remote-tasks/"+url.PathEscape(taskID)+"/cancel", approver, nil, map[string]any{
+			r.cleanupJSON(parentCtx, http.MethodPost, r.cfg.ControlURL+"/api/v1/remote-tasks/"+url.PathEscape(taskID)+"/cancel", approver, map[string]any{
 				"reason": "e2e cleanup " + r.runID,
 			})
 		}
-	}()
+	}(ctx)
 
 	err = pollUntil(ctx, 2*time.Second, func(pctx context.Context) (bool, error) {
 		// Check remote-tasks list first (covers synthetic/mocked remote-task backends).
@@ -314,13 +310,13 @@ func probeWorkstreamResearchSpikeHydration(ctx context.Context, r *Runner, _ Flo
 	}
 
 	var terminalDoc map[string]any
-	defer func() {
+	defer func(parentCtx context.Context) {
 		if terminalDoc == nil {
-			_, _, _, _ = r.doJSON(context.Background(), http.MethodPost, r.cfg.ControlURL+"/api/v1/remote-tasks/"+url.PathEscape(taskID)+"/cancel", actor, nil, map[string]any{
+			r.cleanupJSON(parentCtx, http.MethodPost, r.cfg.ControlURL+"/api/v1/remote-tasks/"+url.PathEscape(taskID)+"/cancel", actor, map[string]any{
 				"reason": "e2e cleanup " + r.runID,
 			})
 		}
-	}()
+	}(ctx)
 
 	err = pollUntil(ctx, 2*time.Second, func(pctx context.Context) (bool, error) {
 		gst, gdoc, _, gerr := r.doJSON(pctx, http.MethodGet, r.cfg.ControlURL+"/api/v1/remote-tasks/"+url.PathEscape(taskID), actor, nil, nil)

@@ -547,6 +547,21 @@ func (r *Runner) doRaw(
 	return resp.StatusCode, resp.Header.Clone(), raw, nil
 }
 
+// cleanupJSON performs a best-effort teardown HTTP request with a bounded 10s
+// timeout derived from parentCtx so defer cleanups still run when a probe's
+// context is canceled or times out.
+func (r *Runner) cleanupJSON(
+	parentCtx context.Context,
+	method string,
+	targetURL string,
+	actor *ActorAuth,
+	payload any,
+) {
+	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(parentCtx), 10*time.Second)
+	defer cancel()
+	_, _, _, _ = r.doJSON(cleanCtx, method, targetURL, actor, nil, payload)
+}
+
 func (r *Runner) doJSON(
 	ctx context.Context,
 	method string,

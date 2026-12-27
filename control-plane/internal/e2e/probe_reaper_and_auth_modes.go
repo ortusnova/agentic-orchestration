@@ -61,9 +61,7 @@ func probeRuntimeSessionReaperAndAuthModes(ctx context.Context, r *Runner, _ Flo
 	if sessionID == "" {
 		return ProbeResult{}, errors.New("POST /api/v1/sessions did not return session id")
 	}
-	defer func() {
-		_, _, _, _ = r.doJSON(context.Background(), http.MethodDelete, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID), operator, nil, nil)
-	}()
+	defer r.cleanupJSON(ctx, http.MethodDelete, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID), operator, nil)
 
 	deadline := time.Now().Add(20 * time.Second)
 	var finalStatus string

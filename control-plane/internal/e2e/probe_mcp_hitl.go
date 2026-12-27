@@ -267,12 +267,12 @@ func probeHITLEscalationSSEAndBudgetOverride(ctx context.Context, r *Runner, _ F
 	if sessionID == "" {
 		return ProbeResult{}, errors.New("HITL probe session missing id")
 	}
-	defer func() {
-		_, _, _, _ = r.doJSON(context.Background(), http.MethodPost, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID)+"/stop", operator, nil, map[string]any{
+	defer func(parentCtx context.Context) {
+		r.cleanupJSON(parentCtx, http.MethodPost, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID)+"/stop", operator, map[string]any{
 			"reason": "e2e cleanup " + r.runID,
 		})
-		_, _, _, _ = r.doJSON(context.Background(), http.MethodDelete, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID), operator, nil, nil)
-	}()
+		r.cleanupJSON(parentCtx, http.MethodDelete, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID), operator, nil)
+	}(ctx)
 
 	// 2. Raise a HITL escalation on the session.
 	escTitle := fmt.Sprintf("[%s] HITL escalation gate", r.runID)

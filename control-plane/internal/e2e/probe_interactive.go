@@ -103,14 +103,14 @@ func probeInteractiveACPSessionAndProxy(ctx context.Context, r *Runner, _ FlowSp
 	}
 
 	deleted := false
-	defer func() {
+	defer func(parentCtx context.Context) {
 		if !deleted {
-			_, _, _, _ = r.doJSON(context.Background(), http.MethodPost, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID)+"/stop", actor, nil, map[string]any{
+			r.cleanupJSON(parentCtx, http.MethodPost, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID)+"/stop", actor, map[string]any{
 				"reason": "e2e cleanup " + r.runID,
 			})
-			_, _, _, _ = r.doJSON(context.Background(), http.MethodDelete, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID), actor, nil, nil)
+			r.cleanupJSON(parentCtx, http.MethodDelete, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID), actor, nil)
 		}
-	}()
+	}(ctx)
 
 	// 3. Drive real streamed turn through `ao acp-proxy` over WS /api/v1/acp.
 	promptText := fmt.Sprintf("[%s] Write /workspace/e2e_turn.txt using workspace tools and reply with confirmation.", r.runID)
@@ -344,12 +344,12 @@ func probeEgressProviderFailover429(ctx context.Context, r *Runner, _ FlowSpec) 
 	if sessionID == "" {
 		return ProbeResult{}, errors.New("failover session missing id")
 	}
-	defer func() {
-		_, _, _, _ = r.doJSON(context.Background(), http.MethodPost, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID)+"/stop", actor, nil, map[string]any{
+	defer func(parentCtx context.Context) {
+		r.cleanupJSON(parentCtx, http.MethodPost, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID)+"/stop", actor, map[string]any{
 			"reason": "e2e cleanup " + r.runID,
 		})
-		_, _, _, _ = r.doJSON(context.Background(), http.MethodDelete, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID), actor, nil, nil)
-	}()
+		r.cleanupJSON(parentCtx, http.MethodDelete, r.cfg.ControlURL+"/api/v1/sessions/"+url.PathEscape(sessionID), actor, nil)
+	}(ctx)
 
 	// Turn 1: hits fault-primary -> deterministic 429/401 -> fallback provider succeeds.
 	reply1, _, err := r.runACPProxyTurn(ctx, actor, sessionID, fmt.Sprintf("[%s-failover] Trigger deterministic 429 fallback and write /workspace/failover_state.txt", r.runID))

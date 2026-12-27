@@ -282,7 +282,7 @@ func (h *realHarness) setupMultiTenantControlPlane(ctx context.Context, tA, tB s
 	if err != nil {
 		return err
 	}
-	h.egressGate, err = egress.New(egress.Config{
+	h.egressGate, err = egress.NewContext(ctx, egress.Config{
 		ControlToken: secret.New("godog-ctrl-tok"),
 		Nono:         "127.0.0.1:1",
 		NonoPass:     secret.New("unused-direct"),

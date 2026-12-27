@@ -223,7 +223,7 @@ func (c *godogPostgresCluster) provisionRuntimeStore(ctx context.Context) (*stor
 	}
 
 	cleanup := func() {
-		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
 		db, err := sql.Open("pgx", c.baseURL)
 		if err != nil {
@@ -471,7 +471,7 @@ func provisionFreshInstallTarget(ctx context.Context, tmpDir string) (installDBT
 	}
 
 	cleanup := func() {
-		cleanCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 		defer cancel()
 		db, err := sql.Open("pgx", sharedPG.baseURL)
 		if err != nil {

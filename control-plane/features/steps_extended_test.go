@@ -116,6 +116,10 @@ type extendedHarness struct {
 }
 
 func (e *extendedHarness) cleanup() {
+	e.cleanupContext(context.Background())
+}
+
+func (e *extendedHarness) cleanupContext(ctx context.Context) {
 	if e == nil {
 		return
 	}
@@ -128,7 +132,7 @@ func (e *extendedHarness) cleanup() {
 		e.acpSrv = nil
 	}
 	if e.acpGW != nil {
-		e.acpGW.Close()
+		e.acpGW.CloseContext(ctx)
 		e.acpGW = nil
 	}
 	if e.acpSandboxSrv != nil {
@@ -239,7 +243,7 @@ func (h *realHarness) initExtendedComponents(ctx context.Context, auth *apihttp.
 		},
 	}
 
-	acpGW, err := acpgateway.New(acpgateway.Config{
+	acpGW, err := acpgateway.NewContext(ctx, acpgateway.Config{
 		PolicyStore:             acpgateway.NewPolicyStore(pol, acpgateway.DefaultDrivers()),
 		ControlPlaneURL:         ext.ctrlSrv.URL,
 		ControlPlaneHTTPClient:  ext.ctrlSrv.Client(),
@@ -281,7 +285,7 @@ func (h *realHarness) initExtendedComponents(ctx context.Context, auth *apihttp.
 		},
 	}, nil)
 	if err != nil {
-		ext.cleanup()
+		ext.cleanupContext(ctx)
 		return fmt.Errorf("acpgateway.New: %w", err)
 	}
 	ext.acpGW = acpGW
@@ -293,7 +297,7 @@ func (h *realHarness) initExtendedComponents(ctx context.Context, auth *apihttp.
 		HTTPClient:   ext.acpSrv.Client(),
 	})
 	if err != nil {
-		ext.cleanup()
+		ext.cleanupContext(ctx)
 		return fmt.Errorf("NewHTTPACPGatewayClient: %w", err)
 	}
 
@@ -310,7 +314,7 @@ func (h *realHarness) initExtendedComponents(ctx context.Context, auth *apihttp.
 		RequireMFA: true,
 	})
 	if err != nil {
-		ext.cleanup()
+		ext.cleanupContext(ctx)
 		return fmt.Errorf("NewStoriesHandler: %w", err)
 	}
 	storiesHandler.RegisterRoutes(h.mux)
@@ -333,7 +337,7 @@ func (h *realHarness) initExtendedComponents(ctx context.Context, auth *apihttp.
 		SigningSecret: "godog-files-policy-hmac-secret-0123456789",
 	})
 	if err != nil {
-		ext.cleanup()
+		ext.cleanupContext(ctx)
 		return fmt.Errorf("filespolicy.NewEngine: %w", err)
 	}
 	sessMgr, err := apihttp.NewInteractiveSessionManager(apihttp.InteractiveSessionConfig{
@@ -344,7 +348,7 @@ func (h *realHarness) initExtendedComponents(ctx context.Context, auth *apihttp.
 		DeployEnv:   "test",
 	})
 	if err != nil {
-		ext.cleanup()
+		ext.cleanupContext(ctx)
 		return fmt.Errorf("NewInteractiveSessionManager: %w", err)
 	}
 	ext.sessionMgr = sessMgr
@@ -372,7 +376,7 @@ func (h *realHarness) initExtendedComponents(ctx context.Context, auth *apihttp.
 		},
 	})
 	if err != nil {
-		ext.cleanup()
+		ext.cleanupContext(ctx)
 		return fmt.Errorf("NewForgeSyncService(webhooks): %w", err)
 	}
 	ext.webhookForgeSvc = whSvc

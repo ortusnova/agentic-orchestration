@@ -82,9 +82,7 @@ func probeCatalogFlowsProjectsAndMetering(ctx context.Context, r *Runner, _ Flow
 	if st != http.StatusCreated {
 		return ProbeResult{}, fmt.Errorf("planner POST /api/v1/flows returned HTTP %d: %s", st, truncateStr(string(raw), 240))
 	}
-	defer func() {
-		_, _, _, _ = r.doJSON(context.Background(), http.MethodDelete, r.cfg.ControlURL+"/api/v1/flows/"+url.PathEscape(flowID), planner, nil, nil)
-	}()
+	defer r.cleanupJSON(ctx, http.MethodDelete, r.cfg.ControlURL+"/api/v1/flows/"+url.PathEscape(flowID), planner, nil)
 
 	st, _, raw, err = r.doJSON(ctx, http.MethodGet, r.cfg.ControlURL+"/api/v1/flows/"+url.PathEscape(flowID), operator, nil, nil)
 	if err != nil {
@@ -107,10 +105,10 @@ func probeCatalogFlowsProjectsAndMetering(ctx context.Context, r *Runner, _ Flow
 	if st != http.StatusCreated {
 		return ProbeResult{}, fmt.Errorf("planner POST /api/v1/catalog/projects returned HTTP %d: %s", st, truncateStr(string(raw), 240))
 	}
-	defer func() {
-		_, _, _, _ = r.doJSON(context.Background(), http.MethodDelete, r.cfg.ControlURL+"/api/v1/catalog/repositories/"+url.PathEscape(repoID), planner, nil, nil)
-		_, _, _, _ = r.doJSON(context.Background(), http.MethodDelete, r.cfg.ControlURL+"/api/v1/catalog/projects/"+url.PathEscape(projID), planner, nil, nil)
-	}()
+	defer func(parentCtx context.Context) {
+		r.cleanupJSON(parentCtx, http.MethodDelete, r.cfg.ControlURL+"/api/v1/catalog/repositories/"+url.PathEscape(repoID), planner, nil)
+		r.cleanupJSON(parentCtx, http.MethodDelete, r.cfg.ControlURL+"/api/v1/catalog/projects/"+url.PathEscape(projID), planner, nil)
+	}(ctx)
 
 	st, _, raw, err = r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/catalog/repositories", planner, nil, map[string]any{
 		"id":             repoID,
@@ -153,9 +151,7 @@ func probeCatalogFlowsProjectsAndMetering(ctx context.Context, r *Runner, _ Flow
 	if st != http.StatusCreated {
 		return ProbeResult{}, fmt.Errorf("approver POST /api/v1/catalog/workclasses returned HTTP %d: %s", st, truncateStr(string(raw), 240))
 	}
-	defer func() {
-		_, _, _, _ = r.doJSON(context.Background(), http.MethodDelete, r.cfg.ControlURL+"/api/v1/catalog/workclasses/"+url.PathEscape(wcID), approver, nil, nil)
-	}()
+	defer r.cleanupJSON(ctx, http.MethodDelete, r.cfg.ControlURL+"/api/v1/catalog/workclasses/"+url.PathEscape(wcID), approver, nil)
 
 	now := time.Now().UTC().Truncate(time.Second)
 	st, _, raw, err = r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/metering/usage", approver, nil, map[string]any{

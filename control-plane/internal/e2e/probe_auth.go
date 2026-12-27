@@ -157,11 +157,9 @@ func probeAuthDexPKCESPAAndRBAC(ctx context.Context, r *Runner, _ FlowSpec) (Pro
 	if storyID == "" {
 		return ProbeResult{}, errors.New("POST /api/v1/stories response missing story.id")
 	}
-	defer func() {
-		_, _, _, _ = r.doJSON(context.Background(), http.MethodPost, r.cfg.ControlURL+"/api/v1/stories/"+url.PathEscape(storyID)+"/cancel", appActor, nil, map[string]any{
-			"reason": "e2e cleanup " + r.runID,
-		})
-	}()
+	defer r.cleanupJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/stories/"+url.PathEscape(storyID)+"/cancel", appActor, map[string]any{
+		"reason": "e2e cleanup " + r.runID,
+	})
 
 	denyStatus, _, _, err := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/stories/"+url.PathEscape(storyID)+"/approve", opActor, nil, map[string]any{
 		"reason": "operator must be denied",
