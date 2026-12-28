@@ -1163,7 +1163,8 @@ func (p *Poller) handleRehearse(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, ErrInvalidRequest), errors.Is(err, ErrRepoNotConfigured):
 			writeJSONError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		default:
-			writeJSONError(w, http.StatusBadGateway, "rehearsal_failed", err.Error())
+			p.log.Error("rehearsal trigger failed", slog.String("error", err.Error()))
+			writeJSONError(w, http.StatusBadGateway, "rehearsal_failed", "rehearsal trigger failed")
 		}
 		return
 	}

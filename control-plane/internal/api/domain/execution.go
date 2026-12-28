@@ -1,6 +1,7 @@
 package domain
 
 import (
+	"fmt"
 	"slices"
 	"sort"
 	"strings"
@@ -62,6 +63,17 @@ type Workstream struct {
 	CompletedAt        *time.Time
 }
 
+// Validate enforces fail-closed invariants on a Workstream record.
+func (w Workstream) Validate() error {
+	if err := w.ID.Validate(); err != nil {
+		return err
+	}
+	if w.Status != "" && !IsValidWorkstreamStatus(w.Status) {
+		return NewError(ErrCodeValidation, fmt.Sprintf("invalid workstream status %q", w.Status))
+	}
+	return nil
+}
+
 // ExecutionAttemptStatus is the lifecycle state of a durable ExecutionAttempt.
 type ExecutionAttemptStatus string
 
@@ -110,6 +122,20 @@ type ExecutionAttempt struct {
 	StartedAt      time.Time              `json:"started_at"`
 	CompletedAt    *time.Time             `json:"completed_at,omitempty"`
 	UpdatedAt      time.Time              `json:"updated_at"`
+}
+
+// Validate enforces fail-closed invariants on an ExecutionAttempt record.
+func (a ExecutionAttempt) Validate() error {
+	if strings.TrimSpace(a.ID) == "" {
+		return NewError(ErrCodeValidation, "execution attempt id is required")
+	}
+	if a.AttemptNumber < 0 {
+		return NewError(ErrCodeValidation, "execution attempt number must be non-negative")
+	}
+	if a.Status != "" && !IsValidExecutionAttemptStatus(a.Status) {
+		return NewError(ErrCodeValidation, fmt.Sprintf("invalid execution attempt status %q", a.Status))
+	}
+	return nil
 }
 
 // ForgeKind identifies a supported Git forge backend.
@@ -173,6 +199,23 @@ type Delivery struct {
 	MergedAt       string
 	RecordedAt     time.Time
 	Metadata       map[string]any
+}
+
+// Validate enforces fail-closed invariants on a Delivery record.
+func (d Delivery) Validate() error {
+	if strings.TrimSpace(d.Repository) == "" {
+		return NewError(ErrCodeValidation, "delivery repository is required")
+	}
+	if d.ForgeKind != "" && !IsValidForgeKind(d.ForgeKind) {
+		return NewError(ErrCodeValidation, fmt.Sprintf("invalid delivery forge kind %q", d.ForgeKind))
+	}
+	if d.Attribution != "" && !IsValidDeliveryAttribution(d.Attribution) {
+		return NewError(ErrCodeValidation, fmt.Sprintf("invalid delivery attribution %q", d.Attribution))
+	}
+	if d.Source != "" && !IsValidDeliverySource(d.Source) {
+		return NewError(ErrCodeValidation, fmt.Sprintf("invalid delivery source %q", d.Source))
+	}
+	return nil
 }
 
 // AttentionCategory partitions runtime vs projected backlog attention items.
@@ -325,6 +368,29 @@ type AttentionItem struct {
 	ResolutionReason string
 }
 
+// Validate enforces fail-closed invariants on an AttentionItem record.
+func (a AttentionItem) Validate() error {
+	if strings.TrimSpace(a.ID) == "" {
+		return NewError(ErrCodeValidation, "attention item id is required")
+	}
+	if strings.TrimSpace(a.Title) == "" {
+		return NewError(ErrCodeValidation, "attention item title is required")
+	}
+	if a.Kind != "" && !IsValidAttentionKind(a.Kind) {
+		return NewError(ErrCodeValidation, fmt.Sprintf("invalid attention item kind %q", a.Kind))
+	}
+	if a.Category != "" && !IsValidAttentionCategory(a.Category) {
+		return NewError(ErrCodeValidation, fmt.Sprintf("invalid attention item category %q", a.Category))
+	}
+	if a.Status != "" && !IsValidAttentionStatus(a.Status) {
+		return NewError(ErrCodeValidation, fmt.Sprintf("invalid attention item status %q", a.Status))
+	}
+	if a.DecisionMode != "" && !IsValidDecisionMode(a.DecisionMode) {
+		return NewError(ErrCodeValidation, fmt.Sprintf("invalid attention item decision mode %q", a.DecisionMode))
+	}
+	return nil
+}
+
 var severityRank = map[AttentionSeverity]int{
 	SeverityCritical: 0,
 	SeverityHigh:     1,
@@ -417,6 +483,20 @@ type Escalation struct {
 	RequiresHuman *bool
 	ProdReady     *bool
 	CreatedAt     time.Time
+}
+
+// Validate enforces fail-closed invariants on an Escalation record.
+func (e Escalation) Validate() error {
+	if strings.TrimSpace(e.ID) == "" && strings.TrimSpace(e.GateID) == "" && e.WorkstreamID.IsEmpty() {
+		return NewError(ErrCodeValidation, "escalation requires id, gate_id, or workstream_id")
+	}
+	if e.Kind != "" && !IsValidAttentionKind(e.Kind) {
+		return NewError(ErrCodeValidation, fmt.Sprintf("invalid escalation kind %q", e.Kind))
+	}
+	if e.Status != "" && !IsValidAttentionStatus(e.Status) {
+		return NewError(ErrCodeValidation, fmt.Sprintf("invalid escalation status %q", e.Status))
+	}
+	return nil
 }
 
 var nonProdEnvironments = map[string]struct{}{
@@ -516,6 +596,20 @@ type Goal struct {
 	StatusReason string
 }
 
+// Validate enforces fail-closed invariants on a Goal record.
+func (g Goal) Validate() error {
+	if strings.TrimSpace(g.ID) == "" {
+		return NewError(ErrCodeValidation, "goal id is required")
+	}
+	if strings.TrimSpace(g.Title) == "" {
+		return NewError(ErrCodeValidation, "goal title is required")
+	}
+	if g.Status != "" && !IsValidGoalStatus(g.Status) {
+		return NewError(ErrCodeValidation, fmt.Sprintf("invalid goal status %q", g.Status))
+	}
+	return nil
+}
+
 // GateAudit records a resolved runtime HITL gate audit row in ao_gate_audit.
 type GateAudit struct {
 	ID        int64
@@ -526,6 +620,17 @@ type GateAudit struct {
 	Reason    string
 	Comment   string
 	CreatedAt time.Time
+}
+
+// Validate enforces fail-closed invariants on a GateAudit row.
+func (g GateAudit) Validate() error {
+	if strings.TrimSpace(g.GateID) == "" {
+		return NewError(ErrCodeValidation, "gate audit gate_id is required")
+	}
+	if !IsValidApprovalDecision(g.Decision) {
+		return NewError(ErrCodeValidation, fmt.Sprintf("invalid gate audit decision %q", g.Decision))
+	}
+	return nil
 }
 
 // ForgeSyncState tracks incremental poll cursor and webhook metadata for one
@@ -543,6 +648,17 @@ type ForgeSyncState struct {
 	UpdatedAt       time.Time
 }
 
+// Validate enforces fail-closed invariants on a ForgeSyncState record.
+func (f ForgeSyncState) Validate() error {
+	if !IsValidForgeKind(f.ForgeKind) {
+		return NewError(ErrCodeValidation, fmt.Sprintf("invalid forge sync forge_kind %q", f.ForgeKind))
+	}
+	if strings.TrimSpace(f.Repository) == "" {
+		return NewError(ErrCodeValidation, "forge sync repository is required")
+	}
+	return nil
+}
+
 // ForgeWebhookEvent records a processed forge webhook delivery for replay
 // deduplication.
 type ForgeWebhookEvent struct {
@@ -553,6 +669,17 @@ type ForgeWebhookEvent struct {
 	PayloadSHA256 string
 	Status        string
 	ReceivedAt    time.Time
+}
+
+// Validate enforces fail-closed invariants on a ForgeWebhookEvent record.
+func (e ForgeWebhookEvent) Validate() error {
+	if !IsValidForgeKind(e.ForgeKind) {
+		return NewError(ErrCodeValidation, fmt.Sprintf("invalid forge webhook forge_kind %q", e.ForgeKind))
+	}
+	if strings.TrimSpace(e.DeliveryID) == "" {
+		return NewError(ErrCodeValidation, "forge webhook delivery_id is required")
+	}
+	return nil
 }
 
 // HITLApprovalStatus is the lifecycle state of a durable pending HITL approval.
@@ -595,4 +722,18 @@ type HITLApproval struct {
 	CreatedAt          time.Time
 	UpdatedAt          time.Time
 	ResolvedAt         *time.Time
+}
+
+// Validate enforces fail-closed invariants on a HITLApproval record.
+func (h HITLApproval) Validate() error {
+	if strings.TrimSpace(h.ID) == "" {
+		return NewError(ErrCodeValidation, "hitl approval id is required")
+	}
+	if h.Status != "" && !IsValidHITLApprovalStatus(h.Status) {
+		return NewError(ErrCodeValidation, fmt.Sprintf("invalid hitl approval status %q", h.Status))
+	}
+	if h.ChildSpawnDepth < 0 {
+		return NewError(ErrCodeValidation, "hitl approval child_spawn_depth must be non-negative")
+	}
+	return nil
 }

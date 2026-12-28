@@ -134,6 +134,11 @@ jobs:
             ael --no-daemon vet --git-window 0 --limit 0 --fail-on all
           fi
 
+      - name: Run cross-module go/analysis archlint tests and checks
+        run: |
+          make -C tools/archlint test
+          make arch-lint
+
       - name: Run typed Go AST architecture checks
         run: make arch-test
 
@@ -167,6 +172,7 @@ jobs:
           set -euo pipefail
           python3 .github/scripts/test_ael_gates.py
           python3 .github/scripts/test_ratchet_guard.py
+          python3 .github/scripts/test_review_metrics.py
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ] || [ "$GITHUB_EVENT_NAME" = "pull_request_review" ]; then
             git rev-parse --verify "origin/$GITHUB_BASE_REF" >/dev/null 2>&1 || git fetch --no-tags origin "$GITHUB_BASE_REF"
             target="$(git merge-base "origin/$GITHUB_BASE_REF" HEAD)"

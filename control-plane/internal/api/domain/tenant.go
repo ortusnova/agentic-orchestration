@@ -69,6 +69,23 @@ type Tenant struct {
 	CreatedAt       time.Time    `json:"created_at"`
 }
 
+// Validate enforces fail-closed invariants on a Tenant record.
+func (t Tenant) Validate() error {
+	if err := t.ID.Validate(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(t.Slug) == "" {
+		return NewError(ErrCodeValidation, "tenant slug is required")
+	}
+	if strings.TrimSpace(t.Name) == "" {
+		return NewError(ErrCodeValidation, "tenant name is required")
+	}
+	if t.Status != "" && !IsValidTenantStatus(t.Status) {
+		return NewError(ErrCodeValidation, fmt.Sprintf("invalid tenant status %q", t.Status))
+	}
+	return nil
+}
+
 // TenantMembership maps a verified IdP `(Issuer, Subject)` identity to a
 // specific Tenant and its tenant-scoped RBAC roles.
 type TenantMembership struct {
@@ -78,4 +95,23 @@ type TenantMembership struct {
 	Roles     []Role    `json:"roles"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// Validate enforces fail-closed invariants on a TenantMembership record.
+func (m TenantMembership) Validate() error {
+	if strings.TrimSpace(m.Issuer) == "" {
+		return NewError(ErrCodeValidation, "membership issuer is required")
+	}
+	if strings.TrimSpace(m.Subject) == "" {
+		return NewError(ErrCodeValidation, "membership subject is required")
+	}
+	if err := m.TenantID.Validate(); err != nil {
+		return err
+	}
+	for _, r := range m.Roles {
+		if !IsValidRole(r) {
+			return NewError(ErrCodeValidation, fmt.Sprintf("invalid membership role %q", r))
+		}
+	}
+	return nil
 }

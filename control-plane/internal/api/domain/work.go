@@ -137,6 +137,20 @@ type Epic struct {
 	UpdatedAt    time.Time
 }
 
+// Validate enforces fail-closed invariants on an Epic record.
+func (e Epic) Validate() error {
+	if err := e.ID.Validate(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(e.Title) == "" {
+		return NewError(ErrCodeValidation, "epic title is required")
+	}
+	if e.Source != "" && !IsValidStorySource(e.Source) {
+		return NewError(ErrCodeValidation, fmt.Sprintf("invalid epic source %q", e.Source))
+	}
+	return nil
+}
+
 // Story represents one deliverable unit of work in the control-plane ledger,
 // shared by Git-imported OpenSpec stories and native Postgres stories.
 type Story struct {
@@ -168,6 +182,23 @@ type Story struct {
 	UpdatedAt          time.Time
 }
 
+// Validate enforces fail-closed invariants on a Story record.
+func (s Story) Validate() error {
+	if err := s.ID.Validate(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(s.Title) == "" {
+		return NewError(ErrCodeValidation, "story title is required")
+	}
+	if s.Source != "" && !IsValidStorySource(s.Source) {
+		return NewError(ErrCodeValidation, fmt.Sprintf("invalid story source %q", s.Source))
+	}
+	if s.Status != "" && !IsValidStoryStatus(s.Status) {
+		return NewError(ErrCodeValidation, fmt.Sprintf("invalid story status %q", s.Status))
+	}
+	return nil
+}
+
 // StoryDependencyKind classifies dependency edges in the work DAG.
 type StoryDependencyKind string
 
@@ -189,6 +220,23 @@ type StoryDependency struct {
 	CreatedAt time.Time
 }
 
+// Validate enforces fail-closed invariants on a StoryDependency edge.
+func (d StoryDependency) Validate() error {
+	if err := d.BlockerID.Validate(); err != nil {
+		return err
+	}
+	if err := d.BlockedID.Validate(); err != nil {
+		return err
+	}
+	if d.BlockerID.Normalized() == d.BlockedID.Normalized() {
+		return NewError(ErrCodeValidation, "story cannot depend on itself")
+	}
+	if d.Kind != "" && !IsValidDependencyKind(d.Kind) {
+		return NewError(ErrCodeValidation, fmt.Sprintf("invalid story dependency kind %q", d.Kind))
+	}
+	return nil
+}
+
 // ApprovalRecord is an immutable, append-only audit entry recording an
 // RBAC-authorized human decision on a story or HITL gate.
 type ApprovalRecord struct {
@@ -205,6 +253,20 @@ type ApprovalRecord struct {
 	Reason        string
 	StoryDigest   string
 	CreatedAt     time.Time
+}
+
+// Validate enforces fail-closed invariants on an ApprovalRecord audit row.
+func (a ApprovalRecord) Validate() error {
+	if a.StoryID.IsEmpty() && strings.TrimSpace(a.GateID) == "" {
+		return NewError(ErrCodeValidation, "approval record requires story_id or gate_id")
+	}
+	if strings.TrimSpace(a.Principal) == "" {
+		return NewError(ErrCodeValidation, "approval record principal is required")
+	}
+	if !IsValidApprovalDecision(a.Decision) {
+		return NewError(ErrCodeValidation, fmt.Sprintf("invalid approval decision %q", a.Decision))
+	}
+	return nil
 }
 
 // DecisionRequest carries the parameters for validating and recording an RBAC

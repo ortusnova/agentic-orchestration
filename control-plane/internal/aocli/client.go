@@ -110,10 +110,13 @@ func NewControlPlaneClient(cfg ClientConfig) (*ControlPlaneClient, error) {
 	}
 	sc := cfg.StreamClient
 	if sc == nil {
-		sc = &http.Client{}
-		if hc.Transport != nil {
-			sc.Transport = hc.Transport
+		tr := hc.Transport
+		if tr == nil {
+			tr = &http.Transport{
+				ResponseHeaderTimeout: timeout,
+			}
 		}
+		sc = &http.Client{Transport: tr}
 	}
 	tok := strings.TrimSpace(cfg.Token.Expose())
 	ck := strings.TrimSpace(cfg.Cookie)

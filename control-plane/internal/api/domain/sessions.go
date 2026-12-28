@@ -3,6 +3,7 @@ package domain
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 )
 
@@ -122,6 +123,23 @@ type Session struct {
 	Metadata           map[string]any
 }
 
+// Validate enforces fail-closed invariants on a Session record.
+func (s Session) Validate() error {
+	if err := s.ID.Validate(); err != nil {
+		return err
+	}
+	if s.Mode != "" && !IsValidSessionMode(s.Mode) {
+		return NewError(ErrCodeValidation, fmt.Sprintf("invalid session mode %q", s.Mode))
+	}
+	if s.Status != "" && !IsValidSessionStatus(s.Status) {
+		return NewError(ErrCodeValidation, fmt.Sprintf("invalid session status %q", s.Status))
+	}
+	if s.IdleTimeoutSeconds < 0 {
+		return NewError(ErrCodeValidation, "session idle_timeout_seconds must be non-negative")
+	}
+	return nil
+}
+
 // SessionGrantKind identifies the scope class of a time-bounded session grant.
 type SessionGrantKind string
 
@@ -157,6 +175,23 @@ func (g SessionGrant) IsActive(now time.Time) bool {
 	return g.ExpiresAt.After(now)
 }
 
+// Validate enforces fail-closed invariants on a SessionGrant record.
+func (g SessionGrant) Validate() error {
+	if strings.TrimSpace(g.ID) == "" {
+		return NewError(ErrCodeValidation, "session grant id is required")
+	}
+	if err := g.SessionID.Validate(); err != nil {
+		return err
+	}
+	if !IsValidSessionGrantKind(g.GrantKind) {
+		return NewError(ErrCodeValidation, fmt.Sprintf("invalid session grant kind %q", g.GrantKind))
+	}
+	if strings.TrimSpace(g.Target) == "" {
+		return NewError(ErrCodeValidation, "session grant target is required")
+	}
+	return nil
+}
+
 // SessionEvent is one ordered audit/lifecycle event emitted for a Session.
 type SessionEvent struct {
 	Seq       int64
@@ -164,6 +199,17 @@ type SessionEvent struct {
 	EventType string
 	Payload   map[string]any
 	CreatedAt time.Time
+}
+
+// Validate enforces fail-closed invariants on a SessionEvent record.
+func (e SessionEvent) Validate() error {
+	if err := e.SessionID.Validate(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(e.EventType) == "" {
+		return NewError(ErrCodeValidation, "session event type is required")
+	}
+	return nil
 }
 
 // ProviderConnectionStatus tracks whether a user's external provider connection
@@ -193,4 +239,18 @@ type UserProviderConnection struct {
 	RevokedAt       *time.Time
 	UpdatedAt       time.Time
 	Metadata        map[string]any
+}
+
+// Validate enforces fail-closed invariants on a UserProviderConnection record.
+func (c UserProviderConnection) Validate() error {
+	if strings.TrimSpace(c.Principal) == "" {
+		return NewError(ErrCodeValidation, "provider connection principal is required")
+	}
+	if strings.TrimSpace(c.Provider) == "" {
+		return NewError(ErrCodeValidation, "provider connection provider is required")
+	}
+	if c.Status != "" && !IsValidProviderConnectionStatus(c.Status) {
+		return NewError(ErrCodeValidation, fmt.Sprintf("invalid provider connection status %q", c.Status))
+	}
+	return nil
 }

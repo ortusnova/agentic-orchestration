@@ -36,7 +36,7 @@ class CheckGolangciParityTests(unittest.TestCase):
 
     def test_real_repo_passes_parity(self) -> None:
         modules = PARITY.discover_go_modules(REPO_ROOT)
-        self.assertEqual(len(modules), 13, f"unexpected modules: {modules}")
+        self.assertEqual(len(modules), 14, f"unexpected modules: {modules}")
         for mod in modules:
             errors = PARITY.check_module_config(REPO_ROOT, mod)
             self.assertEqual(errors, [], f"{mod} failed parity: {errors}")
@@ -201,6 +201,20 @@ class CheckGolangciParityTests(unittest.TestCase):
             errors = PARITY.check_module_config(root, "control-plane")
             self.assertTrue(
                 any("http-no-direct-store-repos.files drifted" in e for e in errors), errors
+            )
+
+    def test_bypass_depguard_domain_stdlib_only_tampering_rejected(self) -> None:
+        base = self._real_cfg("control-plane")
+        mutated = base.replace(
+            '            - $gostd\n',
+            '            - $gostd\n            - github.com/jackc/pgx/v5\n',
+            1,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self._write_module_cfg(tmp, "control-plane", mutated)
+            errors = PARITY.check_module_config(root, "control-plane")
+            self.assertTrue(
+                any("domain-stdlib-only.allow drifted" in e for e in errors), errors
             )
 
     def test_bypass_depguard_files_tampering_worker_daemon_rejected(self) -> None:

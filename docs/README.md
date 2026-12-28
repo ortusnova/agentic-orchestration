@@ -36,6 +36,7 @@ egress through `ao-control --role=egress` into unmodified upstream `nono`.
 | Guide | What it covers |
 |---|---|
 | [Product overview & design invariants](../PRODUCT.md) | Executive summary, component/domain glossary, 12 Design Invariants, and Agent & Architect Review Checklist. |
+| [Go architecture conventions & enforcement](go-architecture-conventions.md) | Canonical Go patterns (shared stdlib `domain` + `Validate()`, UoW `Store`, parameter DI — why no `sqlc`/`wire`/3× DTOs), `tools/archlint` (`go/analysis` + `-fix`), and `make review-metrics`. |
 | [Adversarial review baseline](REVIEW_BASELINE.md) | `CODEOWNERS`-protected adversarial review rubric for reviewing agents (anti-bypass, error/secret hygiene, tenant/SSRF isolation, Write-to-Effect reality check, and exact verification commands). |
 | [Architecture review & cleanup plan](architecture-review-and-cleanup-plan.md) | Zero-grandfathering wart inventory, guardrail loophole audit, agent guardrail architecture, and live cleanup checklist. |
 | [Customer & user onboarding](onboarding.md) | API-first tenant and user onboarding (declarative YAML/JSON bootstrap, `ao tenant`, `ao onboard`, `ao doctor`, and agent runbook). |

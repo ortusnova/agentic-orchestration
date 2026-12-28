@@ -83,6 +83,19 @@ linters:
               desc: "HTTP transport controllers (PRODUCT.md Invariant #3) must call DI-injectable services in internal/api/service, never internal/api/store/tenant."
             - pkg: "github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
               desc: "HTTP transport controllers (PRODUCT.md Invariant #3) must call DI-injectable services in internal/api/service, never internal/api/store/system."
+        domain-stdlib-only:
+          list-mode: strict
+          files:
+            - "**/internal/api/domain/*.go"
+            - "**/internal/api/domain/**/*.go"
+            - "!$test"
+          allow:
+            - $gostd
+          deny:
+            - pkg: "database/sql"
+              desc: "Canonical domain core (docs/go-architecture-conventions.md) must not import database/sql."
+            - pkg: "net/http"
+              desc: "Canonical domain core (docs/go-architecture-conventions.md) must stay transport-agnostic (no net/http)."
     errcheck:
       check-type-assertions: true
     exhaustive:

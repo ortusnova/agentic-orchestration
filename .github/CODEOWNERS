@@ -9,6 +9,7 @@
 /AGENTS.md @briancappello
 /Makefile @briancappello
 /docs/REVIEW_BASELINE.md @briancappello
+/docs/go-architecture-conventions.md @briancappello
 /docs/architecture-review-and-cleanup-plan.md @briancappello
 /.ael/ @briancappello
 /acp-broker/.golangci.yml @briancappello
@@ -23,6 +24,8 @@
 /pkg/secret/.golangci.yml @briancappello
 /pkg/workclass/.golangci.yml @briancappello
 /smol-builder/.golangci.yml @briancappello
+/tools/archlint/.golangci.yml @briancappello
+/tools/archlint/ @briancappello
 /worker-daemon/.golangci.yml @briancappello
 /control-plane/internal/archtest/ @briancappello
 /control-plane/features/ @briancappello
