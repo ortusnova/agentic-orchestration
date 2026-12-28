@@ -20,48 +20,36 @@ sandboxed sessions from your coding harness.
 `python3`, and **Docker** or **rootless Podman** (auto-detected). 16 GiB RAM
 recommended (8 GiB minimum with `HATCHET_UI_REPLICAS=0 WARM_POOL_REPLICAS=1`).
 
-### 1. Start the local stack & sign in
+### 1. Start the local stack & onboard
 
 ```sh
 git clone https://github.com/ortusnova/agentic-orchestration.git
 cd agentic-orchestration
 
-make dev-up      # build images + ao CLI, create kind cluster, bootstrap stack
-make dev-status  # show pods, *.localhost URLs, and seeded Dex personas
+make dev-up
 ```
 
-Configure the `ao` CLI once and sign in (default Dex persona:
-`approver@example.local` / `dev-password`; Web UI is at
-`http://ao.localhost:8793`):
+On first interactive run, `make dev-up` runs a short onboarding wizard that:
+- installs `ao` into your `$PATH` (`~/.local/bin/ao`),
+- writes `~/.config/ao/config.yml` (`http://ao.localhost:8793`, default tenant
+  `tenant-a`),
+- optionally configures an OpenAI- or Anthropic-compatible API key in
+  `deploy/kind/.env.local` (injected strictly via `nono`, never mounted into
+  sandboxes), and
+- boots the stack, signs you in with `ao login` (default Dex persona:
+  `approver@example.local` / `dev-password`; Web UI at
+  `http://ao.localhost:8793`), and runs `ao doctor` + `ao session models`.
 
-```sh
-mkdir -p ~/.config/ao
-cat > ~/.config/ao/config.yml <<'EOF'
-control_plane_url: http://ao.localhost:8793
-tenant: tenant-a
-telemetry:
-  listen: 127.0.0.1:4318
-  execution_mode: delegated
-EOF
+Subsequent `make dev-up` runs skip the wizard and bring up the `kind` stack
+directly. Re-run the wizard anytime with `make dev-setup` (or pass
+`DEV_NON_INTERACTIVE=1` for headless/CI runs).
 
-ao login
-ao doctor
-```
+### 2. Configure additional LLM providers
 
-### 2. Configure LLM providers
-
-The local stack boots offline with `fake-llm` by default. Wire real providers
-without ever putting raw credentials inside sandboxes:
-
-- **API-key providers (e.g., OpenAI or Anthropic via `nono`):** copy
-  [deploy/kind/.env.local.example](deploy/kind/.env.local.example) to
-  `deploy/kind/.env.local` (gitignored), set your key and model, and reload
-  egress config:
-  ```sh
-  cp deploy/kind/.env.local.example deploy/kind/.env.local
-  # Set AO_DEV_OPENAI_API_KEY / AO_DEV_OPENAI_MODEL (or AO_DEV_ANTHROPIC_*)
-  make dev-reload COMPONENT=config
-  ```
+- **API-key providers (e.g., OpenAI or Anthropic via `nono`):** configure during
+  `make dev-up` / `make dev-setup`, or edit `deploy/kind/.env.local` (see
+  [deploy/kind/.env.local.example](deploy/kind/.env.local.example)) and run
+  `make dev-reload COMPONENT=config`.
 - **Personal subscription / user-custody providers (e.g., Antigravity / `agy`
   via OpenBao):** connect your personal credential through `ao-control` so
   `ao-acp` hydrates it per user into isolated pod-local storage:

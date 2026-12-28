@@ -6,7 +6,7 @@ GO_MODULES := acp-broker smol-builder worker-daemon
 ARCHLINT_MODULES := $(GO_LIBS) control-plane $(GO_MODULES) org-context deploy/envfile deploy/workflow tools/archlint
 COMPONENTS := $(GO_LIBS) workbench org-context control-plane $(GO_MODULES) tools/archlint
 
-.PHONY: help test lint ael-check ael-check-arch ael-hooks check-latest licenses no-placeholder no-personal-hostnames no-retired-names golangci-parity arch-lint arch-test features review-metrics specs dist dev-up dev-down dev-reload dev-reset dev-status dev-logs e2e
+.PHONY: help test lint ael-check ael-check-arch ael-hooks check-latest licenses no-placeholder no-personal-hostnames no-retired-names golangci-parity arch-lint arch-test features review-metrics specs dist dev-up dev-setup dev-down dev-reload dev-reset dev-status dev-logs e2e
 
 help: ## Show the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-15s %s\n", $$1, $$2}'
@@ -129,8 +129,11 @@ ael-hooks: ## Install the idempotent AEL git pre-commit hook locally
 dist: ## Build the release artifacts: Go archives (acp-broker, smol-builder, worker-daemon, ao, ao-control)
 	@set -e; for m in $(GO_MODULES) control-plane; do $(MAKE) -s -C $$m dist; done
 
-dev-up: ## Start the local kind split-role AO dev stack (auto-detects Docker or rootless Podman)
+dev-up: ## Start the local kind split-role AO dev stack (runs first-run onboarding wizard once; auto-detects Docker or rootless Podman)
 	@./deploy/kind/dev.sh up
+
+dev-setup: ## Re-run the interactive local dev onboarding wizard (config.yml, LLM providers, ao login)
+	@./deploy/kind/dev.sh setup
 
 dev-down: ## Delete the local kind dev cluster
 	@./deploy/kind/dev.sh down
