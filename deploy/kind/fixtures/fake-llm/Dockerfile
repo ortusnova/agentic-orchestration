@@ -7,14 +7,12 @@ ENV CGO_ENABLED=0 GOWORK=off GOFLAGS=-trimpath
 WORKDIR /src
 COPY go.mod *.go ./
 ARG REVISION=unknown
-RUN mkdir -p /out \
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    mkdir -p /out \
  && go build -trimpath -ldflags="-s -w" -o /out/fake-llm .
 
 FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
-ARG REVISION=unknown
-LABEL org.opencontainers.image.title="fake-llm" \
-      org.opencontainers.image.source="https://github.com/ortusnova/agentic-orchestration" \
-      org.opencontainers.image.revision="${REVISION}"
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates \
  && rm -rf /var/lib/apt/lists/* \
@@ -22,6 +20,10 @@ RUN apt-get update \
  && useradd --system --uid 10001 --gid 10001 --home-dir /tmp --no-create-home fake-llm \
  && install -d -m 1777 /tmp
 COPY --from=go /out/fake-llm /usr/local/bin/fake-llm
+ARG REVISION=unknown
+LABEL org.opencontainers.image.title="fake-llm" \
+      org.opencontainers.image.source="https://github.com/ortusnova/agentic-orchestration" \
+      org.opencontainers.image.revision="${REVISION}"
 ENV PATH=/usr/local/bin:/usr/bin:/bin \
     HOME=/tmp \
     TMPDIR=/tmp

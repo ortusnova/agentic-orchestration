@@ -8,23 +8,24 @@
 FROM docker.io/library/golang:1.27.4-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28 AS go
 ENV CGO_ENABLED=0 GOWORK=off GOFLAGS=-trimpath
 WORKDIR /src
+COPY pkg/httpx/go.mod pkg/httpx/
+COPY pkg/secret/go.mod pkg/secret/
+COPY org-context/go.mod org-context/go.sum org-context/
+RUN --mount=type=cache,target=/go/pkg/mod \
+    cd org-context && ([ -x /staged/org-context ] || go mod download)
 COPY pkg/httpx/ pkg/httpx/
 COPY pkg/secret/ pkg/secret/
-COPY org-context/go.mod org-context/go.sum org-context/
-RUN cd org-context && ([ -x /staged/org-context ] || go mod download)
 COPY org-context/ org-context/
 ARG REVISION=unknown
-RUN mkdir -p /out && if [ -x /staged/org-context ]; then \
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    mkdir -p /out && if [ -x /staged/org-context ]; then \
       cp /staged/org-context /out/org-context; \
     else \
       cd org-context && CGO_ENABLED=0 GOWORK=off go build -trimpath -ldflags="-s -w -X main.version=${REVISION}" -o /out/org-context ./cmd/org-context; \
     fi
 
 FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
-ARG REVISION=unknown
-LABEL org.opencontainers.image.title="org-context" \
-      org.opencontainers.image.source="https://github.com/ortusnova/agentic-orchestration" \
-      org.opencontainers.image.revision="${REVISION}"
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates git \
  && rm -rf /var/lib/apt/lists/* \
@@ -33,6 +34,10 @@ RUN apt-get update \
  && install -d -o 10001 -g 10001 -m 0700 /var/lib/org-context /var/lib/org-context/repos /var/lib/org-context/run \
  && install -d -m 1777 /tmp
 COPY --from=go /out/org-context /usr/local/bin/org-context
+ARG REVISION=unknown
+LABEL org.opencontainers.image.title="org-context" \
+      org.opencontainers.image.source="https://github.com/ortusnova/agentic-orchestration" \
+      org.opencontainers.image.revision="${REVISION}"
 ENV PATH=/usr/local/bin:/usr/bin:/bin \
     HOME=/var/lib/org-context \
     XDG_RUNTIME_DIR=/var/lib/org-context/run \
