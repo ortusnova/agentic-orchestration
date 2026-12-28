@@ -140,7 +140,7 @@ PY
     printf '%s' "$updated" > "$tmp_cm"
     kube -n kube-system create configmap coredns \
       --from-file=Corefile="$tmp_cm" \
-      --dry-run=client -o yaml | kube apply -f - >/dev/null
+      --dry-run=client -o yaml | kube apply --server-side --force-conflicts -f - >/dev/null
     rm -f "$tmp_cm"
     kube -n kube-system rollout restart deployment/coredns >/dev/null
     kube -n kube-system rollout status deployment/coredns --timeout=120s >/dev/null
