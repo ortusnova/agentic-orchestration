@@ -11,48 +11,98 @@ Review Checklist**.
 
 ## Quickstart
 
-Boot the self-contained local multi-tenant split-role stack in `kind` (works
-offline out of the box with local Dex OIDC SSO, PostgreSQL + `pgvector`,
-OpenBao, Hatchet, `nono`, `ao-control`/`ao-egress`/`ao-acp`, `org-context`,
-`worker-daemon`, `ao-sandbox`, `fake-llm`, and `fake-git` — zero cloud accounts
-or API keys required):
+Boot the full local multi-tenant split-role stack (`ao-control`, `ao-egress`,
+`ao-acp`, `nono`, OpenBao, Hatchet, PostgreSQL + `pgvector`, Dex OIDC,
+`worker-daemon`, and `ao-sandbox`), configure your LLM providers, and run
+sandboxed sessions from your coding harness.
 
 **Prerequisites:** `go` (see `go.work`), `kind`, `kubectl`, `openssl`,
-`python3`, and either **Docker** or **rootless Podman** (auto-detected).
-16 GiB RAM recommended (8 GiB minimum headless with
-`HATCHET_UI_REPLICAS=0 WARM_POOL_REPLICAS=1`).
+`python3`, and **Docker** or **rootless Podman** (auto-detected). 16 GiB RAM
+recommended (8 GiB minimum with `HATCHET_UI_REPLICAS=0 WARM_POOL_REPLICAS=1`).
+
+### 1. Start the local stack & sign in
 
 ```sh
 git clone https://github.com/ortusnova/agentic-orchestration.git
 cd agentic-orchestration
 
 make dev-up      # build images + ao CLI, create kind cluster, bootstrap stack
-make dev-status  # show pod status, *.localhost URLs, and seeded Dex personas
+make dev-status  # show pods, *.localhost URLs, and seeded Dex personas
 ```
 
-- **Web UI:** Open `http://ao.localhost:8793` and sign in via Dex (e.g.,
-  `approver@example.local` / `dev-password`).
-- **Operator CLI (`ao`):**
-  ```sh
-  export PATH="$PWD/control-plane/bin:$PATH"
-  export AO_URL="http://ao.localhost:8793"
-  ao login
-  ao doctor
-  ```
-- **Use real LLM providers (optional):** Copy
-  [deploy/kind/.env.local.example](deploy/kind/.env.local.example) to
-  `deploy/kind/.env.local`, set your OpenAI- or Anthropic-compatible API key
-  (injected strictly by `nono`, never mounted into sandboxes), and run
-  `make dev-reload COMPONENT=config`.
-- **Day-to-day commands:** `make dev-reload COMPONENT=<name>`,
-  `make dev-logs COMPONENT=<name>`, `make dev-reset`, `make e2e`, and
-  `make dev-down`.
+Configure the `ao` CLI once and sign in (default Dex persona:
+`approver@example.local` / `dev-password`; Web UI is at
+`http://ao.localhost:8793`):
 
-See [deploy/kind/README.md](deploy/kind/README.md) for the full local stack
-guide, [docs/local-harnesses.md](docs/local-harnesses.md) to connect local
-coding harnesses (`claude`, `codex`, `opencode`, `pi`, `agy`) to AO sandboxes
-and model providers, and [deploy/self-hosted/README.md](deploy/self-hosted/README.md)
-for the single-box Compose kit.
+```sh
+export PATH="$PWD/control-plane/bin:$PATH"
+mkdir -p ~/.config/ao
+cat > ~/.config/ao/config.yml <<'EOF'
+control_plane_url: http://ao.localhost:8793
+tenant: tenant-a
+telemetry:
+  listen: 127.0.0.1:4318
+  execution_mode: delegated
+EOF
+
+ao login
+ao doctor
+```
+
+### 2. Configure LLM providers
+
+The local stack boots offline with `fake-llm` by default. Wire real providers
+without ever putting raw credentials inside sandboxes:
+
+- **API-key providers (e.g., OpenAI or Anthropic via `nono`):** copy
+  [deploy/kind/.env.local.example](deploy/kind/.env.local.example) to
+  `deploy/kind/.env.local` (gitignored), set your key and model, and reload
+  egress config:
+  ```sh
+  cp deploy/kind/.env.local.example deploy/kind/.env.local
+  # Set AO_DEV_OPENAI_API_KEY / AO_DEV_OPENAI_MODEL (or AO_DEV_ANTHROPIC_*)
+  make dev-reload COMPONENT=config
+  ```
+- **Personal subscription / user-custody providers (e.g., Antigravity / `agy`
+  via OpenBao):** connect your personal credential through `ao-control` so
+  `ao-acp` hydrates it per user into isolated pod-local storage:
+  ```sh
+  ao auth connect <provider> --credential-file ~/.secrets/<provider>.key
+  ao auth status
+  ```
+- **Confirm active providers & logical model aliases:**
+  ```sh
+  ao session models
+  ```
+
+### 3. Run sandboxed sessions from your harness (e.g., `pi`)
+
+- **Option A — Delegate from local `pi` via MCP (`ao mcp-serve`):**
+  Register `ao mcp-serve` as an MCP server in `pi` (for example with a small
+  extension calling `pi.registerMcpServer("ao", { command: "ao", args: ["mcp-serve"] })`,
+  or using [acp-broker/examples/pi/ao-mcp.ts](acp-broker/examples/pi/ao-mcp.ts)
+  with `.ao/mcp.json`), then launch `pi` in delegated mode:
+  ```sh
+  ao launch --mode delegated -- pi
+  ```
+  Inside `pi`, use the `ao` MCP tools (`list_providers`, `dispatch_task`,
+  `task_status`, `task_events`, `cancel_task`) to run work inside isolated
+  `ao-sandbox` pods backed by AO's configured model providers.
+- **Option B — Interactive AO sandbox session directly:**
+  ```sh
+  ao launch --mode sandbox --model build        # attach over SSE
+  ao launch --mode sandbox --model build --acp  # stdio ACP <-> WS /api/v1/acp
+  ```
+
+Day-to-day commands: `make dev-reload COMPONENT=<name>`,
+`make dev-logs COMPONENT=<name>`, `make dev-reset`, `make e2e`, and
+`make dev-down`.
+
+See [deploy/kind/README.md](deploy/kind/README.md) for local stack details,
+[docs/local-harnesses.md](docs/local-harnesses.md) for wiring other local
+harnesses (`claude`, `codex`, `opencode`, `agy`) and `ao telemetry-proxy`, and
+[deploy/self-hosted/README.md](deploy/self-hosted/README.md) for single-box
+Compose deployment.
 
 ## Architecture
 
