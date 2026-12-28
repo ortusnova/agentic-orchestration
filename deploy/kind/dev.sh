@@ -336,8 +336,8 @@ def render(first=False):
     if not first:
         err.write(f"\x1b[{len(items)}A")
     for i, (val, desc) in enumerate(items):
-        mark = "x" if i == idx else " "
-        line = f"[{mark}] {val}: {desc}"
+        mark = "*" if i == idx else " "
+        line = f"({mark}) {val}: {desc}"
         if err.isatty() and i == idx:
             err.write(f"\r\x1b[K\x1b[1m{line}\x1b[0m\n")
         else:
@@ -410,6 +410,231 @@ PY
   printf -v "$__var" '%s' "$__selected"
 }
 
+prompt_checkbox() {
+  local __var="$1"
+  local __title="$2"
+  shift 2
+  local __py_script __selected
+  IFS= read -r -d '' __py_script <<'PY' || true
+import os, select, sys, termios, tty
+
+title = sys.argv[1]
+items = []
+checked = []
+for raw in sys.argv[2:]:
+    parts = raw.split("|", 2)
+    val = parts[0]
+    desc = parts[1] if len(parts) > 1 else ""
+    init = parts[2] == "1" if len(parts) > 2 else False
+    items.append((val, desc))
+    checked.append(init)
+
+idx = 0
+err = sys.stderr
+
+def render(first=False):
+    if not first:
+        err.write(f"\x1b[{len(items)}A")
+    for i, (val, desc) in enumerate(items):
+        mark = "x" if checked[i] else " "
+        pointer = ">" if (err.isatty() and i == idx) else " "
+        line = f"{pointer} [{mark}] {val}: {desc}"
+        if err.isatty() and i == idx:
+            err.write(f"\r\x1b[K\x1b[1m{line}\x1b[0m\n")
+        else:
+            err.write(f"\r\x1b[K{line}\n")
+    err.flush()
+
+err.write(f"{title}\n")
+render(first=True)
+
+if not (sys.stdin.isatty() and err.isatty()):
+    line = sys.stdin.readline().strip()
+    if line.lower() == "none":
+        checked = [False] * len(items)
+    elif line:
+        checked = [False] * len(items)
+        tokens = [t for t in line.replace(",", " ").split() if t]
+        for tok in tokens:
+            if tok.isdigit():
+                n = int(tok) - 1
+                if 0 <= n < len(items):
+                    checked[n] = True
+            else:
+                for i, (val, _) in enumerate(items):
+                    if val == tok:
+                        checked[i] = True
+    sys.stdout.write(" ".join(items[i][0] for i in range(len(items)) if checked[i]))
+    sys.exit(0)
+
+fd = sys.stdin.fileno()
+old_attrs = termios.tcgetattr(fd)
+try:
+    tty.setcbreak(fd)
+    err.write("\x1b[?25l")
+    err.flush()
+    while True:
+        ch = os.read(fd, 1)
+        if not ch or ch in (b"\r", b"\n"):
+            break
+        if ch == b"\x03":
+            raise KeyboardInterrupt
+        if ch == b" ":
+            checked[idx] = not checked[idx]
+            render()
+        elif ch in (b"k", b"K"):
+            idx = (idx - 1) % len(items)
+            render()
+        elif ch in (b"j", b"J"):
+            idx = (idx + 1) % len(items)
+            render()
+        elif ch == b"\x1b":
+            seq = b""
+            for _ in range(2):
+                r, _, _ = select.select([fd], [], [], 0.05)
+                if not r:
+                    break
+                seq += os.read(fd, 1)
+            if seq in (b"[A", b"OA"):
+                idx = (idx - 1) % len(items)
+                render()
+            elif seq in (b"[B", b"OB"):
+                idx = (idx + 1) % len(items)
+                render()
+        elif b"1" <= ch <= b"9":
+            n = ch[0] - ord("1")
+            if 0 <= n < len(items):
+                idx = n
+                checked[n] = not checked[n]
+                render()
+except KeyboardInterrupt:
+    sys.exit(130)
+finally:
+    termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+    err.write("\x1b[?25h")
+    err.flush()
+
+sys.stdout.write(" ".join(items[i][0] for i in range(len(items)) if checked[i]))
+PY
+  __selected="$(python3 -c "$__py_script" "$__title" "$@")"
+  printf -v "$__var" '%s' "$__selected"
+}
+
+merge_json_mcp_server() {
+  local target_file="$1"
+  local root_key="$2"
+  local server_json="$3"
+  TARGET_FILE="$target_file" ROOT_KEY="$root_key" SERVER_JSON="$server_json" python3 - <<'PY'
+import json, os, pathlib, sys
+
+path = pathlib.Path(os.environ["TARGET_FILE"])
+root_key = os.environ["ROOT_KEY"]
+server_cfg = json.loads(os.environ["SERVER_JSON"])
+
+data = {}
+if path.exists():
+    raw = path.read_text(encoding="utf-8").strip()
+    if raw:
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            sys.stderr.write(f"WARNING: skipping {path}: invalid JSON ({exc})\n")
+            sys.exit(1)
+        if not isinstance(data, dict):
+            sys.stderr.write(f"WARNING: skipping {path}: expected top-level JSON object\n")
+            sys.exit(1)
+
+section = data.get(root_key)
+if section is None:
+    section = {}
+elif not isinstance(section, dict):
+    sys.stderr.write(f"WARNING: skipping {path}: '{root_key}' is not a JSON object\n")
+    sys.exit(1)
+
+section["ao"] = server_cfg
+data[root_key] = section
+path.parent.mkdir(parents=True, exist_ok=True)
+path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+PY
+}
+
+configure_local_harness() {
+  local harness="$1"
+  local cfg_home="${XDG_CONFIG_HOME:-${HOME}/.config}"
+  case "$harness" in
+    pi)
+      local pi_ext="${HOME}/.pi/agent/extensions/ao-mcp.ts"
+      mkdir -p "$(dirname "$pi_ext")"
+      if [[ -f "$pi_ext" ]] && ! grep -q "managed by ao dev-setup" "$pi_ext"; then
+        warn "Leaving existing custom Pi extension untouched: $pi_ext"
+        return 0
+      fi
+      cat > "$pi_ext" <<'EOF'
+// managed by ao dev-setup
+// Registers the AO remote MCP server (`ao mcp-serve`) and any workspace
+// <workspace>/.ao/mcp.json servers for Pi sessions.
+import { readFileSync } from "node:fs";
+import { join } from "node:path";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+export default function (pi: ExtensionAPI) {
+  pi.registerMcpServer("ao", {
+    command: "ao",
+    args: ["mcp-serve"],
+    exposure: "direct",
+  });
+
+  const path = process.env.AO_MCP_CONFIG ?? join(process.cwd(), ".ao", "mcp.json");
+  let servers: Record<string, any> = {};
+  try {
+    servers = JSON.parse(readFileSync(path, "utf8")).mcpServers ?? {};
+  } catch {
+    return;
+  }
+  for (const [name, config] of Object.entries(servers)) {
+    if (name === "ao") continue;
+    pi.registerMcpServer(name, { exposure: "direct", ...config });
+  }
+}
+EOF
+      log "Configured Pi MCP extension at $pi_ext"
+      ;;
+    claude)
+      if merge_json_mcp_server "${HOME}/.claude.json" "mcpServers" '{"command":"ao","args":["mcp-serve"]}'; then
+        log "Configured Claude Code MCP server 'ao' in ${HOME}/.claude.json"
+      fi
+      ;;
+    opencode)
+      if merge_json_mcp_server "${cfg_home}/opencode/opencode.json" "mcp" '{"type":"local","command":["ao","mcp-serve"],"enabled":true}'; then
+        log "Configured OpenCode MCP server 'ao' in ${cfg_home}/opencode/opencode.json"
+      fi
+      ;;
+    agy)
+      if merge_json_mcp_server "${HOME}/.gemini/config/mcp_config.json" "mcpServers" '{"command":"ao","args":["mcp-serve"]}'; then
+        log "Configured Antigravity MCP server 'ao' in ${HOME}/.gemini/config/mcp_config.json"
+      fi
+      ;;
+    codex)
+      local codex_cfg="${HOME}/.codex/config.toml"
+      mkdir -p "$(dirname "$codex_cfg")"
+      if [[ -f "$codex_cfg" ]] && grep -q '^\[mcp_servers\.ao\]' "$codex_cfg"; then
+        log "Codex MCP server 'ao' already configured in $codex_cfg"
+      else
+        cat >> "$codex_cfg" <<'EOF'
+
+[mcp_servers.ao]
+command = "ao"
+args = ["mcp-serve"]
+EOF
+        log "Configured Codex MCP server 'ao' in $codex_cfg"
+      fi
+      ;;
+    *)
+      warn "Unknown harness '$harness'; skipping"
+      ;;
+  esac
+}
+
 write_ao_config_file() {
   local cfg_path="$1"
   local tenant="$2"
@@ -441,40 +666,66 @@ wizard_configure_cli_and_providers() {
   printf '\n=== First-Run Local Dev Setup Wizard ===\n' >&2
   printf 'Configure ao CLI defaults and optional LLM providers (press Enter for defaults).\n\n' >&2
 
-  # Step 1: ~/.config/ao/config.yml
+  # Step 1: Select local harnesses to configure (0 to many checkboxes)
+  local -a harness_items=()
+  local h_name h_label h_flag
+  for h_name in pi claude opencode codex agy; do
+    case "$h_name" in
+      pi)       h_label="Pi (~/.pi/agent/extensions/ao-mcp.ts)" ;;
+      claude)   h_label="Claude Code (~/.claude.json)" ;;
+      opencode) h_label="OpenCode (~/.config/opencode/opencode.json)" ;;
+      codex)    h_label="OpenAI Codex (~/.codex/config.toml)" ;;
+      agy)      h_label="Antigravity (~/.gemini/config/mcp_config.json)" ;;
+    esac
+    h_flag="0"
+    if command -v "$h_name" >/dev/null 2>&1; then
+      h_label="${h_label} [installed]"
+      h_flag="1"
+    fi
+    harness_items+=("${h_name}|${h_label}|${h_flag}")
+  done
+  local selected_harnesses=""
+  prompt_checkbox selected_harnesses "Select harnesses to configure (Space to toggle, Enter to confirm):" "${harness_items[@]}"
+  if [[ -n "$selected_harnesses" ]]; then
+    local h
+    for h in $selected_harnesses; do
+      configure_local_harness "$h"
+    done
+  fi
+
+  # Step 2: ~/.config/ao/config.yml (default tenant + default harness mode radio)
   if [[ "$force" == "1" || ! -f "$cfg_path" ]]; then
+    printf '\n' >&2
     local tenant mode
     prompt_default tenant "Default tenant" "tenant-a"
     prompt_radio mode "Select default harness mode:" 0 \
-      "delegated|run harness locally, delegate sandboxed tasks to AO via MCP" \
-      "direct|run harness locally against its own providers, forward OTLP telemetry only" \
-      "sandbox|run interactive sessions directly inside isolated AO sandboxes"
+      "delegated|main session runs locally; delegates subagents/tasks to AO sandboxes via MCP" \
+      "direct|main session runs locally against its own providers; forwards OTLP telemetry only" \
+      "sandbox|entire main session runs inside an isolated AO sandbox using AO's model providers"
     write_ao_config_file "$cfg_path" "$tenant" "$mode"
   else
     log "Keeping existing $cfg_path"
   fi
 
-  # Step 2: Optional LLM provider keys (deploy/kind/.env.local)
+  # Step 3: Optional LLM provider keys (0 to many checkboxes -> deploy/kind/.env.local)
   if [[ "$force" == "1" || ! -f "$ENV_LOCAL" ]]; then
     printf '\n' >&2
-    local choice
-    prompt_radio choice "Configure an LLM API provider for AO sandboxes:" 3 \
-      "openai|OpenAI-compatible API" \
-      "anthropic|Anthropic-compatible API" \
-      "both|Both OpenAI & Anthropic" \
-      "skip|use offline fake-llm for now (re-run anytime with 'make dev-setup')"
+    local selected_providers=""
+    prompt_checkbox selected_providers "Select LLM API providers to configure (Space to toggle, Enter to confirm):" \
+      "openai|OpenAI-compatible API (injected via nono egress vault)|0" \
+      "anthropic|Anthropic-compatible API (injected via nono egress vault)|0"
 
     local openai_key="" openai_url="" openai_model=""
     local anthropic_key="" anthropic_url="" anthropic_model=""
 
-    if [[ "$choice" == "openai" || "$choice" == "both" ]]; then
+    if [[ " $selected_providers " == *" openai "* ]]; then
       prompt_secret openai_key "OpenAI API key (leave empty to skip)"
       if [[ -n "$openai_key" ]]; then
         prompt_default openai_url "OpenAI base URL" "https://api.openai.com/v1"
         prompt_default openai_model "OpenAI default model" "gpt-4.1"
       fi
     fi
-    if [[ "$choice" == "anthropic" || "$choice" == "both" ]]; then
+    if [[ " $selected_providers " == *" anthropic "* ]]; then
       prompt_secret anthropic_key "Anthropic API key (leave empty to skip)"
       if [[ -n "$anthropic_key" ]]; then
         prompt_default anthropic_url "Anthropic base URL" "https://api.anthropic.com/v1"
