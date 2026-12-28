@@ -6,7 +6,7 @@ GO_MODULES := acp-broker smol-builder worker-daemon
 ARCHLINT_MODULES := $(GO_LIBS) control-plane $(GO_MODULES) org-context deploy/envfile deploy/workflow tools/archlint
 COMPONENTS := $(GO_LIBS) workbench org-context control-plane $(GO_MODULES) tools/archlint
 
-.PHONY: help test lint ael-check ael-check-arch ael-hooks check-latest licenses no-placeholder no-personal-hostnames no-retired-names golangci-parity arch-lint arch-test features review-metrics specs dist dev-up dev-setup dev-down dev-reload dev-reset dev-status dev-logs e2e
+.PHONY: help test lint ael-check ael-check-arch ael-hooks check-latest licenses no-placeholder no-personal-hostnames no-retired-names golangci-parity arch-lint arch-test features review-metrics specs dist dev-up dev-setup dev-down dev-destroy dev-reload dev-reset dev-status dev-logs e2e
 
 help: ## Show the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-15s %s\n", $$1, $$2}'
@@ -135,8 +135,11 @@ dev-up: ## Start the local kind split-role AO dev stack (runs first-run onboardi
 dev-setup: ## Re-run the interactive local dev onboarding wizard (config.yml, LLM providers, ao login)
 	@./deploy/kind/dev.sh setup
 
-dev-down: ## Delete the local kind dev cluster
+dev-down: ## Stop the local kind dev cluster without deleting it (preserves cluster state)
 	@./deploy/kind/dev.sh down
+
+dev-destroy: ## Delete the local kind dev cluster completely
+	@./deploy/kind/dev.sh destroy
 
 dev-reload: ## Rebuild and reload one component in kind (usage: make dev-reload COMPONENT=ao-control)
 	@./deploy/kind/dev.sh reload "$(COMPONENT)"

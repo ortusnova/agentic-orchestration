@@ -174,7 +174,7 @@ jobs:
 
       - name: Tear down kind cluster
         if: always()
-        run: make dev-down || true
+        run: make dev-destroy || true
 
   e2e-kind:
     name: Portable E2E (kind)

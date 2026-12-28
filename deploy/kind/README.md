@@ -51,7 +51,8 @@ make dev-status
 | `make dev-reset` | Reset `fake-llm` and `fake-git` fixture state and restart `ao-control` without recreating the cluster. |
 | `make dev-status` | Show pod status, `*.localhost` URLs, Tenant A & Tenant B Dex personas, and CLI quickstart commands. |
 | `make dev-logs [COMPONENT=<name>]` | Tail logs for a specific component (or recent logs across `ao-dev`). |
-| `make dev-down` | Delete the `ao-dev` `kind` cluster cleanly. |
+| `make dev-down` | Stop the `ao-dev` `kind` node container(s) without deleting the cluster (state preserved for next `make dev-up`). |
+| `make dev-destroy` | Delete the `ao-dev` `kind` cluster cleanly. |
 | `make e2e` | Run the full portable E2E suite against the running `kind` cluster with `--enforce-ratchet`. |
 
 Optional environment knobs:
