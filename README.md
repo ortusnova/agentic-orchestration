@@ -9,6 +9,51 @@ See [PRODUCT.md](PRODUCT.md) for the executive product overview, component and
 domain glossary, the **12 Design Invariants**, and the **Agent & Architect
 Review Checklist**.
 
+## Quickstart
+
+Boot the self-contained local multi-tenant split-role stack in `kind` (works
+offline out of the box with local Dex OIDC SSO, PostgreSQL + `pgvector`,
+OpenBao, Hatchet, `nono`, `ao-control`/`ao-egress`/`ao-acp`, `org-context`,
+`worker-daemon`, `ao-sandbox`, `fake-llm`, and `fake-git` — zero cloud accounts
+or API keys required):
+
+**Prerequisites:** `go` (see `go.work`), `kind`, `kubectl`, `openssl`,
+`python3`, and either **Docker** or **rootless Podman** (auto-detected).
+16 GiB RAM recommended (8 GiB minimum headless with
+`HATCHET_UI_REPLICAS=0 WARM_POOL_REPLICAS=1`).
+
+```sh
+git clone https://github.com/ortusnova/agentic-orchestration.git
+cd agentic-orchestration
+
+make dev-up      # build images + ao CLI, create kind cluster, bootstrap stack
+make dev-status  # show pod status, *.localhost URLs, and seeded Dex personas
+```
+
+- **Web UI:** Open `http://ao.localhost:8793` and sign in via Dex (e.g.,
+  `approver@example.local` / `dev-password`).
+- **Operator CLI (`ao`):**
+  ```sh
+  export PATH="$PWD/control-plane/bin:$PATH"
+  export AO_URL="http://ao.localhost:8793"
+  ao login
+  ao doctor
+  ```
+- **Use real LLM providers (optional):** Copy
+  [deploy/kind/.env.local.example](deploy/kind/.env.local.example) to
+  `deploy/kind/.env.local`, set your OpenAI- or Anthropic-compatible API key
+  (injected strictly by `nono`, never mounted into sandboxes), and run
+  `make dev-reload COMPONENT=config`.
+- **Day-to-day commands:** `make dev-reload COMPONENT=<name>`,
+  `make dev-logs COMPONENT=<name>`, `make dev-reset`, `make e2e`, and
+  `make dev-down`.
+
+See [deploy/kind/README.md](deploy/kind/README.md) for the full local stack
+guide, [docs/local-harnesses.md](docs/local-harnesses.md) to connect local
+coding harnesses (`claude`, `codex`, `opencode`, `pi`, `agy`) to AO sandboxes
+and model providers, and [deploy/self-hosted/README.md](deploy/self-hosted/README.md)
+for the single-box Compose kit.
+
 ## Architecture
 
 - **One orchestrator:** Hatchet (all autonomous engineering stories, stewards,
