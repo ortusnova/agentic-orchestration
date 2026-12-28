@@ -35,7 +35,6 @@ Configure the `ao` CLI once and sign in (default Dex persona:
 `http://ao.localhost:8793`):
 
 ```sh
-export PATH="$PWD/control-plane/bin:$PATH"
 mkdir -p ~/.config/ao
 cat > ~/.config/ao/config.yml <<'EOF'
 control_plane_url: http://ao.localhost:8793
