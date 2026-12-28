@@ -15,12 +15,13 @@ WARM_POOL_REPLICAS="${WARM_POOL_REPLICAS:-1}"
 HATCHET_UI_REPLICAS="${HATCHET_UI_REPLICAS:-1}"
 WAIT_TIMEOUT="${WAIT_TIMEOUT:-300s}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
+IMAGE_JOBS="${IMAGE_JOBS:-4}"
 
 HATCHET_TENANT_ID="707d0855-80ab-4e1f-a156-f1c4546cbf52"
 HATCHET_ADMIN_IMAGE="ghcr.io/hatchet-dev/hatchet/hatchet-admin:v0.124.6@sha256:fb2bde4817a811f9be3968b5c58a24e72262cb0d715e0d3d0f3891796ac36c90"
 HATCHET_MIGRATE_IMAGE="ghcr.io/hatchet-dev/hatchet/hatchet-migrate:v0.124.6@sha256:617de6f2939c2346426d6a17a114c1e8205e8fc59dacdfbb2c5baaedcafade6b"
 
-CORE_IMAGES=(ao-control ao-acp worker-daemon ao-sandbox org-context)
+CORE_IMAGES=(ao-control worker-daemon ao-sandbox org-context ao-acp)
 FIXTURE_IMAGES=(fake-llm fake-git)
 
 log() {
@@ -211,11 +212,57 @@ build_image() {
       read -r -a cache_flags <<< "${DOCKER_BUILDX_CACHE_FLAGS}"
       docker buildx build --load "${cache_flags[@]}" --build-arg REVISION=dev -f "$df" -t "$ref" "$ctx"
     else
-      docker build --build-arg REVISION=dev -f "$df" -t "$ref" "$ctx"
+      DOCKER_BUILDKIT=1 docker build --build-arg REVISION=dev -f "$df" -t "$ref" "$ctx"
     fi
   else
-    podman build --build-arg REVISION=dev -f "$df" -t "$ref" "$ctx"
+    podman build --layers=true --build-arg REVISION=dev -f "$df" -t "$ref" "$ctx"
   fi
+}
+
+prepull_base_images() {
+  local jobs="$1"
+  shift
+  local -a imgs=("$@")
+  local base_refs ref
+  base_refs="$({
+    local img df
+    for img in "${imgs[@]}"; do
+      df="$(dockerfile_for_image "$img")"
+      [[ -f "$df" ]] || continue
+      awk '
+        { sub(/\r$/, "") }
+        toupper($1) == "FROM" {
+          ref = ""
+          for (i = 2; i <= NF; i++) { if ($i !~ /^--/) { ref = $i; break } }
+          if (ref != "" && !(tolower(ref) in stages) && ref ~ /@sha256:/) print ref
+          for (i = 2; i < NF; i++) { if (toupper($i) == "AS") stages[tolower($(i+1))] = 1 }
+        }' "$df"
+    done
+  } | sort -u)"
+
+  local -a pull_pids=()
+  while IFS= read -r ref; do
+    [[ -n "$ref" ]] || continue
+    local has_img=0
+    if [[ "$CONTAINER_ENGINE" == "podman" ]]; then
+      podman image exists "$ref" && has_img=1 || true
+    else
+      docker image inspect "$ref" >/dev/null 2>&1 && has_img=1 || true
+    fi
+    if ((has_img == 0)); then
+      log "Pulling base image $ref"
+      "$CONTAINER_ENGINE" pull -q "$ref" >/dev/null &
+      pull_pids+=($!)
+      if (("${#pull_pids[@]}" >= jobs)); then
+        wait "${pull_pids[0]}"
+        pull_pids=("${pull_pids[@]:1}")
+      fi
+    fi
+  done <<< "$base_refs"
+  local pid
+  for pid in "${pull_pids[@]}"; do
+    wait "$pid"
+  done
 }
 
 load_image() {
@@ -245,21 +292,66 @@ build_and_load_all() {
     log "SKIP_BUILD=1: skipping local image builds"
     return 0
   fi
-  local img
-  for img in "${CORE_IMAGES[@]}"; do
-    build_image "$img"
-    load_image "$img"
-  done
+
+  local -a imgs=("${CORE_IMAGES[@]}")
+  local img df
   for img in "${FIXTURE_IMAGES[@]}"; do
-    local df
     df="$(dockerfile_for_image "$img")"
     if [[ -f "$df" ]]; then
-      build_image "$img"
-      load_image "$img"
+      imgs+=("$img")
     else
       warn "Fixture Dockerfile $df not yet present; skipping build for $img"
     fi
   done
+
+  local jobs="$IMAGE_JOBS"
+  if ! [[ "$jobs" =~ ^[0-9]+$ ]] || ((jobs < 1)); then
+    jobs=1
+  fi
+
+  if ((jobs > 1 && ${#imgs[@]} > 1)); then
+    prepull_base_images "$jobs" "${imgs[@]}"
+    local log_dir
+    log_dir="$(mktemp -d)"
+    declare -A pid_by_img=()
+    local -a active_pids=()
+    for img in "${imgs[@]}"; do
+      log "Queueing build for localhost/ao-dev/${img}:dev ($CONTAINER_ENGINE, IMAGE_JOBS=$jobs)"
+      build_image "$img" > "${log_dir}/${img}.log" 2>&1 &
+      local pid=$!
+      pid_by_img["$img"]="$pid"
+      active_pids+=("$pid")
+      if (("${#active_pids[@]}" >= jobs)); then
+        wait "${active_pids[0]}" || true
+        active_pids=("${active_pids[@]:1}")
+      fi
+    done
+
+    local failed=0
+    for img in "${imgs[@]}"; do
+      local rc=0
+      wait "${pid_by_img[$img]}" || rc=$?
+      if ((rc != 0)); then
+        failed=1
+        printf 'ERROR: build failed for localhost/ao-dev/%s:dev (exit %d):\n' "$img" "$rc" >&2
+        cat "${log_dir}/${img}.log" >&2
+      else
+        log "Built localhost/ao-dev/${img}:dev"
+      fi
+    done
+    rm -rf "$log_dir"
+    if ((failed != 0)); then
+      return 1
+    fi
+    for img in "${imgs[@]}"; do
+      load_image "$img"
+    done
+  else
+    for img in "${imgs[@]}"; do
+      build_image "$img"
+      load_image "$img"
+    done
+  fi
 }
 
 find_system_ca_bundle() {

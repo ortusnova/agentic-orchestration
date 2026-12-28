@@ -8,11 +8,18 @@
 FROM docker.io/library/golang:1.27.4-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28 AS go
 ENV CGO_ENABLED=0 GOWORK=off GOFLAGS=-trimpath
 WORKDIR /src
-COPY pkg/ pkg/
+COPY pkg/httpx/go.mod pkg/httpx/
+COPY pkg/openspec/go.mod pkg/openspec/go.sum pkg/openspec/
+COPY pkg/secret/go.mod pkg/secret/
+COPY pkg/workclass/go.mod pkg/workclass/
 COPY control-plane/go.mod control-plane/go.sum* control-plane/
-RUN cd control-plane && ([ -x /staged/ao-control ] || go mod download)
+RUN --mount=type=cache,target=/go/pkg/mod \
+    cd control-plane && ([ -x /staged/ao-control ] || go mod download)
+COPY pkg/ pkg/
 COPY control-plane/ control-plane/
-RUN mkdir -p /out && if [ -x /staged/ao-control ]; then \
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    mkdir -p /out && if [ -x /staged/ao-control ]; then \
       cp /staged/ao-control /out/ao-control; \
     else \
       cd control-plane && CGO_ENABLED=0 GOWORK=off go build -trimpath -ldflags="-s -w" -o /out/ao-control ./cmd/ao-control; \
@@ -20,14 +27,10 @@ RUN mkdir -p /out && if [ -x /staged/ao-control ]; then \
 
 FROM docker.io/library/node:26.15.0-trixie@sha256:dbb2466ce9312874d6fb2e7424c0b85a11ba3da17d1c322d0760c78c47d031ff
 ARG TARGETARCH
-ARG REVISION=unknown
 ARG PI_CODING_AGENT_PKG=@earendil-works/pi-coding-agent@1.0.0
 ARG AGY_VERSION=1.6.3-6436761342181376
 ARG AGY_AMD64_SHA512=f54007ef7aaafea36535459780c4450f86bf37c402503a87d880363645400eab63fda19fcf2deb55e451bbf901968ece1590e648a91e43be3ac072314ce1104f
 ARG AGY_ARM64_SHA512=2dfabab22d081f94d9b6abfddd2a06dc2afacbd64fc13889d128f644c1cdc1742db510351c38925a12d1f5da2c7c9bab5ce88f938df62517d8205e4e25b741a6
-LABEL org.opencontainers.image.title="ao-acp" \
-      org.opencontainers.image.source="https://github.com/ortusnova/agentic-orchestration" \
-      org.opencontainers.image.revision="${REVISION}"
 RUN set -eu; \
     arch="${TARGETARCH:-$(uname -m)}"; \
     case "${arch}" in \
@@ -48,6 +51,10 @@ RUN npm install -g --ignore-scripts --no-audit --no-fund "${PI_CODING_AGENT_PKG}
  && install -d -o 10001 -g 10001 -m 0700 /var/lib/acp-gateway /run/acp-gateway /run/acp-gateway/creds \
  && install -d -m 1777 /tmp
 COPY --from=go /out/ao-control /usr/local/bin/ao-control
+ARG REVISION=unknown
+LABEL org.opencontainers.image.title="ao-acp" \
+      org.opencontainers.image.source="https://github.com/ortusnova/agentic-orchestration" \
+      org.opencontainers.image.revision="${REVISION}"
 ENV PATH=/usr/local/bin:/usr/bin:/bin \
     HOME=/var/lib/acp-gateway \
     TMPDIR=/tmp \
