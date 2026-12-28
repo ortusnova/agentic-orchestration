@@ -85,11 +85,34 @@ cluster_exists() {
 ensure_cluster() {
   if cluster_exists; then
     log "Using existing kind cluster '$CLUSTER_NAME' (engine: $CONTAINER_ENGINE)"
+    local all_nodes running_nodes node
+    local -a stopped_nodes=()
+    all_nodes="$("$CONTAINER_ENGINE" ps -a --filter "label=io.x-k8s.kind.cluster=${CLUSTER_NAME}" --format '{{.Names}}' 2>/dev/null || true)"
+    running_nodes="$("$CONTAINER_ENGINE" ps --filter "label=io.x-k8s.kind.cluster=${CLUSTER_NAME}" --format '{{.Names}}' 2>/dev/null || true)"
+    while IFS= read -r node; do
+      [[ -n "$node" ]] || continue
+      if ! printf '%s\n' "$running_nodes" | grep -Fxq "$node"; then
+        stopped_nodes+=("$node")
+      fi
+    done <<< "$all_nodes"
+    if (("${#stopped_nodes[@]}" > 0)); then
+      log "Starting stopped kind node container(s): ${stopped_nodes[*]}"
+      "$CONTAINER_ENGINE" start "${stopped_nodes[@]}" >/dev/null
+    fi
+    kind export kubeconfig --name "$CLUSTER_NAME" >/dev/null 2>&1 || true
+    local attempt
+    for ((attempt = 1; attempt <= 30; attempt++)); do
+      if kube cluster-info >/dev/null 2>&1; then
+        return 0
+      fi
+      sleep 2
+    done
+    die "kind cluster '$CLUSTER_NAME' API server did not become reachable after 60s (try 'make dev-down && make dev-up' if the node did not recover after reboot)"
   else
     log "Creating kind cluster '$CLUSTER_NAME' (engine: $CONTAINER_ENGINE)"
     kind create cluster --name "$CLUSTER_NAME" --config "$KIND_CONFIG"
+    kube cluster-info >/dev/null
   fi
-  kube cluster-info >/dev/null
 }
 
 patch_coredns() {
