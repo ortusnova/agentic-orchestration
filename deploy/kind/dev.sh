@@ -313,6 +313,103 @@ prompt_secret() {
   printf -v "$__var" '%s' "$__reply"
 }
 
+prompt_radio() {
+  local __var="$1"
+  local __title="$2"
+  local __default_idx="$3"
+  shift 3
+  local __py_script __selected
+  IFS= read -r -d '' __py_script <<'PY' || true
+import os, select, sys, termios, tty
+
+title = sys.argv[1]
+default_idx = int(sys.argv[2])
+items = []
+for raw in sys.argv[3:]:
+    val, desc = raw.split("|", 1)
+    items.append((val, desc))
+
+idx = max(0, min(default_idx, len(items) - 1))
+err = sys.stderr
+
+def render(first=False):
+    if not first:
+        err.write(f"\x1b[{len(items)}A")
+    for i, (val, desc) in enumerate(items):
+        mark = "x" if i == idx else " "
+        line = f"[{mark}] {val}: {desc}"
+        if err.isatty() and i == idx:
+            err.write(f"\r\x1b[K\x1b[1m{line}\x1b[0m\n")
+        else:
+            err.write(f"\r\x1b[K{line}\n")
+    err.flush()
+
+err.write(f"{title}\n")
+render(first=True)
+
+if not (sys.stdin.isatty() and err.isatty()):
+    line = sys.stdin.readline().strip()
+    if line.isdigit():
+        n = int(line) - 1
+        if 0 <= n < len(items):
+            idx = n
+    elif line:
+        for i, (val, _) in enumerate(items):
+            if val == line:
+                idx = i
+                break
+    sys.stdout.write(items[idx][0])
+    sys.exit(0)
+
+fd = sys.stdin.fileno()
+old_attrs = termios.tcgetattr(fd)
+try:
+    tty.setcbreak(fd)
+    err.write("\x1b[?25l")
+    err.flush()
+    while True:
+        ch = os.read(fd, 1)
+        if not ch or ch in (b"\r", b"\n"):
+            break
+        if ch == b"\x03":
+            raise KeyboardInterrupt
+        if ch in (b"k", b"K"):
+            idx = (idx - 1) % len(items)
+            render()
+        elif ch in (b"j", b"J"):
+            idx = (idx + 1) % len(items)
+            render()
+        elif ch == b"\x1b":
+            seq = b""
+            for _ in range(2):
+                r, _, _ = select.select([fd], [], [], 0.05)
+                if not r:
+                    break
+                seq += os.read(fd, 1)
+            if seq in (b"[A", b"OA"):
+                idx = (idx - 1) % len(items)
+                render()
+            elif seq in (b"[B", b"OB"):
+                idx = (idx + 1) % len(items)
+                render()
+        elif b"1" <= ch <= b"9":
+            n = ch[0] - ord("1")
+            if 0 <= n < len(items):
+                idx = n
+                render()
+except KeyboardInterrupt:
+    sys.exit(130)
+finally:
+    termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+    err.write("\x1b[?25h")
+    err.flush()
+
+sys.stdout.write(items[idx][0])
+PY
+  __selected="$(python3 -c "$__py_script" "$__title" "$__default_idx" "$@")"
+  printf -v "$__var" '%s' "$__selected"
+}
+
 write_ao_config_file() {
   local cfg_path="$1"
   local tenant="$2"
@@ -348,14 +445,10 @@ wizard_configure_cli_and_providers() {
   if [[ "$force" == "1" || ! -f "$cfg_path" ]]; then
     local tenant mode
     prompt_default tenant "Default tenant" "tenant-a"
-    prompt_default mode "Default harness mode (delegated|direct|sandbox)" "delegated"
-    case "$mode" in
-      delegated|direct|sandbox) ;;
-      *)
-        warn "Unknown mode '$mode'; defaulting to 'delegated'"
-        mode="delegated"
-        ;;
-    esac
+    prompt_radio mode "Select default harness mode:" 0 \
+      "delegated|run harness locally, delegate sandboxed tasks to AO via MCP" \
+      "direct|run harness locally against its own providers, forward OTLP telemetry only" \
+      "sandbox|run interactive sessions directly inside isolated AO sandboxes"
     write_ao_config_file "$cfg_path" "$tenant" "$mode"
   else
     log "Keeping existing $cfg_path"
@@ -363,25 +456,25 @@ wizard_configure_cli_and_providers() {
 
   # Step 2: Optional LLM provider keys (deploy/kind/.env.local)
   if [[ "$force" == "1" || ! -f "$ENV_LOCAL" ]]; then
-    printf '\nConfigure an LLM API provider for AO sandboxes?\n' >&2
-    printf '  1) OpenAI-compatible API\n' >&2
-    printf '  2) Anthropic-compatible API\n' >&2
-    printf '  3) Both OpenAI & Anthropic\n' >&2
-    printf "  4) Skip for now (use offline fake-llm; re-run anytime with 'make dev-setup')\n" >&2
+    printf '\n' >&2
     local choice
-    prompt_default choice "Choice" "4"
+    prompt_radio choice "Configure an LLM API provider for AO sandboxes:" 3 \
+      "openai|OpenAI-compatible API" \
+      "anthropic|Anthropic-compatible API" \
+      "both|Both OpenAI & Anthropic" \
+      "skip|use offline fake-llm for now (re-run anytime with 'make dev-setup')"
 
     local openai_key="" openai_url="" openai_model=""
     local anthropic_key="" anthropic_url="" anthropic_model=""
 
-    if [[ "$choice" == "1" || "$choice" == "3" ]]; then
+    if [[ "$choice" == "openai" || "$choice" == "both" ]]; then
       prompt_secret openai_key "OpenAI API key (leave empty to skip)"
       if [[ -n "$openai_key" ]]; then
         prompt_default openai_url "OpenAI base URL" "https://api.openai.com/v1"
         prompt_default openai_model "OpenAI default model" "gpt-4.1"
       fi
     fi
-    if [[ "$choice" == "2" || "$choice" == "3" ]]; then
+    if [[ "$choice" == "anthropic" || "$choice" == "both" ]]; then
       prompt_secret anthropic_key "Anthropic API key (leave empty to skip)"
       if [[ -n "$anthropic_key" ]]; then
         prompt_default anthropic_url "Anthropic base URL" "https://api.anthropic.com/v1"
