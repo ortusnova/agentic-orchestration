@@ -16,6 +16,7 @@ HATCHET_UI_REPLICAS="${HATCHET_UI_REPLICAS:-1}"
 WAIT_TIMEOUT="${WAIT_TIMEOUT:-300s}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
 IMAGE_JOBS="${IMAGE_JOBS:-4}"
+AUTO_RECREATE_CLUSTER="${AUTO_RECREATE_CLUSTER:-1}"
 
 HATCHET_TENANT_ID="707d0855-80ab-4e1f-a156-f1c4546cbf52"
 HATCHET_ADMIN_IMAGE="ghcr.io/hatchet-dev/hatchet/hatchet-admin:v0.124.6@sha256:fb2bde4817a811f9be3968b5c58a24e72262cb0d715e0d3d0f3891796ac36c90"
@@ -82,11 +83,30 @@ cluster_exists() {
   "$CONTAINER_ENGINE" ps -a --filter "label=io.x-k8s.kind.cluster=${CLUSTER_NAME}" --format '{{.Names}}' 2>/dev/null | grep -q .
 }
 
+containerd_store_healthy() {
+  local node="${CLUSTER_NAME}-control-plane"
+  if ! "$CONTAINER_ENGINE" exec "$node" ctr --namespace=k8s.io version >/dev/null 2>&1; then
+    return 1
+  fi
+  "$CONTAINER_ENGINE" exec -i "$node" sh -s <<'EOF'
+dir=/var/lib/containerd/io.containerd.content.v1.content/blobs/sha256
+[ -d "$dir" ] || exit 0
+for f in "$dir"/*; do
+  [ -f "$f" ] || continue
+  if ! { true <"$f"; } 2>/dev/null; then
+    printf 'unreadable containerd blob: %s\n' "$f" >&2
+    exit 1
+  fi
+done
+EOF
+}
+
 ensure_cluster() {
   if cluster_exists; then
     log "Using existing kind cluster '$CLUSTER_NAME' (engine: $CONTAINER_ENGINE)"
     local all_nodes running_nodes node
     local -a stopped_nodes=()
+    local recreate_reason=""
     all_nodes="$("$CONTAINER_ENGINE" ps -a --filter "label=io.x-k8s.kind.cluster=${CLUSTER_NAME}" --format '{{.Names}}' 2>/dev/null || true)"
     running_nodes="$("$CONTAINER_ENGINE" ps --filter "label=io.x-k8s.kind.cluster=${CLUSTER_NAME}" --format '{{.Names}}' 2>/dev/null || true)"
     while IFS= read -r node; do
@@ -97,22 +117,43 @@ ensure_cluster() {
     done <<< "$all_nodes"
     if (("${#stopped_nodes[@]}" > 0)); then
       log "Starting stopped kind node container(s): ${stopped_nodes[*]}"
-      "$CONTAINER_ENGINE" start "${stopped_nodes[@]}" >/dev/null
-    fi
-    kind export kubeconfig --name "$CLUSTER_NAME" >/dev/null 2>&1 || true
-    local attempt
-    for ((attempt = 1; attempt <= 30; attempt++)); do
-      if kube cluster-info >/dev/null 2>&1; then
-        return 0
+      if ! "$CONTAINER_ENGINE" start "${stopped_nodes[@]}" >/dev/null; then
+        recreate_reason="failed to start stopped kind node container(s)"
       fi
-      sleep 2
-    done
-    die "kind cluster '$CLUSTER_NAME' API server did not become reachable after 60s (try 'make dev-down && make dev-up' if the node did not recover after reboot)"
-  else
-    log "Creating kind cluster '$CLUSTER_NAME' (engine: $CONTAINER_ENGINE)"
-    kind create cluster --name "$CLUSTER_NAME" --config "$KIND_CONFIG"
-    kube cluster-info >/dev/null
+    fi
+
+    if [[ -z "$recreate_reason" ]]; then
+      kind export kubeconfig --name "$CLUSTER_NAME" >/dev/null 2>&1 || true
+      local attempt api_ok=0
+      for ((attempt = 1; attempt <= 30; attempt++)); do
+        if kube cluster-info >/dev/null 2>&1; then
+          api_ok=1
+          break
+        fi
+        sleep 2
+      done
+      if ((api_ok == 0)); then
+        recreate_reason="API server did not become reachable within 60s"
+      elif ! containerd_store_healthy; then
+        recreate_reason="containerd content store has unreadable blobs or is unresponsive (e.g. kernel/fs-verity change across reboot)"
+      fi
+    fi
+
+    if [[ -z "$recreate_reason" ]]; then
+      return 0
+    fi
+
+    if [[ "$AUTO_RECREATE_CLUSTER" != "1" ]]; then
+      die "existing kind cluster '$CLUSTER_NAME' is unhealthy ($recreate_reason); run 'make dev-down && make dev-up' or unset AUTO_RECREATE_CLUSTER=0"
+    fi
+
+    warn "Existing kind cluster '$CLUSTER_NAME' is unhealthy ($recreate_reason); recreating disposable dev cluster"
+    kind delete cluster --name "$CLUSTER_NAME" >/dev/null 2>&1 || true
   fi
+
+  log "Creating kind cluster '$CLUSTER_NAME' (engine: $CONTAINER_ENGINE)"
+  kind create cluster --name "$CLUSTER_NAME" --config "$KIND_CONFIG"
+  kube cluster-info >/dev/null
 }
 
 patch_coredns() {
