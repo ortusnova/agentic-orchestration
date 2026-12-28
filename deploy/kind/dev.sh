@@ -144,7 +144,7 @@ ensure_cluster() {
     fi
 
     if [[ "$AUTO_RECREATE_CLUSTER" != "1" ]]; then
-      die "existing kind cluster '$CLUSTER_NAME' is unhealthy ($recreate_reason); run 'make dev-down && make dev-up' or unset AUTO_RECREATE_CLUSTER=0"
+      die "existing kind cluster '$CLUSTER_NAME' is unhealthy ($recreate_reason); run 'make dev-destroy && make dev-up' or unset AUTO_RECREATE_CLUSTER=0"
     fi
 
     warn "Existing kind cluster '$CLUSTER_NAME' is unhealthy ($recreate_reason); recreating disposable dev cluster"
@@ -758,7 +758,7 @@ ensure_ao_secrets() {
     existing_org_db_url="$(read_secret_key ao-dev ao-dev-secrets org-context-database-url 2>/dev/null || true)"
     if [[ "$existing_db_url" == postgres://ao:* || "$existing_db_url" == postgresql://ao:* \
       || "$existing_org_db_url" == postgres://ao:* || "$existing_org_db_url" == postgresql://ao:* ]]; then
-      die "existing ao-dev-secrets still uses superuser 'ao' DB URLs; run 'make dev-down && make dev-up' to recreate with least-privilege NOBYPASSRLS roles (ao_app / orgctx_app)"
+      die "existing ao-dev-secrets still uses superuser 'ao' DB URLs; run 'make dev-destroy && make dev-up' to recreate with least-privilege NOBYPASSRLS roles (ao_app / orgctx_app)"
     fi
 
     local patch_args=()
@@ -1439,6 +1439,28 @@ cmd_setup() {
 cmd_down() {
   require_cmd kind
   detect_engine
+  if ! cluster_exists; then
+    log "kind cluster '$CLUSTER_NAME' does not exist"
+    return 0
+  fi
+  local running_nodes node
+  local -a to_stop=()
+  running_nodes="$("$CONTAINER_ENGINE" ps --filter "label=io.x-k8s.kind.cluster=${CLUSTER_NAME}" --format '{{.Names}}' 2>/dev/null || true)"
+  while IFS= read -r node; do
+    [[ -n "$node" ]] || continue
+    to_stop+=("$node")
+  done <<< "$running_nodes"
+  if (("${#to_stop[@]}" == 0)); then
+    log "kind cluster '$CLUSTER_NAME' is already stopped (state preserved; run 'make dev-destroy' to delete)"
+    return 0
+  fi
+  log "Stopping kind cluster '$CLUSTER_NAME' node container(s): ${to_stop[*]} (state preserved; run 'make dev-destroy' to delete)"
+  "$CONTAINER_ENGINE" stop "${to_stop[@]}" >/dev/null
+}
+
+cmd_destroy() {
+  require_cmd kind
+  detect_engine
   if cluster_exists; then
     log "Deleting kind cluster '$CLUSTER_NAME'"
     kind delete cluster --name "$CLUSTER_NAME"
@@ -1702,16 +1724,17 @@ main() {
   local subcmd="${1:-}"
   shift || true
   case "$subcmd" in
-    up)     cmd_up "$@" ;;
-    setup)  cmd_setup "$@" ;;
-    down)   cmd_down "$@" ;;
-    reload) cmd_reload "$@" ;;
-    reset)  cmd_reset "$@" ;;
-    status) cmd_status "$@" ;;
-    logs)   cmd_logs "$@" ;;
-    e2e)    cmd_e2e "$@" ;;
+    up)      cmd_up "$@" ;;
+    setup)   cmd_setup "$@" ;;
+    down)    cmd_down "$@" ;;
+    destroy) cmd_destroy "$@" ;;
+    reload)  cmd_reload "$@" ;;
+    reset)   cmd_reset "$@" ;;
+    status)  cmd_status "$@" ;;
+    logs)    cmd_logs "$@" ;;
+    e2e)     cmd_e2e "$@" ;;
     *)
-      die "usage: $0 <up|setup|down|reload <component>|reset|status|logs [component]|e2e [ao e2e flags...]>"
+      die "usage: $0 <up|setup|down|destroy|reload <component>|reset|status|logs [component]|e2e [ao e2e flags...]>"
       ;;
   esac
 }

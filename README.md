@@ -82,8 +82,8 @@ directly. Re-run the wizard anytime with `make dev-setup` (or pass
   ```
 
 Day-to-day commands: `make dev-reload COMPONENT=<name>`,
-`make dev-logs COMPONENT=<name>`, `make dev-reset`, `make e2e`, and
-`make dev-down`.
+`make dev-logs COMPONENT=<name>`, `make dev-reset`, `make e2e`,
+`make dev-down` (stop cluster), and `make dev-destroy` (delete cluster).
 
 See [deploy/kind/README.md](deploy/kind/README.md) for local stack details,
 [docs/local-harnesses.md](docs/local-harnesses.md) for wiring other local
