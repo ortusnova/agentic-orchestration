@@ -212,12 +212,52 @@ PY
   fi
 }
 
+install_ao_cli() {
+  local src="$REPO_ROOT/control-plane/bin/ao"
+  local bin_dir="${AO_BIN_DIR:-}"
+  if [[ -z "$bin_dir" ]]; then
+    if [[ ":$PATH:" == *":${HOME}/.local/bin:"* ]]; then
+      bin_dir="${HOME}/.local/bin"
+    else
+      local d
+      local -a path_dirs=()
+      IFS=':' read -r -a path_dirs <<< "$PATH"
+      for d in "${path_dirs[@]}"; do
+        [[ -n "$d" && "$d" == "${HOME}"/* && -d "$d" && -w "$d" ]] || continue
+        bin_dir="$d"
+        break
+      done
+      bin_dir="${bin_dir:-${HOME}/.local/bin}"
+    fi
+  fi
+
+  if ! mkdir -p "$bin_dir" 2>/dev/null || [[ ! -w "$bin_dir" ]]; then
+    warn "Cannot write to '$bin_dir'; add '$REPO_ROOT/control-plane/bin' to PATH to use 'ao'"
+    return 0
+  fi
+
+  local dst="${bin_dir}/ao"
+  if [[ -e "$dst" && ! -L "$dst" ]]; then
+    if ! "$dst" help 2>&1 | grep -q 'ao - thin operator CLI'; then
+      warn "Refusing to overwrite unrelated binary at $dst; add '$REPO_ROOT/control-plane/bin' to PATH instead"
+      return 0
+    fi
+  fi
+
+  ln -sfn "$src" "$dst"
+  log "Linked ao CLI at $dst -> $src"
+  if [[ ":$PATH:" != *":${bin_dir}:"* ]]; then
+    warn "'$bin_dir' is not in PATH; add 'export PATH=\"${bin_dir}:\$PATH\"' to your shell profile"
+  fi
+}
+
 build_ao_cli() {
   log "Building local control-plane/bin/ao CLI"
   (
     cd "$REPO_ROOT/control-plane"
     CGO_ENABLED=0 GOWORK=off go build -trimpath -o bin/ao ./cmd/ao
   )
+  install_ao_cli
 }
 
 dockerfile_for_image() {
@@ -1298,7 +1338,9 @@ cmd_status() {
   printf '  [tenant-b] operator-b@example.local  groups: [ao-operators]\n'
 
   printf '\n=== CLI Quickstart ===\n'
-  printf "  export PATH=\"%s/control-plane/bin:\$PATH\"\n" "$REPO_ROOT"
+  if ! command -v ao >/dev/null 2>&1; then
+    printf "  export PATH=\"%s/control-plane/bin:\$PATH\"\n" "$REPO_ROOT"
+  fi
   printf '  export AO_URL="http://ao.localhost:8793"\n'
   printf '  ao login\n'
 
