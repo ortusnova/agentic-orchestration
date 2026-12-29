@@ -76,6 +76,17 @@ kube() {
   kubectl --context "$KUBE_CONTEXT" "$@"
 }
 
+wait_rollout() {
+  local ns="$1"
+  local res="$2"
+  local out=""
+  if ! out="$(kube -n "$ns" rollout status "$res" --timeout="$WAIT_TIMEOUT" 2>&1)"; then
+    printf '%s\n' "$out" >&2
+    return 1
+  fi
+  log "Ready (1 of 1): ${ns}/${res}"
+}
+
 cluster_exists() {
   if kind get clusters 2>/dev/null | grep -Fxq "$CLUSTER_NAME"; then
     return 0
@@ -1170,7 +1181,7 @@ ensure_hatchet_keysets() {
     return 0
   fi
 
-  log "Step 1/3 Hatchet bootstrap: generating Tink keysets via hatchet-admin"
+  log "[1/5] Hatchet bootstrap: generating Tink keysets"
   local keys_dir
   keys_dir="$(mktemp -d)"
   chmod 700 "$keys_dir"
@@ -1239,7 +1250,7 @@ ensure_hatchet_seed_and_token() {
     return 0
   fi
 
-  log "Step 2/3 & 3/3 Hatchet bootstrap: migrating DB, seeding tenant, and minting API token"
+  log "[3/5] Hatchet bootstrap: running database migrations"
   kube -n ao-dev apply -f "$MANIFESTS_DIR/hatchet.yaml" >/dev/null
   kube -n ao-dev delete job hatchet-bootstrap --ignore-not-found >/dev/null
 
@@ -1332,8 +1343,26 @@ spec:
           emptyDir: {}
 EOF
 
+  local mig_try mig_done=0
+  for ((mig_try = 1; mig_try <= 90; mig_try++)); do
+    if kube -n ao-dev get pods -l job-name=hatchet-bootstrap \
+      -o jsonpath='{.items[0].status.initContainerStatuses[0].state.terminated.exitCode}' 2>/dev/null | grep -qx '0'; then
+      mig_done=1
+      break
+    fi
+    if kube -n ao-dev get job hatchet-bootstrap -o jsonpath='{.status.succeeded}' 2>/dev/null | grep -qx '1'; then
+      mig_done=1
+      break
+    fi
+    sleep 1
+  done
+  if ((mig_done == 1)); then
+    log "[4/5] Hatchet bootstrap: seeding Hatchet tenant"
+  fi
+
   kube -n ao-dev wait --for=condition=complete job/hatchet-bootstrap --timeout="$WAIT_TIMEOUT" >/dev/null
 
+  log "[5/5] Hatchet bootstrap: minting and storing API token"
   local jwt worker_tok worker_op_tok
   jwt="$(kube -n ao-dev logs job/hatchet-bootstrap -c bootstrap | grep -E '^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$' | tail -n 1 | tr -d ' \t\r\n')"
   if [[ -z "$jwt" ]]; then
@@ -1361,16 +1390,23 @@ EOF
   kube -n ao-dev delete job hatchet-bootstrap --ignore-not-found >/dev/null
 }
 
-seed_multi_tenant_dev_state() {
-  log "Seeding Tenant A & Tenant B records, catalog repos, Dex memberships, and least-privilege steward token"
-  kube -n ao-dev rollout status deployment/ao-control --timeout="$WAIT_TIMEOUT"
+seed_dev_org_state() {
+  local org_tid org_name
+  org_tid="$(configured_ao_tenant)"
+  if [[ -z "$org_tid" ]]; then
+    if is_interactive; then
+      org_tid="$(default_org_name)"
+    else
+      org_tid="tenant-a"
+    fi
+  fi
+  org_name="${_WIZARD_ORG_NAME:-$org_tid}"
 
-  local extra_tenant extra_org_name
-  extra_tenant="$(configured_ao_tenant)"
-  extra_org_name="${_WIZARD_ORG_NAME:-$extra_tenant}"
+  log "Seeding organization '${org_tid}' (Dex memberships and worker token)"
+  wait_rollout ao-dev deployment/ao-control
 
   local seed_sql
-  seed_sql="$(EXTRA_TENANT="$extra_tenant" EXTRA_ORG_NAME="$extra_org_name" python3 - <<'PY'
+  seed_sql="$(ORG_TID="$org_tid" ORG_NAME="$org_name" python3 - <<'PY'
 import base64, os, re
 
 def dex_sub(user_id: str, conn_id: str = "local") -> str:
@@ -1380,64 +1416,28 @@ def dex_sub(user_id: str, conn_id: str = "local") -> str:
     wire = bytes([0x0a, len(u)]) + u + bytes([0x12, len(c)]) + c
     return base64.b64encode(wire).decode("ascii")
 
+tid = os.environ.get("ORG_TID", "").strip().lower()
+if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", tid):
+    tid = "local"
+name = (os.environ.get("ORG_NAME", "").strip() or tid).replace("'", "''")
 issuer = "http://dex.localhost:5556/dex"
-memberships = [
-    ("00000000-0000-0000-0000-000000000001", "tenant-a", '["operator","planner","approver"]'),
-    ("00000000-0000-0000-0000-000000000002", "tenant-a", '["operator","planner"]'),
-    ("00000000-0000-0000-0000-000000000003", "tenant-a", '["operator"]'),
-    ("00000000-0000-0000-0000-000000000011", "tenant-b", '["operator","planner","approver"]'),
-    ("00000000-0000-0000-0000-000000000013", "tenant-b", '["operator"]'),
-]
 
-extra_tid = os.environ.get("EXTRA_TENANT", "").strip().lower()
-extra_name = os.environ.get("EXTRA_ORG_NAME", "").strip() or extra_tid
-tenant_rows = [
-    ("tenant-a", "tenant-a", "Tenant A"),
-    ("tenant-b", "tenant-b", "Tenant B"),
-]
-if extra_tid and extra_tid not in ("tenant-a", "tenant-b") and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", extra_tid):
-    safe_name = extra_name.replace("'", "''")
-    tenant_rows.append((extra_tid, extra_tid, safe_name))
-    memberships.extend([
-        ("00000000-0000-0000-0000-000000000001", extra_tid, '["operator","planner","approver"]'),
-        ("00000000-0000-0000-0000-000000000002", extra_tid, '["operator","planner"]'),
-        ("00000000-0000-0000-0000-000000000003", extra_tid, '["operator"]'),
-    ])
-
-values_sql = ",\n  ".join(
-    f"('{tid}', '{slug}', '{name}', 'active', EXTRACT(EPOCH FROM NOW()))"
-    for tid, slug, name in tenant_rows
-)
 print(f"""
 INSERT INTO tenants (id, slug, name, status, created_at)
-VALUES
-  {values_sql}
+VALUES ('{tid}', '{tid}', '{name}', 'active', EXTRACT(EPOCH FROM NOW()))
 ON CONFLICT (id) DO UPDATE SET status = 'active', name = EXCLUDED.name;
 """)
-for uid, tid, roles_json in memberships:
+for uid, roles_json in [
+    ("00000000-0000-0000-0000-000000000001", '["operator","planner","approver"]'),
+    ("00000000-0000-0000-0000-000000000002", '["operator","planner"]'),
+    ("00000000-0000-0000-0000-000000000003", '["operator"]'),
+]:
     sub = dex_sub(uid)
     print(f"""
 INSERT INTO tenant_memberships (issuer, subject, tenant_id, roles_json, created_at, updated_at)
 VALUES ('{issuer}', '{sub}', '{tid}', '{roles_json}'::jsonb, EXTRACT(EPOCH FROM NOW()), EXTRACT(EPOCH FROM NOW()))
 ON CONFLICT (issuer, subject, tenant_id) DO UPDATE
   SET roles_json = EXCLUDED.roles_json, updated_at = EXTRACT(EPOCH FROM NOW());
-""")
-
-# Seed default tenant-a catalog project & demo repositories so multi-tenant
-# ForgeSyncService (UseTenantCatalog=true) reconciles PR deliveries automatically.
-# Executed inside a transaction with app.tenant_id set for NOBYPASSRLS FORCE RLS.
-print("""
-BEGIN;
-SET LOCAL app.tenant_id = 'tenant-a';
-INSERT INTO projects (tenant_id, id, slug, name, description, default_branch, spec_store_path, metadata_json, created_at, updated_at)
-VALUES ('tenant-a', 'proj-demo', 'spec-store', 'Demo Project', 'Local kind demo project', 'main', '', '{}'::jsonb, EXTRACT(EPOCH FROM NOW()), EXTRACT(EPOCH FROM NOW()))
-ON CONFLICT (tenant_id, id) DO UPDATE SET slug = EXCLUDED.slug, updated_at = EXTRACT(EPOCH FROM NOW());
-INSERT INTO repositories (tenant_id, id, project_id, forge_kind, slug, default_branch, metadata_json, created_at, updated_at)
-VALUES
-  ('tenant-a', 'repo-demo-sample-app', 'proj-demo', 'github', 'demo/sample-app', 'main', '{}'::jsonb, EXTRACT(EPOCH FROM NOW()), EXTRACT(EPOCH FROM NOW())),
-  ('tenant-a', 'repo-demo-sample-specs', 'proj-demo', 'github', 'demo/sample-specs', 'main', '{}'::jsonb, EXTRACT(EPOCH FROM NOW()), EXTRACT(EPOCH FROM NOW()))
-ON CONFLICT DO NOTHING;
-COMMIT;
 """)
 PY
 )"
@@ -1460,9 +1460,8 @@ PY
   fi
 
   # Mint a tenant-scoped steward token via ao-control using the dedicated worker-token
-  # so worker-daemon can access /mcp/ro/{cluster-ro,factory-state} in multi-tenant mode
-  # without holding master control-token. Retry transient transport errors in bash
-  # (portable across curl versions) and fail fast if minting still fails.
+  # so worker-daemon can access /mcp/ro/{cluster-ro,factory-state} without holding
+  # master control-token.
   local worker_tok minted_resp="" steward_tok mint_ok=0
   worker_tok="$(read_secret_key ao-dev ao-dev-secrets worker-token)"
   for _try in $(seq 1 10); do
@@ -1470,7 +1469,7 @@ PY
       -X POST http://127.0.0.1:8793/api/v1/tokens/mint \
       -H "Authorization: Bearer ${worker_tok}" \
       -H "Content-Type: application/json" \
-      -d '{"tenant_id":"tenant-a","job":"kind-steward","attempt":1,"flow":"mcp","allowed_mcp":["cluster-ro","factory-state"],"ttl_seconds":86400}')"; then
+      -d "{\"tenant_id\":\"${org_tid}\",\"job\":\"kind-steward\",\"attempt\":1,\"flow\":\"mcp\",\"allowed_mcp\":[\"cluster-ro\",\"factory-state\"],\"ttl_seconds\":86400}")"; then
       mint_ok=1
       break
     fi
@@ -1497,6 +1496,61 @@ PY
   kube -n agent-sandboxes patch secret hatchet-client-secret --type=merge \
     -p "{\"data\":{\"steward-token\":\"${st_b64}\"}}" >/dev/null
   kube -n agent-sandboxes rollout restart deployment/worker-daemon >/dev/null
+}
+
+seed_e2e_tenants() {
+  log "Seeding two-tenant E2E fixtures (tenant-a, tenant-b, demo repos)"
+  local seed_sql
+  seed_sql="$(python3 - <<'PY'
+import base64
+
+def dex_sub(user_id: str, conn_id: str = "local") -> str:
+    u = user_id.encode("utf-8")
+    c = conn_id.encode("utf-8")
+    wire = bytes([0x0a, len(u)]) + u + bytes([0x12, len(c)]) + c
+    return base64.b64encode(wire).decode("ascii")
+
+issuer = "http://dex.localhost:5556/dex"
+memberships = [
+    ("00000000-0000-0000-0000-000000000001", "tenant-a", '["operator","planner","approver"]'),
+    ("00000000-0000-0000-0000-000000000002", "tenant-a", '["operator","planner"]'),
+    ("00000000-0000-0000-0000-000000000003", "tenant-a", '["operator"]'),
+    ("00000000-0000-0000-0000-000000000011", "tenant-b", '["operator","planner","approver"]'),
+    ("00000000-0000-0000-0000-000000000013", "tenant-b", '["operator"]'),
+]
+
+print("""
+INSERT INTO tenants (id, slug, name, status, created_at)
+VALUES
+  ('tenant-a', 'tenant-a', 'Tenant A', 'active', EXTRACT(EPOCH FROM NOW())),
+  ('tenant-b', 'tenant-b', 'Tenant B', 'active', EXTRACT(EPOCH FROM NOW()))
+ON CONFLICT (id) DO UPDATE SET status = 'active', name = EXCLUDED.name;
+""")
+for uid, tid, roles_json in memberships:
+    sub = dex_sub(uid)
+    print(f"""
+INSERT INTO tenant_memberships (issuer, subject, tenant_id, roles_json, created_at, updated_at)
+VALUES ('{issuer}', '{sub}', '{tid}', '{roles_json}'::jsonb, EXTRACT(EPOCH FROM NOW()), EXTRACT(EPOCH FROM NOW()))
+ON CONFLICT (issuer, subject, tenant_id) DO UPDATE
+  SET roles_json = EXCLUDED.roles_json, updated_at = EXTRACT(EPOCH FROM NOW());
+""")
+
+print("""
+BEGIN;
+SET LOCAL app.tenant_id = 'tenant-a';
+INSERT INTO projects (tenant_id, id, slug, name, description, default_branch, spec_store_path, metadata_json, created_at, updated_at)
+VALUES ('tenant-a', 'proj-demo', 'spec-store', 'Demo Project', 'Local kind demo project', 'main', '', '{}'::jsonb, EXTRACT(EPOCH FROM NOW()), EXTRACT(EPOCH FROM NOW()))
+ON CONFLICT (tenant_id, id) DO UPDATE SET slug = EXCLUDED.slug, updated_at = EXTRACT(EPOCH FROM NOW());
+INSERT INTO repositories (tenant_id, id, project_id, forge_kind, slug, default_branch, metadata_json, created_at, updated_at)
+VALUES
+  ('tenant-a', 'repo-demo-sample-app', 'proj-demo', 'github', 'demo/sample-app', 'main', '{}'::jsonb, EXTRACT(EPOCH FROM NOW()), EXTRACT(EPOCH FROM NOW())),
+  ('tenant-a', 'repo-demo-sample-specs', 'proj-demo', 'github', 'demo/sample-specs', 'main', '{}'::jsonb, EXTRACT(EPOCH FROM NOW()), EXTRACT(EPOCH FROM NOW()))
+ON CONFLICT DO NOTHING;
+COMMIT;
+""")
+PY
+)"
+  printf '%s\n' "$seed_sql" | kube -n ao-dev exec -i deploy/postgres -- psql -v ON_ERROR_STOP=1 -U ao_app -d ao_control >/dev/null
 }
 
 apply_env_local_overrides() {
@@ -1687,23 +1741,23 @@ PY
 
 wait_for_stack() {
   log "Waiting for split-role AO stack to become Ready (timeout: $WAIT_TIMEOUT)"
-  kube -n agent-sandbox-system rollout status deployment/agent-sandbox-controller --timeout="$WAIT_TIMEOUT"
-  kube -n ao-dev rollout status deployment/postgres --timeout="$WAIT_TIMEOUT"
-  kube -n ao-dev rollout status deployment/openbao --timeout="$WAIT_TIMEOUT"
-  kube -n ao-dev rollout status deployment/dex --timeout="$WAIT_TIMEOUT"
-  kube -n ao-dev rollout status statefulset/hatchet-engine --timeout="$WAIT_TIMEOUT"
-  kube -n ao-dev rollout status deployment/hatchet-api --timeout="$WAIT_TIMEOUT"
+  wait_rollout agent-sandbox-system deployment/agent-sandbox-controller
+  wait_rollout ao-dev deployment/postgres
+  wait_rollout ao-dev deployment/openbao
+  wait_rollout ao-dev deployment/dex
+  wait_rollout ao-dev statefulset/hatchet-engine
+  wait_rollout ao-dev deployment/hatchet-api
   if [[ "$HATCHET_UI_REPLICAS" != "0" ]]; then
-    kube -n ao-dev rollout status deployment/hatchet-frontend --timeout="$WAIT_TIMEOUT"
+    wait_rollout ao-dev deployment/hatchet-frontend
   fi
-  kube -n ao-dev rollout status deployment/fake-llm --timeout="$WAIT_TIMEOUT"
-  kube -n ao-dev rollout status deployment/fake-git --timeout="$WAIT_TIMEOUT"
-  kube -n ao-dev rollout status deployment/nono --timeout="$WAIT_TIMEOUT"
-  kube -n ao-dev rollout status deployment/ao-control --timeout="$WAIT_TIMEOUT"
-  kube -n ao-dev rollout status deployment/ao-egress --timeout="$WAIT_TIMEOUT"
-  kube -n ao-dev rollout status deployment/ao-acp --timeout="$WAIT_TIMEOUT"
-  kube -n ao-dev rollout status deployment/org-context --timeout="$WAIT_TIMEOUT"
-  kube -n agent-sandboxes rollout status deployment/worker-daemon --timeout="$WAIT_TIMEOUT"
+  wait_rollout ao-dev deployment/fake-llm
+  wait_rollout ao-dev deployment/fake-git
+  wait_rollout ao-dev deployment/nono
+  wait_rollout ao-dev deployment/ao-control
+  wait_rollout ao-dev deployment/ao-egress
+  wait_rollout ao-dev deployment/ao-acp
+  wait_rollout ao-dev deployment/org-context
+  wait_rollout agent-sandboxes deployment/worker-daemon
 }
 
 cmd_up() {
@@ -1729,9 +1783,9 @@ cmd_up() {
   ensure_ao_secrets
   ensure_hatchet_keysets
 
-  log "Starting Postgres before Hatchet bootstrap"
+  log "[2/5] Hatchet bootstrap: starting PostgreSQL"
   kube apply -f "$MANIFESTS_DIR/postgres.yaml" >/dev/null
-  kube -n ao-dev rollout status deployment/postgres --timeout="$WAIT_TIMEOUT"
+  wait_rollout ao-dev deployment/postgres
 
   ensure_hatchet_seed_and_token
 
@@ -1744,7 +1798,7 @@ cmd_up() {
     -p "{\"spec\":{\"replicas\":${WARM_POOL_REPLICAS}}}" >/dev/null
   kube -n ao-dev scale deployment/hatchet-frontend --replicas="$HATCHET_UI_REPLICAS" >/dev/null
 
-  seed_multi_tenant_dev_state
+  seed_dev_org_state
   wait_for_stack
   wizard_complete_onboarding 0
   cmd_status
@@ -1759,7 +1813,7 @@ cmd_setup() {
   if command -v kubectl >/dev/null 2>&1 && command -v kind >/dev/null 2>&1; then
     detect_engine
     if cluster_exists && kube cluster-info >/dev/null 2>&1; then
-      seed_multi_tenant_dev_state
+      seed_dev_org_state
       if [[ ! -x "$REPO_ROOT/control-plane/bin/ao" ]]; then
         build_ao_cli
       else
@@ -1820,56 +1874,56 @@ cmd_reload() {
       build_ao_cli
       build_image ao-control
       load_image ao-control
-      kube -n ao-dev rollout restart deployment/ao-control
-      kube -n ao-dev rollout status deployment/ao-control --timeout="$WAIT_TIMEOUT"
+      kube -n ao-dev rollout restart deployment/ao-control >/dev/null
+      wait_rollout ao-dev deployment/ao-control
       ;;
     ao-egress)
       build_image ao-control
       load_image ao-control
-      kube -n ao-dev rollout restart deployment/ao-egress
-      kube -n ao-dev rollout status deployment/ao-egress --timeout="$WAIT_TIMEOUT"
+      kube -n ao-dev rollout restart deployment/ao-egress >/dev/null
+      wait_rollout ao-dev deployment/ao-egress
       ;;
     ao-acp)
       build_image ao-acp
       load_image ao-acp
-      kube -n ao-dev rollout restart deployment/ao-acp
-      kube -n ao-dev rollout status deployment/ao-acp --timeout="$WAIT_TIMEOUT"
+      kube -n ao-dev rollout restart deployment/ao-acp >/dev/null
+      wait_rollout ao-dev deployment/ao-acp
       ;;
     worker-daemon)
       build_image worker-daemon
       load_image worker-daemon
-      kube -n agent-sandboxes rollout restart deployment/worker-daemon
-      kube -n agent-sandboxes rollout status deployment/worker-daemon --timeout="$WAIT_TIMEOUT"
+      kube -n agent-sandboxes rollout restart deployment/worker-daemon >/dev/null
+      wait_rollout agent-sandboxes deployment/worker-daemon
       ;;
     ao-sandbox)
       build_image ao-sandbox
       load_image ao-sandbox
-      kube -n agent-sandboxes delete pods -l app.kubernetes.io/name=ao-sandbox-dev --ignore-not-found
+      kube -n agent-sandboxes delete pods -l app.kubernetes.io/name=ao-sandbox-dev --ignore-not-found >/dev/null
       ;;
     org-context)
       build_image org-context
       load_image org-context
-      kube -n ao-dev rollout restart deployment/org-context
-      kube -n ao-dev rollout status deployment/org-context --timeout="$WAIT_TIMEOUT"
+      kube -n ao-dev rollout restart deployment/org-context >/dev/null
+      wait_rollout ao-dev deployment/org-context
       ;;
     fake-llm)
       build_image fake-llm
       load_image fake-llm
-      kube -n ao-dev rollout restart deployment/fake-llm
-      kube -n ao-dev rollout status deployment/fake-llm --timeout="$WAIT_TIMEOUT"
+      kube -n ao-dev rollout restart deployment/fake-llm >/dev/null
+      wait_rollout ao-dev deployment/fake-llm
       ;;
     fake-git)
       build_image fake-git
       load_image fake-git
-      kube -n ao-dev rollout restart deployment/fake-git
-      kube -n ao-dev rollout status deployment/fake-git --timeout="$WAIT_TIMEOUT"
+      kube -n ao-dev rollout restart deployment/fake-git >/dev/null
+      wait_rollout ao-dev deployment/fake-git
       ;;
     nono|config)
       kube apply --server-side -f "$MANIFESTS_DIR/nono.yaml" -f "$MANIFESTS_DIR/ao-egress.yaml" >/dev/null
       apply_env_local_overrides
-      kube -n ao-dev rollout restart deployment/nono deployment/ao-egress
-      kube -n ao-dev rollout status deployment/nono --timeout="$WAIT_TIMEOUT"
-      kube -n ao-dev rollout status deployment/ao-egress --timeout="$WAIT_TIMEOUT"
+      kube -n ao-dev rollout restart deployment/nono deployment/ao-egress >/dev/null
+      wait_rollout ao-dev deployment/nono
+      wait_rollout ao-dev deployment/ao-egress
       ;;
     *)
       die "unknown component '$comp' (supported: ao-control, ao-egress, ao-acp, worker-daemon, ao-sandbox, org-context, fake-llm, fake-git, nono, config)"
@@ -1891,8 +1945,8 @@ cmd_reset() {
   fi
 
   log "Restarting ao-control to resync seeded specs and deliveries"
-  kube -n ao-dev rollout restart deployment/ao-control
-  kube -n ao-dev rollout status deployment/ao-control --timeout="$WAIT_TIMEOUT"
+  kube -n ao-dev rollout restart deployment/ao-control >/dev/null
+  wait_rollout ao-dev deployment/ao-control
 }
 
 cmd_status() {
@@ -1916,19 +1970,23 @@ cmd_status() {
   printf '  fake-git Repos/PRs : http://fake-git.localhost:8091\n'
   printf '  org-context MCP    : http://org-context.localhost:8092/mcp/org-context\n'
 
-  printf '\n=== Seeded Dex OIDC Personas (password: dev-password) ===\n'
-  printf '  [tenant-a] approver@example.local    groups: [ao-operators, ao-planners, ao-approvers]\n'
-  printf '  [tenant-a] planner@example.local     groups: [ao-operators, ao-planners]\n'
-  printf '  [tenant-a] operator@example.local    groups: [ao-operators]\n'
-  printf '  [tenant-b] approver-b@example.local  groups: [ao-operators, ao-planners, ao-approvers]\n'
-  printf '  [tenant-b] operator-b@example.local  groups: [ao-operators]\n'
+  local active_org
+  active_org="$(configured_ao_tenant)"
+  active_org="${active_org:-$(default_org_name)}"
+  printf '\n=== Local Dex OIDC Personas for %s (password: dev-password) ===\n' "$active_org"
+  printf '  approver@example.local  groups: [ao-operators, ao-planners, ao-approvers]\n'
+  printf '  planner@example.local   groups: [ao-operators, ao-planners]\n'
+  printf '  operator@example.local  groups: [ao-operators]\n'
 
   printf '\n=== CLI Quickstart ===\n'
   if ! command -v ao >/dev/null 2>&1; then
     printf "  export PATH=\"%s/control-plane/bin:\$PATH\"\n" "$REPO_ROOT"
   fi
-  printf '  export AO_URL="http://ao.localhost:8793"\n'
+  if [[ ! -f "$(ao_config_path)" ]]; then
+    printf '  export AO_URL="http://ao.localhost:8793"\n'
+  fi
   printf '  ao login\n'
+  printf '  ao provider setup\n'
 
   printf '\n=== Non-RFC-6761 DNS Fallback (/etc/hosts) ===\n'
   printf '  127.0.0.1 ao.localhost dex.localhost hatchet.localhost fake-llm.localhost fake-git.localhost org-context.localhost\n\n'
@@ -1974,6 +2032,8 @@ cmd_e2e() {
   if [[ ! -x "$ao_bin" ]]; then
     build_ao_cli
   fi
+
+  seed_e2e_tenants
 
   _E2E_WORKDIR="$(mktemp -d)"
   _E2E_PF_PID=""
