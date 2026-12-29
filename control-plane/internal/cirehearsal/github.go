@@ -267,7 +267,7 @@ func (c *GitHubAppClient) installationToken(ctx context.Context, owner, repo str
 		return "", err
 	}
 
-	endpoint := c.baseURL.JoinPath(fmt.Sprintf("/app/installations/%d/access_tokens", c.installationID)).String()
+	endpoint := c.baseURL.JoinPath("/app/installations", url.PathEscape(strconv.FormatInt(c.installationID, 10)), "access_tokens").String()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(reqBody)) // #nosec G704 -- operator-configured GitHub API URL
 	if err != nil {
 		return "", fmt.Errorf("cirehearsal: build github access_tokens request: %w", err)
@@ -336,7 +336,7 @@ func (c *GitHubAppClient) ListOpenPullRequests(ctx context.Context, fullRepo str
 		return nil, err
 	}
 
-	nextURL := c.baseURL.JoinPath("/repos", owner, repo, "pulls")
+	nextURL := c.baseURL.JoinPath("/repos", url.PathEscape(owner), url.PathEscape(repo), "pulls")
 	q := nextURL.Query()
 	q.Set("state", "open")
 	q.Set("per_page", "100")
@@ -415,7 +415,7 @@ func (c *GitHubAppClient) ListPullRequestFiles(ctx context.Context, fullRepo str
 		return nil, err
 	}
 
-	nextURL := c.baseURL.JoinPath("/repos", owner, repo, "pulls", strconv.Itoa(prNumber), "files")
+	nextURL := c.baseURL.JoinPath("/repos", url.PathEscape(owner), url.PathEscape(repo), "pulls", url.PathEscape(strconv.Itoa(prNumber)), "files")
 	q := nextURL.Query()
 	q.Set("per_page", "100")
 	q.Set("page", "1")
@@ -472,7 +472,7 @@ func (c *GitHubAppClient) ListCheckRuns(ctx context.Context, fullRepo, headSHA, 
 		wantAppID = 0
 	}
 
-	nextURL := c.baseURL.JoinPath("/repos", owner, repo, "commits", sha, "check-runs")
+	nextURL := c.baseURL.JoinPath("/repos", url.PathEscape(owner), url.PathEscape(repo), "commits", url.PathEscape(sha), "check-runs")
 	q := nextURL.Query()
 	q.Set("check_name", name)
 	if wantAppID > 0 {
@@ -560,7 +560,10 @@ func (c *GitHubAppClient) GetFileContent(ctx context.Context, fullRepo, ref, fil
 		return "", "", false, err
 	}
 
-	u := c.baseURL.JoinPath("/repos", owner, repo, "contents", cleanPath)
+	u := c.baseURL.JoinPath("/repos", url.PathEscape(owner), url.PathEscape(repo), "contents")
+	for seg := range strings.SplitSeq(cleanPath, "/") {
+		u = u.JoinPath(url.PathEscape(seg))
+	}
 	if r := strings.TrimSpace(ref); r != "" {
 		q := u.Query()
 		q.Set("ref", r)
@@ -659,7 +662,7 @@ func (c *GitHubAppClient) CreateCheckRun(ctx context.Context, fullRepo string, r
 		Output:      req.Output,
 	}
 
-	endpoint := c.baseURL.JoinPath("/repos", owner, repo, "check-runs").String()
+	endpoint := c.baseURL.JoinPath("/repos", url.PathEscape(owner), url.PathEscape(repo), "check-runs").String()
 	raw, _, httpStatus, err := c.doJSON(ctx, http.MethodPost, endpoint, tok, payload)
 	if err != nil {
 		return CheckRun{}, fmt.Errorf("cirehearsal: create check run on %s/%s: %w", owner, repo, err)
@@ -714,7 +717,7 @@ func (c *GitHubAppClient) UpdateCheckRun(ctx context.Context, fullRepo string, c
 		Output:      req.Output,
 	}
 
-	endpoint := c.baseURL.JoinPath("/repos", owner, repo, "check-runs", strconv.FormatInt(checkRunID, 10)).String()
+	endpoint := c.baseURL.JoinPath("/repos", url.PathEscape(owner), url.PathEscape(repo), "check-runs", url.PathEscape(strconv.FormatInt(checkRunID, 10))).String()
 	raw, _, httpStatus, err := c.doJSON(ctx, http.MethodPatch, endpoint, tok, payload)
 	if err != nil {
 		return CheckRun{}, fmt.Errorf("cirehearsal: update check run %d on %s/%s: %w", checkRunID, owner, repo, err)

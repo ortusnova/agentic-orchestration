@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -243,7 +244,7 @@ func (m *GitHubAppMinter) MintRepositoryToken(ctx context.Context, grant ForgeRe
 		return MintedForgeToken{}, err
 	}
 
-	endpoint := m.baseURL.JoinPath(fmt.Sprintf("/app/installations/%d/access_tokens", m.installationID)).String()
+	endpoint := m.baseURL.JoinPath("/app/installations", url.PathEscape(strconv.FormatInt(m.installationID, 10)), "access_tokens").String()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(reqBody)) // #nosec G704 -- operator-configured GitHub API URL
 	if err != nil {
 		return MintedForgeToken{}, fmt.Errorf("tokens: build github access_tokens request: %w", err)
