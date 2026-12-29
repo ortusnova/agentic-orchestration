@@ -1648,6 +1648,16 @@ seed_dev_org_state() {
   log "Seeding organization '${org_tid}' (user membership and worker token)"
   wait_rollout ao-dev deployment/ao-control
 
+  # If PostgreSQL was wiped while ao-control remained running, restart ao-control
+  # so its embedded SQL migrations create the schema before seeding.
+  local has_tenants
+  has_tenants="$(kube -n ao-dev exec deploy/postgres -- psql -tAc "SELECT to_regclass('public.tenants');" -U ao_app -d ao_control 2>/dev/null | tr -d '[:space:]' || true)"
+  if [[ "$has_tenants" != "tenants" && "$has_tenants" != "public.tenants" ]]; then
+    log "Schema not initialized in ao_control database; restarting ao-control to run migrations"
+    kube -n ao-dev rollout restart deployment/ao-control >/dev/null
+    wait_rollout ao-dev deployment/ao-control
+  fi
+
   local seed_sql
   seed_sql="$(ORG_TID="$org_tid" ORG_NAME="$org_name" USER_FILE="$user_file" python3 - <<'PY'
 import base64, json, os, pathlib, re
@@ -2069,6 +2079,8 @@ cmd_setup() {
   if command -v kubectl >/dev/null 2>&1 && command -v kind >/dev/null 2>&1; then
     detect_engine
     if cluster_exists && kube cluster-info >/dev/null 2>&1; then
+      ensure_hatchet_keysets
+      ensure_hatchet_seed_and_token
       apply_dex_dev_user 0
       seed_dev_org_state
       if [[ ! -x "$REPO_ROOT/control-plane/bin/ao" ]]; then
@@ -2290,6 +2302,8 @@ cmd_reset() {
       wait_rollout ao-dev deployment/postgres
       wait_rollout ao-dev deployment/openbao
       wait_rollout ao-dev deployment/dex
+      kube -n ao-dev rollout restart deployment/ao-control deployment/org-context >/dev/null
+      wait_rollout ao-dev deployment/ao-control
       log "Database and vault reset complete (kind cluster and loaded images preserved)"
     fi
   fi
