@@ -396,6 +396,7 @@ type InteractiveSessionManager struct {
 
 	brokerTokensMu sync.RWMutex
 	brokerTokens   map[string]string
+	brokerLastSeq  map[string]int64
 }
 
 type activePromptTurn struct {
@@ -465,6 +466,7 @@ func NewInteractiveSessionManager(cfg InteractiveSessionConfig) (*InteractiveSes
 		subscribers:         make(map[string]map[chan domain.SessionEvent]struct{}),
 		activeTurns:         make(map[string]*activePromptTurn),
 		brokerTokens:        make(map[string]string),
+		brokerLastSeq:       make(map[string]int64),
 	}, nil
 }
 
