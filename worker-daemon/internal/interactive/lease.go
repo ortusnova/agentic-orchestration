@@ -344,20 +344,42 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 			m.telemetry.RecordSpan(ctx, sp)
 		}
 	}()
+	notifyEarlyFailure := func(backend string, err error) (LeaseResult, error) {
+		res := LeaseResult{
+			SessionID:    req.SessionID,
+			TenantID:     req.TenantID,
+			WorkstreamID: req.WorkstreamID,
+			Principal:    req.Principal,
+			State:        LeaseStateFailed,
+			Backend:      backend,
+			Reason:       err.Error(),
+			SessionMode:  SessionModeInteractive,
+		}
+		if m.callbacks != nil && strings.TrimSpace(req.SessionID) != "" {
+			cbCtx, cbCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			if strings.TrimSpace(req.TenantID) != "" {
+				cbCtx = cp.WithTenantID(cbCtx, req.TenantID)
+			}
+			m.callbacks.OnLeaseEnded(cbCtx, res)
+			cbCancel()
+		}
+		return res, err
+	}
+
 	if err := req.Validate(); err != nil {
-		return LeaseResult{SessionID: req.SessionID, State: LeaseStateFailed, SessionMode: SessionModeInteractive}, err
+		return notifyEarlyFailure("", err)
 	}
 	if m.workspaces == nil {
-		return LeaseResult{SessionID: req.SessionID, State: LeaseStateFailed, SessionMode: SessionModeInteractive}, errors.New("interactive: workspace registry is required")
+		return notifyEarlyFailure("", errors.New("interactive: workspace registry is required"))
 	}
 
 	bindings := req.EffectiveBindings()
 	if err := ValidateWorkspacesAgainstPolicy(req, bindings, m.profiles, m.workClassCatalog); err != nil {
-		return LeaseResult{SessionID: req.SessionID, TenantID: req.TenantID, State: LeaseStateFailed, SessionMode: SessionModeInteractive}, err
+		return notifyEarlyFailure("", err)
 	}
 	for _, b := range bindings {
 		if err := m.workspaces.Validate(b); err != nil {
-			return LeaseResult{SessionID: req.SessionID, TenantID: req.TenantID, State: LeaseStateFailed, SessionMode: SessionModeInteractive}, err
+			return notifyEarlyFailure("", err)
 		}
 	}
 
@@ -367,7 +389,7 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 	}
 	sessionRoot := filepath.Join(rootDir, sanitizeSessionDir(req.SessionID))
 	if err := os.MkdirAll(sessionRoot, 0o700); err != nil {
-		return LeaseResult{SessionID: req.SessionID, State: LeaseStateFailed, SessionMode: SessionModeInteractive}, fmt.Errorf("interactive: create session dir: %w", err)
+		return notifyEarlyFailure("", fmt.Errorf("interactive: create session dir: %w", err))
 	}
 
 	materialized := make([]*workspace.MaterializedWorkspace, 0, len(bindings))
@@ -390,7 +412,7 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 		ws, err := m.workspaces.Materialize(ctx, b, targetDir)
 		if err != nil {
 			cleanupWorkspaces()
-			return LeaseResult{SessionID: req.SessionID, State: LeaseStateFailed, SessionMode: SessionModeInteractive}, err
+			return notifyEarlyFailure("", err)
 		}
 		materialized = append(materialized, ws)
 		maps.Copy(mergedEnv, ws.CloneSandboxEnv())
@@ -434,7 +456,7 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 	sb, err := m.leaser.Acquire(ctx, sbSpec)
 	if err != nil {
 		cleanupWorkspaces()
-		return LeaseResult{SessionID: req.SessionID, State: LeaseStateFailed, Backend: backend, SessionMode: SessionModeInteractive}, err
+		return notifyEarlyFailure(backend, err)
 	}
 	if sb.Backend != "" {
 		backend = sb.Backend
@@ -459,7 +481,7 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 			_ = m.leaser.Release(relCtx, sb)
 			relCancel()
 			cleanupWorkspaces()
-			return LeaseResult{SessionID: req.SessionID, State: LeaseStateFailed, Backend: backend, SessionMode: SessionModeInteractive}, err
+			return notifyEarlyFailure(backend, err)
 		}
 	}
 

@@ -5,7 +5,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
 )
 
 func TestHTTPACPProviderRouteLookup(t *testing.T) {
@@ -54,21 +58,30 @@ func TestHTTPACPProviderRouteLookup(t *testing.T) {
 	}
 }
 
-func TestExtractAssistantContentAndThinking(t *testing.T) {
+func TestInteractivePromptRunnerFailsClosedWithoutSandbox(t *testing.T) {
 	t.Parallel()
 
-	reply, thinking := extractAssistantContentAndThinking("Hello!", "Let me think briefly.", "")
-	if reply != "Hello!" || thinking != "Let me think briefly." {
-		t.Fatalf("reasoning_content case: got reply=%q thinking=%q", reply, thinking)
+	runner := buildInteractivePromptRunner(nil, nil)
+	ctx := authtest.ContextWithPrincipal(context.Background(), authtest.NewOperator("ortus-nova", "alice"))
+
+	// 1. Failed sandbox lease surfaces the real lease_reason fail-closed.
+	_, err := runner(ctx, domain.Session{
+		ID:     "isess-fail-1",
+		Status: domain.SessionStatusFailed,
+		Metadata: map[string]any{
+			"lease_reason": "workspace: git clone failed: CONNECT tunnel failed, response 407",
+		},
+	}, "hi", nil)
+	if err == nil || !strings.Contains(err.Error(), "git clone failed") {
+		t.Fatalf("expected failed sandbox reason surfaced, got %v", err)
 	}
 
-	reply, thinking = extractAssistantContentAndThinking("Hello!", "", "Alt reasoning field.")
-	if reply != "Hello!" || thinking != "Alt reasoning field." {
-		t.Fatalf("reasoning case: got reply=%q thinking=%q", reply, thinking)
-	}
-
-	reply, thinking = extractAssistantContentAndThinking("<think>Step 1</think>\nFinal answer.", "", "")
-	if reply != "Final answer." || thinking != "Step 1" {
-		t.Fatalf("inline <think> case: got reply=%q thinking=%q", reply, thinking)
+	// 2. Running session with no attached sandbox BrokerURL fails closed (no stateless fallback).
+	_, err = runner(ctx, domain.Session{
+		ID:     "isess-nobroker-1",
+		Status: domain.SessionStatusRunning,
+	}, "hi", nil)
+	if err == nil || !strings.Contains(err.Error(), "no live sandbox is attached") {
+		t.Fatalf("expected fail-closed error when no sandbox attached, got %v", err)
 	}
 }

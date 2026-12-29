@@ -314,10 +314,7 @@ func buildControlRuntime(
 		cleanupOnErr()
 		return nil, fmt.Errorf("interactive session manager: %w", err)
 	}
-	if promptRunner, prErr := buildInteractivePromptRunner(cfg, st, resolvedControlToken, egressGate, sessMgr); prErr != nil {
-		cleanupOnErr()
-		return nil, fmt.Errorf("interactive prompt runner: %w", prErr)
-	} else if promptRunner != nil {
+	if promptRunner := buildInteractivePromptRunner(st, sessMgr); promptRunner != nil {
 		sessMgr.SetPromptRunner(promptRunner)
 	}
 	reaper, err := apihttp.NewIdleSessionReaper(apihttp.IdleSessionReaperConfig{
