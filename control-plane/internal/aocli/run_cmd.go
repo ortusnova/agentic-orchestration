@@ -94,6 +94,7 @@ func runSandboxPTYCmd(ctx context.Context, cmdLabel, defaultCmd string, args []s
 
 	createdSession := false
 	localDir := strings.TrimSpace(dir)
+	var initialSeedRef string
 	if strings.TrimSpace(sessionID) == "" {
 		wsURI := "scratch://shell"
 		var seedRef string
@@ -117,6 +118,7 @@ func runSandboxPTYCmd(ctx context.Context, cmdLabel, defaultCmd string, args []s
 			}
 			wsURI = synced.WorkspaceURI
 			seedRef = synced.SnapshotRef
+			initialSeedRef = seedRef
 			meta = map[string]any{
 				"local_workspace_path": localDir,
 			}
@@ -306,7 +308,7 @@ func runSandboxPTYCmd(ctx context.Context, cmdLabel, defaultCmd string, args []s
 		defer cancel()
 		_, _ = client.StopSession(stopCtx, sessionID, "ao run completed")
 		if !noSync && localDir != "" {
-			reportPostRunWorkspaceDiff(stopCtx, client, sessionID, localDir, opts.Stderr)
+			reportPostRunWorkspaceDiff(stopCtx, client, sessionID, initialSeedRef, localDir, opts.Stderr)
 		}
 	} else if createdSession && keep {
 		_, _ = fmt.Fprintf(opts.Stderr, "ao: sandbox session %s left running (re-attach with: ao shell --session %s)\n", sessionID, sessionID)
@@ -315,10 +317,11 @@ func runSandboxPTYCmd(ctx context.Context, cmdLabel, defaultCmd string, args []s
 	return exitCode
 }
 
-func reportPostRunWorkspaceDiff(ctx context.Context, client *ControlPlaneClient, sessionID, localDir string, stderr io.Writer) {
-	// Poll briefly for worker-daemon shutdown checkpoint to be recorded.
+func reportPostRunWorkspaceDiff(ctx context.Context, client *ControlPlaneClient, sessionID, seedRef, localDir string, stderr io.Writer) {
+	// Poll briefly for worker-daemon's post-stop checkpoint to replace the
+	// initial seed_checkpoint_ref.
 	var ckptRef string
-	deadline := time.Now().Add(8 * time.Second)
+	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
 		sessResp, err := client.GetSession(ctx, sessionID)
 		if err == nil {
@@ -326,7 +329,7 @@ func reportPostRunWorkspaceDiff(ctx context.Context, client *ControlPlaneClient,
 			if sessMap == nil {
 				sessMap = sessResp
 			}
-			if ref := stringField(sessMap, "checkpoint_ref", ""); ref != "" {
+			if ref := stringField(sessMap, "checkpoint_ref", ""); ref != "" && ref != seedRef {
 				ckptRef = ref
 				break
 			}
