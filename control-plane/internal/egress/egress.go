@@ -671,7 +671,7 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	host := r.Host
 	rawToken := proxyToken(r)
-	grant, ok, err := g.admit(r.Context(), rawToken)
+	grant, ok, err := g.admitConnect(r.Context(), rawToken, host)
 	if err != nil {
 		unavailable(w)
 		return
@@ -766,11 +766,28 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	pipe(client, buf.Reader, upstream, br)
 }
 
-// admit asks control-plane what token grants, and admits only an egress grant.
-// An error means control-plane could not answer, as while it restarts: nothing
-// is admitted, but the token is not refused either.
-func (g *Gate) admit(ctx context.Context, token string) (Grant, bool, error) {
-	return g.admitFlow(ctx, token, Flow)
+// admitConnect admits egress-flow tokens for any allowed CONNECT target, and
+// when AllowSessionTokens + ForgeTokens are configured, also admits
+// session-flow tokens strictly for forge hosts when the token carries explicit
+// verified forge repository grants (fail-closed otherwise).
+func (g *Gate) admitConnect(ctx context.Context, token, host string) (Grant, bool, error) {
+	allowed := []string{Flow}
+	if g.cfg.AllowSessionTokens && g.forge != nil && g.forge.isForgeHost(host) {
+		allowed = append(allowed, SessionFlow)
+	}
+	grant, ok, err := g.admitFlow(ctx, token, allowed...)
+	if err != nil || !ok {
+		return Grant{}, false, err
+	}
+	if grant.Flow == SessionFlow {
+		if strings.TrimSpace(grant.Principal) == "" ||
+			strings.TrimSpace(grant.SessionID) == "" ||
+			grant.Forge == nil ||
+			len(grant.Forge.Repositories) == 0 {
+			return Grant{}, false, nil
+		}
+	}
+	return grant, true, nil
 }
 
 // admitGateway asks control-plane (or the configured session introspector) what token
