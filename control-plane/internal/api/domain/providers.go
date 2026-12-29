@@ -2,9 +2,12 @@ package domain
 
 import (
 	"fmt"
+	"regexp"
 	"slices"
 	"strings"
 )
+
+var envVarNameRe = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,63}$`)
 
 // ProviderAuthKind classifies how a supported LLM/ACP provider authenticates.
 type ProviderAuthKind string
@@ -26,11 +29,13 @@ type SupportedProvider struct {
 	Protocol        string           `json:"protocol"`
 	BillingMode     string           `json:"billing_mode"`
 	AuthKind        ProviderAuthKind `json:"auth_kind"`
+	APIKeyEnvVar    string           `json:"api_key_env_var,omitempty"`
 	DefaultBaseURL  string           `json:"default_base_url,omitempty"`
 	DefaultModel    string           `json:"default_model,omitempty"`
 	RequiresBaseURL bool             `json:"requires_base_url,omitempty"`
 	SupportedScopes []string         `json:"supported_scopes"`
 	Description     string           `json:"description"`
+	Ready           bool             `json:"ready"`
 }
 
 // Validate enforces fail-closed invariants on a SupportedProvider entry.
@@ -55,6 +60,9 @@ func (p SupportedProvider) Validate() error {
 	default:
 		return NewError(ErrCodeValidation, fmt.Sprintf("invalid supported provider auth_kind %q", p.AuthKind))
 	}
+	if p.APIKeyEnvVar != "" && !envVarNameRe.MatchString(p.APIKeyEnvVar) {
+		return NewError(ErrCodeValidation, fmt.Sprintf("invalid supported provider api_key_env_var %q", p.APIKeyEnvVar))
+	}
 	if len(p.SupportedScopes) == 0 {
 		return NewError(ErrCodeValidation, "supported provider must declare at least one supported scope")
 	}
@@ -72,15 +80,16 @@ func (p SupportedProvider) Validate() error {
 // providers currently implemented in ao-control.
 func SupportedProviders() []SupportedProvider {
 	return []SupportedProvider{
-		{
+		{ //nolint:gosec // G101: APIKeyEnvVar holds an environment variable name, not a credential
 			ID:              "deepinfra",
 			Name:            "DeepInfra",
 			Category:        "openai-compatible",
 			Protocol:        "openai-chat",
 			BillingMode:     "api",
 			AuthKind:        ProviderAuthAPIKey,
+			APIKeyEnvVar:    "DEEPINFRA_API_KEY",
 			DefaultBaseURL:  "https://api.deepinfra.com/v1/openai",
-			DefaultModel:    "deepseek-ai/DeepSeek-V3.2",
+			DefaultModel:    "deepseek-ai/DeepSeek-V4.1-Flash-1214",
 			SupportedScopes: []string{"org", "personal"},
 			Description:     "Generic OpenAI-compatible metered inference via DeepInfra",
 		},

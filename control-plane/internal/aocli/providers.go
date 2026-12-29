@@ -30,11 +30,13 @@ type supportedProviderDTO struct {
 	Protocol        string
 	BillingMode     string
 	AuthKind        string
+	APIKeyEnvVar    string
 	DefaultBaseURL  string
 	DefaultModel    string
 	RequiresBaseURL bool
 	SupportedScopes []string
 	Description     string
+	Ready           bool
 }
 
 func parseSupportedProviders(doc map[string]any) []supportedProviderDTO {
@@ -42,6 +44,7 @@ func parseSupportedProviders(doc map[string]any) []supportedProviderDTO {
 	out := make([]supportedProviderDTO, 0, len(rawList))
 	for _, m := range rawList {
 		reqBase, _ := m["requires_base_url"].(bool)
+		ready, _ := m["ready"].(bool)
 		out = append(out, supportedProviderDTO{
 			ID:              stringField(m, "id", ""),
 			Name:            stringField(m, "name", ""),
@@ -49,14 +52,40 @@ func parseSupportedProviders(doc map[string]any) []supportedProviderDTO {
 			Protocol:        stringField(m, "protocol", ""),
 			BillingMode:     stringField(m, "billing_mode", "api"),
 			AuthKind:        stringField(m, "auth_kind", "api_key"),
+			APIKeyEnvVar:    stringField(m, "api_key_env_var", ""),
 			DefaultBaseURL:  stringField(m, "default_base_url", ""),
 			DefaultModel:    stringField(m, "default_model", ""),
 			RequiresBaseURL: reqBase,
 			SupportedScopes: extractAnyStringSlice(m["supported_scopes"]),
 			Description:     stringField(m, "description", ""),
+			Ready:           ready,
 		})
 	}
 	return out
+}
+
+func useANSIColor(w io.Writer, getenv func(string) string) bool {
+	if getenv != nil {
+		if strings.TrimSpace(getenv("NO_COLOR")) != "" || strings.EqualFold(strings.TrimSpace(getenv("TERM")), "dumb") {
+			return false
+		}
+	}
+	f, ok := w.(*os.File)
+	if !ok {
+		return false
+	}
+	st, err := f.Stat()
+	return err == nil && (st.Mode()&os.ModeCharDevice) != 0
+}
+
+func formatReadyCell(ready bool, color bool) string {
+	if !ready {
+		return "-"
+	}
+	if color {
+		return "\x1b[32m✓\x1b[0m"
+	}
+	return "✓"
 }
 
 func runProviderCmd(ctx context.Context, args []string, g *globalFlags, opts Options) int {
@@ -108,6 +137,7 @@ func runProviderListCmd(ctx context.Context, args []string, g *globalFlags, opts
 		_, _ = fmt.Fprintln(opts.Stdout, "No implemented providers advertised by control plane.")
 		return ExitOK
 	}
+	color := useANSIColor(opts.Stdout, opts.Env)
 	rows := make([][]string, 0, len(providers))
 	for _, p := range providers {
 		model := p.DefaultModel
@@ -115,15 +145,15 @@ func runProviderListCmd(ctx context.Context, args []string, g *globalFlags, opts
 			model = "-"
 		}
 		rows = append(rows, []string{
-			p.ID,
 			p.Name,
+			formatReadyCell(p.Ready, color),
 			p.Category,
 			p.AuthKind,
 			strings.Join(p.SupportedScopes, ","),
 			model,
 		})
 	}
-	_, _ = fmt.Fprintln(opts.Stdout, FormatTable([]string{"ID", "NAME", "CATEGORY", "AUTH", "SCOPES", "DEFAULT MODEL"}, rows))
+	_, _ = fmt.Fprintln(opts.Stdout, FormatTable([]string{"NAME", "READY", "CATEGORY", "AUTH", "SCOPES", "DEFAULT MODEL"}, rows))
 	return ExitOK
 }
 
@@ -202,12 +232,24 @@ func runProviderSetupCmd(ctx context.Context, args []string, g *globalFlags, opt
 
 	// Interactive Go onboarding wizard driven strictly by GET /api/v1/providers/supported.
 	br := bufio.NewReader(opts.Stdin)
+	stderrColor := useANSIColor(opts.Stderr, opts.Env)
 	_, _ = fmt.Fprintln(opts.Stderr, "\n=== AO Provider Setup ===")
 	_, _ = fmt.Fprintln(opts.Stderr, "Implemented providers advertised by control plane:")
 	for i, p := range supported {
-		_, _ = fmt.Fprintf(opts.Stderr, "  %d) %-15s %s — %s\n", i+1, p.ID, p.Name, p.Description)
+		var badges []string
+		if p.Ready {
+			badges = append(badges, "ready "+formatReadyCell(true, stderrColor))
+		}
+		if p.APIKeyEnvVar != "" && opts.Env != nil && strings.TrimSpace(opts.Env(p.APIKeyEnvVar)) != "" {
+			badges = append(badges, "$"+p.APIKeyEnvVar+" detected")
+		}
+		suffix := ""
+		if len(badges) > 0 {
+			suffix = " [" + strings.Join(badges, ", ") + "]"
+		}
+		_, _ = fmt.Fprintf(opts.Stderr, "  %d) %s — %s%s\n", i+1, p.Name, p.Description, suffix)
 	}
-	selection, err := readPromptLine(br, opts.Stderr, "Select providers to configure (comma/space-separated numbers or IDs; Enter to skip)", "")
+	selection, err := readPromptLine(br, opts.Stderr, "Select providers to configure (comma/space-separated numbers or names; Enter to skip)", "")
 	if err != nil {
 		_, _ = fmt.Fprintf(opts.Stderr, "ao: failed reading selection: %v\n", err)
 		return ExitError
@@ -220,7 +262,7 @@ func runProviderSetupCmd(ctx context.Context, args []string, g *globalFlags, opt
 
 	configured := make([]map[string]any, 0, len(chosen))
 	for _, spec := range chosen {
-		_, _ = fmt.Fprintf(opts.Stderr, "\n--- Configure %s (%s) ---\n", spec.Name, spec.ID)
+		_, _ = fmt.Fprintf(opts.Stderr, "\n--- Configure %s ---\n", spec.Name)
 		in, rc := promptProviderInputs(ctx, br, spec, opts)
 		if rc != ExitOK {
 			return rc
@@ -285,11 +327,28 @@ func promptProviderInputs(ctx context.Context, br *bufio.Reader, spec supportedP
 
 	switch spec.AuthKind {
 	case "api_key":
-		key, err := readSecretPromptLine(ctx, br, opts.Stdin, opts.Stderr, "API key")
-		if err != nil {
-			return in, ExitError
+		envKey := ""
+		if spec.APIKeyEnvVar != "" && opts.Env != nil {
+			envKey = strings.TrimSpace(opts.Env(spec.APIKeyEnvVar))
 		}
-		in.APIKey = strings.TrimSpace(key)
+		if envKey != "" {
+			key, err := readSecretPromptLine(ctx, br, opts.Stdin, opts.Stderr, fmt.Sprintf("API key (detected in $%s — press Enter to use it, or enter a different key)", spec.APIKeyEnvVar))
+			if err != nil {
+				return in, ExitError
+			}
+			key = strings.TrimSpace(key)
+			if key == "" {
+				in.APIKey = envKey
+			} else {
+				in.APIKey = key
+			}
+		} else {
+			key, err := readSecretPromptLine(ctx, br, opts.Stdin, opts.Stderr, "API key")
+			if err != nil {
+				return in, ExitError
+			}
+			in.APIKey = strings.TrimSpace(key)
+		}
 	case "api_key_optional":
 		key, err := readSecretPromptLine(ctx, br, opts.Stdin, opts.Stderr, "API key (optional; press Enter for local/unauthenticated endpoint)")
 		if err != nil {
@@ -407,6 +466,12 @@ func executeProviderSetup(
 			return nil, ExitUsage
 		}
 	}
+	if cred == "" && !in.RouteOnly && spec.APIKeyEnvVar != "" && opts.Env != nil {
+		if envKey := strings.TrimSpace(opts.Env(spec.APIKeyEnvVar)); envKey != "" {
+			cred = envKey
+			_, _ = fmt.Fprintf(opts.Stderr, "Using API key from $%s for %s\n", spec.APIKeyEnvVar, spec.Name)
+		}
+	}
 
 	var files map[string]string
 	if strings.TrimSpace(in.CredDir) != "" {
@@ -470,7 +535,7 @@ func executeProviderSetup(
 func findSupportedProvider(list []supportedProviderDTO, id string) (supportedProviderDTO, bool) {
 	needle := strings.ToLower(strings.TrimSpace(id))
 	for _, p := range list {
-		if p.ID == needle {
+		if strings.ToLower(p.ID) == needle || strings.ToLower(p.Name) == needle {
 			return p, true
 		}
 	}
