@@ -11,7 +11,7 @@
 //   - direct : Restores local providers and local host tools while keeping
 //              OTLP telemetry and `ao mcp-serve` available.
 
-import { spawn, execFile, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, execFile, execFileSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -203,52 +203,67 @@ async function detectWorkspaceURI(cwd: string): Promise<string> {
   return "scratch://local";
 }
 
-async function fetchAOModels(aoBin: string): Promise<PiModelDef[]> {
-  const raw = await execFileText(aoBin, ["--json", "session", "models"]);
+const FIXTURE_PROVIDERS = new Set(["pi-primary", "pi-fault", "pi-fallback"]);
+
+function parseAOModelsPayload(raw: string): PiModelDef[] {
   const payload = JSON.parse(raw) as AOModelsPayload;
   const seen = new Set<string>();
-  const out: PiModelDef[] = [];
+  const primary: PiModelDef[] = [];
+  const fixtures: PiModelDef[] = [];
+
+  const pushModel = (id: string, name: string, provider: string) => {
+    if (!id || seen.has(id)) return;
+    seen.add(id);
+    const def: PiModelDef = {
+      id,
+      name,
+      reasoning: true,
+      input: ["text", "image"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 200000,
+      maxTokens: 16384,
+    };
+    if (FIXTURE_PROVIDERS.has(provider)) {
+      fixtures.push(def);
+    } else {
+      primary.push(def);
+    }
+  };
 
   for (const item of payload.models ?? []) {
     if (item.available === false) continue;
     const modelAlias = (item.model || item.id || "").trim();
     if (!modelAlias) continue;
     const provider = (item.provider || "").trim();
-    const id = modelAlias;
-    if (seen.has(id)) continue;
-    seen.add(id);
     const meta = [provider, item.billing_mode, item.scope].filter(Boolean).join(" · ");
-    out.push({
-      id,
-      name: meta ? `${id} (${meta})` : id,
-      reasoning: true,
-      input: ["text", "image"],
-      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-      contextWindow: 200000,
-      maxTokens: 16384,
-    });
+    pushModel(modelAlias, meta ? `${modelAlias} (${meta})` : modelAlias, provider);
   }
 
-  if (out.length === 0 && payload.providers) {
+  if (primary.length === 0 && fixtures.length === 0 && payload.providers) {
     for (const [provider, models] of Object.entries(payload.providers)) {
       for (const m of models) {
         const id = m.trim();
-        if (!id || seen.has(id)) continue;
-        seen.add(id);
-        out.push({
-          id,
-          name: `${id} (${provider})`,
-          reasoning: true,
-          input: ["text", "image"],
-          cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-          contextWindow: 200000,
-          maxTokens: 16384,
-        });
+        pushModel(id, `${id} (${provider})`, provider);
       }
     }
   }
 
-  return out;
+  return [...primary, ...fixtures];
+}
+
+function fetchAOModelsSync(aoBin: string): PiModelDef[] {
+  const raw = execFileSync(aoBin, ["--json", "session", "models"], {
+    encoding: "utf8",
+    timeout: 3000,
+    maxBuffer: 4 * 1024 * 1024,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  return parseAOModelsPayload(raw);
+}
+
+async function fetchAOModels(aoBin: string): Promise<PiModelDef[]> {
+  const raw = await execFileText(aoBin, ["--json", "session", "models"]);
+  return parseAOModelsPayload(raw);
 }
 
 function extractLatestUserPrompt(context: any): string {
@@ -605,6 +620,32 @@ export default function (pi: ExtensionAPI) {
     };
   }
 
+  function registerAOProvider(models: PiModelDef[]): void {
+    aoModels = models;
+    pi.registerProvider("ao", {
+      name: "AO",
+      baseUrl: defaults.controlPlaneUrl,
+      apiKey: "ao-session",
+      api: "ao-acp" as any,
+      models: aoModels,
+      streamSimple: buildAOStreamSimple(),
+    } as any);
+  }
+
+  // When defaulting to ao mode, register the AO provider synchronously during
+  // extension load so Pi's initial model resolver sees AO models immediately
+  // without printing a spurious "No models available" startup warning.
+  if (defaults.mode === "ao") {
+    try {
+      const initialModels = fetchAOModelsSync(aoBin);
+      if (initialModels.length > 0) {
+        registerAOProvider(initialModels);
+      }
+    } catch {
+      // session_start will retry asynchronously and surface any error cleanly.
+    }
+  }
+
   function updateStatus(ctx: ExtensionContext): void {
     if (!ctx.hasUI) return;
     if (activeMode === "ao") {
@@ -654,15 +695,14 @@ export default function (pi: ExtensionAPI) {
       }
     }
 
-    aoModels = models;
-    pi.registerProvider("ao", {
-      name: "AO",
-      baseUrl: defaults.controlPlaneUrl,
-      apiKey: "ao-session",
-      api: "ao-acp" as any,
-      models: aoModels,
-      streamSimple: buildAOStreamSimple(),
-    } as any);
+    registerAOProvider(models);
+    if (typeof (ctx.modelRegistry as any)?.refresh === "function") {
+      try {
+        await (ctx.modelRegistry as any).refresh({ allowNetwork: false });
+      } catch {
+        // Registration already updated the provisional snapshot.
+      }
+    }
 
     // Restrict active tools to AO MCP tools only (disabling local bash/read/write/edit).
     const aoTools = pi
