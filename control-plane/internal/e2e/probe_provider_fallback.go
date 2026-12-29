@@ -133,6 +133,7 @@ func probeInteractiveProviderFallback(ctx context.Context, r *Runner, _ FlowSpec
 	// 5. Mint a short-lived flow=session token for pi-http -> ao-egress (revoked in defer).
 	mintedTok := ""
 	mintSt, mintDoc, mintRaw, mintErr := r.doJSON(ctx, http.MethodPost, r.cfg.ControlURL+"/api/v1/tokens/mint", ctrlActor, nil, map[string]any{
+		"tenant_id":    "default",
 		"flow":         "session",
 		"principal":    "user:e2e-provider-fallback",
 		"session_id":   jobID,
