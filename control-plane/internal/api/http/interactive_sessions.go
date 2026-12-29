@@ -165,6 +165,7 @@ type InteractiveSessionConfig struct {
 	Logger              *slog.Logger
 	Clock               func() time.Time
 	AllowedModelsFn     func(ctx context.Context, principal domain.Principal, profile string) ([]string, error)
+	SnapshotStore       WorkspaceSnapshotStore
 }
 
 // CreateSessionRequest is the wire payload for POST /api/v1/sessions.
@@ -173,6 +174,7 @@ type CreateSessionRequest struct {
 	WorkstreamID       string                       `json:"workstream_id,omitempty"`
 	Profile            string                       `json:"profile"`
 	WorkspaceURI       string                       `json:"workspace_uri"`
+	SeedCheckpointRef  string                       `json:"seed_checkpoint_ref,omitempty"`
 	Bindings           []filespolicy.BindingRequest `json:"bindings"`
 	Model              string                       `json:"model"`
 	Provider           string                       `json:"provider"`
@@ -384,6 +386,7 @@ type InteractiveSessionManager struct {
 	log                 *slog.Logger
 	clock               func() time.Time
 	allowedModelsFn     func(ctx context.Context, principal domain.Principal, profile string) ([]string, error)
+	snapshots           WorkspaceSnapshotStore
 
 	subMu       sync.RWMutex
 	subscribers map[string]map[chan domain.SessionEvent]struct{}
@@ -458,6 +461,7 @@ func NewInteractiveSessionManager(cfg InteractiveSessionConfig) (*InteractiveSes
 		log:                 log,
 		clock:               clk,
 		allowedModelsFn:     cfg.AllowedModelsFn,
+		snapshots:           cfg.SnapshotStore,
 		subscribers:         make(map[string]map[chan domain.SessionEvent]struct{}),
 		activeTurns:         make(map[string]*activePromptTurn),
 		brokerTokens:        make(map[string]string),

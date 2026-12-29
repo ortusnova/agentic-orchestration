@@ -113,6 +113,8 @@ type InteractiveSessionRouteDeps struct {
 	Manager           *InteractiveSessionManager
 	FilesPolicy       *filespolicy.Engine
 	CallbackTokens    CallbackTokenVerifier
+	SnapshotStore     WorkspaceSnapshotStore
+	MaxSnapshotBytes  int64
 	HeartbeatInterval time.Duration
 	Logger            *slog.Logger
 }
@@ -120,12 +122,14 @@ type InteractiveSessionRouteDeps struct {
 // InteractiveSessionRouter exposes the live /api/v1/sessions* HTTP & SSE routes
 // plus mounted filespolicy validation and capability-grant endpoints.
 type InteractiveSessionRouter struct {
-	auth      *Authenticator
-	manager   *InteractiveSessionManager
-	fpHandler *filespolicy.HTTPHandler
-	callbacks CallbackTokenVerifier
-	heartbeat time.Duration
-	log       *slog.Logger
+	auth                  *Authenticator
+	manager               *InteractiveSessionManager
+	fpHandler             *filespolicy.HTTPHandler
+	callbacks             CallbackTokenVerifier
+	snapshots             WorkspaceSnapshotStore
+	maxSnapshotBytesLimit int64
+	heartbeat             time.Duration
+	log                   *slog.Logger
 }
 
 // RegisterInteractiveSessionRoutes mounts all interactive session REST, SSE,
@@ -163,12 +167,14 @@ func NewInteractiveSessionRouter(auth *Authenticator, deps InteractiveSessionRou
 	}, log)
 
 	return &InteractiveSessionRouter{
-		auth:      auth,
-		manager:   deps.Manager,
-		fpHandler: fpHandler,
-		callbacks: deps.CallbackTokens,
-		heartbeat: hb,
-		log:       log,
+		auth:                  auth,
+		manager:               deps.Manager,
+		fpHandler:             fpHandler,
+		callbacks:             deps.CallbackTokens,
+		snapshots:             deps.SnapshotStore,
+		maxSnapshotBytesLimit: deps.MaxSnapshotBytes,
+		heartbeat:             hb,
+		log:                   log,
 	}
 }
 
@@ -189,6 +195,12 @@ func (rt *InteractiveSessionRouter) RegisterRoutes(mux *http.ServeMux) {
 	tr.HandleTenantFunc("POST /api/v1/sessions/{id}/stop", RouteSecurity{Role: domain.RoleOperator, AuditAction: "session.stop"}, rt.handleStopSession)
 	tr.HandleTenantFunc("POST /api/v1/sessions/{id}/grant", RouteSecurity{Role: domain.RoleOperator, AuditAction: "session.grant"}, rt.handleGrantSession)
 	tr.HandleTenantFunc("GET /api/v1/sessions/{id}/events", RouteSecurity{Role: domain.RoleOperator, AuditAction: "session.events"}, rt.handleSessionEvents)
+
+	// Tenant-scoped local workspace snapshot & checkpoint archive endpoints
+	// (Tier 1 Host-RO -> Sandbox-RW snapshot sync and ao session diff/apply).
+	tr.HandleTenantFunc("HEAD /api/v1/workspaces/snapshots/{ref}", RouteSecurity{Role: domain.RoleOperator, AuditAction: "workspace.snapshot.head"}, rt.handleHeadWorkspaceSnapshot)
+	tr.HandleTenantFunc("POST /api/v1/workspaces/snapshots", RouteSecurity{Role: domain.RoleOperator, AuditAction: "workspace.snapshot.put"}, rt.handlePostWorkspaceSnapshot)
+	tr.HandleTenantFunc("GET /api/v1/workspaces/snapshots/{ref}", RouteSecurity{Role: domain.RoleOperator, AuditAction: "workspace.snapshot.get"}, rt.handleGetWorkspaceSnapshot)
 
 	// Dual human-operator (CSRF + RBAC) and worker/acp-broker session bearer callback routes.
 	tr.HandlePublicFunc("POST /api/v1/sessions/{id}/commands", "dual human CSRF+RBAC and worker session-token verification in handleSessionCommands", rt.handleSessionCommands)

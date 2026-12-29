@@ -41,6 +41,7 @@ type controlRouteDeps struct {
 	acpGatewayClient     apihttp.ACPGatewayClient
 	remoteTasks          *apihttp.RemoteTaskService
 	sessMgr              *apihttp.InteractiveSessionManager
+	snapshotStore        apihttp.WorkspaceSnapshotStore
 	bundlesHandler       *bundles.Handler
 	ciPoller             *cirehearsal.Poller
 	dispHandler          *dispatcher.Handler
@@ -221,8 +222,9 @@ func mountControlRoutes(d controlRouteDeps) *http.ServeMux {
 		Logger:           log,
 	})
 	apihttp.RegisterInteractiveSessionRoutes(mux, auth, apihttp.InteractiveSessionRouteDeps{
-		Manager:     d.sessMgr,
-		FilesPolicy: d.fpEngine,
+		Manager:       d.sessMgr,
+		FilesPolicy:   d.fpEngine,
+		SnapshotStore: d.snapshotStore,
 		CallbackTokens: &sessionCallbackTokenVerifier{
 			tokens: d.tokenSvc,
 		},

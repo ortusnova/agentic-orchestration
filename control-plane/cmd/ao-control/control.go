@@ -287,7 +287,18 @@ func buildControlRuntime(
 		Logger:            log,
 	})
 
-	// 13. Hatchet lease client, InteractiveSessionManager & IdleSessionReaper.
+	// 13. Bundles & Checkpoints storage (/api/v1/bundles/*, /api/v1/checkpoints/*, /api/v1/workspaces/snapshots*, /v1/workstreams/*/sessions*, /v1/snapshots*).
+	bundlesStore, bundlesHandler, err := buildBundlesHandler(cfg, st, tokenSvc, resolvedControlToken, log)
+	if err != nil {
+		cleanupOnErr()
+		return nil, fmt.Errorf("bundles handler: %w", err)
+	}
+	var snapshotStore apihttp.WorkspaceSnapshotStore
+	if bundlesStore != nil {
+		snapshotStore = &bundlesSnapshotStoreAdapter{store: bundlesStore}
+	}
+
+	// 14. Hatchet lease client, InteractiveSessionManager & IdleSessionReaper.
 	hatchetLease, err := buildHatchetLeaseClient(cfg)
 	if err != nil {
 		cleanupOnErr()
@@ -308,6 +319,7 @@ func buildControlRuntime(
 		DisableEchoFallback: liveInteractive,
 		DeployEnv:           cfg.DeployEnv,
 		DefaultModel:        cfg.DefaultInteractiveModel,
+		SnapshotStore:       snapshotStore,
 		Logger:              log,
 	})
 	if err != nil {
@@ -329,13 +341,6 @@ func buildControlRuntime(
 	rt.bgTasks = append(rt.bgTasks, func(bgCtx context.Context) {
 		_ = reaper.Run(bgCtx)
 	})
-
-	// 14. Bundles & Checkpoints storage (/api/v1/bundles/*, /api/v1/checkpoints/*, /v1/workstreams/*/sessions*, /v1/snapshots*).
-	bundlesHandler, err := buildBundlesHandler(cfg, st, tokenSvc, resolvedControlToken, log)
-	if err != nil {
-		cleanupOnErr()
-		return nil, fmt.Errorf("bundles handler: %w", err)
-	}
 
 	// 15. Optional CI Rehearsal poller & POST /api/v1/ci/rehearse.
 	ciPoller, err := buildCIRehearsalPoller(cfg, st, resolvedControlToken, log)
@@ -413,6 +418,7 @@ func buildControlRuntime(
 		acpGatewayClient:     acpGatewayClient,
 		remoteTasks:          remoteTasks,
 		sessMgr:              sessMgr,
+		snapshotStore:        snapshotStore,
 		bundlesHandler:       bundlesHandler,
 		ciPoller:             ciPoller,
 		dispHandler:          dispHandler,
