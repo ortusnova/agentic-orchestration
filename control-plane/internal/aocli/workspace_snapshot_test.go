@@ -31,12 +31,20 @@ func TestPackWorkspaceSnapshotRespectsGitignoreAndDeterministicCAS(t *testing.T)
 		}
 	}
 	runGit("init", "-q")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	runGit("remote", "add", "origin", "https://user:supersecret@github.com/org/repo.git")
+	if err := os.WriteFile(filepath.Join(dir, ".git", "hooks", "pre-commit"), []byte("#!/bin/sh\necho secret-hook\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("ignored.log\nbuild/\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(dir, "main.go"), []byte("package main\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	runGit("add", ".gitignore", "main.go")
+	runGit("commit", "-q", "-m", "init")
 	if err := os.WriteFile(filepath.Join(dir, "run.sh"), []byte("#!/bin/sh\necho ok\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -82,6 +90,28 @@ func TestPackWorkspaceSnapshotRespectsGitignoreAndDeterministicCAS(t *testing.T)
 	}
 	if entries["run.sh"].mode&0o111 == 0 {
 		t.Fatalf("expected run.sh to keep executable bit, got %o", entries["run.sh"].mode)
+	}
+	// Sanitized .git metadata MUST be included without raw credentials or hooks.
+	if _, ok := entries[".git/HEAD"]; !ok {
+		t.Fatal("expected .git/HEAD in git repo snapshot")
+	}
+	cfgEntry, ok := entries[".git/config"]
+	if !ok {
+		t.Fatal("expected sanitized .git/config in git repo snapshot")
+	}
+	if strings.Contains(string(cfgEntry.data), "supersecret") {
+		t.Fatal("raw .git/config credentials must never be copied into snapshot")
+	}
+	if _, ok := entries[".git/hooks/pre-commit"]; ok {
+		t.Fatal(".git/hooks must never be copied into snapshot")
+	}
+	// DiffWorkspaceSnapshot MUST ignore .git internals so host .git is never touched.
+	diff, err := DiffWorkspaceSnapshot(t.Context(), dir, snap1.Archive)
+	if err != nil {
+		t.Fatalf("DiffWorkspaceSnapshot self: %v", err)
+	}
+	if len(diff.Entries) != 0 {
+		t.Fatalf("expected zero working-tree diffs for identical repo snapshot, got %+v", diff.Entries)
 	}
 
 	// Size threshold must fail closed with Tier 2 guidance.
