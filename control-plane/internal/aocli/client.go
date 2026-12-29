@@ -479,11 +479,19 @@ func (c *ControlPlaneClient) StreamWorkstreamEvents(
 
 // Interactive Sessions & Models
 
+// ForgeRepoSpec declares one opt-in zero-credential GitHub repository grant
+// for an interactive sandbox session (enforced by ao-egress -> nono).
+type ForgeRepoSpec struct {
+	Repository string `json:"repository"`
+	Access     string `json:"access"`
+}
+
 type CreateSessionRequest struct {
 	Profile            string           `json:"profile"`
 	WorkspaceURI       string           `json:"workspace_uri,omitempty"`
 	SeedCheckpointRef  string           `json:"seed_checkpoint_ref,omitempty"`
 	Bindings           []map[string]any `json:"bindings,omitempty"`
+	ForgeRepos         []ForgeRepoSpec  `json:"forge_repos,omitempty"`
 	Model              string           `json:"model,omitempty"`
 	Nested             *bool            `json:"nested,omitempty"`
 	IdleTimeoutSeconds *int             `json:"idle_timeout_seconds,omitempty"`

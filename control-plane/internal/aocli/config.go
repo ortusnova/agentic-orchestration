@@ -25,6 +25,7 @@ type ClientConfigFile struct {
 	Project         string                `yaml:"project,omitempty" json:"project,omitempty"`
 	CredentialsFile string                `yaml:"credentials_file,omitempty" json:"credentials_file,omitempty"`
 	TimeoutSeconds  float64               `yaml:"timeout_seconds,omitempty" json:"timeout_seconds,omitempty"`
+	ForgeAccess     string                `yaml:"forge_access,omitempty" json:"forge_access,omitempty"`
 	Telemetry       TelemetryClientConfig `yaml:"telemetry,omitempty" json:"telemetry"`
 }
 
@@ -87,6 +88,29 @@ func (c ClientConfigFile) EffectiveExecutionMode() string {
 		return m
 	}
 	return "direct"
+}
+
+// NormalizeForgeAccess canonicalizes opt-in sandbox forge egress access to
+// "off", "read", or "write", failing closed on unknown values.
+func NormalizeForgeAccess(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "off", "none", "false", "disabled":
+		return "off", nil
+	case "read", "ro":
+		return "read", nil
+	case "write", "rw":
+		return "write", nil
+	default:
+		return "", fmt.Errorf("invalid forge_access %q (want off, read, or write)", raw)
+	}
+}
+
+func resolveForgeAccess(flagVal string, getenv func(string) string, cfg ClientConfigFile) (string, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	raw := firstNonEmpty(flagVal, getenv("AO_FORGE_ACCESS"), cfg.ForgeAccess)
+	return NormalizeForgeAccess(raw)
 }
 
 // DefaultConfigPath returns the canonical XDG declarative config path for `ao`:

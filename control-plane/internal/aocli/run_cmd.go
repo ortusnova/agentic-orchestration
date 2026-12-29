@@ -37,12 +37,14 @@ func runSandboxPTYCmd(ctx context.Context, cmdLabel, defaultCmd string, args []s
 	g.register(fs)
 
 	var (
-		profile   string
-		model     string
-		dir       string
-		sessionID string
-		noSync    bool
-		keep      bool
+		profile         string
+		model           string
+		dir             string
+		sessionID       string
+		noSync          bool
+		keep            bool
+		forgeAccessFlag string
+		forgeRepoFlags  stringSliceFlag
 	)
 	fs.StringVar(&profile, "profile", "standard", "sandbox session profile (standard, elevated, etc.)")
 	fs.StringVar(&model, "model", "", "default model for the sandbox session")
@@ -50,6 +52,8 @@ func runSandboxPTYCmd(ctx context.Context, cmdLabel, defaultCmd string, args []s
 	fs.StringVar(&sessionID, "session", "", "attach PTY to an existing running session ID instead of creating one")
 	fs.BoolVar(&noSync, "no-sync", false, "skip local workspace snapshot sync (start with empty scratch workspace)")
 	fs.BoolVar(&keep, "keep", false, "keep the sandbox session running after the command exits (default: stop and checkpoint)")
+	fs.StringVar(&forgeAccessFlag, "forge-access", "", "zero-credential GitHub egress mode for auto-detected origin repo (off, read, write; default: config.yml forge_access or off)")
+	fs.Var(&forgeRepoFlags, "forge-repo", "grant zero-credential GitHub egress to owner/repo[:read|write] (repeatable)")
 	fs.Usage = func() {
 		if defaultCmd == "" {
 			_, _ = fmt.Fprintf(opts.Stderr, "Usage: %s [flags] [--] <command> [args...]\n\nRun any interactive harness or command inside an isolated AO sandbox.\n\nFlags:\n", cmdLabel)
@@ -83,6 +87,21 @@ func runSandboxPTYCmd(ctx context.Context, cmdLabel, defaultCmd string, args []s
 		remoteArgs = pos[1:]
 	}
 
+	cfg, _, _, rc := loadClientConfigOrReport(g, opts)
+	if rc != ExitOK {
+		return rc
+	}
+	forgeAccess, err := resolveForgeAccess(forgeAccessFlag, opts.Env, cfg)
+	if err != nil {
+		_, _ = fmt.Fprintf(opts.Stderr, "ao: %v\n", err)
+		return ExitUsage
+	}
+	forgeRepos, err := ParseForgeRepoFlags(forgeRepoFlags, forgeAccess)
+	if err != nil {
+		_, _ = fmt.Fprintf(opts.Stderr, "ao: %v\n", err)
+		return ExitUsage
+	}
+
 	client, _, code := newClientFromFlags(ctx, g, opts)
 	if code != ExitOK {
 		return code
@@ -99,6 +118,7 @@ func runSandboxPTYCmd(ctx context.Context, cmdLabel, defaultCmd string, args []s
 		wsURI := "scratch://shell"
 		var seedRef string
 		var meta map[string]any
+		var originRepo string
 
 		if !noSync {
 			if localDir == "" {
@@ -111,7 +131,22 @@ func runSandboxPTYCmd(ctx context.Context, cmdLabel, defaultCmd string, args []s
 			} else if abs, err := filepath.Abs(localDir); err == nil {
 				localDir = abs
 			}
-			synced, err := client.SyncLocalWorkspaceSnapshot(ctx, localDir)
+			if len(forgeRepos) > 0 {
+				if detected := DetectGitHubOriginRepo(ctx, localDir); detected != "" {
+					originRepo = detected
+				} else {
+					originRepo = forgeRepos[0].Repository
+				}
+			} else if forgeAccess == "read" || forgeAccess == "write" {
+				if detected := DetectGitHubOriginRepo(ctx, localDir); detected != "" {
+					originRepo = detected
+					forgeRepos = append(forgeRepos, ForgeRepoSpec{
+						Repository: detected,
+						Access:     forgeAccess,
+					})
+				}
+			}
+			synced, err := client.SyncLocalWorkspaceSnapshotWithOrigin(ctx, localDir, originRepo)
 			if err != nil {
 				_, _ = fmt.Fprintf(opts.Stderr, "ao: workspace snapshot sync failed: %v\n", err)
 				return ExitError
@@ -133,8 +168,16 @@ func runSandboxPTYCmd(ctx context.Context, cmdLabel, defaultCmd string, args []s
 			Profile:           profile,
 			WorkspaceURI:      wsURI,
 			SeedCheckpointRef: seedRef,
+			ForgeRepos:        forgeRepos,
 			Model:             strings.TrimSpace(model),
 			Metadata:          meta,
+		}
+		if len(forgeRepos) > 0 {
+			parts := make([]string, 0, len(forgeRepos))
+			for _, fr := range forgeRepos {
+				parts = append(parts, fr.Repository+":"+fr.Access)
+			}
+			_, _ = fmt.Fprintf(opts.Stderr, "ao: zero-credential forge egress enabled (%s via ao-egress -> nono)\n", strings.Join(parts, ", "))
 		}
 		created, err := client.CreateSession(ctx, req)
 		if err != nil {

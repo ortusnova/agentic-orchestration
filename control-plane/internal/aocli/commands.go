@@ -1834,8 +1834,14 @@ func runACPProxyCmd(ctx context.Context, args []string, g *globalFlags, opts Opt
 	fs := flag.NewFlagSet("ao acp-proxy", flag.ContinueOnError)
 	fs.SetOutput(opts.Stderr)
 	g.register(fs)
-	var wsURLFlag string
+	var (
+		wsURLFlag       string
+		forgeAccessFlag string
+		forgeRepoFlags  stringSliceFlag
+	)
 	fs.StringVar(&wsURLFlag, "ws-url", "", "explicit ws(s)://.../api/v1/acp URL (default: derived from --url)")
+	fs.StringVar(&forgeAccessFlag, "forge-access", "", "zero-credential GitHub egress mode for auto-detected origin repo (off, read, write; default: config.yml forge_access or off)")
+	fs.Var(&forgeRepoFlags, "forge-repo", "grant zero-credential GitHub egress to owner/repo[:read|write] (repeatable)")
 	if err := parseFlagsInterspersed(fs, args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fs.Usage()
@@ -1880,6 +1886,17 @@ func runACPProxyCmd(ctx context.Context, args []string, g *globalFlags, opts Opt
 		hdrs.Add("Cookie", "workbench_session="+cookie)
 	}
 
+	forgeAccess, err := resolveForgeAccess(forgeAccessFlag, opts.Env, cfg)
+	if err != nil {
+		_, _ = fmt.Fprintf(opts.Stderr, "ao: %v\n", err)
+		return ExitUsage
+	}
+	explicitForgeRepos, err := ParseForgeRepoFlags(forgeRepoFlags, forgeAccess)
+	if err != nil {
+		_, _ = fmt.Fprintf(opts.Stderr, "ao: %v\n", err)
+		return ExitUsage
+	}
+
 	var frameTransformer func(ctx context.Context, line string) (string, error)
 	if httpBase := deriveHTTPBaseURL(resolveBaseURLWithConfig(g, opts.Env, cfg), wsURL); httpBase != "" {
 		if snapClient, cerr := NewControlPlaneClient(ClientConfig{
@@ -1889,7 +1906,7 @@ func runACPProxyCmd(ctx context.Context, args []string, g *globalFlags, opts Opt
 			Headers: extraHeaders,
 			Timeout: max(resolveTimeoutWithConfig(g, cfg), 60*time.Second),
 		}); cerr == nil {
-			frameTransformer = newACPProxyLocalWorkspaceTransformer(snapClient)
+			frameTransformer = newACPProxyLocalWorkspaceTransformerWithForge(snapClient, forgeAccess, explicitForgeRepos)
 		}
 	}
 

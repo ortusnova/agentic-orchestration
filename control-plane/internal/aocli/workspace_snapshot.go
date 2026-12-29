@@ -235,12 +235,115 @@ func collectSanitizedGitFiles(absDir string) ([]string, bool) {
 	return out, true
 }
 
+// ParseGitHubRepoURL extracts "owner/repo" from a GitHub HTTPS or SSH remote
+// URL (ignoring any embedded userinfo credentials). Returns "" for non-GitHub URLs.
+func ParseGitHubRepoURL(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	var pathPart string
+	switch {
+	case strings.HasPrefix(s, "git@github.com:"):
+		pathPart = strings.TrimPrefix(s, "git@github.com:")
+	case strings.HasPrefix(s, "ssh://"):
+		u, err := url.Parse(s)
+		if err != nil || !strings.EqualFold(u.Hostname(), "github.com") {
+			return ""
+		}
+		pathPart = strings.TrimPrefix(u.Path, "/")
+	case strings.HasPrefix(s, "https://"), strings.HasPrefix(s, "http://"):
+		u, err := url.Parse(s)
+		if err != nil || !strings.EqualFold(u.Hostname(), "github.com") {
+			return ""
+		}
+		pathPart = strings.TrimPrefix(u.Path, "/")
+	default:
+		return ""
+	}
+	pathPart = strings.TrimSuffix(strings.Trim(pathPart, "/"), ".git")
+	owner, repo, ok := strings.Cut(pathPart, "/")
+	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") || strings.Contains(pathPart, "..") {
+		return ""
+	}
+	return owner + "/" + repo
+}
+
+// DetectGitHubOriginRepo inspects `git -C dir remote get-url origin` and returns
+// canonical "owner/repo" if origin points to github.com, or "" otherwise.
+func DetectGitHubOriginRepo(ctx context.Context, dir string) string {
+	absDir, err := filepath.Abs(strings.TrimSpace(dir))
+	if err != nil {
+		return ""
+	}
+	cmd := exec.CommandContext(ctx, "git", "-C", absDir, "remote", "get-url", "origin") // #nosec G204 -- fixed git binary with '--' safe dir
+	out, err := cmd.Output()
+	if err != nil {
+		return ""
+	}
+	return ParseGitHubRepoURL(string(out))
+}
+
+func buildSanitizedGitConfig(originGitHubRepo string) string {
+	repo := strings.TrimSpace(originGitHubRepo)
+	if repo == "" {
+		return sanitizedGitConfig
+	}
+	return sanitizedGitConfig + fmt.Sprintf("[remote \"origin\"]\n\turl = https://github.com/%s.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n", repo)
+}
+
+// ParseForgeRepoFlags parses repeatable "--forge-repo owner/repo[:read|write]"
+// flags, applying defaultAccess ("read" or "write") when the suffix is omitted.
+func ParseForgeRepoFlags(rawFlags []string, defaultAccess string) ([]ForgeRepoSpec, error) {
+	if len(rawFlags) == 0 {
+		return nil, nil
+	}
+	defAcc := strings.ToLower(strings.TrimSpace(defaultAccess))
+	if defAcc != "read" && defAcc != "write" {
+		defAcc = "read"
+	}
+	out := make([]ForgeRepoSpec, 0, len(rawFlags))
+	for _, item := range rawFlags {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" {
+			continue
+		}
+		repoPart, accPart, hasColon := strings.Cut(trimmed, ":")
+		acc := defAcc
+		if hasColon {
+			norm, err := NormalizeForgeAccess(accPart)
+			if err != nil || norm == "off" {
+				return nil, fmt.Errorf("invalid forge repo access in %q (want owner/repo:read or owner/repo:write)", item)
+			}
+			acc = norm
+		}
+		repoPart = strings.TrimSuffix(strings.TrimSpace(repoPart), ".git")
+		owner, name, ok := strings.Cut(repoPart, "/")
+		if !ok || owner == "" || name == "" || strings.Contains(name, "/") || strings.Contains(repoPart, "..") {
+			return nil, fmt.Errorf("invalid forge repository %q (want owner/repo[:read|write])", item)
+		}
+		out = append(out, ForgeRepoSpec{
+			Repository: owner + "/" + name,
+			Access:     acc,
+		})
+	}
+	return out, nil
+}
+
 // PackWorkspaceSnapshot creates a deterministic, content-addressed .tar.gz
 // snapshot of dir (strictly read-only on the host), enforcing remote size
 // thresholds fail-closed. For Git repositories, a sanitized .git directory
 // (without raw .git/config credentials or hooks) is included so git status,
 // branch, log, and diff work natively inside the sandbox.
 func PackWorkspaceSnapshot(ctx context.Context, dir string, maxUncompressedBytes, maxCompressedBytes int64) (*PackedWorkspaceSnapshot, error) {
+	return PackWorkspaceSnapshotWithOrigin(ctx, dir, maxUncompressedBytes, maxCompressedBytes, "")
+}
+
+// PackWorkspaceSnapshotWithOrigin behaves like PackWorkspaceSnapshot and, when
+// originGitHubRepo is a non-empty "owner/repo", adds a clean credential-free
+// HTTPS `remote "origin"` entry to the sanitized .git/config so sandboxed git
+// commands can fetch/push through ao-egress -> nono.
+func PackWorkspaceSnapshotWithOrigin(ctx context.Context, dir string, maxUncompressedBytes, maxCompressedBytes int64, originGitHubRepo string) (*PackedWorkspaceSnapshot, error) {
 	if maxUncompressedBytes <= 0 {
 		maxUncompressedBytes = DefaultMaxSnapshotUncompressedBytes
 	}
@@ -282,7 +385,7 @@ func PackWorkspaceSnapshot(ctx context.Context, dir string, maxUncompressedBytes
 	var uncompressed int64
 	zeroTime := time.Unix(0, 0).UTC()
 	if hasGitDir {
-		cfgBytes := []byte(sanitizedGitConfig)
+		cfgBytes := []byte(buildSanitizedGitConfig(originGitHubRepo))
 		uncompressed += int64(len(cfgBytes))
 		if err := tw.WriteHeader(&tar.Header{
 			Name:     ".git/config",
@@ -474,7 +577,14 @@ func (c *ControlPlaneClient) DownloadWorkspaceSnapshot(ctx context.Context, ref 
 // SyncLocalWorkspaceSnapshot packs dir (Host-RO), checks CAS HEAD deduplication,
 // and uploads only on cache miss.
 func (c *ControlPlaneClient) SyncLocalWorkspaceSnapshot(ctx context.Context, dir string) (*SyncedWorkspaceSnapshot, error) {
-	packed, err := PackWorkspaceSnapshot(ctx, dir, DefaultMaxSnapshotUncompressedBytes, DefaultMaxSnapshotCompressedBytes)
+	return c.SyncLocalWorkspaceSnapshotWithOrigin(ctx, dir, "")
+}
+
+// SyncLocalWorkspaceSnapshotWithOrigin packs dir (optionally including a clean
+// credential-free GitHub HTTPS origin remote in .git/config), checks CAS HEAD
+// deduplication, and uploads only on cache miss.
+func (c *ControlPlaneClient) SyncLocalWorkspaceSnapshotWithOrigin(ctx context.Context, dir, originGitHubRepo string) (*SyncedWorkspaceSnapshot, error) {
+	packed, err := PackWorkspaceSnapshotWithOrigin(ctx, dir, DefaultMaxSnapshotUncompressedBytes, DefaultMaxSnapshotCompressedBytes, originGitHubRepo)
 	if err != nil {
 		return nil, err
 	}
