@@ -177,6 +177,11 @@ type Mount struct {
 	Host     string
 	Guest    string
 	ReadOnly bool
+	// CopyOnWrite mounts Host strictly read-only at the hypervisor/virtiofs
+	// layer and overlays a writable guest-local upperdir at Guest (O(1) mount
+	// for multi-GiB trees on Tier 2 client-local smolvm workers; never mutates
+	// Host). Ignored when ReadOnly is true.
+	CopyOnWrite bool
 }
 
 // RepoMount declares one sibling repository mounted strictly inside

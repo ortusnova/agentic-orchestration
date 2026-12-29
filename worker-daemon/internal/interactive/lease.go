@@ -21,10 +21,11 @@ import (
 // WorkspaceMount describes one materialized workspace binding mounted into the
 // leased interactive sandbox.
 type WorkspaceMount struct {
-	URI       string
-	LocalDir  string
-	MountPath string
-	ReadOnly  bool
+	URI         string
+	LocalDir    string
+	MountPath   string
+	ReadOnly    bool
+	CopyOnWrite bool
 }
 
 // SandboxSpec describes the sandbox a SandboxLeaser should allocate for an
@@ -441,10 +442,11 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 			}
 		}
 		mounts[i] = WorkspaceMount{
-			URI:       ws.Binding.URI,
-			LocalDir:  ws.LocalDir,
-			MountPath: mountPath,
-			ReadOnly:  ws.ReadOnly,
+			URI:         ws.Binding.URI,
+			LocalDir:    ws.LocalDir,
+			MountPath:   mountPath,
+			ReadOnly:    ws.ReadOnly,
+			CopyOnWrite: ws.CopyOnWrite,
 		}
 	}
 	backend := TargetBackend(req.Nested)
