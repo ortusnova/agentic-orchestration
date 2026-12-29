@@ -288,14 +288,22 @@ func clampPTYDim(raw string, def, maxVal uint16) uint16 {
 // inside the sandbox PTY. It strips supervisor/control-plane callback tokens
 // while pre-wiring OpenAI/Anthropic base URLs to the tenant's ao-egress proxy
 // (which still enforces session-scoped auth and zero-credential secret injection).
-func ptyChildEnv() []string {
+func ptyChildEnv(forgeProxyURL string) []string {
 	stripped := map[string]struct{}{
 		"AO_SESSION_TOKEN":     {},
 		"AO_CONTROL_TOKEN":     {},
 		"AO_OTLP_BEARER_TOKEN": {},
 	}
+	if strings.TrimSpace(forgeProxyURL) != "" {
+		stripped["HTTP_PROXY"] = struct{}{}
+		stripped["HTTPS_PROXY"] = struct{}{}
+		stripped["http_proxy"] = struct{}{}
+		stripped["https_proxy"] = struct{}{}
+		stripped["GH_TOKEN"] = struct{}{}
+		stripped["GITHUB_TOKEN"] = struct{}{}
+	}
 	env := os.Environ()
-	out := make([]string, 0, len(env)+6)
+	out := make([]string, 0, len(env)+12)
 	hasTerm := false
 	var egressURL, egressToken string
 
@@ -319,6 +327,19 @@ func ptyChildEnv() []string {
 	}
 	if !hasTerm {
 		out = append(out, "TERM=xterm-256color")
+	}
+	if fp := strings.TrimSpace(forgeProxyURL); fp != "" {
+		// Placeholder GH_TOKEN lets `gh` CLI issue HTTPS requests without
+		// complaining about missing local auth; unmodified nono replaces the
+		// Authorization header with the real GitHub token outside the sandbox.
+		out = append(out,
+			"HTTP_PROXY="+fp,
+			"HTTPS_PROXY="+fp,
+			"http_proxy="+fp,
+			"https_proxy="+fp,
+			"GH_TOKEN=ao-egress-injected",
+			"GIT_TERMINAL_PROMPT=0",
+		)
 	}
 	if egressURL != "" {
 		llmBase := strings.TrimRight(egressURL, "/")
@@ -394,7 +415,7 @@ func (h *HTTP) pty(w http.ResponseWriter, r *http.Request) {
 	defer cmdCancel()
 	cmd := exec.CommandContext(cmdCtx, cmdName, cmdArgs...) // #nosec G204,G702 -- authenticated sandbox operator spawning interactive shell/harness inside isolated sandbox
 	cmd.Dir = workdir
-	cmd.Env = ptyChildEnv()
+	cmd.Env = ptyChildEnv(h.cfg.ForgeProxyURL)
 
 	if err := startPTYCommand(cmd, slave); err != nil {
 		_ = slave.Close()
