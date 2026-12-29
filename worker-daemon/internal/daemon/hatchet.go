@@ -1685,6 +1685,15 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 		workspace.NewGitProvider(gitCfg),
 		workspace.NewScratchProvider(workspace.ScratchProviderConfig{Checkpoints: ckptStore}),
 	}
+	if cfg.Backend == config.BackendSmolvm && cfg.LocalCoW != nil && len(cfg.LocalCoW.AllowedRoots) > 0 {
+		providers = append(providers, workspace.NewLocalCoWProvider(workspace.LocalCoWProviderConfig{
+			AllowedRoots: cfg.LocalCoW.AllowedRoots,
+		}))
+		log.Info("enabled Tier 2 local:// Copy-on-Write workspace provider",
+			slog.String("local_cow_host", cfg.LocalCoW.HostID),
+			slog.Int("allowed_roots", len(cfg.LocalCoW.AllowedRoots)),
+		)
+	}
 	if strings.TrimSpace(webdavBase) != "" {
 		webdavTokenSource := workspace.TokenFunc(func(ctx context.Context, spec workspace.FilesSpec, mode workspace.Mode) (secret.Secret, error) {
 			meta := workspace.BindingMetaFromContext(ctx)
