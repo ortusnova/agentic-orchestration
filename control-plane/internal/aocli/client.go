@@ -15,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
 	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
@@ -96,6 +95,12 @@ type ControlPlaneClient struct {
 	streamClient *http.Client
 }
 
+var errRedirectBlocked = errors.New("aocli: HTTP redirects are not allowed")
+
+func rejectRedirect(_ *http.Request, _ []*http.Request) error {
+	return errRedirectBlocked
+}
+
 // NewControlPlaneClient validates cfg and creates a thin control-plane client.
 func NewControlPlaneClient(cfg ClientConfig) (*ControlPlaneClient, error) {
 	cleanURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
@@ -114,7 +119,7 @@ func NewControlPlaneClient(cfg ClientConfig) (*ControlPlaneClient, error) {
 				TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
 				ResponseHeaderTimeout: timeout,
 			},
-			CheckRedirect: httpx.RejectRedirect,
+			CheckRedirect: rejectRedirect,
 		}
 	}
 	sc := cfg.StreamClient
@@ -128,7 +133,7 @@ func NewControlPlaneClient(cfg ClientConfig) (*ControlPlaneClient, error) {
 		}
 		sc = &http.Client{
 			Transport:     tr,
-			CheckRedirect: httpx.RejectRedirect,
+			CheckRedirect: rejectRedirect,
 		}
 	}
 	tok := strings.TrimSpace(cfg.Token.Expose())
