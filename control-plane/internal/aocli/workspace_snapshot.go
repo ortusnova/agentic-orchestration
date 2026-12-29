@@ -183,9 +183,63 @@ func isGitWorkTree(ctx context.Context, absDir string) bool {
 	return err == nil && strings.TrimSpace(string(out)) == "true"
 }
 
+const sanitizedGitConfig = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n\tlogallrefupdates = false\n"
+
+// collectSanitizedGitFiles returns relative POSIX paths (under ".git/...")
+// safe to include in a Tier 1 snapshot so git status/branch/diff/log work
+// inside the sandbox without leaking .git/config credentials or .git/hooks.
+func collectSanitizedGitFiles(absDir string) ([]string, bool) {
+	gitDir := filepath.Join(absDir, ".git")
+	info, err := os.Lstat(gitDir)
+	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return nil, false
+	}
+	var out []string
+	// Safe top-level metadata files (never raw config, hooks, or credential files).
+	for _, name := range []string{"HEAD", "packed-refs", "index", "shallow", "commondir"} {
+		full := filepath.Join(gitDir, name)
+		fi, serr := os.Lstat(full)
+		if serr == nil && fi.Mode().IsRegular() && fi.Mode()&os.ModeSymlink == 0 {
+			out = append(out, ".git/"+name)
+		}
+	}
+	// Safe subdirectories (refs, objects, info/exclude).
+	for _, sub := range []string{"refs", "objects", "info"} {
+		subDir := filepath.Join(gitDir, sub)
+		if fi, serr := os.Lstat(subDir); serr != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		_ = filepath.WalkDir(subDir, func(p string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.Type()&os.ModeSymlink != 0 || d.IsDir() {
+				return nil
+			}
+			fi, ierr := d.Info()
+			if ierr != nil {
+				return ierr
+			}
+			if !fi.Mode().IsRegular() {
+				return nil
+			}
+			rel, rerr := filepath.Rel(absDir, p)
+			if rerr != nil {
+				return rerr
+			}
+			out = append(out, filepath.ToSlash(rel))
+			return nil
+		})
+	}
+	slices.Sort(out)
+	return out, true
+}
+
 // PackWorkspaceSnapshot creates a deterministic, content-addressed .tar.gz
 // snapshot of dir (strictly read-only on the host), enforcing remote size
-// thresholds fail-closed.
+// thresholds fail-closed. For Git repositories, a sanitized .git directory
+// (without raw .git/config credentials or hooks) is included so git status,
+// branch, log, and diff work natively inside the sandbox.
 func PackWorkspaceSnapshot(ctx context.Context, dir string, maxUncompressedBytes, maxCompressedBytes int64) (*PackedWorkspaceSnapshot, error) {
 	if maxUncompressedBytes <= 0 {
 		maxUncompressedBytes = DefaultMaxSnapshotUncompressedBytes
@@ -209,6 +263,11 @@ func PackWorkspaceSnapshot(ctx context.Context, dir string, maxUncompressedBytes
 	if err != nil {
 		return nil, fmt.Errorf("scan workspace %q: %w", absDir, err)
 	}
+	gitFiles, hasGitDir := collectSanitizedGitFiles(absDir)
+	allFiles := make([]string, 0, len(files)+len(gitFiles))
+	allFiles = append(allFiles, files...)
+	allFiles = append(allFiles, gitFiles...)
+	slices.Sort(allFiles)
 
 	var buf bytes.Buffer
 	gw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
@@ -222,7 +281,23 @@ func PackWorkspaceSnapshot(ctx context.Context, dir string, maxUncompressedBytes
 
 	var uncompressed int64
 	zeroTime := time.Unix(0, 0).UTC()
-	for _, rel := range files {
+	if hasGitDir {
+		cfgBytes := []byte(sanitizedGitConfig)
+		uncompressed += int64(len(cfgBytes))
+		if err := tw.WriteHeader(&tar.Header{
+			Name:     ".git/config",
+			Mode:     0o600,
+			Size:     int64(len(cfgBytes)),
+			Typeflag: tar.TypeReg,
+			ModTime:  zeroTime,
+		}); err != nil {
+			return nil, fmt.Errorf("write sanitized .git/config header: %w", err)
+		}
+		if _, err := tw.Write(cfgBytes); err != nil {
+			return nil, fmt.Errorf("write sanitized .git/config: %w", err)
+		}
+	}
+	for _, rel := range allFiles {
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
@@ -547,6 +622,10 @@ func DiffWorkspaceSnapshot(ctx context.Context, hostDir string, snapshotTarGz []
 
 	diff := &WorkspaceDiff{HostDir: absDir}
 	for _, rel := range allPaths {
+		// Never diff or overwrite host .git internals when applying sandbox edits.
+		if rel == ".git" || strings.HasPrefix(rel, ".git/") {
+			continue
+		}
 		sbEntry, inSandbox := sandboxFiles[rel]
 		_, inHost := hostSet[rel]
 		switch {
