@@ -2070,6 +2070,29 @@ cmd_up() {
   cmd_status
 }
 
+rebootstrap_hatchet_and_dependents() {
+  ensure_hatchet_keysets
+  if ! kube -n ao-dev get secret hatchet-client-secret >/dev/null 2>&1 \
+    || ! kube -n agent-sandboxes get secret hatchet-client-secret >/dev/null 2>&1; then
+    log "[2/5] Hatchet bootstrap: verifying PostgreSQL"
+    wait_rollout ao-dev deployment/postgres
+  fi
+  ensure_hatchet_seed_and_token
+  kube -n ao-dev rollout restart statefulset/hatchet-engine deployment/hatchet-api deployment/ao-control deployment/org-context >/dev/null
+  kube -n agent-sandboxes rollout restart deployment/worker-daemon >/dev/null
+  wait_rollout ao-dev statefulset/hatchet-engine
+  wait_rollout ao-dev deployment/hatchet-api
+  wait_rollout ao-dev deployment/ao-control
+  wait_rollout ao-dev deployment/org-context
+  wait_rollout agent-sandboxes deployment/worker-daemon
+}
+
+hatchet_secrets_ready() {
+  kube -n ao-dev get secret hatchet-secrets >/dev/null 2>&1 \
+    && kube -n ao-dev get secret hatchet-client-secret >/dev/null 2>&1 \
+    && kube -n agent-sandboxes get secret hatchet-client-secret >/dev/null 2>&1
+}
+
 cmd_setup() {
   if ! is_interactive; then
     die "'setup' requires an interactive terminal"
@@ -2079,8 +2102,9 @@ cmd_setup() {
   if command -v kubectl >/dev/null 2>&1 && command -v kind >/dev/null 2>&1; then
     detect_engine
     if cluster_exists && kube cluster-info >/dev/null 2>&1; then
-      ensure_hatchet_keysets
-      ensure_hatchet_seed_and_token
+      if ! hatchet_secrets_ready; then
+        rebootstrap_hatchet_and_dependents
+      fi
       apply_dex_dev_user 0
       seed_dev_org_state
       if [[ ! -x "$REPO_ROOT/control-plane/bin/ao" ]]; then
@@ -2143,8 +2167,12 @@ cmd_reload() {
       build_ao_cli
       build_image ao-control
       load_image ao-control
-      kube -n ao-dev rollout restart deployment/ao-control >/dev/null
-      wait_rollout ao-dev deployment/ao-control
+      if ! hatchet_secrets_ready; then
+        rebootstrap_hatchet_and_dependents
+      else
+        kube -n ao-dev rollout restart deployment/ao-control >/dev/null
+        wait_rollout ao-dev deployment/ao-control
+      fi
       ;;
     ao-egress)
       build_image ao-control
@@ -2161,8 +2189,12 @@ cmd_reload() {
     worker-daemon)
       build_image worker-daemon
       load_image worker-daemon
-      kube -n agent-sandboxes rollout restart deployment/worker-daemon >/dev/null
-      wait_rollout agent-sandboxes deployment/worker-daemon
+      if ! hatchet_secrets_ready; then
+        rebootstrap_hatchet_and_dependents
+      else
+        kube -n agent-sandboxes rollout restart deployment/worker-daemon >/dev/null
+        wait_rollout agent-sandboxes deployment/worker-daemon
+      fi
       ;;
     ao-sandbox)
       build_image ao-sandbox
@@ -2302,8 +2334,7 @@ cmd_reset() {
       wait_rollout ao-dev deployment/postgres
       wait_rollout ao-dev deployment/openbao
       wait_rollout ao-dev deployment/dex
-      kube -n ao-dev rollout restart deployment/ao-control deployment/org-context >/dev/null
-      wait_rollout ao-dev deployment/ao-control
+      rebootstrap_hatchet_and_dependents
       log "Database and vault reset complete (kind cluster and loaded images preserved)"
     fi
   fi
@@ -2328,7 +2359,7 @@ cmd_reset() {
   fi
 
   if ((want_config == 1 || want_db == 1)); then
-    log "Reset complete. Run 'make dev-up' to re-bootstrap and onboard cleanly."
+    log "Reset complete. Run 'make dev-setup' (or 'make dev-up') to onboard cleanly."
   fi
 }
 
