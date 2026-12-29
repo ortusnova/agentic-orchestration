@@ -131,6 +131,11 @@ func (m *InteractiveSessionManager) Create(ctx context.Context, principal domain
 	primaryURI := validated.Bindings[0].URI
 	placement := BuildLeasePlacement(m.deployEnv, m.catalog, validated, req.Packs, req.WarmBaselines, "")
 
+	forgeRepos, ferr := normalizeForgeRepoSpecs(req.ForgeRepos)
+	if ferr != nil {
+		return CreateSessionResponse{}, newSessionError(http.StatusBadRequest, "invalid_forge_repos", ferr.Error())
+	}
+
 	leaseSpec := LeaseSpec{
 		SessionID:           sid,
 		Principal:           principal.CanonicalID(),
@@ -140,6 +145,7 @@ func (m *InteractiveSessionManager) Create(ctx context.Context, principal domain
 		Nested:              placement.Nested,
 		WorkspaceURI:        primaryURI,
 		Bindings:            validated.Bindings,
+		ForgeRepos:          forgeRepos,
 		Model:               effModel,
 		CapabilityGrantID:   capGrant.GrantID,
 		IdleTimeoutSeconds:  effIdle,
@@ -151,11 +157,14 @@ func (m *InteractiveSessionManager) Create(ctx context.Context, principal domain
 	grantSummary := buildCapabilityGrantSummary(capGrant, validated)
 	bindingsMaps := validatedBindingsToMaps(validated.Bindings)
 
-	meta := make(map[string]any, len(req.Metadata)+4)
+	meta := make(map[string]any, len(req.Metadata)+5)
 	maps.Copy(meta, req.Metadata)
 	meta["session_mode"] = string(effMode)
 	if wsID != "" {
 		meta["workstream_id"] = wsID
+	}
+	if len(forgeRepos) > 0 {
+		meta["forge_repos"] = forgeRepos
 	}
 	if len(placement.Packs) > 0 {
 		meta["packs"] = placement.Packs

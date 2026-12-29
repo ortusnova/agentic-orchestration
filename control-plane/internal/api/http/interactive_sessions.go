@@ -168,6 +168,13 @@ type InteractiveSessionConfig struct {
 	SnapshotStore       WorkspaceSnapshotStore
 }
 
+// ForgeRepoSpec declares one opt-in zero-credential GitHub repository grant
+// (enforced by ao-egress -> nono) for an interactive sandbox session.
+type ForgeRepoSpec struct {
+	Repository string `json:"repository"`
+	Access     string `json:"access"`
+}
+
 // CreateSessionRequest is the wire payload for POST /api/v1/sessions.
 type CreateSessionRequest struct {
 	Mode               domain.SessionMode           `json:"mode,omitempty"`
@@ -176,6 +183,7 @@ type CreateSessionRequest struct {
 	WorkspaceURI       string                       `json:"workspace_uri"`
 	SeedCheckpointRef  string                       `json:"seed_checkpoint_ref,omitempty"`
 	Bindings           []filespolicy.BindingRequest `json:"bindings"`
+	ForgeRepos         []ForgeRepoSpec              `json:"forge_repos,omitempty"`
 	Model              string                       `json:"model"`
 	Provider           string                       `json:"provider"`
 	Nested             *bool                        `json:"nested"`

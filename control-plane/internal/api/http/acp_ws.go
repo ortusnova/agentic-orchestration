@@ -293,6 +293,7 @@ func (c *acpWSClient) handleSessionNew(reqID any, hasID bool, params map[string]
 		WorkspaceURI:      wsURI,
 		SeedCheckpointRef: firstNonEmpty(asString(params["seedCheckpointRef"]), asString(params["seed_checkpoint_ref"])),
 		Bindings:          parseRPCBindings(params["bindings"]),
+		ForgeRepos:        parseRPCForgeRepos(params["forgeRepos"], params["forge_repos"]),
 		Model:             asString(params["model"]),
 		RequestedScopes:   extractStringSlice(params, "requestedScopes"),
 		Packs:             extractStringSlice(params, "packs"),
@@ -959,6 +960,65 @@ func parseRPCBindings(raw any) []filespolicy.BindingRequest {
 		out = append(out, br)
 	}
 	return out
+}
+
+func parseRPCForgeRepos(primary, fallback any) []ForgeRepoSpec {
+	raw := primary
+	if raw == nil {
+		raw = fallback
+	}
+	arr, ok := raw.([]any)
+	if !ok || len(arr) == 0 {
+		return nil
+	}
+	out := make([]ForgeRepoSpec, 0, len(arr))
+	for _, item := range arr {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		repo := strings.TrimSpace(asString(m["repository"]))
+		access := strings.TrimSpace(asString(m["access"]))
+		if repo != "" {
+			out = append(out, ForgeRepoSpec{Repository: repo, Access: access})
+		}
+	}
+	return out
+}
+
+func normalizeForgeRepoSpecs(specs []ForgeRepoSpec) ([]ForgeRepoSpec, error) {
+	if len(specs) == 0 {
+		return nil, nil
+	}
+	if len(specs) > 16 {
+		return nil, errors.New("forge_repos exceeds maximum of 16 repositories")
+	}
+	seen := make(map[string]struct{}, len(specs))
+	out := make([]ForgeRepoSpec, 0, len(specs))
+	for _, s := range specs {
+		repo := strings.TrimSpace(s.Repository)
+		owner, name, ok := strings.Cut(repo, "/")
+		if !ok || owner == "" || name == "" || strings.Contains(name, "/") || strings.Contains(repo, "..") || !isSafePathSegment(owner) || !isSafePathSegment(name) || strings.HasSuffix(strings.ToLower(name), ".git") {
+			return nil, fmt.Errorf("invalid forge repository %q (want owner/repo)", s.Repository)
+		}
+		access := strings.ToLower(strings.TrimSpace(s.Access))
+		if access == "" {
+			access = "read"
+		}
+		if access != "read" && access != "write" {
+			return nil, fmt.Errorf("invalid forge access %q for %s (want read or write)", s.Access, repo)
+		}
+		key := strings.ToLower(owner + "/" + name)
+		if _, dup := seen[key]; dup {
+			return nil, fmt.Errorf("duplicate forge repository %q", repo)
+		}
+		seen[key] = struct{}{}
+		out = append(out, ForgeRepoSpec{
+			Repository: owner + "/" + name,
+			Access:     access,
+		})
+	}
+	return out, nil
 }
 
 func parseRPCToolRequests(params map[string]any) []map[string]any {
