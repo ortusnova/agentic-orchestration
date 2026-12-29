@@ -232,7 +232,10 @@ type ACPBrokerConfig struct {
 	BearerToken     secret.Secret
 	TokenFunc       func(ctx context.Context) (string, error)
 	ViewerTokenFile string
-	Log             *slog.Logger
+	// ReadyProbe optionally verifies the launched acp-broker HTTP endpoint is
+	// accepting connections before Start returns (e.g. TCP dial to podIP:port).
+	ReadyProbe func(ctx context.Context, addr string) error
+	Log        *slog.Logger
 }
 
 // ACPBrokerStarter launches acp-broker in human-first interactive mode inside
@@ -327,9 +330,6 @@ func (s *ACPBrokerStarter) Start(ctx context.Context, spec BrokerSpec) (BrokerHa
 	default:
 		brokerURL = "http://" + listenAddr
 	}
-	if spec.ResumedFrom != "" {
-		argv = append(argv, "-resume-session", spec.SessionID)
-	}
 	argv = append(argv, "--")
 	argv = append(argv, s.cfg.AgentCommand...)
 
@@ -394,6 +394,12 @@ func (s *ACPBrokerStarter) Start(ctx context.Context, spec BrokerSpec) (BrokerHa
 
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	done := make(chan struct{})
+	var (
+		exitMu     sync.Mutex
+		exitCode   int
+		exitErr    error
+		exitStderr string
+	)
 	go func() {
 		defer close(done)
 		stderr := &boundedBuffer{limit: 4096}
@@ -404,6 +410,12 @@ func (s *ACPBrokerStarter) Start(ctx context.Context, spec BrokerSpec) (BrokerHa
 			Stdin:   execStdin,
 			Stderr:  stderr,
 		})
+		msg := strings.TrimSpace(stderr.String())
+		exitMu.Lock()
+		exitCode = code
+		exitErr = err
+		exitStderr = msg
+		exitMu.Unlock()
 		if runCtx.Err() == nil && (err != nil || code != 0) {
 			attrs := []any{
 				slog.String("session_id", spec.SessionID),
@@ -413,12 +425,30 @@ func (s *ACPBrokerStarter) Start(ctx context.Context, spec BrokerSpec) (BrokerHa
 			if err != nil {
 				attrs = append(attrs, slog.String("error", err.Error()))
 			}
-			if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			if msg != "" {
 				attrs = append(attrs, slog.String("stderr", msg))
 			}
 			s.cfg.Log.Warn("interactive acp-broker exited", attrs...)
 		}
 	}()
+
+	if podIP != "" && s.cfg.ReadyProbe != nil {
+		targetAddr := net.JoinHostPort(podIP, listenPort)
+		if err := waitForBrokerReady(ctx, targetAddr, 5*time.Second, done, s.cfg.ReadyProbe); err != nil {
+			cancel()
+			<-done
+			exitMu.Lock()
+			code, errVal, msg := exitCode, exitErr, exitStderr
+			exitMu.Unlock()
+			if msg != "" {
+				return BrokerHandle{}, fmt.Errorf("interactive: acp-broker failed to start (exit=%d): %s", code, msg)
+			}
+			if errVal != nil {
+				return BrokerHandle{}, fmt.Errorf("interactive: acp-broker failed to start: %w", errVal)
+			}
+			return BrokerHandle{}, fmt.Errorf("interactive: acp-broker at %s did not become ready: %w", brokerURL, err)
+		}
+	}
 
 	return BrokerHandle{
 		URL:         brokerURL,
@@ -433,6 +463,58 @@ func (s *ACPBrokerStarter) Start(ctx context.Context, spec BrokerSpec) (BrokerHa
 			}
 		},
 	}, nil
+}
+
+// DefaultTCPReadyProbe checks that addr is accepting TCP connections.
+func DefaultTCPReadyProbe(ctx context.Context, addr string) error {
+	var d net.Dialer
+	d.Timeout = 250 * time.Millisecond
+	conn, err := d.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		return err
+	}
+	_ = conn.Close()
+	return nil
+}
+
+func waitForBrokerReady(ctx context.Context, addr string, timeout time.Duration, done <-chan struct{}, probe func(context.Context, string) error) error {
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+
+	var lastErr error
+	for {
+		select {
+		case <-done:
+			return errors.New("process exited before listening")
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			if lastErr != nil {
+				return lastErr
+			}
+			return errors.New("timed out waiting for broker port")
+		default:
+		}
+		if err := probe(ctx, addr); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		select {
+		case <-done:
+			return errors.New("process exited before listening")
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			if lastErr != nil {
+				return lastErr
+			}
+			return errors.New("timed out waiting for broker port")
+		case <-ticker.C:
+		}
+	}
 }
 
 type sessionCallbackMeta struct {

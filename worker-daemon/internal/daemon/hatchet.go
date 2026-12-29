@@ -1496,6 +1496,22 @@ func (m *trackedMachine) ResourceStats(ctx context.Context) (machine.ResourceSta
 	}
 	return machine.ResourceStats{}, nil
 }
+func (m *trackedMachine) PodIP(ctx context.Context) (string, error) {
+	if ipProv, ok := m.inner.(interface {
+		PodIP(context.Context) (string, error)
+	}); ok {
+		return ipProv.PodIP(ctx)
+	}
+	return "", nil
+}
+func (m *trackedMachine) SyncMountFromGuest(ctx context.Context, hostDir, guestPath string) error {
+	if syncer, ok := m.inner.(interface {
+		SyncMountFromGuest(ctx context.Context, hostDir, guestPath string) error
+	}); ok {
+		return syncer.SyncMountFromGuest(ctx, hostDir, guestPath)
+	}
+	return nil
+}
 
 type fabricHandleMachine struct {
 	handle fabric.SandboxHandle
@@ -1726,6 +1742,7 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 		broker = interactive.NewACPBrokerStarter(interactive.ACPBrokerConfig{
 			MachineLookup:   bl.Machine,
 			ListenAddr:      listenAddr,
+			ReadyProbe:      interactive.DefaultTCPReadyProbe,
 			ControlPlaneURL: cfg.ControlPlane.URL,
 			EgressURL:       egressURL,
 			ACPURL:          acpURL,
