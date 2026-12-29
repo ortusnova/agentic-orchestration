@@ -469,3 +469,34 @@ func TestHTTPPlanningStorePropagatesTenantHeader(t *testing.T) {
 		t.Fatalf("X-Tenant-ID = %q, want %q", gotTenant, "tenant-alpha")
 	}
 }
+
+func TestStewardWorkflowDefinitionsIncludeTenantIDInCronInput(t *testing.T) {
+	t.Parallel()
+	opts := WorkflowOptions{DeployEnv: "prod", TenantID: "default"}
+	for _, def := range []hatchet.WorkflowSpec{
+		PlannerWorkflowDefinition(opts),
+		SpecWorkflowDefinition(opts),
+	} {
+		if def.CronInput == nil {
+			t.Fatalf("%s: CronInput is nil", def.Name)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal([]byte(*def.CronInput), &payload); err != nil {
+			t.Fatalf("%s: unmarshal CronInput: %v", def.Name, err)
+		}
+		if payload["tenant_id"] != "default" {
+			t.Fatalf("%s: CronInput tenant_id = %v, want default", def.Name, payload["tenant_id"])
+		}
+		if payload["deploy_env"] != "prod" {
+			t.Fatalf("%s: CronInput deploy_env = %v, want prod", def.Name, payload["deploy_env"])
+		}
+	}
+
+	parsed, err := ParseWorkflowsYAML([]byte("version: v1\ndeploy_env: prod\ntenant_id: tenant-acme\nhatchet:\n  url: http://hatchet:7070\n  token_file: /tmp/tok\n"))
+	if err != nil {
+		t.Fatalf("ParseWorkflowsYAML: %v", err)
+	}
+	if parsed.TenantID != "tenant-acme" {
+		t.Fatalf("parsed.TenantID = %q, want tenant-acme", parsed.TenantID)
+	}
+}

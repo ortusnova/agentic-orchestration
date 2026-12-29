@@ -77,6 +77,8 @@ type Config struct {
 	WorkflowName string `json:"workflow_name,omitempty"`
 	// DeployEnv is the Hatchet worker/tenant environment ("prod", "dev", etc.).
 	DeployEnv string `json:"deploy_env"`
+	// TenantID optionally scopes scheduled cron runs to a Control Plane tenant.
+	TenantID string `json:"tenant_id,omitempty"`
 	// TargetEnvironment names the target rollout environment (e.g. "metal-prod").
 	TargetEnvironment string `json:"target_environment"`
 	// EventTrigger is the Hatchet event key that starts or wakes batching.

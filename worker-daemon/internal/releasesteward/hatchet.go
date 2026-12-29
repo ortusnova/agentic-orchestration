@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 )
@@ -94,9 +95,13 @@ func WorkflowDefinition(cfg Config) (hatchet.WorkflowSpec, error) {
 	var cronInput *string
 	if norm.CronTrigger != "" {
 		crons = []string{norm.CronTrigger}
-		cronInput = hatchet.CronInput(norm.DeployEnv, map[string]any{
+		extra := map[string]any{
 			"target_environment": norm.TargetEnvironment,
-		})
+		}
+		if tid := strings.TrimSpace(norm.TenantID); tid != "" {
+			extra["tenant_id"] = tid
+		}
+		cronInput = hatchet.CronInput(norm.DeployEnv, extra)
 	}
 	concKey := fmt.Sprintf("'%s:%s'", norm.DeployEnv, norm.TargetEnvironment)
 	workerLabels := hatchet.StewardWorkerLabels(norm.DeployEnv)

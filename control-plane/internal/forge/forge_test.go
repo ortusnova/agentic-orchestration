@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -518,5 +519,61 @@ func TestCommonHelpers_LinkHeaderRateLimitAndErrors(t *testing.T) {
 	fe, ok := errors.AsType[*ports.ForgeError](err)
 	if !ok || fe.StatusCode != http.StatusInternalServerError {
 		t.Fatalf("expected ForgeError(500), got %T: %v", err, err)
+	}
+}
+
+func TestWrapForgeHTTPClient_PrivateNetworkPolicyByForgeKind(t *testing.T) {
+	t.Parallel()
+
+	// Self-hosted Forgejo on an RFC1918 LAN IP is permitted by outbound IP policy
+	// (still pinned to baseURL.Host and blocking loopback/link-local/metadata).
+	fjProv, err := NewForgejoProvider("https://192.0.2.10:1", "tok", nil)
+	if err != nil {
+		t.Fatalf("NewForgejoProvider: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+	_, err = fjProv.PullsSince(ctx, "org/repo", "")
+	if err == nil {
+		t.Fatal("expected dial timeout/refusal to unreachable test address")
+	}
+	if strings.Contains(err.Error(), "private") || strings.Contains(err.Error(), "blocked") {
+		t.Fatalf("forgejo should not be blocked by private-network SSRF filter: %v", err)
+	}
+
+	// Self-hosted Forgejo on RFC1918 192.168.x.x is allowed past the SSRF check
+	// (fails at dial timeout/refusal rather than private-network block).
+	fjRFC1918, err := NewForgejoProvider("https://192.168.254.254:1", "tok", nil)
+	if err != nil {
+		t.Fatalf("NewForgejoProvider(rfc1918): %v", err)
+	}
+	ctxRFC, cancelRFC := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancelRFC()
+	_, err = fjRFC1918.PullsSince(ctxRFC, "org/repo", "")
+	if err == nil {
+		t.Fatal("expected dial error for unreachable RFC1918 address")
+	}
+	if strings.Contains(err.Error(), "blocked by outbound policy") {
+		t.Fatalf("forgejo RFC1918 target must not be rejected by outbound IP policy: %v", err)
+	}
+
+	// GitHub provider MUST still reject RFC1918 private IPs fail-closed.
+	ghRFC1918, err := NewGitHubProvider("https://192.168.254.254:1", "tok", nil)
+	if err != nil {
+		t.Fatalf("NewGitHubProvider(rfc1918): %v", err)
+	}
+	_, err = ghRFC1918.PullsSince(context.Background(), "org/repo", "")
+	if err == nil || !strings.Contains(err.Error(), "blocked by outbound policy") {
+		t.Fatalf("github RFC1918 target must fail closed with outbound policy error, got: %v", err)
+	}
+
+	// Loopback MUST remain blocked for Forgejo too.
+	fjLoopback, err := NewForgejoProvider("https://127.0.0.1:1", "tok", nil)
+	if err != nil {
+		t.Fatalf("NewForgejoProvider(loopback): %v", err)
+	}
+	_, err = fjLoopback.PullsSince(context.Background(), "org/repo", "")
+	if err == nil || !strings.Contains(err.Error(), "blocked by outbound policy") {
+		t.Fatalf("forgejo loopback target must fail closed with outbound policy error, got: %v", err)
 	}
 }
