@@ -42,6 +42,13 @@ const (
 	LeaseStateFailed     LeaseState = "failed"
 )
 
+// ForgeRepoGrant declares an opt-in zero-credential forge repository access
+// grant forwarded from control-plane into the session's scoped egress token.
+type ForgeRepoGrant struct {
+	Repository string `json:"repository"`
+	Access     string `json:"access,omitempty"`
+}
+
 // LeaseRequest is the Hatchet input payload for interactive:sandbox-lease.
 type LeaseRequest struct {
 	SessionID           string              `json:"session_id"`
@@ -55,6 +62,7 @@ type LeaseRequest struct {
 	WorkspaceURI        string              `json:"workspace_uri,omitempty"`
 	WorkspaceMode       workspace.Mode      `json:"workspace_mode,omitempty"`
 	Bindings            []workspace.Binding `json:"bindings,omitempty"`
+	ForgeRepos          []ForgeRepoGrant    `json:"forge_repos,omitempty"`
 	Model               string              `json:"model,omitempty"`
 	CapabilityGrantID   string              `json:"capability_grant_id,omitempty"`
 	IdleTimeoutSeconds  int                 `json:"idle_timeout_seconds,omitempty"`

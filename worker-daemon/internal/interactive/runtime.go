@@ -395,6 +395,9 @@ func (s *ACPBrokerStarter) Start(ctx context.Context, spec BrokerSpec) (BrokerHa
 			"AO_EGRESS_TOKEN="+sessionTok,
 		)
 	}
+	if len(spec.ForgeRepos) > 0 {
+		env = append(env, "AO_FORGE_ENABLED=1")
+	}
 
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 	done := make(chan struct{})
