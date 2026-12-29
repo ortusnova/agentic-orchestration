@@ -124,9 +124,10 @@ func (l *BackendSandboxLeaser) Acquire(ctx context.Context, spec SandboxSpec) (S
 				}
 			}
 			mounts = append(mounts, machine.Mount{
-				Host:     ws.LocalDir,
-				Guest:    guestPath,
-				ReadOnly: ws.ReadOnly,
+				Host:        ws.LocalDir,
+				Guest:       guestPath,
+				ReadOnly:    ws.ReadOnly,
+				CopyOnWrite: ws.CopyOnWrite,
 			})
 		}
 	} else if dir := strings.TrimSpace(spec.WorkspaceDir); dir != "" {

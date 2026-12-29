@@ -97,6 +97,7 @@ type MaterializedWorkspace struct {
 	Files         map[string]FileSnapshot
 	TotalBytes    int64
 	ReadOnly      bool
+	CopyOnWrite   bool
 	MaxBytes      int64
 	CheckpointRef string
 	ProviderMeta  map[string]string
