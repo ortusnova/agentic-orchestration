@@ -247,6 +247,9 @@ func TestWorkspaceSnapshotsTwoTenantIsolationAndCASDedup(t *testing.T) {
 	if rr.Code != http.StatusCreated {
 		t.Fatalf("POST snapshot = %d, want 201 (body=%s)", rr.Code, rr.Body.String())
 	}
+	if gotCL := rr.Header().Get("Content-Length"); gotCL != "" {
+		t.Fatalf("POST JSON response must not carry blob Content-Length header, got %q", gotCL)
+	}
 	var postResp map[string]any
 	if err := json.Unmarshal(rr.Body.Bytes(), &postResp); err != nil {
 		t.Fatalf("decode POST response: %v", err)

@@ -181,7 +181,7 @@ func (rt *InteractiveSessionRouter) handlePostWorkspaceSnapshot(w http.ResponseW
 	if expectedSHA != "" {
 		ref := contentAddressedSnapshotRef(expectedSHA)
 		if existing, err := rt.snapshots.HeadSnapshot(r.Context(), tenantID, ref); err == nil && existing.SHA256 == expectedSHA {
-			setSnapshotHeaders(w, existing)
+			setSnapshotDigestHeaders(w, existing)
 			writeJSON(w, http.StatusOK, map[string]any{
 				"snapshot_ref": existing.Key,
 				"sha256":       existing.SHA256,
@@ -264,7 +264,7 @@ func (rt *InteractiveSessionRouter) handlePostWorkspaceSnapshot(w http.ResponseW
 		return
 	}
 
-	setSnapshotHeaders(w, meta)
+	setSnapshotDigestHeaders(w, meta)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"snapshot_ref": meta.Key,
 		"sha256":       meta.SHA256,
@@ -273,20 +273,24 @@ func (rt *InteractiveSessionRouter) handlePostWorkspaceSnapshot(w http.ResponseW
 	})
 }
 
+func setSnapshotDigestHeaders(w http.ResponseWriter, meta WorkspaceSnapshotMeta) {
+	w.Header().Set("Cache-Control", "no-store")
+	if meta.SHA256 != "" {
+		w.Header().Set(headerWorkspaceSnapshotSHA256, meta.SHA256)
+		w.Header().Set("ETag", `"`+meta.SHA256+`"`)
+	}
+}
+
 func setSnapshotHeaders(w http.ResponseWriter, meta WorkspaceSnapshotMeta) {
 	ct := strings.TrimSpace(meta.ContentType)
 	if ct == "" {
 		ct = "application/gzip"
 	}
 	w.Header().Set("Content-Type", ct)
-	w.Header().Set("Cache-Control", "no-store")
 	if meta.Size >= 0 {
 		w.Header().Set("Content-Length", strconv.FormatInt(meta.Size, 10))
 	}
-	if meta.SHA256 != "" {
-		w.Header().Set(headerWorkspaceSnapshotSHA256, meta.SHA256)
-		w.Header().Set("ETag", `"`+meta.SHA256+`"`)
-	}
+	setSnapshotDigestHeaders(w, meta)
 }
 
 func writeSnapshotStoreError(w http.ResponseWriter, err error) {
