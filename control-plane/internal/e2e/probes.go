@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -518,6 +519,25 @@ func (r *Runner) runAO(ctx context.Context, args []string, stdin io.Reader, stdo
 	return 0
 }
 
+func isRetryableTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "connection reset by peer") ||
+		strings.Contains(msg, "connection refused") ||
+		strings.Contains(msg, "broken pipe") ||
+		strings.Contains(msg, "unexpected eof") ||
+		strings.HasSuffix(msg, ": eof")
+}
+
 func (r *Runner) doRaw(
 	ctx context.Context,
 	method string,
@@ -525,28 +545,56 @@ func (r *Runner) doRaw(
 	headers map[string]string,
 	body []byte,
 ) (int, http.Header, []byte, error) {
-	var reader io.Reader
-	if body != nil {
-		reader = bytes.NewReader(body)
+	maxAttempts := 1
+	if method == http.MethodGet || method == http.MethodHead || method == http.MethodOptions {
+		maxAttempts = 3
 	}
-	// #nosec G107 -- targetURL comes from operator-configured E2E service endpoints
-	req, err := http.NewRequestWithContext(ctx, method, targetURL, reader)
-	if err != nil {
-		return 0, nil, nil, err
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		var reader io.Reader
+		if body != nil {
+			reader = bytes.NewReader(body)
+		}
+		// #nosec G107 -- targetURL comes from operator-configured E2E service endpoints
+		req, err := http.NewRequestWithContext(ctx, method, targetURL, reader)
+		if err != nil {
+			return 0, nil, nil, err
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := r.client.Do(req) // #nosec G704 -- operator-configured E2E endpoint
+		if err != nil {
+			lastErr = err
+			if attempt+1 < maxAttempts && isRetryableTransportError(err) {
+				backoff := time.Duration(attempt+1) * 500 * time.Millisecond
+				select {
+				case <-ctx.Done():
+					return 0, nil, nil, ctx.Err()
+				case <-time.After(backoff):
+					continue
+				}
+			}
+			return 0, nil, nil, err
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			lastErr = readErr
+			if attempt+1 < maxAttempts && isRetryableTransportError(readErr) {
+				backoff := time.Duration(attempt+1) * 500 * time.Millisecond
+				select {
+				case <-ctx.Done():
+					return 0, nil, nil, ctx.Err()
+				case <-time.After(backoff):
+					continue
+				}
+			}
+			return resp.StatusCode, resp.Header.Clone(), nil, readErr
+		}
+		return resp.StatusCode, resp.Header.Clone(), raw, nil
 	}
-	for k, v := range headers {
-		req.Header.Set(k, v)
-	}
-	resp, err := r.client.Do(req) // #nosec G704 -- operator-configured E2E endpoint
-	if err != nil {
-		return 0, nil, nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil {
-		return resp.StatusCode, resp.Header.Clone(), nil, err
-	}
-	return resp.StatusCode, resp.Header.Clone(), raw, nil
+	return 0, nil, nil, lastErr
 }
 
 // cleanupJSON performs a best-effort teardown HTTP request with a bounded 10s

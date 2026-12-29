@@ -378,3 +378,73 @@ func TestSessionProfileConfigPropagatesToSessionProbes(t *testing.T) {
 		t.Fatalf("POST /api/v1/sessions profile = %q, want %q", gotProfile, "interactive-ro")
 	}
 }
+
+type roundTripperFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripperFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestDoRawRetriesTransientTransportErrorsOnIdempotentReadsOnly(t *testing.T) {
+	// 1. GET retries transient transport EOF and succeeds on attempt 2.
+	getCalls := 0
+	rGet := &Runner{
+		client: &http.Client{
+			Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				getCalls++
+				if getCalls == 1 {
+					return nil, io.ErrUnexpectedEOF
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"ok":true}`)),
+				}, nil
+			}),
+		},
+	}
+	code, _, body, err := rGet.doRaw(context.Background(), http.MethodGet, "http://127.0.0.1/healthz", nil, nil)
+	if err != nil {
+		t.Fatalf("GET expected retry recovery, got err: %v", err)
+	}
+	if code != http.StatusOK || string(body) != `{"ok":true}` || getCalls != 2 {
+		t.Fatalf("GET got code=%d body=%q calls=%d, want 200/{ok:true}/2", code, string(body), getCalls)
+	}
+
+	// 2. POST is non-idempotent and must NEVER retry even on transient EOF.
+	postCalls := 0
+	rPost := &Runner{
+		client: &http.Client{
+			Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				postCalls++
+				return nil, io.ErrUnexpectedEOF
+			}),
+		},
+	}
+	if _, _, _, err := rPost.doRaw(context.Background(), http.MethodPost, "http://127.0.0.1/api/v1/goals", nil, []byte(`{}`)); err == nil {
+		t.Fatal("POST expected transport error without retry")
+	}
+	if postCalls != 1 {
+		t.Fatalf("POST attempts = %d, want 1", postCalls)
+	}
+
+	// 3. HTTP status codes (e.g. 502) are NEVER masked/retried by doRaw.
+	statusCalls := 0
+	rStatus := &Runner{
+		client: &http.Client{
+			Transport: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				statusCalls++
+				return &http.Response{
+					StatusCode: http.StatusBadGateway,
+					Header:     http.Header{},
+					Body:       io.NopCloser(strings.NewReader(`{"error":"upstream_unavailable"}`)),
+				}, nil
+			}),
+		},
+	}
+	code, _, _, err = rStatus.doRaw(context.Background(), http.MethodGet, "http://127.0.0.1/api/v1/models", nil, nil)
+	if err != nil {
+		t.Fatalf("unexpected err for HTTP 502: %v", err)
+	}
+	if code != http.StatusBadGateway || statusCalls != 1 {
+		t.Fatalf("HTTP 502 got code=%d calls=%d, want 502/1", code, statusCalls)
+	}
+}
