@@ -178,7 +178,7 @@ func (d *HTTPHatchetDispatcher) DispatchCIRehearsal(ctx context.Context, req Dis
 		return DispatchReceipt{}, fmt.Errorf("cirehearsal: marshal hatchet trigger payload: %w", err)
 	}
 
-	endpoint := d.baseURL.JoinPath("/api/v1/stable/tenants", d.tenant, "workflow-runs/trigger").String()
+	endpoint := d.baseURL.JoinPath("/api/v1/stable/tenants", url.PathEscape(d.tenant), "workflow-runs/trigger").String()
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encoded)) // #nosec G704 -- operator-configured Hatchet URL
 	if err != nil {
 		return DispatchReceipt{}, fmt.Errorf("cirehearsal: build hatchet trigger request: %w", err)
@@ -253,7 +253,7 @@ func (d *HTTPHatchetDispatcher) ListWorkers(ctx context.Context) ([]WorkerInfo, 
 	if d == nil {
 		return nil, errors.New("cirehearsal: hatchet dispatcher is nil")
 	}
-	endpoint := d.baseURL.JoinPath("/api/v1/tenants", d.tenant, "worker").String()
+	endpoint := d.baseURL.JoinPath("/api/v1/tenants", url.PathEscape(d.tenant), "worker").String()
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil) // #nosec G704 -- operator-configured Hatchet URL
 	if err != nil {
 		return nil, fmt.Errorf("cirehearsal: build hatchet list workers request: %w", err)
@@ -365,7 +365,7 @@ func (d *HTTPHatchetDispatcher) DispatchBaselineRefresh(ctx context.Context, req
 		return DispatchReceipt{}, fmt.Errorf("cirehearsal: marshal baseline refresh payload: %w", err)
 	}
 
-	endpoint := d.baseURL.JoinPath("/api/v1/stable/tenants", d.tenant, "workflow-runs/trigger").String()
+	endpoint := d.baseURL.JoinPath("/api/v1/stable/tenants", url.PathEscape(d.tenant), "workflow-runs/trigger").String()
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encoded)) // #nosec G704 -- operator-configured Hatchet URL
 	if err != nil {
 		return DispatchReceipt{}, fmt.Errorf("cirehearsal: build baseline refresh request: %w", err)
@@ -457,7 +457,7 @@ func (d *HTTPHatchetDispatcher) WaitCIRehearsalWithProgress(
 	if runID == "" || strings.Contains(runID, "..") || strings.ContainsAny(runID, `/\?#%`+" \t\r\n") {
 		return RehearsalOutcome{}, fmt.Errorf("%w: invalid hatchet workflow_run_id %q", ErrInvalidRequest, workflowRunID)
 	}
-	endpoint := d.baseURL.JoinPath("/api/v1/stable/workflow-runs", runID).String()
+	endpoint := d.baseURL.JoinPath("/api/v1/stable/workflow-runs", url.PathEscape(runID)).String()
 	started := time.Now()
 
 	ticker := time.NewTicker(d.pollInterval)
@@ -635,12 +635,11 @@ func (d *HTTPHatchetDispatcher) fetchTaskLogTail(ctx context.Context, taskID str
 	logCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
-	paths := []string{
-		"/api/v1/stable/tasks/" + url.PathEscape(id) + "/logs",
-		"/api/v1/tasks/" + url.PathEscape(id) + "/logs",
+	urls := []*url.URL{
+		d.baseURL.JoinPath("/api/v1/stable/tasks", url.PathEscape(id), "logs"),
+		d.baseURL.JoinPath("/api/v1/tasks", url.PathEscape(id), "logs"),
 	}
-	for _, p := range paths {
-		u := d.baseURL.JoinPath(p)
+	for _, u := range urls {
 		q := u.Query()
 		q.Set("limit", "100")
 		u.RawQuery = q.Encode()
