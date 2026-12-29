@@ -294,6 +294,103 @@ dev_onboard_marker() {
   printf '%s' "${XDG_STATE_HOME:-${HOME}/.local/state}/ao/kind-dev-onboarded"
 }
 
+dev_user_state_file() {
+  printf '%s' "${XDG_STATE_HOME:-${HOME}/.local/state}/ao/kind-dev-user.json"
+}
+
+read_dev_user_field() {
+  local field="$1"
+  local f
+  f="$(dev_user_state_file)"
+  [[ -f "$f" ]] || return 0
+  USER_FILE="$f" USER_FIELD="$field" python3 - <<'PY'
+import json, os, pathlib
+try:
+    doc = json.loads(pathlib.Path(os.environ["USER_FILE"]).read_text(encoding="utf-8"))
+except Exception:
+    raise SystemExit(0)
+val = doc.get(os.environ["USER_FIELD"], "")
+if isinstance(val, str):
+    print(val)
+PY
+}
+
+prompt_password_hidden() {
+  local __var="$1"
+  local __prompt="$2"
+  local __reply=""
+  printf '%s: ' "$__prompt" >&2
+  if [[ -t 0 ]]; then
+    IFS= read -r -s __reply || true
+    printf '\n' >&2
+  else
+    IFS= read -r __reply || true
+  fi
+  printf -v "$__var" '%s' "$__reply"
+}
+
+hash_dex_password() {
+  local tmp_dir
+  tmp_dir="$(mktemp -d)"
+  trap 'rm -rf "$tmp_dir"' RETURN
+  cat > "$tmp_dir/main.go" <<'GO'
+package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"strings"
+
+	"golang.org/x/crypto/bcrypt"
+)
+
+func main() {
+	raw, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	pw := strings.TrimRight(string(raw), "\r\n")
+	if pw == "" {
+		fmt.Fprintln(os.Stderr, "empty password")
+		os.Exit(1)
+	}
+	h, err := bcrypt.GenerateFromPassword([]byte(pw), bcrypt.DefaultCost)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	fmt.Println(string(h))
+}
+GO
+  (cd "$REPO_ROOT/control-plane" && GOWORK=off go run "$tmp_dir/main.go")
+  rm -rf "$tmp_dir"
+  trap - RETURN
+}
+
+default_user_email() {
+  local org_slug="$1"
+  local git_email
+  git_email="$(git config --get user.email 2>/dev/null || true)"
+  if [[ -n "$git_email" && "$git_email" == *@* ]]; then
+    printf '%s' "$git_email"
+    return 0
+  fi
+  local u="${USER:-admin}"
+  printf '%s@%s.local' "$u" "$org_slug"
+}
+
+default_user_name() {
+  local email="$1"
+  local u="${USER:-}"
+  if [[ -n "$u" ]]; then
+    printf '%s' "$u"
+    return 0
+  fi
+  printf '%s' "${email%@*}"
+}
+
 needs_first_run_wizard() {
   local marker cfg
   marker="$(dev_onboard_marker)"
@@ -725,10 +822,13 @@ wizard_configure_cli_and_providers() {
     fi
   fi
 
-  # Step 2: ~/.config/ao/config.yml (company/org + default harness mode radio)
+  # Step 2: Onboard company/organization + first admin user + default harness mode
+  local user_file
+  user_file="$(dev_user_state_file)"
+  local tenant=""
   if [[ "$force" == "1" || ! -f "$cfg_path" ]]; then
     printf '\n' >&2
-    local org_default org_input tenant mode
+    local org_default org_input mode
     org_default="$(default_org_name)"
     prompt_default org_input "Your company/organization" "$org_default"
     _WIZARD_ORG_NAME="$org_input"
@@ -738,7 +838,58 @@ wizard_configure_cli_and_providers() {
       "direct|run locally against your own providers/tools; forward OTLP telemetry only"
     write_ao_config_file "$cfg_path" "$tenant" "$mode"
   else
+    tenant="$(configured_ao_tenant)"
+    tenant="${tenant:-$(default_org_name)}"
     log "Keeping existing $cfg_path"
+  fi
+
+  # Step 3: Onboard first admin user belonging to the organization (hashed locally with bcrypt)
+  if [[ "$force" == "1" || ! -f "$user_file" ]]; then
+    printf '\n--- First Admin User (%s) ---\n' "$tenant" >&2
+    local email_def user_def user_email user_name pw1 pw2 pw_hash
+    email_def="$(default_user_email "$tenant")"
+    prompt_default user_email "Email" "$email_def"
+    user_def="$(default_user_name "$user_email")"
+    prompt_default user_name "Username" "$user_def"
+    while true; do
+      pw1=""
+      pw2=""
+      prompt_password_hidden pw1 "Password"
+      if [[ -z "$pw1" ]]; then
+        warn "Password cannot be empty"
+        continue
+      fi
+      prompt_password_hidden pw2 "Confirm password"
+      if [[ "$pw1" != "$pw2" ]]; then
+        warn "Passwords do not match; please try again"
+        continue
+      fi
+      break
+    done
+    log "Hashing password with bcrypt (plaintext is never stored)"
+    pw_hash="$(printf '%s\n' "$pw1" | hash_dex_password)"
+    unset pw1 pw2
+    mkdir -p "$(dirname "$user_file")"
+    local tmp_u
+    tmp_u="$(mktemp)"
+    chmod 600 "$tmp_u"
+    USER_EMAIL="$user_email" USER_NAME="$user_name" USER_HASH="$pw_hash" ORG_TID="$tenant" ORG_NAME="${_WIZARD_ORG_NAME:-$tenant}" python3 - <<'PY' > "$tmp_u"
+import json, os
+doc = {
+    "user_id": "00000000-0000-0000-0000-000000000101",
+    "email": os.environ["USER_EMAIL"].strip(),
+    "username": os.environ["USER_NAME"].strip(),
+    "hash": os.environ["USER_HASH"].strip(),
+    "tenant_id": os.environ["ORG_TID"].strip(),
+    "org_name": os.environ["ORG_NAME"].strip(),
+}
+print(json.dumps(doc, indent=2))
+PY
+    mv "$tmp_u" "$user_file"
+    chmod 600 "$user_file"
+    log "Saved local Dex user profile for ${user_email} in $user_file (bcrypt hash only)"
+  else
+    log "Keeping existing local Dex user profile ($user_file)"
   fi
 }
 
@@ -762,9 +913,12 @@ wizard_complete_onboarding() {
   if "$ao_bin" login --status >/dev/null 2>&1; then
     log "Already signed in to ao-control"
   else
-    local active_org
+    local active_org onboarded_email
     active_org="$(configured_ao_tenant)"
-    printf 'Local Dex dev persona (%s): approver@example.local / dev-password\n' "${active_org:-tenant-a}" >&2
+    onboarded_email="$(read_dev_user_field email)"
+    if [[ -n "$onboarded_email" ]]; then
+      printf 'Sign in to %s as %s with the password you just set.\n' "${active_org:-local}" "$onboarded_email" >&2
+    fi
     local do_login
     prompt_default do_login "Sign in with 'ao login' now? (Y/n)" "Y"
     if [[ ! "$do_login" =~ ^[Nn] ]]; then
@@ -1390,8 +1544,95 @@ EOF
   kube -n ao-dev delete job hatchet-bootstrap --ignore-not-found >/dev/null
 }
 
+apply_dex_dev_user() {
+  local include_e2e="${1:-0}"
+  local user_file
+  user_file="$(dev_user_state_file)"
+  if [[ ! -f "$user_file" && "$include_e2e" != "1" ]]; then
+    return 0
+  fi
+
+  local tmp_dex
+  tmp_dex="$(mktemp)"
+  chmod 600 "$tmp_dex"
+  trap 'rm -rf "$tmp_dex"' RETURN
+
+  USER_FILE="$user_file" INCLUDE_E2E="$include_e2e" python3 - <<'PY' > "$tmp_dex"
+import json, os, pathlib
+
+user_file = pathlib.Path(os.environ["USER_FILE"])
+include_e2e = os.environ.get("INCLUDE_E2E", "0") == "1"
+
+users = []
+if user_file.exists():
+    doc = json.loads(user_file.read_text(encoding="utf-8"))
+    if doc.get("email") and doc.get("hash") and doc.get("user_id"):
+        users.append({
+            "email": doc["email"],
+            "hash": doc["hash"],
+            "username": doc.get("username") or doc["email"].split("@")[0],
+            "userID": doc["user_id"],
+            "groups": ["ao-operators", "ao-planners", "ao-approvers"],
+        })
+
+if include_e2e or not users:
+    dev_hash = "$2a$10$aAf2bxLyBXKbdg1d/sgmGOapJkh4GCYrQWk4fdxu.63tnVQ7uE/RK"
+    users.extend([
+        {"email": "approver@example.local", "hash": dev_hash, "username": "approver", "userID": "00000000-0000-0000-0000-000000000001", "groups": ["ao-operators", "ao-planners", "ao-approvers"]},
+        {"email": "planner@example.local", "hash": dev_hash, "username": "planner", "userID": "00000000-0000-0000-0000-000000000002", "groups": ["ao-operators", "ao-planners"]},
+        {"email": "operator@example.local", "hash": dev_hash, "username": "operator", "userID": "00000000-0000-0000-0000-000000000003", "groups": ["ao-operators"]},
+        {"email": "approver-b@example.local", "hash": dev_hash, "username": "approver-b", "userID": "00000000-0000-0000-0000-000000000011", "groups": ["ao-operators", "ao-planners", "ao-approvers"]},
+        {"email": "operator-b@example.local", "hash": dev_hash, "username": "operator-b", "userID": "00000000-0000-0000-0000-000000000013", "groups": ["ao-operators"]},
+    ])
+
+def yaml_quote(s: str) -> str:
+    return json.dumps(s)
+
+lines = [
+    "issuer: http://dex.localhost:5556/dex",
+    "storage:",
+    "  type: memory",
+    "web:",
+    "  http: 0.0.0.0:5556",
+    "telemetry:",
+    "  http: 0.0.0.0:5558",
+    "oauth2:",
+    "  skipApprovalScreen: true",
+    "enablePasswordDB: true",
+    "staticClients:",
+    "  - id: ao-workbench",
+    '    name: "AO Workbench"',
+    "    secret: ao-workbench-dev-secret",
+    "    redirectURIs:",
+    "      - http://ao.localhost:8793/api/auth/callback",
+    "  - id: ao-cli",
+    '    name: "AO CLI"',
+    "    public: true",
+    "staticPasswords:",
+]
+for u in users:
+    lines.append(f"  - email: {yaml_quote(u['email'])}")
+    lines.append(f"    hash: {yaml_quote(u['hash'])}")
+    lines.append(f"    username: {yaml_quote(u['username'])}")
+    lines.append(f"    userID: {yaml_quote(u['userID'])}")
+    lines.append("    groups:")
+    for g in u["groups"]:
+        lines.append(f"      - {g}")
+print("\n".join(lines))
+PY
+
+  log "Configuring Dex OIDC identity provider"
+  kube -n ao-dev create configmap dex-config \
+    --from-file=config.yaml="$tmp_dex" \
+    --dry-run=client -o yaml | kube apply --server-side --force-conflicts -f - >/dev/null
+  rm -f "$tmp_dex"
+  trap - RETURN
+  kube -n ao-dev rollout restart deployment/dex >/dev/null
+  wait_rollout ao-dev deployment/dex
+}
+
 seed_dev_org_state() {
-  local org_tid org_name
+  local org_tid org_name user_file
   org_tid="$(configured_ao_tenant)"
   if [[ -z "$org_tid" ]]; then
     if is_interactive; then
@@ -1400,14 +1641,16 @@ seed_dev_org_state() {
       org_tid="tenant-a"
     fi
   fi
-  org_name="${_WIZARD_ORG_NAME:-$org_tid}"
+  org_name="${_WIZARD_ORG_NAME:-$(read_dev_user_field org_name)}"
+  org_name="${org_name:-$org_tid}"
+  user_file="$(dev_user_state_file)"
 
-  log "Seeding organization '${org_tid}' (Dex memberships and worker token)"
+  log "Seeding organization '${org_tid}' (user membership and worker token)"
   wait_rollout ao-dev deployment/ao-control
 
   local seed_sql
-  seed_sql="$(ORG_TID="$org_tid" ORG_NAME="$org_name" python3 - <<'PY'
-import base64, os, re
+  seed_sql="$(ORG_TID="$org_tid" ORG_NAME="$org_name" USER_FILE="$user_file" python3 - <<'PY'
+import base64, json, os, pathlib, re
 
 def dex_sub(user_id: str, conn_id: str = "local") -> str:
     # Dex IDTokenSubject protobuf: field 1 = user_id (string), field 2 = conn_id (string)
@@ -1422,16 +1665,27 @@ if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", tid):
 name = (os.environ.get("ORG_NAME", "").strip() or tid).replace("'", "''")
 issuer = "http://dex.localhost:5556/dex"
 
+memberships = []
+ufile = pathlib.Path(os.environ.get("USER_FILE", ""))
+if ufile.exists():
+    doc = json.loads(ufile.read_text(encoding="utf-8"))
+    if doc.get("user_id"):
+        memberships.append((doc["user_id"], '["operator","planner","approver"]'))
+
+if not memberships:
+    # Non-interactive / CI fallback personas
+    memberships = [
+        ("00000000-0000-0000-0000-000000000001", '["operator","planner","approver"]'),
+        ("00000000-0000-0000-0000-000000000002", '["operator","planner"]'),
+        ("00000000-0000-0000-0000-000000000003", '["operator"]'),
+    ]
+
 print(f"""
 INSERT INTO tenants (id, slug, name, status, created_at)
 VALUES ('{tid}', '{tid}', '{name}', 'active', EXTRACT(EPOCH FROM NOW()))
 ON CONFLICT (id) DO UPDATE SET status = 'active', name = EXCLUDED.name;
 """)
-for uid, roles_json in [
-    ("00000000-0000-0000-0000-000000000001", '["operator","planner","approver"]'),
-    ("00000000-0000-0000-0000-000000000002", '["operator","planner"]'),
-    ("00000000-0000-0000-0000-000000000003", '["operator"]'),
-]:
+for uid, roles_json in memberships:
     sub = dex_sub(uid)
     print(f"""
 INSERT INTO tenant_memberships (issuer, subject, tenant_id, roles_json, created_at, updated_at)
@@ -1499,6 +1753,7 @@ PY
 }
 
 seed_e2e_tenants() {
+  apply_dex_dev_user 1
   log "Seeding two-tenant E2E fixtures (tenant-a, tenant-b, demo repos)"
   local seed_sql
   seed_sql="$(python3 - <<'PY'
@@ -1793,6 +2048,7 @@ cmd_up() {
   kube apply --server-side -k "$MANIFESTS_DIR" >/dev/null
 
   apply_env_local_overrides
+  apply_dex_dev_user 0
 
   kube -n agent-sandboxes patch sandboxwarmpool ao-sandbox-warm --type=merge \
     -p "{\"spec\":{\"replicas\":${WARM_POOL_REPLICAS}}}" >/dev/null
@@ -1813,6 +2069,7 @@ cmd_setup() {
   if command -v kubectl >/dev/null 2>&1 && command -v kind >/dev/null 2>&1; then
     detect_engine
     if cluster_exists && kube cluster-info >/dev/null 2>&1; then
+      apply_dex_dev_user 0
       seed_dev_org_state
       if [[ ! -x "$REPO_ROOT/control-plane/bin/ao" ]]; then
         build_ao_cli
@@ -1970,13 +2227,17 @@ cmd_status() {
   printf '  fake-git Repos/PRs : http://fake-git.localhost:8091\n'
   printf '  org-context MCP    : http://org-context.localhost:8092/mcp/org-context\n'
 
-  local active_org
+  local active_org onboarded_email
   active_org="$(configured_ao_tenant)"
   active_org="${active_org:-$(default_org_name)}"
-  printf '\n=== Local Dex OIDC Personas for %s (password: dev-password) ===\n' "$active_org"
-  printf '  approver@example.local  groups: [ao-operators, ao-planners, ao-approvers]\n'
-  printf '  planner@example.local   groups: [ao-operators, ao-planners]\n'
-  printf '  operator@example.local  groups: [ao-operators]\n'
+  onboarded_email="$(read_dev_user_field email)"
+  if [[ -n "$onboarded_email" ]]; then
+    printf '\n=== Local Dex OIDC Account (%s) ===\n' "$active_org"
+    printf '  %s  roles: [operator, planner, approver]\n' "$onboarded_email"
+  else
+    printf '\n=== Local Dex OIDC Account (%s) ===\n' "$active_org"
+    printf "  Run 'make dev-setup' to configure your admin user account.\n"
+  fi
 
   printf '\n=== CLI Quickstart ===\n'
   if ! command -v ao >/dev/null 2>&1; then
