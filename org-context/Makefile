@@ -1,5 +1,7 @@
 .PHONY: help build test lint dist
 
+LINTER ?= $(shell if [ -z "$$CI" ] && command -v guff >/dev/null 2>&1; then echo guff; else echo golangci-lint; fi)
+
 help: ## Show the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-13s %s\n", $$1, $$2}'
 
@@ -9,8 +11,8 @@ build: ## Build bin/org-context
 test: ## Run the tests with the race detector (RUN=TestFoo to pick tests)
 	go test -race -count=1 $(if $(RUN),-run '$(RUN)') ./...
 
-lint: ## Lint org-context with golangci-lint
-	golangci-lint run ./...
+lint: ## Lint org-context
+	$(LINTER) run ./...
 
 NAME := org-context
 PLATFORMS ?= linux/amd64 linux/arm64 darwin/amd64 darwin/arm64

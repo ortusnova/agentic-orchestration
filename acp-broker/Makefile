@@ -1,5 +1,7 @@
 .PHONY: help build test lint check-latest
 
+LINTER ?= $(shell if [ -z "$$CI" ] && command -v guff >/dev/null 2>&1; then echo guff; else echo golangci-lint; fi)
+
 help: ## Show the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-13s %s\n", $$1, $$2}'
 
@@ -13,7 +15,7 @@ check-latest: ## Fail when a Go module is behind its latest release (network)
 	ACP_BROKER_LATEST_TEST=1 go test -count=1 -run '^TestLatest' -v ./internal/latest/
 
 lint: ## Lint for Linux, macOS and Windows
-	@for os in linux darwin windows; do echo "golangci-lint: GOOS=$$os"; GOOS=$$os golangci-lint run ./... || exit 1; done
+	@for os in linux darwin windows; do echo "$(LINTER): GOOS=$$os"; GOOS=$$os $(LINTER) run ./... || exit 1; done
 
 NAME := acp-broker
 

@@ -2,7 +2,7 @@
 # The root Makefile's test, lint, and licenses targets run these too.
 
 SHELL := bash
-LINTER ?= golangci-lint
+LINTER ?= $(shell if [ -z "$$CI" ] && command -v guff >/dev/null 2>&1; then echo guff; else echo golangci-lint; fi)
 
 .PHONY: help test lint check-latest dist
 
