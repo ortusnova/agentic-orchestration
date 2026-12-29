@@ -1,0 +1,677 @@
+package aocli
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+	"unicode/utf8"
+)
+
+const (
+	// DefaultMaxSnapshotUncompressedBytes is the empirical Tier 1 remote K8s
+	// snapshot threshold (500 MiB uncompressed). Larger trees should use a
+	// Tier 2 client-local smolvm CoW worker to avoid transfer & emptyDir bloat.
+	DefaultMaxSnapshotUncompressedBytes int64 = 500 << 20
+	// DefaultMaxSnapshotCompressedBytes caps compressed .tar.gz uploads (100 MiB).
+	DefaultMaxSnapshotCompressedBytes int64 = 100 << 20
+	// workspaceSnapshotPrefix matches the control-plane content-addressed prefix.
+	workspaceSnapshotPrefix = "local-ws-"
+)
+
+var defaultIgnoredDirs = map[string]struct{}{
+	".git":         {},
+	"node_modules": {},
+	".venv":        {},
+	"venv":         {},
+	"__pycache__":  {},
+	"target":       {},
+	".next":        {},
+	"dist":         {},
+	"build":        {},
+	".cache":       {},
+}
+
+// PackedWorkspaceSnapshot is a deterministic, .gitignore-filtered Host-RO
+// archive of a local directory ready for Tier 1 remote sandbox seeding.
+type PackedWorkspaceSnapshot struct {
+	RootDir           string
+	WorkspaceSlug     string
+	SnapshotRef       string
+	SHA256            string
+	FileCount         int
+	SkippedSymlinks   int
+	UncompressedBytes int64
+	CompressedBytes   int64
+	Archive           []byte
+}
+
+// SyncedWorkspaceSnapshot summarizes an uploaded (or CAS-deduplicated) local
+// workspace snapshot.
+type SyncedWorkspaceSnapshot struct {
+	RootDir           string
+	WorkspaceURI      string
+	SnapshotRef       string
+	SHA256            string
+	FileCount         int
+	SkippedSymlinks   int
+	UncompressedBytes int64
+	CompressedBytes   int64
+	Cached            bool
+}
+
+// WorkspaceSlugFromDir derives a valid scratch://<slug> workspace name from dir.
+func WorkspaceSlugFromDir(dir string) string {
+	base := filepath.Base(filepath.Clean(dir))
+	var b strings.Builder
+	for i := 0; i < len(base) && b.Len() < 60; i++ {
+		c := base[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	slug := strings.Trim(b.String(), "._-")
+	for strings.Contains(slug, "..") {
+		slug = strings.ReplaceAll(slug, "..", "-")
+	}
+	if slug == "" {
+		return "local"
+	}
+	return slug
+}
+
+// collectWorkspaceFiles lists relative POSIX file paths in absDir, using
+// `git ls-files -co --exclude-standard -z` inside Git repositories (respecting
+// .gitignore and including local dirty/untracked files) and falling back to a
+// clean directory walk for non-Git directories.
+func collectWorkspaceFiles(ctx context.Context, absDir string) ([]string, int, error) {
+	if isGitWorkTree(ctx, absDir) {
+		cmd := exec.CommandContext(ctx, "git", "-C", absDir, "ls-files", "-co", "--exclude-standard", "-z") // #nosec G204 -- fixed git arguments with validated directory
+		out, err := cmd.Output()
+		if err == nil {
+			var files []string
+			skippedSymlinks := 0
+			for raw := range bytes.SplitSeq(out, []byte{0}) {
+				if len(raw) == 0 {
+					continue
+				}
+				rel := filepath.ToSlash(string(raw))
+				if strings.HasPrefix(rel, "/") || strings.Contains(rel, "..") {
+					continue
+				}
+				full := filepath.Join(absDir, filepath.FromSlash(rel))
+				info, lerr := os.Lstat(full)
+				if lerr != nil {
+					// Deleted-but-tracked file in git index: omit from snapshot.
+					continue
+				}
+				if info.Mode()&os.ModeSymlink != 0 {
+					skippedSymlinks++
+					continue
+				}
+				if !info.Mode().IsRegular() {
+					continue
+				}
+				files = append(files, rel)
+			}
+			slices.Sort(files)
+			return files, skippedSymlinks, nil
+		}
+	}
+
+	var files []string
+	skippedSymlinks := 0
+	err := filepath.WalkDir(absDir, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if p == absDir {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			skippedSymlinks++
+			return nil
+		}
+		if d.IsDir() {
+			if _, skip := defaultIgnoredDirs[d.Name()]; skip {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		info, infoErr := d.Info()
+		if infoErr != nil {
+			return infoErr
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		rel, rerr := filepath.Rel(absDir, p)
+		if rerr != nil {
+			return rerr
+		}
+		files = append(files, filepath.ToSlash(rel))
+		return nil
+	})
+	if err != nil {
+		return nil, 0, err
+	}
+	slices.Sort(files)
+	return files, skippedSymlinks, nil
+}
+
+func isGitWorkTree(ctx context.Context, absDir string) bool {
+	cmd := exec.CommandContext(ctx, "git", "-C", absDir, "rev-parse", "--is-inside-work-tree") // #nosec G204 -- fixed git arguments with validated directory
+	out, err := cmd.Output()
+	return err == nil && strings.TrimSpace(string(out)) == "true"
+}
+
+// PackWorkspaceSnapshot creates a deterministic, content-addressed .tar.gz
+// snapshot of dir (strictly read-only on the host), enforcing remote size
+// thresholds fail-closed.
+func PackWorkspaceSnapshot(ctx context.Context, dir string, maxUncompressedBytes, maxCompressedBytes int64) (*PackedWorkspaceSnapshot, error) {
+	if maxUncompressedBytes <= 0 {
+		maxUncompressedBytes = DefaultMaxSnapshotUncompressedBytes
+	}
+	if maxCompressedBytes <= 0 {
+		maxCompressedBytes = DefaultMaxSnapshotCompressedBytes
+	}
+	absDir, err := filepath.Abs(strings.TrimSpace(dir))
+	if err != nil {
+		return nil, fmt.Errorf("resolve workspace path %q: %w", dir, err)
+	}
+	info, err := os.Stat(absDir)
+	if err != nil {
+		return nil, fmt.Errorf("stat workspace %q: %w", absDir, err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("workspace %q is not a directory", absDir)
+	}
+
+	files, skippedSymlinks, err := collectWorkspaceFiles(ctx, absDir)
+	if err != nil {
+		return nil, fmt.Errorf("scan workspace %q: %w", absDir, err)
+	}
+
+	var buf bytes.Buffer
+	gw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	if err != nil {
+		return nil, err
+	}
+	// Fixed header fields ensure deterministic gzip bytes -> stable SHA-256 CAS key.
+	gw.ModTime = time.Unix(0, 0).UTC()
+	gw.OS = 255
+	tw := tar.NewWriter(gw)
+
+	var uncompressed int64
+	zeroTime := time.Unix(0, 0).UTC()
+	for _, rel := range files {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		full := filepath.Join(absDir, filepath.FromSlash(rel))
+		fi, serr := os.Lstat(full)
+		if serr != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+			continue
+		}
+		uncompressed += fi.Size()
+		if uncompressed > maxUncompressedBytes {
+			return nil, fmt.Errorf(
+				"workspace %q exceeds Tier 1 remote snapshot threshold (%d MiB uncompressed); use a Tier 2 local smolvm worker (--nested / local worker) or add large artifacts to .gitignore",
+				absDir, maxUncompressedBytes/(1024*1024),
+			)
+		}
+		fileMode := int64(0o600)
+		if fi.Mode().Perm()&0o111 != 0 {
+			fileMode = 0o700
+		}
+		hdr := &tar.Header{
+			Name:     rel,
+			Mode:     fileMode,
+			Size:     fi.Size(),
+			Typeflag: tar.TypeReg,
+			ModTime:  zeroTime,
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			return nil, fmt.Errorf("write tar header %q: %w", rel, err)
+		}
+		f, oerr := os.Open(full) // #nosec G304 -- path collected strictly beneath absDir
+		if oerr != nil {
+			return nil, fmt.Errorf("open workspace file %q: %w", rel, oerr)
+		}
+		_, cerr := io.Copy(tw, io.LimitReader(f, fi.Size()))
+		_ = f.Close()
+		if cerr != nil {
+			return nil, fmt.Errorf("archive workspace file %q: %w", rel, cerr)
+		}
+		if int64(buf.Len()) > maxCompressedBytes {
+			return nil, fmt.Errorf(
+				"workspace %q exceeds Tier 1 compressed snapshot cap (%d MiB); use a Tier 2 local smolvm worker or add large artifacts to .gitignore",
+				absDir, maxCompressedBytes/(1024*1024),
+			)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		return nil, err
+	}
+	if err := gw.Close(); err != nil {
+		return nil, err
+	}
+	archive := buf.Bytes()
+	if int64(len(archive)) > maxCompressedBytes {
+		return nil, fmt.Errorf(
+			"workspace %q exceeds Tier 1 compressed snapshot cap (%d MiB); use a Tier 2 local smolvm worker or add large artifacts to .gitignore",
+			absDir, maxCompressedBytes/(1024*1024),
+		)
+	}
+
+	sum := sha256.Sum256(archive)
+	shaHex := hex.EncodeToString(sum[:])
+	return &PackedWorkspaceSnapshot{
+		RootDir:           absDir,
+		WorkspaceSlug:     WorkspaceSlugFromDir(absDir),
+		SnapshotRef:       workspaceSnapshotPrefix + shaHex[:24],
+		SHA256:            shaHex,
+		FileCount:         len(files),
+		SkippedSymlinks:   skippedSymlinks,
+		UncompressedBytes: uncompressed,
+		CompressedBytes:   int64(len(archive)),
+		Archive:           archive,
+	}, nil
+}
+
+// HeadWorkspaceSnapshot checks whether a content-addressed snapshot already
+// exists in the caller's tenant store (CAS deduplication).
+func (c *ControlPlaneClient) HeadWorkspaceSnapshot(ctx context.Context, ref string) (bool, string, error) {
+	u := c.baseURL + "/api/v1/workspaces/snapshots/" + url.PathEscape(ref)
+	req, err := http.NewRequestWithContext(ctx, http.MethodHead, u, http.NoBody)
+	if err != nil {
+		return false, "", err
+	}
+	c.applyHeaders(req, "application/json")
+	resp, err := c.httpClient.Do(req) // #nosec G704 -- operator-configured control plane URL
+	if err != nil {
+		return false, "", err
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return false, "", nil
+	}
+	if resp.StatusCode >= 400 {
+		return false, "", c.checkResponseError(resp.StatusCode, []byte(resp.Status))
+	}
+	return true, strings.ToLower(strings.TrimSpace(resp.Header.Get("X-Content-SHA256"))), nil
+}
+
+// UploadWorkspaceSnapshot uploads a .tar.gz snapshot archive to
+// POST /api/v1/workspaces/snapshots with X-Content-SHA256 verification.
+func (c *ControlPlaneClient) UploadWorkspaceSnapshot(ctx context.Context, archive []byte, shaHex string) (string, bool, error) {
+	u := c.baseURL + "/api/v1/workspaces/snapshots"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, bytes.NewReader(archive))
+	if err != nil {
+		return "", false, err
+	}
+	req.Header.Set("Content-Type", "application/gzip")
+	if shaHex != "" {
+		req.Header.Set("X-Content-SHA256", shaHex)
+	}
+	c.applyHeaders(req, "application/json")
+	resp, err := c.httpClient.Do(req) // #nosec G704 -- operator-configured control plane URL
+	if err != nil {
+		return "", false, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if rerr != nil {
+		return "", false, rerr
+	}
+	if err := c.checkResponseError(resp.StatusCode, raw); err != nil {
+		return "", false, err
+	}
+	var out struct {
+		SnapshotRef string `json:"snapshot_ref"`
+		Cached      bool   `json:"cached"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return "", false, fmt.Errorf("decode snapshot upload response: %w", err)
+	}
+	if strings.TrimSpace(out.SnapshotRef) == "" {
+		return "", false, errors.New("control-plane returned empty snapshot_ref")
+	}
+	return out.SnapshotRef, out.Cached, nil
+}
+
+// DownloadWorkspaceSnapshot downloads a tenant-scoped snapshot or session
+// checkpoint archive from GET /api/v1/workspaces/snapshots/{ref}.
+func (c *ControlPlaneClient) DownloadWorkspaceSnapshot(ctx context.Context, ref string, maxBytes int64) ([]byte, error) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxSnapshotCompressedBytes
+	}
+	u := c.baseURL + "/api/v1/workspaces/snapshots/" + url.PathEscape(ref)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, http.NoBody)
+	if err != nil {
+		return nil, err
+	}
+	c.applyHeaders(req, "application/gzip")
+	resp, err := c.httpClient.Do(req) // #nosec G704 -- operator-configured control plane URL
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 400 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+		return nil, c.checkResponseError(resp.StatusCode, raw)
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("downloaded snapshot exceeds limit (%d MiB)", maxBytes/(1024*1024))
+	}
+	if expected := strings.ToLower(strings.TrimSpace(resp.Header.Get("X-Content-SHA256"))); expected != "" {
+		sum := sha256.Sum256(data)
+		if hex.EncodeToString(sum[:]) != expected {
+			return nil, errors.New("downloaded snapshot failed SHA-256 integrity verification")
+		}
+	}
+	return data, nil
+}
+
+// SyncLocalWorkspaceSnapshot packs dir (Host-RO), checks CAS HEAD deduplication,
+// and uploads only on cache miss.
+func (c *ControlPlaneClient) SyncLocalWorkspaceSnapshot(ctx context.Context, dir string) (*SyncedWorkspaceSnapshot, error) {
+	packed, err := PackWorkspaceSnapshot(ctx, dir, DefaultMaxSnapshotUncompressedBytes, DefaultMaxSnapshotCompressedBytes)
+	if err != nil {
+		return nil, err
+	}
+	exists, remoteSHA, headErr := c.HeadWorkspaceSnapshot(ctx, packed.SnapshotRef)
+	if headErr == nil && exists && (remoteSHA == "" || remoteSHA == packed.SHA256) {
+		return &SyncedWorkspaceSnapshot{
+			RootDir:           packed.RootDir,
+			WorkspaceURI:      "scratch://" + packed.WorkspaceSlug,
+			SnapshotRef:       packed.SnapshotRef,
+			SHA256:            packed.SHA256,
+			FileCount:         packed.FileCount,
+			SkippedSymlinks:   packed.SkippedSymlinks,
+			UncompressedBytes: packed.UncompressedBytes,
+			CompressedBytes:   packed.CompressedBytes,
+			Cached:            true,
+		}, nil
+	}
+	ref, cached, err := c.UploadWorkspaceSnapshot(ctx, packed.Archive, packed.SHA256)
+	if err != nil {
+		return nil, err
+	}
+	return &SyncedWorkspaceSnapshot{
+		RootDir:           packed.RootDir,
+		WorkspaceURI:      "scratch://" + packed.WorkspaceSlug,
+		SnapshotRef:       ref,
+		SHA256:            packed.SHA256,
+		FileCount:         packed.FileCount,
+		SkippedSymlinks:   packed.SkippedSymlinks,
+		UncompressedBytes: packed.UncompressedBytes,
+		CompressedBytes:   packed.CompressedBytes,
+		Cached:            cached,
+	}, nil
+}
+
+// WorkspaceDiffEntry describes one file difference between a host workspace
+// and a sandbox checkpoint archive.
+type WorkspaceDiffEntry struct {
+	Path      string
+	Status    string // "added", "modified", "deleted"
+	HostBytes []byte
+	NewBytes  []byte
+	NewMode   os.FileMode
+}
+
+// WorkspaceDiff summarizes all changes produced inside a sandbox relative to a
+// host directory (strictly read-only on the host).
+type WorkspaceDiff struct {
+	HostDir string
+	Entries []WorkspaceDiffEntry
+}
+
+type archiveFileEntry struct {
+	data []byte
+	mode os.FileMode
+}
+
+func readSnapshotArchiveEntries(tarGz []byte, maxBytes int64) (map[string]archiveFileEntry, error) {
+	if maxBytes <= 0 {
+		maxBytes = DefaultMaxSnapshotUncompressedBytes
+	}
+	gr, err := gzip.NewReader(bytes.NewReader(tarGz))
+	if err != nil {
+		return nil, fmt.Errorf("decode snapshot gzip: %w", err)
+	}
+	defer func() { _ = gr.Close() }()
+
+	tr := tar.NewReader(gr)
+	entries := make(map[string]archiveFileEntry)
+	var total int64
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read snapshot tar: %w", err)
+		}
+		if hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink {
+			continue
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			continue
+		}
+		rawName := strings.TrimPrefix(hdr.Name, "./")
+		if rawName == "" || rawName == "." || strings.HasPrefix(rawName, "/") || strings.Contains(rawName, `\`) {
+			return nil, fmt.Errorf("unsafe path in snapshot archive: %q", hdr.Name)
+		}
+		clean := path.Clean(rawName)
+		if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+			return nil, fmt.Errorf("path escapes workspace in snapshot archive: %q", hdr.Name)
+		}
+		limit := maxBytes - total
+		if limit < 0 {
+			return nil, fmt.Errorf("snapshot archive exceeds %d MiB limit", maxBytes/(1024*1024))
+		}
+		data, rerr := io.ReadAll(io.LimitReader(tr, limit+1))
+		if rerr != nil {
+			return nil, rerr
+		}
+		total += int64(len(data))
+		if total > maxBytes {
+			return nil, fmt.Errorf("snapshot archive exceeds %d MiB limit", maxBytes/(1024*1024))
+		}
+		perm := os.FileMode(0o644)
+		if hdr.Mode&0o111 != 0 {
+			perm = 0o755
+		}
+		entries[clean] = archiveFileEntry{data: data, mode: perm}
+	}
+	return entries, nil
+}
+
+// DiffWorkspaceSnapshot compares a sandbox checkpoint archive against hostDir
+// without modifying any host file.
+func DiffWorkspaceSnapshot(ctx context.Context, hostDir string, snapshotTarGz []byte) (*WorkspaceDiff, error) {
+	absDir, err := filepath.Abs(strings.TrimSpace(hostDir))
+	if err != nil {
+		return nil, err
+	}
+	sandboxFiles, err := readSnapshotArchiveEntries(snapshotTarGz, DefaultMaxSnapshotUncompressedBytes)
+	if err != nil {
+		return nil, err
+	}
+	hostRelList, _, err := collectWorkspaceFiles(ctx, absDir)
+	if err != nil {
+		return nil, err
+	}
+	hostSet := make(map[string]struct{}, len(hostRelList))
+	for _, rel := range hostRelList {
+		hostSet[rel] = struct{}{}
+	}
+
+	allPaths := make([]string, 0, len(hostSet)+len(sandboxFiles))
+	seen := make(map[string]struct{}, len(hostSet)+len(sandboxFiles))
+	for p := range hostSet {
+		allPaths = append(allPaths, p)
+		seen[p] = struct{}{}
+	}
+	for p := range sandboxFiles {
+		if _, ok := seen[p]; !ok {
+			allPaths = append(allPaths, p)
+		}
+	}
+	slices.Sort(allPaths)
+
+	diff := &WorkspaceDiff{HostDir: absDir}
+	for _, rel := range allPaths {
+		sbEntry, inSandbox := sandboxFiles[rel]
+		_, inHost := hostSet[rel]
+		switch {
+		case inSandbox && !inHost:
+			diff.Entries = append(diff.Entries, WorkspaceDiffEntry{
+				Path:     rel,
+				Status:   "added",
+				NewBytes: sbEntry.data,
+				NewMode:  sbEntry.mode,
+			})
+		case !inSandbox && inHost:
+			hostData, _ := os.ReadFile(filepath.Join(absDir, filepath.FromSlash(rel))) // #nosec G304 -- rel confined beneath absDir
+			diff.Entries = append(diff.Entries, WorkspaceDiffEntry{
+				Path:      rel,
+				Status:    "deleted",
+				HostBytes: hostData,
+			})
+		case inSandbox && inHost:
+			hostData, rerr := os.ReadFile(filepath.Join(absDir, filepath.FromSlash(rel))) // #nosec G304 -- rel confined beneath absDir
+			if rerr != nil {
+				return nil, rerr
+			}
+			if !bytes.Equal(hostData, sbEntry.data) {
+				diff.Entries = append(diff.Entries, WorkspaceDiffEntry{
+					Path:      rel,
+					Status:    "modified",
+					HostBytes: hostData,
+					NewBytes:  sbEntry.data,
+					NewMode:   sbEntry.mode,
+				})
+			}
+		}
+	}
+	return diff, nil
+}
+
+// FormatWorkspaceDiff renders a human-readable summary and line diff.
+func FormatWorkspaceDiff(d *WorkspaceDiff, statOnly bool) string {
+	if d == nil || len(d.Entries) == 0 {
+		return "No changes between host workspace and sandbox checkpoint.\n"
+	}
+	var b strings.Builder
+	for _, e := range d.Entries {
+		switch e.Status {
+		case "added":
+			fmt.Fprintf(&b, "A %s\n", e.Path)
+		case "modified":
+			fmt.Fprintf(&b, "M %s\n", e.Path)
+		case "deleted":
+			fmt.Fprintf(&b, "D %s\n", e.Path)
+		}
+	}
+	if statOnly {
+		return b.String()
+	}
+	for _, e := range d.Entries {
+		b.WriteString("\n")
+		fmt.Fprintf(&b, "--- a/%s\n+++ b/%s\n", e.Path, e.Path)
+		if !isLikelyText(e.HostBytes) || !isLikelyText(e.NewBytes) {
+			fmt.Fprintf(&b, "(binary file: host=%d bytes, sandbox=%d bytes)\n", len(e.HostBytes), len(e.NewBytes))
+			continue
+		}
+		if len(e.HostBytes) > 0 {
+			for line := range strings.SplitSeq(strings.TrimSuffix(string(e.HostBytes), "\n"), "\n") {
+				fmt.Fprintf(&b, "-%s\n", line)
+			}
+		}
+		if len(e.NewBytes) > 0 {
+			for line := range strings.SplitSeq(strings.TrimSuffix(string(e.NewBytes), "\n"), "\n") {
+				fmt.Fprintf(&b, "+%s\n", line)
+			}
+		}
+	}
+	return b.String()
+}
+
+func isLikelyText(data []byte) bool {
+	if len(data) == 0 {
+		return true
+	}
+	if bytes.IndexByte(data, 0) >= 0 {
+		return false
+	}
+	return utf8.Valid(data)
+}
+
+// ApplyWorkspaceDiff writes added/modified files and removes deleted files from
+// diff into d.HostDir, strictly confined beneath d.HostDir.
+func ApplyWorkspaceDiff(d *WorkspaceDiff) (added, modified, deleted int, err error) {
+	if d == nil || len(d.Entries) == 0 {
+		return 0, 0, 0, nil
+	}
+	realRoot, err := filepath.EvalSymlinks(d.HostDir)
+	if err != nil {
+		realRoot = filepath.Clean(d.HostDir)
+	}
+	for _, e := range d.Entries {
+		target := filepath.Join(realRoot, filepath.FromSlash(e.Path))
+		within, rerr := filepath.Rel(realRoot, target)
+		if rerr != nil || within == "." || within == ".." || strings.HasPrefix(within, ".."+string(filepath.Separator)) {
+			return added, modified, deleted, fmt.Errorf("refusing path outside workspace root: %q", e.Path)
+		}
+		switch e.Status {
+		case "added", "modified":
+			if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
+				return added, modified, deleted, err
+			}
+			perm := e.NewMode
+			if perm == 0 {
+				perm = 0o644
+			}
+			if err := os.WriteFile(target, e.NewBytes, perm); err != nil {
+				return added, modified, deleted, err
+			}
+			if e.Status == "added" {
+				added++
+			} else {
+				modified++
+			}
+		case "deleted":
+			if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+				return added, modified, deleted, err
+			}
+			deleted++
+		}
+	}
+	return added, modified, deleted, nil
+}
