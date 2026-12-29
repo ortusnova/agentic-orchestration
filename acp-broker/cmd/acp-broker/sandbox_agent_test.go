@@ -210,8 +210,9 @@ func TestServeSandboxAgentExecutesRealLLMTurnAndWorkspaceTool(t *testing.T) {
 			"choices": []map[string]any{{
 				"finish_reason": "stop",
 				"message": map[string]any{
-					"role":    "assistant",
-					"content": "Created hello.txt in /workspace.",
+					"role":              "assistant",
+					"reasoning_content": "File written successfully, now reply concisely.",
+					"content":           "Created hello.txt in /workspace.",
 				},
 			}},
 			"usage": map[string]any{"prompt_tokens": 20, "completion_tokens": 7},
@@ -263,7 +264,7 @@ func TestServeSandboxAgentExecutesRealLLMTurnAndWorkspaceTool(t *testing.T) {
 		},
 	})
 
-	var sawToolUpdate, sawTextUpdate bool
+	var sawToolUpdate, sawThoughtUpdate, sawTextUpdate bool
 	var finalRes map[string]any
 	for range 10 {
 		msg := read()
@@ -274,6 +275,11 @@ func TestServeSandboxAgentExecutesRealLLMTurnAndWorkspaceTool(t *testing.T) {
 			case "tool_call_update":
 				if upd["status"] == "completed" && upd["title"] == "write_file" {
 					sawToolUpdate = true
+				}
+			case "agent_thought_chunk":
+				content, _ := upd["content"].(map[string]any)
+				if content["text"] == "File written successfully, now reply concisely." {
+					sawThoughtUpdate = true
 				}
 			case "agent_message_chunk":
 				content, _ := upd["content"].(map[string]any)
@@ -296,8 +302,8 @@ func TestServeSandboxAgentExecutesRealLLMTurnAndWorkspaceTool(t *testing.T) {
 	if gotAuth != "Bearer sess-tok-abc" {
 		t.Fatalf("egress Authorization = %q, want Bearer sess-tok-abc", gotAuth)
 	}
-	if !sawToolUpdate || !sawTextUpdate {
-		t.Fatalf("expected tool_call_update (%v) and agent_message_chunk (%v)", sawToolUpdate, sawTextUpdate)
+	if !sawToolUpdate || !sawThoughtUpdate || !sawTextUpdate {
+		t.Fatalf("expected tool_call_update (%v), agent_thought_chunk (%v), and agent_message_chunk (%v)", sawToolUpdate, sawThoughtUpdate, sawTextUpdate)
 	}
 	usage, _ := finalRes["usage"].(map[string]any)
 	if usage["totalTokens"] != float64(47) {

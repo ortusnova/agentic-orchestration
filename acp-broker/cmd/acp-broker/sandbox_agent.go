@@ -464,8 +464,10 @@ func runSandboxLLMTurn(
 			Choices []struct {
 				FinishReason string `json:"finish_reason"`
 				Message      struct {
-					Content   string            `json:"content"`
-					ToolCalls []sandboxToolCall `json:"tool_calls"`
+					Content          string            `json:"content"`
+					ReasoningContent string            `json:"reasoning_content"`
+					Reasoning        string            `json:"reasoning"`
+					ToolCalls        []sandboxToolCall `json:"tool_calls"`
 				} `json:"message"`
 			} `json:"choices"`
 			Usage struct {
@@ -479,17 +481,41 @@ func runSandboxLLMTurn(
 		totalIn += parsed.Usage.PromptTokens
 		totalOut += parsed.Usage.CompletionTokens
 
-		var text string
+		var text, thinking string
 		var calls []sandboxToolCall
 		if len(parsed.Choices) > 0 {
-			text = parsed.Choices[0].Message.Content
-			calls = parsed.Choices[0].Message.ToolCalls
+			msg := parsed.Choices[0].Message
+			text = msg.Content
+			thinking = strings.TrimSpace(msg.ReasoningContent)
+			if thinking == "" {
+				thinking = strings.TrimSpace(msg.Reasoning)
+			}
+			calls = msg.ToolCalls
 		}
 		history = append(history, sandboxChatMessage{
 			Role:      "assistant",
 			Content:   text,
 			ToolCalls: calls,
 		})
+
+		if thinking != "" {
+			if err := writeMsg(map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "session/update",
+				"params": map[string]any{
+					"sessionId": sessionID,
+					"update": map[string]any{
+						"sessionUpdate": "agent_thought_chunk",
+						"content": map[string]string{
+							"type": "text",
+							"text": thinking,
+						},
+					},
+				},
+			}); err != nil {
+				return nil, history, err
+			}
+		}
 
 		if text != "" || len(calls) == 0 {
 			upd := map[string]any{
