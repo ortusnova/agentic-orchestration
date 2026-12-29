@@ -51,6 +51,10 @@ type HTTPConfig struct {
 	// source, as the AGPL requires. Empty selects DefaultSourceURL.
 	SourceURL string
 
+	// Workdir is the working directory for interactive PTY shells spawned via
+	// GET /pty. Empty defaults to the broker process working directory.
+	Workdir string
+
 	Logger *slog.Logger
 }
 
@@ -108,6 +112,7 @@ func NewHTTP(b *broker.Broker, cfg HTTPConfig) (*HTTP, error) {
 	h.mux.HandleFunc("GET /events", h.authed(h.events))
 	h.mux.HandleFunc("POST /commands", h.authed(h.commands))
 	h.mux.HandleFunc("GET /state", h.authed(h.state))
+	h.mux.HandleFunc("GET /pty", h.authed(h.pty))
 	h.mux.HandleFunc("POST /login", h.login)
 	h.mux.HandleFunc("POST /logout", h.logout)
 	h.mux.HandleFunc("GET /source", h.source)
