@@ -1326,6 +1326,14 @@ func (a *Adapter) inspectLocalWorkspaceDiff(ctx context.Context, spec StorySpec,
 		if gw.Root != "" {
 			confined, err := confineDir(gw.Root, rootDir)
 			if err != nil {
+				// When verify_gate executes on a different worker host/pod from
+				// prepare_workspace, neither gw.Root nor space.RootDir may exist
+				// locally. Treat missing paths as "no local checkout" so callers
+				// fall through to PR diff / cross-worker zero-commit checks, while
+				// keeping path-escape and symlink errors strictly fail-closed.
+				if errors.Is(err, os.ErrNotExist) {
+					return PRDiff{}, false, nil
+				}
 				return PRDiff{}, false, fmt.Errorf("engineering: invalid workspace root for diff inspection: %w", err)
 			}
 			rootDir = confined

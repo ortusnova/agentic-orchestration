@@ -132,6 +132,56 @@ func TestResearchSpikeVerifyGateCompletesWithoutGitHubPR(t *testing.T) {
 		}
 	})
 
+	t.Run("cross_worker_missing_local_checkout_with_git_workspaces_root", func(t *testing.T) {
+		egressCalls.Store(0)
+		ws, spec, _ := prepareStoryRepo(t)
+		const baseSHA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		spec.WorkClass = &spike
+		ws.Input = mustJSON(t, spec)
+		// Simulate verify_gate landing on a second worker where neither the
+		// workspaces root nor the remote worker's RootDir exists on disk.
+		missingRoot := filepath.Join(t.TempDir(), "worker", "workspaces")
+		space := deliverable.Workspace{
+			RootDir: filepath.Join(missingRoot, "rtask-cross-worker"),
+			Metadata: map[string]string{
+				"story_id":   spec.StoryID,
+				"repository": spec.Repository,
+				"branch":     spec.Branch,
+				"base_sha":   baseSHA,
+				"work_class": spike.ID,
+			},
+		}
+
+		adapter := &Adapter{
+			Workspaces: &GitWorkspaces{Root: missingRoot},
+			Gates:      &CIGate{SCM: scm},
+			SCM:        scm,
+			Diffs:      scm,
+		}
+		sess := deliverable.SessionResult{
+			SessionID: "sess-spike-cross-gw",
+			Metadata:  map[string]string{"head_sha": baseSHA, "branch": spec.Branch},
+		}
+		gate, err := adapter.VerifyGate(context.Background(), ws, space, sess)
+		if err != nil {
+			t.Fatalf("VerifyGate(cross-worker research-spike with GitWorkspaces): %v", err)
+		}
+		if !gate.Passed || gate.NeedsHuman {
+			t.Fatalf("unexpected gate result: %+v", gate)
+		}
+		if got := egressCalls.Load(); got != 0 {
+			t.Fatalf("expected 0 GitHub/egress calls, got %d", got)
+		}
+
+		// Path escape pointing at an existing directory outside gw.Root must still fail closed.
+		escapedDir := t.TempDir()
+		escapedSpace := space
+		escapedSpace.RootDir = escapedDir
+		if _, err := adapter.VerifyGate(context.Background(), ws, escapedSpace, sess); err == nil {
+			t.Fatal("expected VerifyGate to fail closed when space.RootDir escapes gw.Root")
+		}
+	})
+
 	t.Run("rogue_protected_path_edit_still_escalates_fail_closed", func(t *testing.T) {
 		egressCalls.Store(0)
 		ws, spec, space := prepareStoryRepo(t)

@@ -182,7 +182,14 @@ func TestProbeInteractiveProviderFallback_WireProtocolEndToEnd(t *testing.T) {
 					if terr != nil {
 						_, _ = rw.WriteString(`{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"tunnel failed"}}` + "\n")
 					} else {
-						_, _ = rw.WriteString(`{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":` + jsonQuote(rawMCP) + `}}}}` + "\n")
+						// Stream the reply across small token chunks (matching real pi-http SSE)
+						// so the probe must reassemble agent_message_chunk deltas rather than
+						// matching raw NDJSON lines.
+						const chunkSize = 5
+						for i := 0; i < len(rawMCP); i += chunkSize {
+							end := min(i+chunkSize, len(rawMCP))
+							_, _ = rw.WriteString(`{"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":` + jsonQuote(rawMCP[i:end]) + `}}}}` + "\n")
+						}
 						_, _ = rw.WriteString(`{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}` + "\n")
 					}
 				case strings.Contains(line, `"method":"session/close"`):
