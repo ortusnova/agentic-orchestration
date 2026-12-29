@@ -1608,7 +1608,22 @@ def yaml_quote(s: str) -> str:
 lines = [
     "issuer: http://dex.localhost:5556/dex",
     "storage:",
-    "  type: memory",
+    "  type: postgres",
+    "  config:",
+    "    host: postgres.ao-dev.svc",
+    "    port: 5432",
+    "    database: dex",
+    "    user: ao",
+    "    password: $DEX_POSTGRES_PASSWORD",
+    "    ssl:",
+    "      mode: disable",
+    "expiry:",
+    '  signingKeys: "720h"',
+    '  idTokens: "168h"',
+    "  refreshTokens:",
+    '    reuseInterval: "3s"',
+    '    validIfNotUsedFor: "720h"',
+    '    absoluteLifetime: "2160h"',
     "web:",
     "  http: 0.0.0.0:5556",
     "telemetry:",
@@ -1648,6 +1663,10 @@ PY
   dex_ready="$(kube -n ao-dev get deployment dex -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)"
 
   if [[ "$cur_dex_hash" != "$new_dex_hash" ]]; then
+    log "Ensuring PostgreSQL database 'dex' exists for persistent OIDC signing keys"
+    kube -n ao-dev exec deploy/postgres -- \
+      psql -U ao -d postgres -v ON_ERROR_STOP=1 -tAc "SELECT 1 FROM pg_database WHERE datname = 'dex'" | grep -q 1 \
+      || kube -n ao-dev exec deploy/postgres -- psql -U ao -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE dex;" >/dev/null
     log "Configuring Dex OIDC identity provider"
     kube -n ao-dev create configmap dex-config \
       --from-file=config.yaml="$tmp_dex" \
