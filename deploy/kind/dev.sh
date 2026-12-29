@@ -303,14 +303,38 @@ prompt_default() {
   printf -v "$__var" '%s' "$__reply"
 }
 
-prompt_secret() {
-  local __var="$1"
-  local __prompt="$2"
-  local __reply=""
-  printf '%s: ' "$__prompt" >&2
-  IFS= read -r -s __reply || true
-  printf '\n' >&2
-  printf -v "$__var" '%s' "$__reply"
+default_org_name() {
+  local raw
+  raw="$(hostname -s 2>/dev/null || hostname 2>/dev/null || printf 'local')"
+  raw="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g; s/^-*//; s/-*$//; s/--*/-/g' | cut -c1-63)"
+  if [[ -z "$raw" ]]; then
+    raw="local"
+  fi
+  printf '%s' "$raw"
+}
+
+sanitize_tenant_slug() {
+  local raw="$1"
+  raw="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g; s/^-*//; s/-*$//; s/--*/-/g' | cut -c1-63)"
+  if [[ -z "$raw" ]]; then
+    raw="local"
+  fi
+  printf '%s' "$raw"
+}
+
+configured_ao_tenant() {
+  local cfg_path
+  cfg_path="$(ao_config_path)"
+  if [[ ! -f "$cfg_path" ]]; then
+    return 0
+  fi
+  CFG_PATH="$cfg_path" python3 - <<'PY'
+import os, pathlib, re
+raw = pathlib.Path(os.environ["CFG_PATH"]).read_text(encoding="utf-8", errors="ignore")
+m = re.search(r'^\s*tenant\s*:\s*["\']?([A-Za-z0-9_-]+)["\']?', raw, re.M)
+if m:
+    print(m.group(1).strip().lower())
+PY
 }
 
 prompt_radio() {
@@ -348,7 +372,14 @@ err.write(f"{title}\n")
 render(first=True)
 
 if not (sys.stdin.isatty() and err.isatty()):
-    line = sys.stdin.readline().strip()
+    fd0 = sys.stdin.fileno()
+    raw_line = bytearray()
+    while True:
+        b = os.read(fd0, 1)
+        if not b or b == b"\n":
+            break
+        raw_line.extend(b)
+    line = raw_line.decode("utf-8", errors="ignore").strip()
     if line.isdigit():
         n = int(line) - 1
         if 0 <= n < len(items):
@@ -449,7 +480,14 @@ err.write(f"{title}\n")
 render(first=True)
 
 if not (sys.stdin.isatty() and err.isatty()):
-    line = sys.stdin.readline().strip()
+    fd0 = sys.stdin.fileno()
+    raw_line = bytearray()
+    while True:
+        b = os.read(fd0, 1)
+        if not b or b == b"\n":
+            break
+        raw_line.extend(b)
+    line = raw_line.decode("utf-8", errors="ignore").strip()
     if line.lower() == "none":
         checked = [False] * len(items)
     elif line:
@@ -629,7 +667,7 @@ EOF
   log "Wrote $cfg_path"
 }
 
-_WIZARD_WROTE_ENV_LOCAL=0
+_WIZARD_ORG_NAME=""
 
 wizard_configure_cli_and_providers() {
   local force="${1:-0}"
@@ -643,7 +681,7 @@ wizard_configure_cli_and_providers() {
   local cfg_path
   cfg_path="$(ao_config_path)"
   printf '\n=== First-Run Local Dev Setup Wizard ===\n' >&2
-  printf 'Configure ao CLI defaults and optional LLM providers (press Enter for defaults).\n\n' >&2
+  printf 'Configure local harnesses and ao CLI defaults (press Enter for defaults).\n\n' >&2
 
   # Step 1: Detect installed local harnesses and offer checkboxes (only pi pre-checked)
   local -a harness_items=()
@@ -676,69 +714,20 @@ wizard_configure_cli_and_providers() {
     fi
   fi
 
-  # Step 2: ~/.config/ao/config.yml (default tenant + default harness mode radio)
+  # Step 2: ~/.config/ao/config.yml (company/org + default harness mode radio)
   if [[ "$force" == "1" || ! -f "$cfg_path" ]]; then
     printf '\n' >&2
-    local tenant mode
-    prompt_default tenant "Default tenant" "tenant-a"
+    local org_default org_input tenant mode
+    org_default="$(default_org_name)"
+    prompt_default org_input "Your company/organization" "$org_default"
+    _WIZARD_ORG_NAME="$org_input"
+    tenant="$(sanitize_tenant_slug "$org_input")"
     prompt_radio mode "Select default harness mode:" 0 \
       "ao|sandboxed through AO using only AO's configured models/providers (subagents also sandboxed via AO MCP)" \
       "direct|run locally against your own providers/tools; forward OTLP telemetry only"
     write_ao_config_file "$cfg_path" "$tenant" "$mode"
   else
     log "Keeping existing $cfg_path"
-  fi
-
-  # Step 3: Optional LLM provider keys (0 to many checkboxes -> deploy/kind/.env.local)
-  if [[ "$force" == "1" || ! -f "$ENV_LOCAL" ]]; then
-    printf '\n' >&2
-    local selected_providers=""
-    prompt_checkbox selected_providers "Select LLM API providers to configure (Space to toggle, Enter to confirm):" \
-      "openai|OpenAI-compatible API (injected via nono egress vault)|0" \
-      "anthropic|Anthropic-compatible API (injected via nono egress vault)|0"
-
-    local openai_key="" openai_url="" openai_model=""
-    local anthropic_key="" anthropic_url="" anthropic_model=""
-
-    if [[ " $selected_providers " == *" openai "* ]]; then
-      prompt_secret openai_key "OpenAI API key (leave empty to skip)"
-      if [[ -n "$openai_key" ]]; then
-        prompt_default openai_url "OpenAI base URL" "https://api.openai.com/v1"
-        prompt_default openai_model "OpenAI default model" "gpt-4.1"
-      fi
-    fi
-    if [[ " $selected_providers " == *" anthropic "* ]]; then
-      prompt_secret anthropic_key "Anthropic API key (leave empty to skip)"
-      if [[ -n "$anthropic_key" ]]; then
-        prompt_default anthropic_url "Anthropic base URL" "https://api.anthropic.com/v1"
-        prompt_default anthropic_model "Anthropic default model" "claude-sonnet-4-20250514"
-      fi
-    fi
-
-    if [[ -n "$openai_key" || -n "$anthropic_key" ]]; then
-      local tmp_env
-      tmp_env="$(mktemp)"
-      chmod 600 "$tmp_env"
-      {
-        printf '# Generated by deploy/kind/dev.sh setup wizard (gitignored)\n'
-        if [[ -n "$openai_key" ]]; then
-          printf 'AO_DEV_OPENAI_API_KEY=%s\n' "$openai_key"
-          printf 'AO_DEV_OPENAI_BASE_URL=%s\n' "$openai_url"
-          printf 'AO_DEV_OPENAI_MODEL=%s\n' "$openai_model"
-        fi
-        if [[ -n "$anthropic_key" ]]; then
-          printf 'AO_DEV_ANTHROPIC_API_KEY=%s\n' "$anthropic_key"
-          printf 'AO_DEV_ANTHROPIC_BASE_URL=%s\n' "$anthropic_url"
-          printf 'AO_DEV_ANTHROPIC_MODEL=%s\n' "$anthropic_model"
-        fi
-      } > "$tmp_env"
-      mv "$tmp_env" "$ENV_LOCAL"
-      chmod 600 "$ENV_LOCAL"
-      _WIZARD_WROTE_ENV_LOCAL=1
-      log "Wrote $ENV_LOCAL (mode 0600, values redacted)"
-    fi
-  else
-    log "Keeping existing $ENV_LOCAL"
   fi
 }
 
@@ -762,7 +751,9 @@ wizard_complete_onboarding() {
   if "$ao_bin" login --status >/dev/null 2>&1; then
     log "Already signed in to ao-control"
   else
-    printf 'Local Dex dev persona (tenant-a): approver@example.local / dev-password\n' >&2
+    local active_org
+    active_org="$(configured_ao_tenant)"
+    printf 'Local Dex dev persona (%s): approver@example.local / dev-password\n' "${active_org:-tenant-a}" >&2
     local do_login
     prompt_default do_login "Sign in with 'ao login' now? (Y/n)" "Y"
     if [[ ! "$do_login" =~ ^[Nn] ]]; then
@@ -773,6 +764,8 @@ wizard_complete_onboarding() {
   fi
 
   if "$ao_bin" login --status >/dev/null 2>&1; then
+    log "Configuring LLM/ACP providers via 'ao provider setup' (live catalog from ao-control)"
+    "$ao_bin" provider setup || warn "'ao provider setup' did not complete; re-run anytime with 'ao provider setup'"
     log "Running 'ao doctor'"
     "$ao_bin" doctor || true
     log "Available AO models ('ao session models')"
@@ -781,7 +774,7 @@ wizard_complete_onboarding() {
 
   mkdir -p "$(dirname "$marker")"
   : > "$marker"
-  log "First-run onboarding complete. Subsequent 'make dev-up' runs will start the stack directly (re-run setup anytime with 'make dev-setup')."
+  log "First-run onboarding complete. Subsequent 'make dev-up' runs will start the stack directly (re-run setup anytime with 'make dev-setup' or 'ao provider setup')."
 }
 
 dockerfile_for_image() {
@@ -1372,9 +1365,13 @@ seed_multi_tenant_dev_state() {
   log "Seeding Tenant A & Tenant B records, catalog repos, Dex memberships, and least-privilege steward token"
   kube -n ao-dev rollout status deployment/ao-control --timeout="$WAIT_TIMEOUT"
 
+  local extra_tenant extra_org_name
+  extra_tenant="$(configured_ao_tenant)"
+  extra_org_name="${_WIZARD_ORG_NAME:-$extra_tenant}"
+
   local seed_sql
-  seed_sql="$(python3 - <<'PY'
-import base64
+  seed_sql="$(EXTRA_TENANT="$extra_tenant" EXTRA_ORG_NAME="$extra_org_name" python3 - <<'PY'
+import base64, os, re
 
 def dex_sub(user_id: str, conn_id: str = "local") -> str:
     # Dex IDTokenSubject protobuf: field 1 = user_id (string), field 2 = conn_id (string)
@@ -1392,11 +1389,29 @@ memberships = [
     ("00000000-0000-0000-0000-000000000013", "tenant-b", '["operator"]'),
 ]
 
-print("""
+extra_tid = os.environ.get("EXTRA_TENANT", "").strip().lower()
+extra_name = os.environ.get("EXTRA_ORG_NAME", "").strip() or extra_tid
+tenant_rows = [
+    ("tenant-a", "tenant-a", "Tenant A"),
+    ("tenant-b", "tenant-b", "Tenant B"),
+]
+if extra_tid and extra_tid not in ("tenant-a", "tenant-b") and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", extra_tid):
+    safe_name = extra_name.replace("'", "''")
+    tenant_rows.append((extra_tid, extra_tid, safe_name))
+    memberships.extend([
+        ("00000000-0000-0000-0000-000000000001", extra_tid, '["operator","planner","approver"]'),
+        ("00000000-0000-0000-0000-000000000002", extra_tid, '["operator","planner"]'),
+        ("00000000-0000-0000-0000-000000000003", extra_tid, '["operator"]'),
+    ])
+
+values_sql = ",\n  ".join(
+    f"('{tid}', '{slug}', '{name}', 'active', EXTRACT(EPOCH FROM NOW()))"
+    for tid, slug, name in tenant_rows
+)
+print(f"""
 INSERT INTO tenants (id, slug, name, status, created_at)
 VALUES
-  ('tenant-a', 'tenant-a', 'Tenant A', 'active', EXTRACT(EPOCH FROM NOW())),
-  ('tenant-b', 'tenant-b', 'Tenant B', 'active', EXTRACT(EPOCH FROM NOW()))
+  {values_sql}
 ON CONFLICT (id) DO UPDATE SET status = 'active', name = EXCLUDED.name;
 """)
 for uid, tid, roles_json in memberships:
@@ -1724,9 +1739,6 @@ cmd_up() {
   kube apply --server-side -k "$MANIFESTS_DIR" >/dev/null
 
   apply_env_local_overrides
-  if [[ "$_WIZARD_WROTE_ENV_LOCAL" == "1" ]]; then
-    kube -n ao-dev rollout restart deployment/nono deployment/ao-egress >/dev/null 2>&1 || true
-  fi
 
   kube -n agent-sandboxes patch sandboxwarmpool ao-sandbox-warm --type=merge \
     -p "{\"spec\":{\"replicas\":${WARM_POOL_REPLICAS}}}" >/dev/null
@@ -1747,9 +1759,7 @@ cmd_setup() {
   if command -v kubectl >/dev/null 2>&1 && command -v kind >/dev/null 2>&1; then
     detect_engine
     if cluster_exists && kube cluster-info >/dev/null 2>&1; then
-      if [[ "$_WIZARD_WROTE_ENV_LOCAL" == "1" ]]; then
-        cmd_reload config
-      fi
+      seed_multi_tenant_dev_state
       if [[ ! -x "$REPO_ROOT/control-plane/bin/ao" ]]; then
         build_ao_cli
       else

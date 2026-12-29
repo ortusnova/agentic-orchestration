@@ -30,37 +30,32 @@ make dev-up
 ```
 
 On first interactive run, `make dev-up` runs a short onboarding wizard that:
-- installs `ao` into your `$PATH` (`~/.local/bin/ao`),
-- writes `~/.config/ao/config.yml` (`http://ao.localhost:8793`, default tenant
-  `tenant-a`),
-- optionally configures an OpenAI- or Anthropic-compatible API key in
-  `deploy/kind/.env.local` (injected strictly via `nono`, never mounted into
-  sandboxes), and
-- boots the stack, signs you in with `ao login` (default Dex persona:
-  `approver@example.local` / `dev-password`; Web UI at
-  `http://ao.localhost:8793`), and runs `ao doctor` + `ao session models`.
+- detects installed local harnesses (pre-checking `pi`) and installs their AO
+  integration,
+- writes `~/.config/ao/config.yml` (`http://ao.localhost:8793`, your
+  company/organization, and default mode `ao` or `direct`),
+- links `ao` into your `$PATH`, boots the stack, signs you in with `ao login`
+  (default Dex persona: `approver@example.local` / `dev-password`; Web UI at
+  `http://ao.localhost:8793`), and launches `ao provider setup` + `ao doctor` +
+  `ao session models`.
 
 Subsequent `make dev-up` runs skip the wizard and bring up the `kind` stack
-directly. Re-run the wizard anytime with `make dev-setup` (or pass
+directly. Re-run setup anytime with `make dev-setup` (or pass
 `DEV_NON_INTERACTIVE=1` for headless/CI runs).
 
-### 2. Configure additional LLM providers
+### 2. Configure LLM / ACP providers
 
-- **API-key providers (e.g., OpenAI or Anthropic via `nono`):** configure during
-  `make dev-up` / `make dev-setup`, or edit `deploy/kind/.env.local` (see
-  [deploy/kind/.env.local.example](deploy/kind/.env.local.example)) and run
-  `make dev-reload COMPONENT=config`.
-- **Personal subscription / user-custody providers (e.g., Antigravity / `agy`
-  via OpenBao):** connect your personal credential through `ao-control` so
-  `ao-acp` hydrates it per user into isolated pod-local storage:
-  ```sh
-  ao auth connect <provider> --credential-file ~/.secrets/<provider>.key
-  ao auth status
-  ```
-- **Confirm active providers & logical model aliases:**
-  ```sh
-  ao session models
-  ```
+Provider onboarding lives in the `ao` CLI and reads the live list of
+implemented providers directly from `ao-control` (`GET /api/v1/providers/supported`
+— currently **DeepInfra**, **Custom OpenAI-Compatible (Local or Remote)**,
+**Anthropic**, and **Antigravity (`agy`)** per-user or tenant-shared
+subscriptions):
+
+```sh
+ao provider list     # show implemented providers advertised by ao-control
+ao provider setup    # interactive provider & route onboarding (API keys, local URLs, or subscriptions)
+ao session models    # confirm active providers & logical model aliases
+```
 
 ### 3. Run sandboxed sessions from your harness (e.g., `pi`)
 
