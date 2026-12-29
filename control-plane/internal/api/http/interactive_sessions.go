@@ -228,6 +228,17 @@ type SessionDTO struct {
 	StoppedAt          *float64           `json:"stopped_at"`
 	Metadata           map[string]any     `json:"metadata"`
 	ActiveGrants       []GrantDTO         `json:"active_grants,omitempty"`
+	Usage              *SessionUsageDTO   `json:"usage,omitempty"`
+}
+
+// SessionUsageDTO summarizes cumulative token and USD spend recorded for a session.
+type SessionUsageDTO struct {
+	RecordCount  int64   `json:"record_count"`
+	InputTokens  int64   `json:"input_tokens"`
+	OutputTokens int64   `json:"output_tokens"`
+	CachedTokens int64   `json:"cached_tokens"`
+	TotalTokens  int64   `json:"total_tokens"`
+	TotalCostUSD float64 `json:"total_cost_usd"`
 }
 
 // GrantDTO is the JSON wire representation of one interactive_session_grants record.
@@ -329,6 +340,37 @@ type BrokerCommandRequest struct {
 type PromptRequest struct {
 	PromptText   string
 	ToolRequests []map[string]any
+	// OnPermission is invoked when a live sandbox acp-broker emits a pending
+	// ACP session/request_permission prompt during the turn.
+	OnPermission func(reqID string, params map[string]any)
+}
+
+// ResolvePermissionRequest captures an audited permission decision for a
+// pending ACP session/request_permission prompt.
+type ResolvePermissionRequest struct {
+	RequestID   string
+	Outcome     string // "selected" or "cancelled"
+	OptionID    string
+	OptionKind  string
+	ToolTitle   string
+	ToolKind    string
+	ToolPaths   []string
+	ToolScopes  []string
+	Source      string
+	SkipForward bool // true when the caller forwards the raw JSON-RPC response on an ACPStreamDialer
+}
+
+// ResolvePermissionResult returns the committed audit ID and forwarding status
+// for a resolved permission request.
+type ResolvePermissionResult struct {
+	SessionID       string
+	ACPSessionID    string
+	RequestID       string
+	Outcome         string
+	OptionID        string
+	Decision        string
+	ApprovalAuditID int64
+	Forwarded       bool
 }
 
 // SessionEscalationRequest is the payload for POST /api/v1/sessions/{id}/escalate,

@@ -277,7 +277,7 @@ func (m *InteractiveSessionManager) Create(ctx context.Context, principal domain
 		Session:         dto,
 		CapabilityToken: capGrant.GrantToken,
 		CapabilityGrant: grantSummary,
-		ConfigOptions:   m.ConfigOptions(created, nil),
+		ConfigOptions:   m.ConfigOptionsForPrincipal(ctx, principal, created),
 		WSPath:          "/api/v1/acp",
 		EventsPath:      "/api/v1/sessions/" + sid + "/events",
 		CommandsPath:    "/api/v1/sessions/" + sid + "/commands",
@@ -312,9 +312,21 @@ func (m *InteractiveSessionManager) List(ctx context.Context, principal domain.P
 	if err != nil {
 		return nil, mapPolicyOrStoreErr(err)
 	}
+	sessionIDs := make([]string, 0, len(rows))
+	for _, r := range rows {
+		sessionIDs = append(sessionIDs, r.ID.String())
+	}
+	usageBySession, uerr := m.svc.AggregateUsageBySessions(ctx, tenantID, sessionIDs)
+	if uerr != nil {
+		m.log.Debug("interactive session list usage aggregation failed", slog.String("error", uerr.Error()))
+	}
 	out := make([]SessionDTO, 0, len(rows))
 	for _, r := range rows {
-		out = append(out, sessionToDTO(r, nil))
+		dto := sessionToDTO(r, nil)
+		if agg, ok := usageBySession[r.ID.String()]; ok && agg.RecordCount > 0 {
+			dto.Usage = usageAggregateToDTO(agg)
+		}
+		out = append(out, dto)
 	}
 	return out, nil
 }
@@ -329,7 +341,11 @@ func (m *InteractiveSessionManager) Get(ctx context.Context, principal domain.Pr
 	if err != nil {
 		return SessionDTO{}, mapPolicyOrStoreErr(err)
 	}
-	return sessionToDTO(sess, grants), nil
+	dto := sessionToDTO(sess, grants)
+	if agg, uerr := m.svc.GetSessionUsage(ctx, tenantID, sess.ID.String()); uerr == nil && agg.RecordCount > 0 {
+		dto.Usage = usageAggregateToDTO(agg)
+	}
+	return dto, nil
 }
 
 // GetDomainSession returns the raw domain.Session after enforcing owner/approver ACLs.
@@ -416,6 +432,25 @@ func (m *InteractiveSessionManager) Checkpoint(ctx context.Context, principal do
 // Hibernate checkpoints and hibernates sessionID cleanly.
 func (m *InteractiveSessionManager) Hibernate(ctx context.Context, principal domain.Principal, sessionID string) (CheckpointSessionResponse, error) {
 	return m.Checkpoint(ctx, principal, sessionID, true)
+}
+
+// CloseSession releases active runtime resources for sessionID (hibernating
+// running sessions so they remain reloadable via session/load) and succeeds
+// idempotently when the session is already hibernated or stopped.
+func (m *InteractiveSessionManager) CloseSession(ctx context.Context, principal domain.Principal, sessionID string) (SessionDTO, error) {
+	sess, _, err := m.requireAccess(ctx, principal, sessionID)
+	if err != nil {
+		return SessionDTO{}, err
+	}
+	m.cancelActiveTurn(sess.ID.String())
+	if sess.Status == domain.SessionStatusHibernated || sess.Status == domain.SessionStatusStopped || sess.Status == domain.SessionStatusFailed {
+		return sessionToDTO(sess, nil), nil
+	}
+	res, err := m.Hibernate(ctx, principal, sess.ID.String())
+	if err != nil {
+		return SessionDTO{}, err
+	}
+	return res.Session, nil
 }
 
 // Resume ensures sessionID is running, transparently resuming hibernated

@@ -11,12 +11,14 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"path"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/filespolicy"
 )
 
 // RecordCommand handles human-first acp-broker commands (state, prompt, steer,
@@ -105,39 +107,57 @@ func (m *InteractiveSessionManager) RecordCommand(ctx context.Context, principal
 		}, nil
 
 	case "permit":
-		sess, tenantID, err := m.requireAccess(ctx, principal, sessionID)
-		if err != nil {
-			return nil, err
-		}
 		reqID := strings.TrimSpace(cmd.ID)
 		opt := strings.TrimSpace(cmd.Option)
 		if reqID == "" || opt == "" {
 			return nil, newSessionError(http.StatusBadRequest, "invalid_command", "permit requires id and option")
 		}
-		permEv, evErr := m.svc.TouchActivityAndAppendEvent(ctx, tenantID, sess.ID.String(), "permission_resolved", map[string]any{
-			"type":       "permission_resolved",
-			"id":         reqID,
-			"option":     opt,
-			"resolvedBy": principal.CanonicalID(),
+		outcome := "selected"
+		optionID := opt
+		if strings.EqualFold(opt, "cancel") || strings.EqualFold(opt, "cancelled") {
+			outcome = "cancelled"
+			optionID = ""
+		}
+		res, err := m.ResolvePermission(ctx, principal, sessionID, ResolvePermissionRequest{
+			RequestID: reqID,
+			Outcome:   outcome,
+			OptionID:  optionID,
+			Source:    "session_commands",
 		})
-		if evErr != nil {
-			m.log.Warn("interactive session failed to record permission event",
-				slog.String("session_id", sess.ID.String()),
-				slog.String("error", evErr.Error()),
-			)
-		} else if permEv.Seq > 0 {
-			m.broadcastEvent(sess.ID.String(), permEv)
+		if err != nil {
+			return nil, err
 		}
 		return map[string]any{
-			"type":      "permission_resolved",
-			"id":        reqID,
-			"option":    opt,
-			"sessionId": sess.ACPSessionID,
+			"type":            "permission_resolved",
+			"id":              res.RequestID,
+			"outcome":         res.Outcome,
+			"option":          opt,
+			"decision":        res.Decision,
+			"approvalAuditId": res.ApprovalAuditID,
+			"forwarded":       res.Forwarded,
+			"sessionId":       res.ACPSessionID,
 		}, nil
 
 	default:
 		return nil, newSessionError(http.StatusBadRequest, "unknown_command", fmt.Sprintf("unsupported command op %q", op))
 	}
+}
+
+type acpPermissionHandlerKey struct{}
+
+func withPermissionHandler(ctx context.Context, fn func(reqID string, params map[string]any)) context.Context {
+	if fn == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, acpPermissionHandlerKey{}, fn)
+}
+
+func permissionHandlerFromContext(ctx context.Context) func(reqID string, params map[string]any) {
+	if ctx == nil {
+		return nil
+	}
+	fn, _ := ctx.Value(acpPermissionHandlerKey{}).(func(reqID string, params map[string]any))
+	return fn
 }
 
 // ExecutePrompt runs one interactive prompt turn, transparently resuming a
@@ -167,9 +187,25 @@ func (m *InteractiveSessionManager) ExecutePrompt(
 	if err != nil {
 		return nil, mapPolicyOrStoreErr(err)
 	}
+	// Auto-populate a concise human-readable title from the first prompt when
+	// no explicit title was supplied on session creation.
+	if existingTitle := strings.TrimSpace(asString(sess.Metadata["title"])); existingTitle == "" {
+		if derived := deriveSessionTitleFromPrompt(cleanText); derived != "" {
+			if updated, uerr := m.svc.UpdateSessionMetadata(ctx, tenantID, sess.ID.String(), map[string]any{"title": derived}); uerr == nil {
+				sess = updated
+			}
+		}
+	}
+	// Record the user prompt in session history so session/load replays both
+	// user and agent turns without altering live prompt streaming frames.
+	m.emitEvent(ctx, tenantID, sess.ID.String(), "user_prompt", map[string]any{
+		"type":      "user_prompt",
+		"sessionId": sess.ACPSessionID,
+		"text":      cleanText,
+	})
 
 	startTime := m.clock().UTC()
-	turnCtx, turnCancel := context.WithCancel(ctx)
+	turnCtx, turnCancel := context.WithCancel(withPermissionHandler(ctx, req.OnPermission))
 	turn := &activePromptTurn{cancel: turnCancel}
 	m.setActiveTurn(sess.ID.String(), turn)
 	defer func() {
@@ -269,7 +305,7 @@ func (m *InteractiveSessionManager) ExecutePrompt(
 			result = maps.Clone(r)
 		}
 	case strings.TrimSpace(sess.BrokerURL) != "":
-		r, rerr := m.ForwardPromptToBroker(turnCtx, sess, cleanText, emitUpdate)
+		r, rerr := m.forwardPromptToBroker(turnCtx, tenantID, sess, cleanText, emitUpdate, req.OnPermission)
 		if rerr != nil {
 			if errors.Is(rerr, context.Canceled) || turnCtx.Err() != nil {
 				result = map[string]any{"stopReason": "cancelled"}
@@ -418,6 +454,133 @@ func (m *InteractiveSessionManager) HandleBrokerCallback(ctx context.Context, se
 	}, nil
 }
 
+// ResolvePermission enforces session ACLs and fail-closed protected-path
+// approver policy, atomically persists an immutable ApprovalRecord + session
+// event via InteractiveSessionService, and forwards the decision to the live
+// sandbox acp-broker when attached.
+func (m *InteractiveSessionManager) ResolvePermission(
+	ctx context.Context,
+	principal domain.Principal,
+	sessionID string,
+	req ResolvePermissionRequest,
+) (ResolvePermissionResult, error) {
+	sess, tenantID, err := m.requireAccess(ctx, principal, sessionID)
+	if err != nil {
+		return ResolvePermissionResult{}, err
+	}
+	reqID := strings.TrimSpace(req.RequestID)
+	if reqID == "" {
+		return ResolvePermissionResult{}, newSessionError(http.StatusBadRequest, "invalid_permission_request", "permission request id is required")
+	}
+	outcome := strings.ToLower(strings.TrimSpace(req.Outcome))
+	optID := strings.TrimSpace(req.OptionID)
+	optKind := strings.ToLower(strings.TrimSpace(req.OptionKind))
+	switch outcome {
+	case "selected":
+		if optID == "" {
+			return ResolvePermissionResult{}, newSessionError(http.StatusBadRequest, "invalid_permission_outcome", "optionId is required when outcome is selected")
+		}
+	case "cancelled":
+		// Cancelled outcomes do not require an optionId.
+	default:
+		return ResolvePermissionResult{}, newSessionError(http.StatusBadRequest, "invalid_permission_outcome", fmt.Sprintf("invalid permission outcome %q (want selected or cancelled)", req.Outcome))
+	}
+
+	isAllow := outcome == "selected" &&
+		!strings.HasPrefix(optKind, "reject") &&
+		!strings.HasPrefix(optKind, "deny") &&
+		!strings.HasPrefix(strings.ToLower(optID), "reject") &&
+		!strings.HasPrefix(strings.ToLower(optID), "deny")
+
+	// Fail-closed governance guard: if an allow decision targets a protected
+	// path or disallowed external scope outside the session's active capability
+	// grant, require the approver RBAC role.
+	if isAllow && !principal.CanApprove() {
+		capCtx := ContextWithTenantID(ctx, tenantID)
+		toolName := firstNonEmpty(strings.TrimSpace(req.ToolKind), strings.TrimSpace(req.ToolTitle), "workspace_tool")
+		for _, p := range req.ToolPaths {
+			cleanPath := strings.TrimSpace(p)
+			if cleanPath == "" {
+				continue
+			}
+			checkPath := normalizeACPPermissionPath(cleanPath)
+			if ok, reason := m.CheckCapability(capCtx, sess, toolName, checkPath, ""); !ok {
+				return ResolvePermissionResult{}, newSessionError(
+					http.StatusForbidden,
+					"approver_required",
+					fmt.Sprintf("approving permission for protected path %q requires the approver role (%s)", cleanPath, reason),
+				)
+			}
+		}
+		for _, sc := range req.ToolScopes {
+			cleanScope := strings.TrimSpace(sc)
+			if cleanScope == "" {
+				continue
+			}
+			if ok, reason := m.CheckCapability(capCtx, sess, toolName, "", cleanScope); !ok {
+				return ResolvePermissionResult{}, newSessionError(
+					http.StatusForbidden,
+					"approver_required",
+					fmt.Sprintf("approving permission for external scope %q requires the approver role (%s)", cleanScope, reason),
+				)
+			}
+		}
+	}
+
+	committed, err := m.svc.RecordPermissionDecision(ctx, tenantID, service.PermissionDecisionInput{
+		SessionID:  sess.ID.String(),
+		RequestID:  reqID,
+		Outcome:    outcome,
+		OptionID:   optID,
+		OptionKind: optKind,
+		ToolTitle:  req.ToolTitle,
+		ToolKind:   req.ToolKind,
+		Source:     firstNonEmpty(strings.TrimSpace(req.Source), "acp_ws"),
+		Principal:  principal,
+		Now:        m.clock().UTC(),
+	})
+	if err != nil {
+		return ResolvePermissionResult{}, mapPolicyOrStoreErr(err)
+	}
+	if committed.Event.Seq > 0 {
+		m.broadcastEvent(sess.ID.String(), committed.Event)
+	}
+
+	forwarded := false
+	if !req.SkipForward && strings.TrimSpace(sess.BrokerURL) != "" {
+		brokerOpt := optID
+		if outcome == "cancelled" {
+			brokerOpt = "cancel"
+		}
+		bctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if perr := m.postBrokerCommandStrict(bctx, sess.ID.String(), sess.BrokerURL, map[string]any{
+			"op":     "permit",
+			"id":     reqID,
+			"option": brokerOpt,
+		}); perr != nil {
+			slog.Error("acp-broker permit forward failed",
+				slog.String("session_id", sess.ID.String()),
+				slog.String("request_id", reqID),
+				slog.String("error", defaultErrorRedactor.Scrub(perr.Error())),
+			)
+			return ResolvePermissionResult{}, newSessionError(http.StatusBadGateway, "broker_permit_failed", "failed forwarding permission decision to sandbox broker")
+		}
+		forwarded = true
+	}
+
+	return ResolvePermissionResult{
+		SessionID:       sess.ID.String(),
+		ACPSessionID:    sess.ACPSessionID,
+		RequestID:       reqID,
+		Outcome:         outcome,
+		OptionID:        optID,
+		Decision:        string(committed.Approval.Decision),
+		ApprovalAuditID: committed.Approval.ID,
+		Forwarded:       forwarded,
+	}, nil
+}
+
 // ForwardPromptToBroker delivers a prompt turn to the session's registered
 // acp-broker endpoint (authenticated with the in-memory ephemeral viewer token
 // when present), streaming live session/update events from GET /events SSE
@@ -427,6 +590,18 @@ func (m *InteractiveSessionManager) ForwardPromptToBroker(
 	sess domain.Session,
 	text string,
 	emitUpdate func(map[string]any),
+) (map[string]any, error) {
+	tid, _ := tenantIDFromContext(ctx)
+	return m.forwardPromptToBroker(ctx, tid, sess, text, emitUpdate, permissionHandlerFromContext(ctx))
+}
+
+func (m *InteractiveSessionManager) forwardPromptToBroker(
+	ctx context.Context,
+	tenantID domain.TenantID,
+	sess domain.Session,
+	text string,
+	emitUpdate func(map[string]any),
+	onPermission func(reqID string, params map[string]any),
 ) (map[string]any, error) {
 	base := strings.TrimRight(strings.TrimSpace(sess.BrokerURL), "/")
 	tok := m.getBrokerToken(sess.ID.String())
@@ -575,6 +750,28 @@ func (m *InteractiveSessionManager) ForwardPromptToBroker(
 					}
 				}
 			}
+		case "permission":
+			reqID := firstNonEmpty(strings.TrimSpace(asString(ev["id"])), strconv.FormatInt(evSeq, 10))
+			reqParams, _ := ev["request"].(map[string]any)
+			if reqParams == nil {
+				reqParams = map[string]any{}
+			} else {
+				reqParams = maps.Clone(reqParams)
+			}
+			if extractRPCParamSessionID(reqParams) == "" {
+				reqParams["sessionId"] = firstNonEmpty(sess.ACPSessionID, sess.ID.String())
+			}
+			if !tenantID.IsEmpty() {
+				m.emitEvent(ctx, tenantID, sess.ID.String(), "permission", map[string]any{
+					"type":      "permission",
+					"sessionId": firstNonEmpty(sess.ACPSessionID, sess.ID.String()),
+					"id":        reqID,
+					"request":   reqParams,
+				})
+			}
+			if onPermission != nil {
+				onPermission(reqID, reqParams)
+			}
 		case "result":
 			if asString(ev["op"]) != "prompt" {
 				continue
@@ -629,6 +826,62 @@ func (m *InteractiveSessionManager) postBrokerCommand(ctx context.Context, sessi
 	defer func() { _ = resp.Body.Close() }()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 	return nil
+}
+
+func (m *InteractiveSessionManager) postBrokerCommandStrict(ctx context.Context, sessionID, brokerURL string, payload map[string]any) error {
+	endpoint := strings.TrimRight(strings.TrimSpace(brokerURL), "/") + "/commands"
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(raw)) // #nosec G704 -- validated broker URL
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if tok := m.getBrokerToken(sessionID); tok != "" {
+		req.Header.Set("Authorization", "Bearer "+tok)
+	}
+	resp, err := m.brokerClient.Do(req) // #nosec G704 -- validated broker URL
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	if resp.StatusCode >= http.StatusBadRequest {
+		return fmt.Errorf("acp-broker returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	return nil
+}
+
+func normalizeACPPermissionPath(raw string) string {
+	clean := strings.TrimSpace(raw)
+	if clean == "" || strings.HasPrefix(clean, "/") || strings.Contains(clean, "\\") {
+		return clean
+	}
+	for seg := range strings.SplitSeq(clean, "/") {
+		if seg == ".." {
+			return clean
+		}
+	}
+	return path.Join(filespolicy.DefaultMountPath, clean)
+}
+
+func deriveSessionTitleFromPrompt(prompt string) string {
+	line := strings.TrimSpace(prompt)
+	if idx := strings.IndexAny(line, "\r\n"); idx >= 0 {
+		line = strings.TrimSpace(line[:idx])
+	}
+	line = strings.Join(strings.Fields(line), " ")
+	if line == "" {
+		return ""
+	}
+	const maxRunes = 80
+	runes := []rune(line)
+	if len(runes) <= maxRunes {
+		return line
+	}
+	return strings.TrimSpace(string(runes[:maxRunes-1])) + "…"
 }
 
 func (m *InteractiveSessionManager) setBrokerToken(sessionID, token string) {
