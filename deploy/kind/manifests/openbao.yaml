@@ -116,7 +116,7 @@ spec:
                 export BAO_TOKEN="$INIT_ROOT"
                 bao secrets enable -path=secret kv-v2 >/dev/null 2>&1 || true
                 if [ -n "${BAO_DEV_ROOT_TOKEN_ID:-}" ]; then
-                  bao token create -id="$BAO_DEV_ROOT_TOKEN_ID" -policy=root -no-default-policy=false >/dev/null
+                  bao token create -orphan -id="$BAO_DEV_ROOT_TOKEN_ID" -policy=root -no-default-policy=false >/dev/null
                   bao token revoke -self >/dev/null 2>&1 || true
                 fi
                 unset BAO_TOKEN INIT_ROOT INIT_OUT UNSEAL_KEY
