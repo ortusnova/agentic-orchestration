@@ -288,7 +288,7 @@ func TestProviderAuthRoutesConnectModelsAndRevoke(t *testing.T) {
 	}
 	_ = json.NewDecoder(supResp.Body).Decode(&supDoc)
 	_ = supResp.Body.Close()
-	if supResp.StatusCode != http.StatusOK || supDoc.Total != len(domain.SupportedProviders()) || supDoc.Total < 4 {
+	if supResp.StatusCode != http.StatusOK || supDoc.Total != len(domain.SupportedProviders()) || supDoc.Total < 3 {
 		t.Fatalf("unexpected supported providers response: status=%d doc=%+v", supResp.StatusCode, supDoc)
 	}
 }

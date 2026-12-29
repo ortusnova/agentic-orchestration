@@ -6,8 +6,8 @@ func TestSupportedProviders_CanonicalCatalogValid(t *testing.T) {
 	t.Parallel()
 
 	providers := SupportedProviders()
-	if len(providers) < 4 {
-		t.Fatalf("expected at least 4 supported providers, got %d", len(providers))
+	if len(providers) < 3 {
+		t.Fatalf("expected at least 3 supported providers, got %d", len(providers))
 	}
 
 	seen := make(map[string]bool, len(providers))
@@ -21,13 +21,13 @@ func TestSupportedProviders_CanonicalCatalogValid(t *testing.T) {
 		seen[p.ID] = true
 	}
 
-	for _, want := range []string{"deepinfra", "custom-openai", "anthropic", "antigravity"} {
+	for _, want := range []string{"deepinfra", "custom-openai", "antigravity"} {
 		if _, ok := LookupSupportedProvider(want); !ok {
 			t.Fatalf("expected supported provider %q in canonical catalog", want)
 		}
 	}
-	// OpenAI Codex is not yet supported and must not be advertised.
-	for _, forbidden := range []string{"openai", "codex"} {
+	// Subscription-only / unimplemented providers must not be advertised as API-key providers.
+	for _, forbidden := range []string{"openai", "codex", "anthropic"} {
 		if _, ok := LookupSupportedProvider(forbidden); ok {
 			t.Fatalf("unsupported provider %q must not be advertised", forbidden)
 		}
