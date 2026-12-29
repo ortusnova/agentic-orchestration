@@ -69,11 +69,14 @@ the harness reaches models, workspace execution, and subagents via `ao mcp-serve
 or **`direct`** (local execution with OTLP telemetry forwarded to AO).
 
 - **Launch your harness in `ao` mode:** `make dev-up` / `make dev-setup`
-  configures your selected harnesses (including `~/.pi/agent/extensions/ao-mcp.ts`
-  for `pi`), and you can start `pi` in `ao` mode or attach directly to an AO
-  sandbox session:
+  configures your selected harnesses (installing
+  [acp-broker/examples/pi/ao-mode.ts](acp-broker/examples/pi/ao-mode.ts) to
+  `~/.pi/agent/extensions/ao-mode.ts` for `pi`). Inside `pi`, use `/ao` to
+  toggle between **`ao`** (sandboxed, restricting `/model` strictly to models
+  advertised by `GET /api/v1/models` and blocking local tools) and **`direct`**
+  mode, or launch directly from your shell:
   ```sh
-  ao launch --mode ao -- pi                 # start pi in ao mode
+  ao launch --mode ao -- pi                 # start pi in ao mode (/ao toggles live)
   ao launch --mode ao --model build         # attach directly to an AO sandbox (SSE)
   ao launch --mode ao --model build --acp   # stdio ACP <-> WS /api/v1/acp
   ```

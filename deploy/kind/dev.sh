@@ -563,41 +563,20 @@ configure_local_harness() {
   local cfg_home="${XDG_CONFIG_HOME:-${HOME}/.config}"
   case "$harness" in
     pi)
-      local pi_ext="${HOME}/.pi/agent/extensions/ao-mcp.ts"
-      mkdir -p "$(dirname "$pi_ext")"
+      local pi_ext_dir="${HOME}/.pi/agent/extensions"
+      local pi_ext="${pi_ext_dir}/ao-mode.ts"
+      local old_pi_ext="${pi_ext_dir}/ao-mcp.ts"
+      local src_ext="${REPO_ROOT}/acp-broker/examples/pi/ao-mode.ts"
+      mkdir -p "$pi_ext_dir"
+      if [[ -f "$old_pi_ext" ]] && grep -q "managed by ao dev-setup" "$old_pi_ext"; then
+        rm -f "$old_pi_ext"
+      fi
       if [[ -f "$pi_ext" ]] && ! grep -q "managed by ao dev-setup" "$pi_ext"; then
         warn "Leaving existing custom Pi extension untouched: $pi_ext"
         return 0
       fi
-      cat > "$pi_ext" <<'EOF'
-// managed by ao dev-setup
-// Registers the AO remote MCP server (`ao mcp-serve`) and any workspace
-// <workspace>/.ao/mcp.json servers for Pi sessions.
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-
-export default function (pi: ExtensionAPI) {
-  pi.registerMcpServer("ao", {
-    command: "ao",
-    args: ["mcp-serve"],
-    exposure: "direct",
-  });
-
-  const path = process.env.AO_MCP_CONFIG ?? join(process.cwd(), ".ao", "mcp.json");
-  let servers: Record<string, any> = {};
-  try {
-    servers = JSON.parse(readFileSync(path, "utf8")).mcpServers ?? {};
-  } catch {
-    return;
-  }
-  for (const [name, config] of Object.entries(servers)) {
-    if (name === "ao") continue;
-    pi.registerMcpServer(name, { exposure: "direct", ...config });
-  }
-}
-EOF
-      log "Configured Pi MCP extension at $pi_ext"
+      cp "$src_ext" "$pi_ext"
+      log "Installed Pi AO mode/MCP extension at $pi_ext"
       ;;
     claude)
       if merge_json_mcp_server "${HOME}/.claude.json" "mcpServers" '{"command":"ao","args":["mcp-serve"]}'; then
@@ -671,7 +650,7 @@ wizard_configure_cli_and_providers() {
   local h_name h_label h_flag
   for h_name in pi claude opencode codex agy; do
     case "$h_name" in
-      pi)       h_label="Pi (~/.pi/agent/extensions/ao-mcp.ts)" ;;
+      pi)       h_label="Pi (~/.pi/agent/extensions/ao-mode.ts)" ;;
       claude)   h_label="Claude Code (~/.claude.json)" ;;
       opencode) h_label="OpenCode (~/.config/opencode/opencode.json)" ;;
       codex)    h_label="OpenAI Codex (~/.codex/config.toml)" ;;
