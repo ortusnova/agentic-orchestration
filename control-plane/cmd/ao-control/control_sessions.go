@@ -220,7 +220,9 @@ func buildInteractivePromptRunner(
 			Choices []struct {
 				FinishReason string `json:"finish_reason"`
 				Message      struct {
-					Content string `json:"content"`
+					Content          string `json:"content"`
+					ReasoningContent string `json:"reasoning_content"`
+					Reasoning        string `json:"reasoning"`
 				} `json:"message"`
 			} `json:"choices"`
 			Usage struct {
@@ -231,9 +233,10 @@ func buildInteractivePromptRunner(
 		if err := json.Unmarshal(rawResp, &parsed); err != nil {
 			return nil, fmt.Errorf("interactive prompt decode egress response: %w", err)
 		}
-		reply := ""
+		reply, thinking := "", ""
 		if len(parsed.Choices) > 0 {
-			reply = parsed.Choices[0].Message.Content
+			m := parsed.Choices[0].Message
+			reply, thinking = extractAssistantContentAndThinking(m.Content, m.ReasoningContent, m.Reasoning)
 		}
 		totalTok := parsed.Usage.PromptTokens + parsed.Usage.CompletionTokens
 		if st != nil && totalTok > 0 {
@@ -278,6 +281,12 @@ func buildInteractivePromptRunner(
 			"totalTokens":  totalTok,
 		}
 		if onUpdate != nil {
+			if thinking != "" {
+				onUpdate(map[string]any{
+					"sessionUpdate": "agent_thought_chunk",
+					"content":       map[string]any{"type": "text", "text": thinking},
+				})
+			}
 			onUpdate(map[string]any{
 				"sessionUpdate": "agent_message_chunk",
 				"content":       map[string]any{"type": "text", "text": reply},
@@ -287,12 +296,34 @@ func buildInteractivePromptRunner(
 				},
 			})
 		}
-		return map[string]any{
+		out := map[string]any{
 			"stopReason": "end_turn",
 			"output":     reply,
 			"usage":      usageMap,
-		}, nil
+		}
+		if thinking != "" {
+			out["thinking"] = thinking
+		}
+		return out, nil
 	}, nil
+}
+
+// extractAssistantContentAndThinking extracts visible assistant text and
+// optional reasoning/thinking traces from OpenAI-compatible chat responses
+// (supporting reasoning_content, reasoning, and inline <think>...</think> blocks).
+func extractAssistantContentAndThinking(content, reasoningContent, reasoning string) (reply, thinking string) {
+	thinking = strings.TrimSpace(firstNonEmpty(reasoningContent, reasoning))
+	reply = content
+	if thinking == "" {
+		trimmed := strings.TrimSpace(content)
+		if rest, ok := strings.CutPrefix(trimmed, "<think>"); ok {
+			if thinkBody, after, found := strings.Cut(rest, "</think>"); found {
+				thinking = strings.TrimSpace(thinkBody)
+				reply = strings.TrimSpace(after)
+			}
+		}
+	}
+	return reply, thinking
 }
 
 func hasPositiveUsage(v any) bool {

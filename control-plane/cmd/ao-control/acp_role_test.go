@@ -53,3 +53,22 @@ func TestHTTPACPProviderRouteLookup(t *testing.T) {
 		t.Fatalf("unexpected routes: %+v", routes)
 	}
 }
+
+func TestExtractAssistantContentAndThinking(t *testing.T) {
+	t.Parallel()
+
+	reply, thinking := extractAssistantContentAndThinking("Hello!", "Let me think briefly.", "")
+	if reply != "Hello!" || thinking != "Let me think briefly." {
+		t.Fatalf("reasoning_content case: got reply=%q thinking=%q", reply, thinking)
+	}
+
+	reply, thinking = extractAssistantContentAndThinking("Hello!", "", "Alt reasoning field.")
+	if reply != "Hello!" || thinking != "Alt reasoning field." {
+		t.Fatalf("reasoning case: got reply=%q thinking=%q", reply, thinking)
+	}
+
+	reply, thinking = extractAssistantContentAndThinking("<think>Step 1</think>\nFinal answer.", "", "")
+	if reply != "Final answer." || thinking != "Step 1" {
+		t.Fatalf("inline <think> case: got reply=%q thinking=%q", reply, thinking)
+	}
+}
