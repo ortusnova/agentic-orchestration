@@ -172,3 +172,47 @@ func writeUnmaskedWSFrame(w io.Writer, op byte, payload []byte) {
 		_, _ = w.Write(payload)
 	}
 }
+
+func TestForgeAccessParsingAndGitHubURLDetection(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"git@github.com:ortusnova/agentic-orchestration.git", "ortusnova/agentic-orchestration"},
+		{"https://github.com/ortusnova/agentic-orchestration.git", "ortusnova/agentic-orchestration"},
+		{"https://ghp_secret@github.com/ortusnova/agentic-orchestration", "ortusnova/agentic-orchestration"},
+		{"ssh://git@github.com/ortusnova/agentic-orchestration.git", "ortusnova/agentic-orchestration"},
+		{"https://gitlab.com/ortusnova/other.git", ""},
+	} {
+		if got := ParseGitHubRepoURL(tc.raw); got != tc.want {
+			t.Errorf("ParseGitHubRepoURL(%q) = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	if got, err := NormalizeForgeAccess(""); err != nil || got != "off" {
+		t.Fatalf("NormalizeForgeAccess(\"\") = %q, %v", got, err)
+	}
+	if got, err := NormalizeForgeAccess("read"); err != nil || got != "read" {
+		t.Fatalf("NormalizeForgeAccess(read) = %q, %v", got, err)
+	}
+	if got, err := NormalizeForgeAccess("rw"); err != nil || got != "write" {
+		t.Fatalf("NormalizeForgeAccess(rw) = %q, %v", got, err)
+	}
+	if _, err := NormalizeForgeAccess("admin"); err == nil {
+		t.Fatal("expected invalid forge_access to fail closed")
+	}
+
+	repos, err := ParseForgeRepoFlags([]string{"ortusnova/agentic-orchestration:write", "ortusnova/other"}, "read")
+	if err != nil {
+		t.Fatalf("ParseForgeRepoFlags: %v", err)
+	}
+	if len(repos) != 2 || repos[0].Access != "write" || repos[1].Access != "read" {
+		t.Fatalf("unexpected repos: %+v", repos)
+	}
+	cfg := buildSanitizedGitConfig("ortusnova/agentic-orchestration")
+	if !strings.Contains(cfg, "url = https://github.com/ortusnova/agentic-orchestration.git") {
+		t.Fatalf("sanitized git config missing HTTPS origin: %q", cfg)
+	}
+}

@@ -258,6 +258,10 @@ func parseJSONObject(line string) (map[string]any, bool) {
 // any ACP harness sends `session/new` targeting a local directory (via `cwd` or
 // `local://<path>`), rewriting it to `scratch://<slug>` + `seedCheckpointRef`.
 func newACPProxyLocalWorkspaceTransformer(client *ControlPlaneClient) func(ctx context.Context, line string) (string, error) {
+	return newACPProxyLocalWorkspaceTransformerWithForge(client, "off", nil)
+}
+
+func newACPProxyLocalWorkspaceTransformerWithForge(client *ControlPlaneClient, forgeAccess string, explicitRepos []ForgeRepoSpec) func(ctx context.Context, line string) (string, error) {
 	return func(ctx context.Context, line string) (string, error) {
 		frame, ok := parseJSONObject(line)
 		if !ok {
@@ -288,12 +292,35 @@ func newACPProxyLocalWorkspaceTransformer(client *ControlPlaneClient) func(ctx c
 		if localDir == "" {
 			return line, nil
 		}
-		synced, err := client.SyncLocalWorkspaceSnapshot(ctx, localDir)
+
+		var forgeRepos []ForgeRepoSpec
+		var originRepo string
+		if len(explicitRepos) > 0 {
+			forgeRepos = append(forgeRepos, explicitRepos...)
+			if detected := DetectGitHubOriginRepo(ctx, localDir); detected != "" {
+				originRepo = detected
+			} else {
+				originRepo = explicitRepos[0].Repository
+			}
+		} else if forgeAccess == "read" || forgeAccess == "write" {
+			if detected := DetectGitHubOriginRepo(ctx, localDir); detected != "" {
+				originRepo = detected
+				forgeRepos = append(forgeRepos, ForgeRepoSpec{
+					Repository: detected,
+					Access:     forgeAccess,
+				})
+			}
+		}
+
+		synced, err := client.SyncLocalWorkspaceSnapshotWithOrigin(ctx, localDir, originRepo)
 		if err != nil {
 			return "", fmt.Errorf("local workspace snapshot sync failed: %w", err)
 		}
 		params["workspaceUri"] = synced.WorkspaceURI
 		params["seedCheckpointRef"] = synced.SnapshotRef
+		if len(forgeRepos) > 0 {
+			params["forgeRepos"] = forgeRepos
+		}
 		meta, _ := params["metadata"].(map[string]any)
 		if meta == nil {
 			meta = map[string]any{}
