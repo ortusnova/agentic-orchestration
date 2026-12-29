@@ -49,10 +49,14 @@ func runSandboxAgent(_ []string) int {
 	defer stop()
 
 	wd, _ := os.Getwd()
+	egressTok := strings.TrimSpace(os.Getenv("AO_EGRESS_TOKEN"))
+	if egressTok == "" {
+		egressTok = strings.TrimSpace(os.Getenv("AO_SESSION_TOKEN"))
+	}
 	cfg := sandboxAgentConfig{
 		SessionID:    os.Getenv("AO_SESSION_ID"),
 		EgressURL:    os.Getenv("AO_EGRESS_URL"),
-		SessionToken: secret.New(os.Getenv("AO_SESSION_TOKEN")),
+		SessionToken: secret.New(egressTok),
 		Model:        os.Getenv("AO_MODEL"),
 		Workdir:      wd,
 	}
@@ -445,6 +449,7 @@ func runSandboxLLMTurn(
 		httpReq.Header.Set("X-Ortus-Session-Mode", "interactive")
 		if sessionTok != "" {
 			httpReq.Header.Set("Authorization", "Bearer "+sessionTok)
+			httpReq.Header.Set("X-Session-Token", sessionTok)
 		}
 
 		resp, err := client.Do(httpReq) // #nosec G704 -- operator-configured AO_EGRESS_URL
