@@ -182,21 +182,39 @@ function execFileText(bin: string, args: string[], cwd?: string): Promise<string
   });
 }
 
+function parseGitRemoteToWorkspaceURI(raw: string): string | null {
+  const cleaned = raw.trim().replace(/\.git$/, "");
+  if (!cleaned) return null;
+
+  let host = "";
+  let pathPart = "";
+  const scpMatch = cleaned.match(/^(?:[^@/\s]+@)?([^:/\s]+):(.+)$/);
+  if (scpMatch && !cleaned.includes("://")) {
+    host = scpMatch[1].trim();
+    pathPart = scpMatch[2].replace(/^\/+/, "");
+  } else {
+    try {
+      const parsed = new URL(cleaned);
+      if (parsed.port) return null;
+      host = parsed.hostname.trim();
+      pathPart = parsed.pathname.replace(/^\/+/, "");
+    } catch {
+      return null;
+    }
+  }
+
+  const segs = pathPart.split("/").filter(Boolean);
+  if (!host || segs.length !== 2) return null;
+  return `git://${host}/${segs[0]}/${segs[1]}`;
+}
+
 async function detectWorkspaceURI(cwd: string): Promise<string> {
+  const override = (process.env.AO_WORKSPACE_URI || "").trim();
+  if (override) return override;
   try {
     const raw = (await execFileText("git", ["-C", cwd, "config", "--get", "remote.origin.url"])).trim();
-    const cleaned = raw.replace(/\.git$/, "");
-    if (cleaned.startsWith("git@")) {
-      const colon = cleaned.indexOf(":");
-      if (colon > 0) {
-        const pathPart = cleaned.slice(colon + 1).replace(/^\/+/, "");
-        if (pathPart) return `git://${pathPart}`;
-      }
-    } else if (cleaned) {
-      const parsed = new URL(cleaned);
-      const pathPart = parsed.pathname.replace(/^\/+/, "");
-      if (pathPart) return `git://${pathPart}`;
-    }
+    const uri = parseGitRemoteToWorkspaceURI(raw);
+    if (uri) return uri;
   } catch {
     // Not a git repo with an origin remote; fall back to scratch workspace.
   }
