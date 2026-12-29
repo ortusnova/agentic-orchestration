@@ -37,23 +37,31 @@ func runSandboxPTYCmd(ctx context.Context, cmdLabel, defaultCmd string, args []s
 	g.register(fs)
 
 	var (
-		profile         string
-		model           string
-		dir             string
-		sessionID       string
-		noSync          bool
-		keep            bool
-		forgeAccessFlag string
-		forgeRepoFlags  stringSliceFlag
+		profile              string
+		model                string
+		dir                  string
+		sessionID            string
+		noSync               bool
+		keep                 bool
+		forgeAccessFlag      string
+		forgeRepoFlags       stringSliceFlag
+		workspaceTierFlag    string
+		tier1MaxUncompMBFlag int64
+		tier1MaxCompMBFlag   int64
+		workspaceHostIDFlag  string
 	)
-	fs.StringVar(&profile, "profile", "standard", "sandbox session profile (standard, elevated, etc.)")
+	fs.StringVar(&profile, "profile", "standard", "sandbox session profile (standard, nested, etc.)")
 	fs.StringVar(&model, "model", "", "default model for the sandbox session")
-	fs.StringVar(&dir, "dir", "", "local workspace directory to snapshot Host-RO -> Sandbox-RW (default: cwd)")
+	fs.StringVar(&dir, "dir", "", "local workspace directory to sync Host-RO -> Sandbox-RW (default: cwd)")
 	fs.StringVar(&sessionID, "session", "", "attach PTY to an existing running session ID instead of creating one")
-	fs.BoolVar(&noSync, "no-sync", false, "skip local workspace snapshot sync (start with empty scratch workspace)")
+	fs.BoolVar(&noSync, "no-sync", false, "skip local workspace sync (start with empty scratch workspace)")
 	fs.BoolVar(&keep, "keep", false, "keep the sandbox session running after the command exits (default: stop and checkpoint)")
 	fs.StringVar(&forgeAccessFlag, "forge-access", "", "zero-credential GitHub egress mode for auto-detected origin repo (off, read, write; default: config.yml forge_access or off)")
 	fs.Var(&forgeRepoFlags, "forge-repo", "grant zero-credential GitHub egress to owner/repo[:read|write] (repeatable)")
+	fs.StringVar(&workspaceTierFlag, "workspace-tier", "", "workspace tier selection: auto, remote, or local (default: config.yml workspace.tier or auto)")
+	fs.Int64Var(&tier1MaxUncompMBFlag, "tier1-max-uncompressed-mb", 0, "override Tier 1 uncompressed snapshot cutoff in MiB (0 = server/config default)")
+	fs.Int64Var(&tier1MaxCompMBFlag, "tier1-max-compressed-mb", 0, "override Tier 1 compressed snapshot cutoff in MiB (0 = server/config default)")
+	fs.StringVar(&workspaceHostIDFlag, "host-id", "", "local workstation host_id for Tier 2 local smolvm CoW affinity (default: config.yml or hostname)")
 	fs.Usage = func() {
 		if defaultCmd == "" {
 			_, _ = fmt.Fprintf(opts.Stderr, "Usage: %s [flags] [--] <command> [args...]\n\nRun any interactive harness or command inside an isolated AO sandbox.\n\nFlags:\n", cmdLabel)
@@ -101,6 +109,11 @@ func runSandboxPTYCmd(ctx context.Context, cmdLabel, defaultCmd string, args []s
 		_, _ = fmt.Fprintf(opts.Stderr, "ao: %v\n", err)
 		return ExitUsage
 	}
+	wsCfg, err := ResolveWorkspaceConfig(workspaceTierFlag, tier1MaxUncompMBFlag, tier1MaxCompMBFlag, workspaceHostIDFlag, opts.Env, cfg)
+	if err != nil {
+		_, _ = fmt.Fprintf(opts.Stderr, "ao: %v\n", err)
+		return ExitUsage
+	}
 
 	client, _, code := newClientFromFlags(ctx, g, opts)
 	if code != ExitOK {
@@ -117,6 +130,8 @@ func runSandboxPTYCmd(ctx context.Context, cmdLabel, defaultCmd string, args []s
 	if strings.TrimSpace(sessionID) == "" {
 		wsURI := "scratch://shell"
 		var seedRef string
+		var localCoWHost string
+		var nestedPtr *bool
 		var meta map[string]any
 		var originRepo string
 
@@ -146,28 +161,44 @@ func runSandboxPTYCmd(ctx context.Context, cmdLabel, defaultCmd string, args []s
 					})
 				}
 			}
-			synced, err := client.SyncLocalWorkspaceSnapshotWithOrigin(ctx, localDir, originRepo)
+			resolved, err := ResolveLocalWorkspaceForSession(ctx, client, localDir, originRepo, wsCfg)
 			if err != nil {
-				_, _ = fmt.Fprintf(opts.Stderr, "ao: workspace snapshot sync failed: %v\n", err)
+				_, _ = fmt.Fprintf(opts.Stderr, "ao: local workspace sync failed: %v\n", err)
 				return ExitError
 			}
-			wsURI = synced.WorkspaceURI
-			seedRef = synced.SnapshotRef
-			initialSeedRef = seedRef
+			wsURI = resolved.WorkspaceURI
 			meta = map[string]any{
-				"local_workspace_path": localDir,
+				"local_workspace_path": resolved.RootDir,
+				"workspace_tier":       resolved.Tier,
 			}
-			statusNote := "uploaded"
-			if synced.Cached {
-				statusNote = "cached"
+			if resolved.Tier == "local-cow" {
+				localCoWHost = resolved.LocalCoWHost
+				n := true
+				nestedPtr = &n
+				if profile == "" || profile == "standard" {
+					profile = "nested"
+				}
+				if resolved.Tier2WorkerID != "" {
+					meta["tier2_worker_id"] = resolved.Tier2WorkerID
+				}
+				_, _ = fmt.Fprintf(opts.Stderr, "ao: using Tier 2 local CoW smolvm sandbox for %s (host=%s)\n", resolved.RootDir, localCoWHost)
+			} else {
+				seedRef = resolved.SnapshotRef
+				initialSeedRef = seedRef
+				statusNote := "uploaded"
+				if resolved.Cached {
+					statusNote = "cached"
+				}
+				_, _ = fmt.Fprintf(opts.Stderr, "ao: synced %s (%d files, %s)\n", resolved.RootDir, resolved.FileCount, statusNote)
 			}
-			_, _ = fmt.Fprintf(opts.Stderr, "ao: synced %s (%d files, %s)\n", localDir, synced.FileCount, statusNote)
 		}
 
 		req := CreateSessionRequest{
 			Profile:           profile,
 			WorkspaceURI:      wsURI,
 			SeedCheckpointRef: seedRef,
+			LocalCoWHost:      localCoWHost,
+			Nested:            nestedPtr,
 			ForgeRepos:        forgeRepos,
 			Model:             strings.TrimSpace(model),
 			Metadata:          meta,
@@ -386,7 +417,7 @@ func reportPostRunWorkspaceDiff(ctx context.Context, client *ControlPlaneClient,
 	if ckptRef == "" {
 		return
 	}
-	archive, err := client.DownloadWorkspaceSnapshot(ctx, ckptRef, DefaultMaxSnapshotCompressedBytes)
+	archive, err := client.DownloadWorkspaceSnapshot(ctx, ckptRef, 0)
 	if err != nil {
 		return
 	}
