@@ -1692,7 +1692,7 @@ seed_dev_org_state() {
   fi
 
   local seed_sql
-  seed_sql="$(ORG_TID="$org_tid" ORG_NAME="$org_name" USER_FILE="$user_file" python3 - <<'PY'
+  seed_sql="$(ORG_TID="$org_tid" ORG_NAME="$org_name" USER_FILE="$user_file" ENV_LOCAL_PATH="$ENV_LOCAL" python3 - <<'PY'
 import base64, json, os, pathlib, re
 
 def dex_sub(user_id: str, conn_id: str = "local") -> str:
@@ -1736,6 +1736,42 @@ VALUES ('{issuer}', '{sub}', '{tid}', '{roles_json}'::jsonb, EXTRACT(EPOCH FROM 
 ON CONFLICT (issuer, subject, tenant_id) DO UPDATE
   SET roles_json = EXCLUDED.roles_json, updated_at = EXTRACT(EPOCH FROM NOW());
 """)
+
+has_deepinfra = bool(os.environ.get("DEEPINFRA_API_KEY", "").strip())
+env_local = pathlib.Path(os.environ.get("ENV_LOCAL_PATH", ""))
+if not has_deepinfra and env_local.is_file():
+    for raw_line in env_local.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        if line.startswith("DEEPINFRA_API_KEY="):
+            val = line.split("=", 1)[1].strip().strip("'\"")
+            if val:
+                has_deepinfra = True
+                break
+
+if has_deepinfra:
+    di_model = (os.environ.get("DEEPINFRA_MODEL", "").strip() or "deepseek-ai/DeepSeek-V4.1-Flash-1214").replace("'", "''")
+    di_url = (os.environ.get("DEEPINFRA_BASE_URL", "").strip() or "https://api.deepinfra.com/v1/openai").rstrip("/").replace("'", "''")
+    di_meta = json.dumps({"protocol": "openai-chat", "scope": "org", "category": "api", "base_url": di_url}).replace("'", "''")
+    print(f"""
+BEGIN;
+SET LOCAL app.tenant_id = '{tid}';
+INSERT INTO provider_routes (tenant_id, id, alias, provider, model, billing_mode, priority, enabled, fallback_alias, metadata_json, created_at, updated_at)
+VALUES ('{tid}', 'route-deepinfra-default', 'build', 'deepinfra', '{di_model}', 'api', 10, 1, '', '{di_meta}'::jsonb, EXTRACT(EPOCH FROM NOW()), EXTRACT(EPOCH FROM NOW()))
+ON CONFLICT (tenant_id, alias, provider, model) DO UPDATE
+  SET enabled = 1, priority = EXCLUDED.priority, metadata_json = EXCLUDED.metadata_json, updated_at = EXTRACT(EPOCH FROM NOW());
+""")
+    for uid, _ in memberships:
+        sub = dex_sub(uid)
+        principal = f"user:{sub}"
+        print(f"""
+INSERT INTO user_provider_connections (tenant_id, principal, provider, account, status, opt_in_autonomous, scopes_json, connected_at, revoked_at, updated_at, metadata_json)
+VALUES ('{tid}', '{principal}', 'deepinfra', 'env:DEEPINFRA_API_KEY', 'connected', 0, '["org"]'::jsonb, EXTRACT(EPOCH FROM NOW()), NULL, EXTRACT(EPOCH FROM NOW()), '{{"source":"nono-env"}}'::jsonb)
+ON CONFLICT (tenant_id, principal, provider) DO UPDATE
+  SET status = 'connected', revoked_at = NULL, updated_at = EXTRACT(EPOCH FROM NOW());
+""")
+    print("COMMIT;")
 PY
 )"
   printf '%s\n' "$seed_sql" | kube -n ao-dev exec -i deploy/postgres -- psql -v ON_ERROR_STOP=1 -U ao_app -d ao_control >/dev/null
@@ -1886,11 +1922,13 @@ PY
 }
 
 apply_env_local_overrides() {
-  if [[ ! -f "$ENV_LOCAL" ]]; then
+  local prev_nono_hash="${1:-}"
+  local prev_egress_hash="${2:-}"
+  if [[ ! -f "$ENV_LOCAL" && -z "${DEEPINFRA_API_KEY:-}" ]]; then
     return 0
   fi
 
-  log "Applying optional local provider overrides from deploy/kind/.env.local (values redacted)"
+  log "Applying local provider overrides (env / deploy/kind/.env.local; values redacted)"
   local workdir
   workdir="$(mktemp -d)"
   chmod 700 "$workdir"
@@ -1902,20 +1940,25 @@ import json, os, pathlib, urllib.parse
 env_path = pathlib.Path(os.environ["ENV_LOCAL_PATH"])
 out_dir = pathlib.Path(os.environ["OUT_DIR"])
 vals = {}
-for raw_line in env_path.read_text(encoding="utf-8").splitlines():
-    line = raw_line.strip()
-    if not line or line.startswith("#"):
-        continue
-    if line.startswith("export "):
-        line = line[len("export "):].strip()
-    if "=" not in line:
-        continue
-    k, v = line.split("=", 1)
-    k = k.strip()
-    v = v.strip()
-    if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
-        v = v[1:-1]
-    vals[k] = v
+if env_path.is_file():
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        vals[k] = v
+
+for env_key in ("DEEPINFRA_API_KEY", "DEEPINFRA_BASE_URL", "DEEPINFRA_MODEL"):
+    if not vals.get(env_key) and os.environ.get(env_key, "").strip():
+        vals[env_key] = os.environ[env_key].strip()
 
 allow_domains = [
     "fake-llm.ao-dev.svc",
@@ -1952,6 +1995,27 @@ def add_domain(url_str: str) -> str:
         allow_domains.append(parsed.hostname)
     origin = f"{parsed.scheme}://{parsed.netloc}"
     return origin
+
+if vals.get("DEEPINFRA_API_KEY"):
+    base_url = vals.get("DEEPINFRA_BASE_URL", "https://api.deepinfra.com/v1/openai").rstrip("/")
+    origin = add_domain(base_url)
+    credentials.append("deepinfra")
+    custom_creds["deepinfra"] = {
+        "upstream": origin,
+        "credential_key": "env://CP_EGRESS_DEEPINFRA",
+        "inject_header": "Authorization",
+        "credential_format": "Bearer {}",
+    }
+    backends["deepinfra"] = {
+        "base_url": base_url,
+        "protocol": "openai-chat",
+        "transport": "nono",
+        "billing_mode": "api",
+        "timeout": "90s",
+    }
+    secret_env["CP_EGRESS_DEEPINFRA"] = vals["DEEPINFRA_API_KEY"]
+    chat_backend = "deepinfra"
+    chat_model = vals.get("DEEPINFRA_MODEL", "deepseek-ai/DeepSeek-V4.1-Flash-1214")
 
 if vals.get("AO_DEV_OPENAI_API_KEY"):
     base_url = vals.get("AO_DEV_OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
@@ -2056,15 +2120,35 @@ else:
 PY
 
   if [[ ! -f "$workdir/noop" ]]; then
+    if [[ -z "$prev_nono_hash" ]]; then
+      prev_nono_hash="$(kube -n ao-dev get configmap nono-config -o jsonpath='{.data.egress-profile\.json}' 2>/dev/null | sha256sum | awk '{print $1}' || true)"
+    fi
+    if [[ -z "$prev_egress_hash" ]]; then
+      prev_egress_hash="$(kube -n ao-dev get configmap ao-egress-config -o jsonpath='{.data.gateway-config\.json}' 2>/dev/null | sha256sum | awk '{print $1}' || true)"
+    fi
+    local new_nono_hash new_egress_hash had_provider_env=0
+    new_nono_hash="$(sha256sum "$workdir/egress-profile.json" | awk '{print $1}')"
+    new_egress_hash="$(sha256sum "$workdir/gateway-config.json" | awk '{print $1}')"
+    if kube -n ao-dev get secret nono-provider-env >/dev/null 2>&1; then
+      had_provider_env=1
+    fi
+
     kube -n ao-dev create secret generic nono-provider-env \
       --from-env-file="$workdir/provider.env" \
-      --dry-run=client -o yaml | kube apply -f - >/dev/null
+      --dry-run=client -o yaml | kube apply --server-side --force-conflicts -f - >/dev/null
     kube -n ao-dev create configmap nono-config \
       --from-file=egress-profile.json="$workdir/egress-profile.json" \
-      --dry-run=client -o yaml | kube apply -f - >/dev/null
+      --dry-run=client -o yaml | kube apply --server-side --force-conflicts -f - >/dev/null
     kube -n ao-dev create configmap ao-egress-config \
       --from-file=gateway-config.json="$workdir/gateway-config.json" \
-      --dry-run=client -o yaml | kube apply -f - >/dev/null
+      --dry-run=client -o yaml | kube apply --server-side --force-conflicts -f - >/dev/null
+
+    if [[ "$prev_nono_hash" != "$new_nono_hash" || "$had_provider_env" == "0" ]]; then
+      kube -n ao-dev rollout restart deployment/nono >/dev/null
+    fi
+    if [[ "$prev_egress_hash" != "$new_egress_hash" ]]; then
+      kube -n ao-dev rollout restart deployment/ao-egress >/dev/null
+    fi
   fi
 
   rm -rf "$workdir"
@@ -2123,13 +2207,15 @@ cmd_up() {
 
   ensure_hatchet_seed_and_token
 
-  local pre_apply_dex_hash=""
+  local pre_apply_dex_hash="" pre_apply_nono_hash="" pre_apply_egress_hash=""
   pre_apply_dex_hash="$(kube -n ao-dev get configmap dex-config -o jsonpath='{.data.config\.yaml}' 2>/dev/null | sha256sum | awk '{print $1}' || true)"
+  pre_apply_nono_hash="$(kube -n ao-dev get configmap nono-config -o jsonpath='{.data.egress-profile\.json}' 2>/dev/null | sha256sum | awk '{print $1}' || true)"
+  pre_apply_egress_hash="$(kube -n ao-dev get configmap ao-egress-config -o jsonpath='{.data.gateway-config\.json}' 2>/dev/null | sha256sum | awk '{print $1}' || true)"
 
   log "Applying full split-role Kustomize stack"
   kube apply --server-side -k "$MANIFESTS_DIR" >/dev/null
 
-  apply_env_local_overrides
+  apply_env_local_overrides "$pre_apply_nono_hash" "$pre_apply_egress_hash"
   apply_dex_dev_user 0 "$pre_apply_dex_hash"
 
   kube -n agent-sandboxes patch sandboxwarmpool ao-sandbox-warm --type=merge \
@@ -2177,6 +2263,7 @@ cmd_setup() {
       if ! hatchet_secrets_ready; then
         rebootstrap_hatchet_and_dependents
       fi
+      apply_env_local_overrides
       apply_dex_dev_user 0
       seed_dev_org_state
       if [[ ! -x "$REPO_ROOT/control-plane/bin/ao" ]]; then
