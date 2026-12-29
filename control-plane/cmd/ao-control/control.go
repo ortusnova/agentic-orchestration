@@ -141,10 +141,27 @@ func buildControlRuntime(
 		return nil, fmt.Errorf("files policy: %w", err)
 	}
 
-	// 6. Attempt tokens service (/api/v1/tokens/*) & optional GitHub App forge minter.
+	// 6. Attempt tokens service (/api/v1/tokens/*) & optional forge minters
+	// (per-user OpenBao GitHub custody + org-wide GitHub App installation minter).
 	var tokenSvc *tokens.Service
 	if resolvedControlToken != "" {
-		var forgeMinter tokens.ForgeMinter
+		var minters []tokens.ForgeMinter
+		if strings.TrimSpace(cfg.ACP.OpenBao.Addr) != "" {
+			baoMinter, bErr := tokens.NewOpenBaoForgeMinter(tokens.OpenBaoForgeConfig{
+				Addr:       cfg.ACP.OpenBao.Addr,
+				TokenFile:  cfg.ACP.OpenBao.TokenFile,
+				Mount:      cfg.ACP.OpenBao.Mount,
+				PathPrefix: cfg.ACP.OpenBao.PathPrefix,
+				Namespace:  cfg.ACP.OpenBao.Namespace,
+				CAFile:     cfg.ACP.OpenBao.CAFile,
+				AllowHTTP:  cfg.ACP.OpenBao.AllowHTTP,
+			})
+			if bErr != nil {
+				cleanupOnErr()
+				return nil, fmt.Errorf("openbao forge minter: %w", bErr)
+			}
+			minters = append(minters, baoMinter)
+		}
 		if strings.TrimSpace(cfg.GitHubAppID) != "" && cfg.GitHubAppInstallationID > 0 && strings.TrimSpace(cfg.GitHubAppPrivateKeyFile) != "" {
 			minter, mErr := tokens.NewGitHubAppMinter(tokens.GitHubAppConfig{
 				AppID:          cfg.GitHubAppID,
@@ -156,8 +173,9 @@ func buildControlRuntime(
 				cleanupOnErr()
 				return nil, fmt.Errorf("github app minter: %w", mErr)
 			}
-			forgeMinter = minter
+			minters = append(minters, minter)
 		}
+		forgeMinter := tokens.NewCompositeForgeMinter(minters...)
 		var workerTokens []secret.Secret
 		if resolvedWorkerToken != "" {
 			workerTokens = []secret.Secret{secret.New(resolvedWorkerToken)}

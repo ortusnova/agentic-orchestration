@@ -246,6 +246,7 @@ type LeaseSpec struct {
 	Nested              bool                           `json:"nested"`
 	WorkspaceURI        string                         `json:"workspace_uri,omitempty"`
 	Bindings            []filespolicy.ValidatedBinding `json:"bindings,omitempty"`
+	ForgeRepos          []ForgeRepoSpec                `json:"forge_repos,omitempty"`
 	Model               string                         `json:"model,omitempty"`
 	CapabilityGrantID   string                         `json:"capability_grant_id,omitempty"`
 	IdleTimeoutSeconds  int                            `json:"idle_timeout_seconds,omitempty"`
@@ -399,6 +400,9 @@ func (c *HTTPHatchetLeaseClient) StartLease(ctx context.Context, spec LeaseSpec)
 	}
 	if spec.ResumeCheckpointRef != "" {
 		input["resume_checkpoint_ref"] = spec.ResumeCheckpointRef
+	}
+	if len(spec.ForgeRepos) > 0 {
+		input["forge_repos"] = spec.ForgeRepos
 	}
 	if len(placement.Packs) > 0 {
 		input["required_packs"] = placement.Packs

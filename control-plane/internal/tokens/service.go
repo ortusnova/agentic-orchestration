@@ -494,8 +494,20 @@ func (s *Service) ForgeTokens(ctx context.Context, rawToken string) (*ForgeToken
 
 	repos := make([]MintedForgeRepository, 0, len(rec.Grant.Forge.Repositories))
 	earliestExp := rec.ExpiresAt
+	mintCtx := ForgeMintContext{
+		TenantID:  rec.Grant.TenantID,
+		Principal: rec.Grant.Principal,
+	}
 	for _, rg := range rec.Grant.Forge.Repositories {
-		minted, err := s.forgeMinter.MintRepositoryToken(ctx, rg)
+		var (
+			minted MintedForgeToken
+			err    error
+		)
+		if cm, ok := s.forgeMinter.(ContextualForgeMinter); ok {
+			minted, err = cm.MintRepositoryTokenForContext(ctx, mintCtx, rg)
+		} else {
+			minted, err = s.forgeMinter.MintRepositoryToken(ctx, rg)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("%w: mint %s: %w", ErrForgeUnavailable, rg.Repository, err)
 		}
