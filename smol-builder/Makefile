@@ -1,5 +1,5 @@
 GO ?= go
-LINTER ?= golangci-lint
+LINTER ?= $(shell if [ -z "$$CI" ] && command -v guff >/dev/null 2>&1; then echo guff; else echo golangci-lint; fi)
 BIN ?= bin/smol-builder
 
 export CGO_ENABLED := 0

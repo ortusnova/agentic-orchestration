@@ -1,4 +1,5 @@
 SHELL := bash
+LINTER ?= $(shell if [ -z "$$CI" ] && command -v guff >/dev/null 2>&1; then echo guff; else echo golangci-lint; fi)
 
 .PHONY: help build test lint
 
@@ -13,4 +14,4 @@ test: ## Run archlint analyzer unit and analysistest suites
 	go test -race -count=1 ./...
 
 lint: ## Lint tools/archlint
-	golangci-lint run ./...
+	$(LINTER) run ./...

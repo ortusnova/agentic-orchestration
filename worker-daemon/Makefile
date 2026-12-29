@@ -1,6 +1,7 @@
 .PHONY: help build cross test lint check-latest
 
 NAME := worker-daemon
+LINTER ?= $(shell if [ -z "$$CI" ] && command -v guff >/dev/null 2>&1; then echo guff; else echo golangci-lint; fi)
 
 # The platforms the daemon ships for.
 PLATFORMS ?= linux/amd64 linux/arm64 darwin/arm64
@@ -27,7 +28,7 @@ check-latest: ## Fail when a Go module is behind its latest release (network)
 	WORKER_DAEMON_LATEST_TEST=1 go test -count=1 -run '^TestLatest' -v ./internal/latest/
 
 lint: ## Lint for Linux and macOS
-	@for os in linux darwin; do echo "golangci-lint: GOOS=$$os"; GOOS=$$os golangci-lint run ./... || exit 1; done
+	@for os in linux darwin; do echo "$(LINTER): GOOS=$$os"; GOOS=$$os $(LINTER) run ./... || exit 1; done
 
 .PHONY: dist
 dist: ## Build a release archive per platform, with LICENSE and README, and SHA256SUMS, into dist/
