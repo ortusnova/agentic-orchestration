@@ -289,14 +289,15 @@ func (c *acpWSClient) handleSessionNew(reqID any, hasID bool, params map[string]
 	}
 
 	req := CreateSessionRequest{
-		Profile:         firstNonEmpty(asString(params["profile"]), "standard"),
-		WorkspaceURI:    wsURI,
-		Bindings:        parseRPCBindings(params["bindings"]),
-		Model:           asString(params["model"]),
-		RequestedScopes: extractStringSlice(params, "requestedScopes"),
-		Packs:           extractStringSlice(params, "packs"),
-		WarmBaselines:   extractStringSlice(params, "warmBaselines"),
-		SessionID:       firstNonEmpty(asString(params["sessionId"]), asString(params["session_id"])),
+		Profile:           firstNonEmpty(asString(params["profile"]), "standard"),
+		WorkspaceURI:      wsURI,
+		SeedCheckpointRef: firstNonEmpty(asString(params["seedCheckpointRef"]), asString(params["seed_checkpoint_ref"])),
+		Bindings:          parseRPCBindings(params["bindings"]),
+		Model:             asString(params["model"]),
+		RequestedScopes:   extractStringSlice(params, "requestedScopes"),
+		Packs:             extractStringSlice(params, "packs"),
+		WarmBaselines:     extractStringSlice(params, "warmBaselines"),
+		SessionID:         firstNonEmpty(asString(params["sessionId"]), asString(params["session_id"])),
 	}
 	if len(req.RequestedScopes) == 0 {
 		req.RequestedScopes = extractStringSlice(params, "requested_scopes")

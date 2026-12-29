@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -243,7 +245,7 @@ func buildPlanSyncBackgroundTask(
 	}, nil
 }
 
-func buildBundlesHandler(cfg Config, st *store.Store, tokenSvc *tokens.Service, resolvedControlToken string, log *slog.Logger) (*bundles.Handler, error) {
+func buildBundlesHandler(cfg Config, st *store.Store, tokenSvc *tokens.Service, resolvedControlToken string, log *slog.Logger) (bundles.Store, *bundles.Handler, error) {
 	var bStore bundles.Store
 	var err error
 	switch {
@@ -260,10 +262,10 @@ func buildBundlesHandler(cfg Config, st *store.Store, tokenSvc *tokens.Service, 
 			RootDir: cfg.BundlesDir,
 		})
 	default:
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var introspectGrant func(ctx context.Context, tok string) (bundles.GrantInfo, error)
 	if tokenSvc != nil {
@@ -285,15 +287,86 @@ func buildBundlesHandler(cfg Config, st *store.Store, tokenSvc *tokens.Service, 
 		authTokens = []secret.Secret{secret.New(resolvedControlToken)}
 	}
 	if len(authTokens) == 0 && introspectGrant == nil {
-		return nil, nil
+		return bStore, nil, nil
 	}
-	return bundles.NewHandler(bundles.HandlerConfig{
+	h, err := bundles.NewHandler(bundles.HandlerConfig{
 		Store:           bStore,
 		AuthTokens:      authTokens,
 		IntrospectGrant: introspectGrant,
 		SeedOnDemand:    newOnDemandBundleSeeder(cfg, st, bStore, log),
 		Logger:          log,
 	})
+	if err != nil {
+		return nil, nil, err
+	}
+	return bStore, h, nil
+}
+
+// bundlesSnapshotStoreAdapter adapts bundles.Store (NamespaceCheckpoints) to
+// apihttp.WorkspaceSnapshotStore without coupling api_http to internal/bundles.
+type bundlesSnapshotStoreAdapter struct {
+	store bundles.Store
+}
+
+func (a *bundlesSnapshotStoreAdapter) PutSnapshot(ctx context.Context, tenantID domain.TenantID, key string, r io.Reader, expectedSHA256 string, maxBytes int64) (apihttp.WorkspaceSnapshotMeta, error) {
+	tctx := bundles.ContextWithTenant(ctx, string(tenantID.Normalized()))
+	meta, err := a.store.Put(tctx, bundles.NamespaceCheckpoints, key, r, bundles.PutOptions{
+		ContentType:    "application/gzip",
+		ExpectedSHA256: expectedSHA256,
+		MaxBytes:       maxBytes,
+	})
+	if err != nil {
+		return apihttp.WorkspaceSnapshotMeta{}, mapBundlesSnapshotErr(err)
+	}
+	return apihttp.WorkspaceSnapshotMeta{
+		Key:         meta.Key,
+		Size:        meta.Size,
+		SHA256:      meta.SHA256,
+		ContentType: meta.ContentType,
+	}, nil
+}
+
+func (a *bundlesSnapshotStoreAdapter) GetSnapshot(ctx context.Context, tenantID domain.TenantID, key string) (io.ReadCloser, apihttp.WorkspaceSnapshotMeta, error) {
+	tctx := bundles.ContextWithTenant(ctx, string(tenantID.Normalized()))
+	rc, meta, err := a.store.Get(tctx, bundles.NamespaceCheckpoints, key)
+	if err != nil {
+		return nil, apihttp.WorkspaceSnapshotMeta{}, mapBundlesSnapshotErr(err)
+	}
+	return rc, apihttp.WorkspaceSnapshotMeta{
+		Key:         meta.Key,
+		Size:        meta.Size,
+		SHA256:      meta.SHA256,
+		ContentType: meta.ContentType,
+	}, nil
+}
+
+func (a *bundlesSnapshotStoreAdapter) HeadSnapshot(ctx context.Context, tenantID domain.TenantID, key string) (apihttp.WorkspaceSnapshotMeta, error) {
+	tctx := bundles.ContextWithTenant(ctx, string(tenantID.Normalized()))
+	meta, err := a.store.Head(tctx, bundles.NamespaceCheckpoints, key)
+	if err != nil {
+		return apihttp.WorkspaceSnapshotMeta{}, mapBundlesSnapshotErr(err)
+	}
+	return apihttp.WorkspaceSnapshotMeta{
+		Key:         meta.Key,
+		Size:        meta.Size,
+		SHA256:      meta.SHA256,
+		ContentType: meta.ContentType,
+	}, nil
+}
+
+func mapBundlesSnapshotErr(err error) error {
+	switch {
+	case errors.Is(err, bundles.ErrNotFound):
+		return apihttp.ErrSnapshotNotFound
+	case errors.Is(err, bundles.ErrTooLarge):
+		return apihttp.ErrSnapshotTooLarge
+	case errors.Is(err, bundles.ErrIntegrityMismatch):
+		return apihttp.ErrSnapshotIntegrityMismatch
+	case errors.Is(err, bundles.ErrInvalidKey):
+		return apihttp.ErrSnapshotInvalidKey
+	default:
+		return err
+	}
 }
 
 func buildCIRehearsalPoller(cfg Config, st *store.Store, resolvedControlToken string, log *slog.Logger) (*cirehearsal.Poller, error) {

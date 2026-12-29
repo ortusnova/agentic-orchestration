@@ -435,6 +435,7 @@ func (c *HTTPHatchetLeaseClient) StartLease(ctx context.Context, spec LeaseSpec)
 	var tenantID string
 	if tid, err := tenantIDFromContext(ctx); err == nil && !tid.IsEmpty() {
 		tenantID = string(tid)
+		input["tenant_id"] = tenantID
 	}
 
 	triggerReq := ports.WorkflowTriggerRequest{

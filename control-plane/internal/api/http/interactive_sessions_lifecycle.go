@@ -2,6 +2,7 @@ package apihttp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -36,6 +37,21 @@ func (m *InteractiveSessionManager) Create(ctx context.Context, principal domain
 		sid = "isess-" + randomHexToken(6)
 	} else if !isSafePathSegment(sid) {
 		return CreateSessionResponse{}, newSessionError(http.StatusBadRequest, "invalid_session_id", "session_id contains invalid characters")
+	}
+
+	seedCheckpointRef := strings.TrimSpace(req.SeedCheckpointRef)
+	if seedCheckpointRef != "" {
+		if !isSafeSnapshotRef(seedCheckpointRef) {
+			return CreateSessionResponse{}, newSessionError(http.StatusBadRequest, "invalid_seed_checkpoint_ref", "seed_checkpoint_ref contains invalid characters")
+		}
+		if m.snapshots != nil {
+			if _, headErr := m.snapshots.HeadSnapshot(ctx, tenantID, seedCheckpointRef); headErr != nil {
+				if errors.Is(headErr, ErrSnapshotNotFound) {
+					return CreateSessionResponse{}, newSessionError(http.StatusNotFound, "seed_snapshot_not_found", "seed_checkpoint_ref was not found in this tenant's snapshot store")
+				}
+				return CreateSessionResponse{}, mapPolicyOrStoreErr(headErr)
+			}
+		}
 	}
 
 	profileName := strings.TrimSpace(req.Profile)
@@ -116,19 +132,20 @@ func (m *InteractiveSessionManager) Create(ctx context.Context, principal domain
 	placement := BuildLeasePlacement(m.deployEnv, m.catalog, validated, req.Packs, req.WarmBaselines, "")
 
 	leaseSpec := LeaseSpec{
-		SessionID:          sid,
-		Principal:          principal.CanonicalID(),
-		Profile:            validated.Profile,
-		WorkClass:          validated.WorkClass,
-		DeployEnv:          placement.DeployEnv,
-		Nested:             placement.Nested,
-		WorkspaceURI:       primaryURI,
-		Bindings:           validated.Bindings,
-		Model:              effModel,
-		CapabilityGrantID:  capGrant.GrantID,
-		IdleTimeoutSeconds: effIdle,
-		SessionMode:        string(effMode),
-		Placement:          placement,
+		SessionID:           sid,
+		Principal:           principal.CanonicalID(),
+		Profile:             validated.Profile,
+		WorkClass:           validated.WorkClass,
+		DeployEnv:           placement.DeployEnv,
+		Nested:              placement.Nested,
+		WorkspaceURI:        primaryURI,
+		Bindings:            validated.Bindings,
+		Model:               effModel,
+		CapabilityGrantID:   capGrant.GrantID,
+		IdleTimeoutSeconds:  effIdle,
+		ResumeCheckpointRef: seedCheckpointRef,
+		SessionMode:         string(effMode),
+		Placement:           placement,
 	}
 
 	grantSummary := buildCapabilityGrantSummary(capGrant, validated)
@@ -167,6 +184,7 @@ func (m *InteractiveSessionManager) Create(ctx context.Context, principal domain
 		Nested:             placement.Nested,
 		Backend:            placement.Backend,
 		ACPSessionID:       sid,
+		CheckpointRef:      seedCheckpointRef,
 		CapabilityGrant:    grantSummary,
 		IdleTimeoutSeconds: effIdle,
 		Metadata:           meta,
