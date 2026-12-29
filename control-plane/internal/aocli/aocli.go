@@ -50,6 +50,8 @@ Commands:
   approve          approve a pending HITL gate or RBAC story
   reject           reject a pending HITL gate or RBAC story
   attach           attach interactively to a live workstream or session SSE stream
+  run              run any interactive harness or command inside an isolated AO sandbox PTY
+  shell            open an interactive bash shell inside an isolated AO sandbox PTY
   session          manage interactive sandbox sessions (create, list, get, checkpoint, stop, delete, grant, attach, models)
   auth             manage personal LLM provider connections (connect, revoke, status)
   acp-proxy        bidirectional stdio-to-WebSocket ACP shim for editors and acp-ui
@@ -153,6 +155,10 @@ func Run(ctx context.Context, argv []string, opts Options) int {
 		return runDecisionCmd(ctx, cmd, cmdArgs, g, opts)
 	case "attach":
 		return runAttachCmd(ctx, cmdArgs, g, opts)
+	case "run":
+		return runSandboxRunCmd(ctx, cmdArgs, g, opts)
+	case "shell":
+		return runSandboxShellCmd(ctx, cmdArgs, g, opts)
 	case "session":
 		return runSessionCmd(ctx, cmdArgs, g, opts)
 	case "auth":
