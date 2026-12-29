@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
 )
@@ -50,9 +51,17 @@ var (
 // and spec-steward.
 type WorkflowOptions struct {
 	DeployEnv   string
+	TenantID    string
 	PlannerCron string
 	SpecCron    string
 	Version     string
+}
+
+func cronTenantExtra(tenantID string) map[string]any {
+	if tid := strings.TrimSpace(tenantID); tid != "" {
+		return map[string]any{"tenant_id": tid}
+	}
+	return nil
 }
 
 // PlannerWorkflowDefinition builds the Hatchet WorkflowSpec for
@@ -75,7 +84,7 @@ func PlannerWorkflowDefinition(opts WorkflowOptions) hatchet.WorkflowSpec {
 		Version:       version,
 		EventTriggers: []string{EventGoalUpdated, EventMilestoneCompleted},
 		CronTriggers:  []string{cron},
-		CronInput:     hatchet.CronInput(opts.DeployEnv),
+		CronInput:     hatchet.CronInput(opts.DeployEnv, cronTenantExtra(opts.TenantID)),
 		Concurrency: []hatchet.ConcurrencySpec{
 			{
 				Expression:    "'planner-steward'",
@@ -131,7 +140,7 @@ func SpecWorkflowDefinition(opts WorkflowOptions) hatchet.WorkflowSpec {
 		Version:       version,
 		EventTriggers: []string{EventPRMerged, EventReleasePromoted},
 		CronTriggers:  []string{cron},
-		CronInput:     hatchet.CronInput(opts.DeployEnv),
+		CronInput:     hatchet.CronInput(opts.DeployEnv, cronTenantExtra(opts.TenantID)),
 		Concurrency: []hatchet.ConcurrencySpec{
 			{
 				Expression:    "'spec-steward'",

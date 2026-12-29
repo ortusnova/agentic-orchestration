@@ -109,6 +109,7 @@ func (t WorkflowToggle) IsEnabled() bool {
 type WorkflowsFileConfig struct {
 	Version              string                       `json:"version,omitempty"`
 	DeployEnv            string                       `json:"deploy_env"`
+	TenantID             string                       `json:"tenant_id,omitempty"`
 	WorkerID             string                       `json:"worker_id,omitempty"`
 	StateDir             string                       `json:"state_dir,omitempty"`
 	DryRun               bool                         `json:"dry_run,omitempty"`
@@ -157,6 +158,12 @@ func ParseWorkflowsYAML(raw []byte) (WorkflowsFileConfig, error) {
 				return WorkflowsFileConfig{}, err
 			}
 			cfg.DeployEnv = strings.TrimSpace(v)
+		case "tenant_id":
+			v, err := node.asString("tenant_id")
+			if err != nil {
+				return WorkflowsFileConfig{}, err
+			}
+			cfg.TenantID = strings.TrimSpace(v)
 		case "worker_id":
 			v, err := node.asString("worker_id")
 			if err != nil {
@@ -1061,6 +1068,7 @@ func (r *Runner) RegisterWorkflows(ctx context.Context, reg hatchet.WorkflowRegi
 	}
 	wfOpts := WorkflowOptions{
 		DeployEnv:   r.cfg.Workflows.DeployEnv,
+		TenantID:    r.cfg.Workflows.TenantID,
 		PlannerCron: r.cfg.Workflows.Workflows[WorkflowPlannerSteward].Cron,
 		SpecCron:    r.cfg.Workflows.Workflows[WorkflowSpecSteward].Cron,
 	}
@@ -1085,6 +1093,9 @@ func (r *Runner) RegisterWorkflows(ctx context.Context, reg hatchet.WorkflowRegi
 				rsCfg = *r.cfg.ReleaseSteward
 			default:
 				return registered, errors.New("steward: release-steward config missing for registration")
+			}
+			if rsCfg.TenantID == "" {
+				rsCfg.TenantID = r.cfg.Workflows.TenantID
 			}
 			def, err = releasesteward.WorkflowDefinition(rsCfg)
 			if err != nil {

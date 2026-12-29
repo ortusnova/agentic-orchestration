@@ -416,3 +416,32 @@ func TestReleaseStewardWorkflowDefinitionRequiresOpenPressureGate(t *testing.T) 
 		}
 	}
 }
+
+func TestReleaseStewardWorkflowDefinitionIncludesTenantIDInCronInput(t *testing.T) {
+	t.Parallel()
+	def, err := WorkflowDefinition(Config{
+		DeployEnv:         "prod",
+		TenantID:          "default",
+		TargetEnvironment: "vm-rehearsal",
+		CronTrigger:       "*/15 * * * *",
+		Fleet:             FleetConfig{Repository: "homelab/fleet"},
+		Zot:               ZotConfig{BaseURL: "https://registry.example", RegistryHost: "registry.example"},
+		Artifacts:         []ArtifactRule{{Component: "ao-control", SourceRepo: "ortusnova/agentic-orchestration", Image: "agent-factory/ao-control", ManifestPath: "apps/vm/kustomization.yaml"}},
+	})
+	if err != nil {
+		t.Fatalf("WorkflowDefinition: %v", err)
+	}
+	if def.CronInput == nil {
+		t.Fatal("expected non-nil CronInput when CronTrigger is set")
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(*def.CronInput), &payload); err != nil {
+		t.Fatalf("unmarshal CronInput: %v", err)
+	}
+	if payload["tenant_id"] != "default" {
+		t.Fatalf("CronInput tenant_id = %v, want default", payload["tenant_id"])
+	}
+	if payload["target_environment"] != "vm-rehearsal" {
+		t.Fatalf("CronInput target_environment = %v, want vm-rehearsal", payload["target_environment"])
+	}
+}

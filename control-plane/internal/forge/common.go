@@ -247,7 +247,7 @@ func newHTTPClient(kind domain.ForgeKind, baseURL, token string, client *http.Cl
 	if err != nil {
 		return httpClient{}, err
 	}
-	client = wrapForgeHTTPClient(client, parsed)
+	client = wrapForgeHTTPClient(kind, client, parsed)
 	return httpClient{
 		kind:    kind,
 		baseURL: cleanURL,
@@ -257,7 +257,7 @@ func newHTTPClient(kind domain.ForgeKind, baseURL, token string, client *http.Cl
 	}, nil
 }
 
-func wrapForgeHTTPClient(client *http.Client, baseURL *url.URL) *http.Client {
+func wrapForgeHTTPClient(kind domain.ForgeKind, client *http.Client, baseURL *url.URL) *http.Client {
 	if client == nil {
 		host := ""
 		var allowedHosts []string
@@ -268,8 +268,12 @@ func wrapForgeHTTPClient(client *http.Client, baseURL *url.URL) *http.Client {
 			}
 		}
 		return httpx.NewOutboundClient(httpx.OutboundPolicy{
-			Timeout:              DefaultHTTPTimeout,
-			AllowPrivateNetworks: httpx.IsClusterInternalHost(host),
+			Timeout: DefaultHTTPTimeout,
+			// Self-hosted Forgejo instances commonly live on operator-configured
+			// private/LAN networks (e.g. RFC1918 seed hosts). AllowedHosts and
+			// RedirectSameOrigin pin requests strictly to baseURL.Host, and
+			// loopback/link-local/metadata remain blocked.
+			AllowPrivateNetworks: kind == domain.ForgeKindForgejo || httpx.IsClusterInternalHost(host),
 			AllowLoopback:        false,
 			AllowedHosts:         allowedHosts,
 			RedirectMode:         httpx.RedirectSameOrigin,
@@ -327,7 +331,7 @@ func (c *httpClient) doGet(ctx context.Context, endpoint string, setHeaders func
 	}
 	client := c.client
 	if client == nil {
-		client = wrapForgeHTTPClient(nil, baseParsed)
+		client = wrapForgeHTTPClient(c.kind, nil, baseParsed)
 	}
 	resp, err := client.Do(req) // #nosec G704 -- target validated same-origin with operator-configured forge baseURL
 	if err != nil {
