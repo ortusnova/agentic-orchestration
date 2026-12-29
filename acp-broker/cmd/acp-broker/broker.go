@@ -302,7 +302,7 @@ func runBroker(args []string) int {
 		go func() { _ = transport.ServeUnix(ln, b) }()
 		if f.httpAddr != "" {
 			srv, err := serveHTTP(ctx, b, f.httpAddr, transport.HTTPConfig{
-				Token: viewerToken, PublicURL: f.publicURL, CookieTTL: f.cookieTTL, SourceURL: f.sourceURL, Logger: logger,
+				Token: viewerToken, PublicURL: f.publicURL, CookieTTL: f.cookieTTL, SourceURL: f.sourceURL, Workdir: workspaceDir(), Logger: logger,
 			})
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "acp-broker:", err)
