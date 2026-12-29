@@ -427,6 +427,7 @@ func NewProviderAuthRouter(auth *Authenticator, deps ProviderAuthRouteDeps) *Pro
 func (rt *ProviderAuthRouter) RegisterRoutes(mux *http.ServeMux) {
 	tr := NewTypedRouter(mux, rt.auth)
 	tr.HandleTenantFunc("GET /api/v1/models", RouteSecurity{Role: domain.RoleOperator, AuditAction: "provider.model.list"}, rt.handleListModels)
+	tr.HandleTenantFunc("GET /api/v1/providers/supported", RouteSecurity{Role: domain.RoleOperator, AuditAction: "provider.supported.list"}, rt.handleListSupportedProviders)
 	tr.HandleTenantFunc("GET /api/v1/auth/providers", RouteSecurity{Role: domain.RoleOperator, AuditAction: "provider.connection.list"}, rt.handleListProviders)
 	tr.HandleTenantFunc("POST /api/v1/auth/connect", RouteSecurity{Role: domain.RoleOperator, AuditAction: "provider.connection.connect"}, rt.handleConnectProvider)
 	tr.HandleTenantFunc("POST /api/v1/auth/revoke", RouteSecurity{Role: domain.RoleOperator, AuditAction: "provider.connection.revoke"}, rt.handleRevokeProvider)
@@ -590,6 +591,17 @@ func (rt *ProviderAuthRouter) handleListModels(w http.ResponseWriter, r *http.Re
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func (rt *ProviderAuthRouter) handleListSupportedProviders(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := requirePrincipalTenant(w, r); !ok {
+		return
+	}
+	providers := domain.SupportedProviders()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"providers": providers,
+		"total":     len(providers),
+	})
 }
 
 func (rt *ProviderAuthRouter) handleListProviders(w http.ResponseWriter, r *http.Request) {

@@ -264,6 +264,33 @@ func TestProviderAuthRoutesConnectModelsAndRevoke(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || len(modelsResp2.Models) != 1 || len(modelsResp2.ConnectedProviders) != 0 {
 		t.Fatalf("expected 1 org model and 0 connected providers after revoke, got %+v", modelsResp2)
 	}
+
+	// 6. GET /api/v1/providers/supported requires auth and serves the canonical Go provider catalog.
+	unauthSupReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/providers/supported", nil)
+	unauthSupResp, err := srv.Client().Do(unauthSupReq)
+	if err != nil {
+		t.Fatalf("unauth supported providers GET: %v", err)
+	}
+	_ = unauthSupResp.Body.Close()
+	if unauthSupResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated GET /api/v1/providers/supported = %d, want 401", unauthSupResp.StatusCode)
+	}
+
+	supReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/providers/supported", nil)
+	setProxyHeaders(supReq, "alice", "eng", "")
+	supResp, err := srv.Client().Do(supReq)
+	if err != nil {
+		t.Fatalf("supported providers GET: %v", err)
+	}
+	var supDoc struct {
+		Providers []domain.SupportedProvider `json:"providers"`
+		Total     int                        `json:"total"`
+	}
+	_ = json.NewDecoder(supResp.Body).Decode(&supDoc)
+	_ = supResp.Body.Close()
+	if supResp.StatusCode != http.StatusOK || supDoc.Total != len(domain.SupportedProviders()) || supDoc.Total < 4 {
+		t.Fatalf("unexpected supported providers response: status=%d doc=%+v", supResp.StatusCode, supDoc)
+	}
 }
 
 func TestHTTPACPGatewayClientScrubsSecretsOnError(t *testing.T) {
