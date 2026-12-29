@@ -64,21 +64,18 @@ directly. Re-run the wizard anytime with `make dev-setup` (or pass
 
 ### 3. Run sandboxed sessions from your harness (e.g., `pi`)
 
-- **Option A — Delegate from local `pi` via MCP (`ao mcp-serve`):**
-  Register `ao mcp-serve` as an MCP server in `pi` (for example with a small
-  extension calling `pi.registerMcpServer("ao", { command: "ao", args: ["mcp-serve"] })`,
-  or using [acp-broker/examples/pi/ao-mcp.ts](acp-broker/examples/pi/ao-mcp.ts)
-  with `.ao/mcp.json`), then launch `pi` in delegated mode:
+Harnesses run in one of two modes: **`ao`** (sandboxed — AO is the only way
+the harness reaches models, workspace execution, and subagents via `ao mcp-serve`)
+or **`direct`** (local execution with OTLP telemetry forwarded to AO).
+
+- **Launch your harness in `ao` mode:** `make dev-up` / `make dev-setup`
+  configures your selected harnesses (including `~/.pi/agent/extensions/ao-mcp.ts`
+  for `pi`), and you can start `pi` in `ao` mode or attach directly to an AO
+  sandbox session:
   ```sh
-  ao launch --mode delegated -- pi
-  ```
-  Inside `pi`, use the `ao` MCP tools (`list_providers`, `dispatch_task`,
-  `task_status`, `task_events`, `cancel_task`) to run work inside isolated
-  `ao-sandbox` pods backed by AO's configured model providers.
-- **Option B — Interactive AO sandbox session directly:**
-  ```sh
-  ao launch --mode sandbox --model build        # attach over SSE
-  ao launch --mode sandbox --model build --acp  # stdio ACP <-> WS /api/v1/acp
+  ao launch --mode ao -- pi                 # start pi in ao mode
+  ao launch --mode ao --model build         # attach directly to an AO sandbox (SSE)
+  ao launch --mode ao --model build --acp   # stdio ACP <-> WS /api/v1/acp
   ```
 
 Day-to-day commands: `make dev-reload COMPONENT=<name>`,

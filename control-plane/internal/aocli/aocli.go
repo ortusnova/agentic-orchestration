@@ -53,7 +53,7 @@ Commands:
   auth             manage personal LLM provider connections (connect, revoke, status)
   acp-proxy        bidirectional stdio-to-WebSocket ACP shim for editors and acp-ui
   mcp-serve        stdio JSON-RPC 2.0 MCP bridge forwarding to ao-control (/mcp/remote)
-  launch           start a local harness or remote AO sandbox session (direct|delegated|sandbox)
+  launch           start a harness in ao/direct mode or attach to an AO sandbox session
   telemetry-proxy  loopback OTLP/HTTP proxy forwarding local harness telemetry to ao-control
   doctor           verify control-plane auth, OTLP relay, local telemetry proxy, MCP, and sessions
   config           inspect declarative ao client configuration (path, show)

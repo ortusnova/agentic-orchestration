@@ -64,9 +64,29 @@ func (c ClientConfigFile) EffectiveTelemetryProxyURL() string {
 	return "http://" + listen
 }
 
-// EffectiveExecutionMode returns telemetry.execution_mode or built-in default "direct".
+// NormalizeExecutionMode canonicalizes execution mode names to "ao" or "direct"
+// (mapping legacy "sandbox" to "ao"). Unknown non-empty values are returned
+// trimmed and lowercased so callers can reject them fail-closed.
+func NormalizeExecutionMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return ""
+	case "ao", "sandbox":
+		return "ao"
+	case "direct":
+		return "direct"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+// EffectiveExecutionMode returns the normalized telemetry.execution_mode or
+// built-in default "direct".
 func (c ClientConfigFile) EffectiveExecutionMode() string {
-	return firstNonEmpty(c.Telemetry.ExecutionMode, "direct")
+	if m := NormalizeExecutionMode(c.Telemetry.ExecutionMode); m != "" {
+		return m
+	}
+	return "direct"
 }
 
 // DefaultConfigPath returns the canonical XDG declarative config path for `ao`:

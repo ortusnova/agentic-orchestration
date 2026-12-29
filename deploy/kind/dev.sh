@@ -699,9 +699,8 @@ wizard_configure_cli_and_providers() {
     local tenant mode
     prompt_default tenant "Default tenant" "tenant-a"
     prompt_radio mode "Select default harness mode:" 0 \
-      "delegated|main session runs locally; delegates subagents/tasks to AO sandboxes via MCP" \
-      "direct|main session runs locally against its own providers; forwards OTLP telemetry only" \
-      "sandbox|entire main session runs inside an isolated AO sandbox using AO's model providers"
+      "ao|sandboxed through AO using only AO's configured models/providers (subagents also sandboxed via AO MCP)" \
+      "direct|run locally against your own providers/tools; forward OTLP telemetry only"
     write_ao_config_file "$cfg_path" "$tenant" "$mode"
   else
     log "Keeping existing $cfg_path"

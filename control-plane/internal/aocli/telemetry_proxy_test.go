@@ -91,8 +91,8 @@ func TestTelemetryProxy_ForwardsTracesMetricsLogsGzipAndRefreshesAuth(t *testing
 		t.Fatalf("POST /v1/traces = %d, want 202; body=%s", rec.Code, rec.Body.String())
 	}
 
-	// 2. Metrics with explicit ao.execution_mode=delegated preserves it (does not overwrite with direct).
-	metricsBody := `{"resourceMetrics":[{"resource":{"attributes":[{"key":"ao.execution_mode","value":{"stringValue":"delegated"}}]},"scopeMetrics":[]}]}`
+	// 2. Metrics with explicit ao.execution_mode=ao preserves it (does not overwrite with direct).
+	metricsBody := `{"resourceMetrics":[{"resource":{"attributes":[{"key":"ao.execution_mode","value":{"stringValue":"ao"}}]},"scopeMetrics":[]}]}`
 	req = httptest.NewRequest(http.MethodPost, "/v1/metrics", strings.NewReader(metricsBody))
 	req.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
@@ -154,7 +154,7 @@ func TestTelemetryProxy_ForwardsTracesMetricsLogsGzipAndRefreshesAuth(t *testing
 	if received[1].path != "/api/v1/telemetry/otlp/v1/metrics" || received[1].auth != "Bearer tok-2" {
 		t.Fatalf("req[1] = %+v", received[1])
 	}
-	if !strings.Contains(received[1].body, `"delegated"`) || strings.Contains(received[1].body, `"direct"`) {
+	if !strings.Contains(received[1].body, `"ao"`) || strings.Contains(received[1].body, `"direct"`) {
 		t.Fatalf("req[1] clobbered explicit ao.execution_mode: %s", received[1].body)
 	}
 	if received[2].path != "/api/v1/telemetry/otlp/v1/logs" || received[2].auth != "Bearer tok-3" {

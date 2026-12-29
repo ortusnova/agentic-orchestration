@@ -12,11 +12,11 @@ import (
 	"testing"
 )
 
-func TestLaunchCommand_DirectAndDelegatedEnv(t *testing.T) {
+func TestLaunchCommand_AOAndDirectEnv(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	code := Run(context.Background(), []string{
 		"--url", "https://ao.example.com",
-		"launch", "--mode", "delegated", "--print-env", "--", "claude",
+		"launch", "--mode", "ao", "--print-env", "--", "pi",
 	}, Options{
 		Env:    func(string) string { return "" },
 		Stdout: &stdout,
@@ -33,7 +33,7 @@ func TestLaunchCommand_DirectAndDelegatedEnv(t *testing.T) {
 	if err := json.Unmarshal(stdout.Bytes(), &doc); err != nil {
 		t.Fatalf("decode launch output: %v", err)
 	}
-	if doc.Mode != "delegated" || doc.Harness != "claude-code" {
+	if doc.Mode != "ao" || doc.Harness != "pi" {
 		t.Fatalf("unexpected mode/harness: %+v", doc)
 	}
 	if doc.Env["OTEL_EXPORTER_OTLP_ENDPOINT"] != "http://127.0.0.1:4318" {
@@ -42,11 +42,11 @@ func TestLaunchCommand_DirectAndDelegatedEnv(t *testing.T) {
 	if doc.Env["OTEL_EXPORTER_OTLP_PROTOCOL"] != "http/json" {
 		t.Fatalf("OTEL protocol = %q", doc.Env["OTEL_EXPORTER_OTLP_PROTOCOL"])
 	}
-	if doc.Env["AO_DELEGATED"] != "1" || doc.Env["AO_URL"] != "https://ao.example.com" {
+	if doc.Env["AO_MODE"] != "ao" || doc.Env["AO_EXECUTION_MODE"] != "ao" || doc.Env["AO_URL"] != "https://ao.example.com" {
 		t.Fatalf("unexpected AO env: %+v", doc.Env)
 	}
-	if !strings.Contains(doc.Env["OTEL_RESOURCE_ATTRIBUTES"], "agent.harness=claude-code") ||
-		!strings.Contains(doc.Env["OTEL_RESOURCE_ATTRIBUTES"], "ao.execution_mode=delegated") {
+	if !strings.Contains(doc.Env["OTEL_RESOURCE_ATTRIBUTES"], "agent.harness=pi") ||
+		!strings.Contains(doc.Env["OTEL_RESOURCE_ATTRIBUTES"], "ao.execution_mode=ao") {
 		t.Fatalf("unexpected OTEL_RESOURCE_ATTRIBUTES: %q", doc.Env["OTEL_RESOURCE_ATTRIBUTES"])
 	}
 }
