@@ -409,12 +409,17 @@ func (h *HTTP) pty(w http.ResponseWriter, r *http.Request) {
 	// Close slave FD in the broker process so EOF reaches master when child exits.
 	_ = slave.Close()
 
-	waitCh := make(chan error, 1)
-	go func() {
-		waitCh <- cmd.Wait()
-	}()
-
 	var wg sync.WaitGroup
+	waitCh := make(chan error, 1)
+	wg.Go(func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				h.log.Error("pty wait goroutine panic", slog.Any("panic", rec))
+				waitCh <- errors.New("pty wait panic")
+			}
+		}()
+		waitCh <- cmd.Wait()
+	})
 
 	// Pump PTY stdout/stderr -> WebSocket binary frames.
 	ptyDone := make(chan struct{})
