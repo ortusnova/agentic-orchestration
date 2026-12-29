@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -179,6 +180,63 @@ func TestResearchSpikeVerifyGateCompletesWithoutGitHubPR(t *testing.T) {
 		escapedSpace.RootDir = escapedDir
 		if _, err := adapter.VerifyGate(context.Background(), ws, escapedSpace, sess); err == nil {
 			t.Fatal("expected VerifyGate to fail closed when space.RootDir escapes gw.Root")
+		}
+	})
+
+	t.Run("cross_worker_execute_session_rehydrates_missing_workspace", func(t *testing.T) {
+		ws, spec, origSpace := prepareStoryRepo(t)
+		spec.WorkClass = &spike
+		ws.Input = mustJSON(t, spec)
+		// Create a real git bundle from the prepared story repo so GitWorkspaces
+		// rehydrates cleanly on a second worker that lacks origSpace.RootDir.
+		bundlePath := filepath.Join(t.TempDir(), "seed.bundle")
+		git(t, origSpace.RootDir, "bundle", "create", "-q", bundlePath, "--all")
+		bundleData, err := os.ReadFile(bundlePath)
+		if err != nil {
+			t.Fatalf("read seed bundle: %v", err)
+		}
+		var fetchCalls atomic.Int32
+		gw := &GitWorkspaces{
+			Root: filepath.Join(t.TempDir(), "worker-b", "workspaces"),
+			Bundles: stubBundleFetcherFunc(func(_ context.Context, _ WorkstreamKey, _ string, w io.Writer) error {
+				fetchCalls.Add(1)
+				_, werr := w.Write(bundleData)
+				return werr
+			}),
+		}
+		var observedRoot string
+		stubSess := &stubCrossWorkerSessionExecutor{
+			runFn: func(_ context.Context, _ deliverable.WorkstreamContext, _ StorySpec, sp deliverable.Workspace) (ExecutionOutput, error) {
+				observedRoot = sp.RootDir
+				if _, err := os.Stat(filepath.Join(sp.RootDir, ".git")); err != nil {
+					return ExecutionOutput{}, fmt.Errorf("expected rehydrated .git in %s: %w", sp.RootDir, err)
+				}
+				return ExecutionOutput{
+					SessionID: "sess-rehydrated",
+					HeadSHA:   strings.TrimSpace(git(t, sp.RootDir, "rev-parse", "HEAD")),
+					Branch:    spec.Branch,
+				}, nil
+			},
+		}
+		adapter := &Adapter{
+			Workspaces: gw,
+			Sessions:   stubSess,
+		}
+		remoteSpace := deliverable.Workspace{
+			RootDir: filepath.Join(t.TempDir(), "remote-worker-only-checkout"),
+		}
+		res, err := adapter.ExecuteSession(context.Background(), ws, remoteSpace)
+		if err != nil {
+			t.Fatalf("ExecuteSession cross-worker rehydration failed: %v", err)
+		}
+		if fetchCalls.Load() != 1 {
+			t.Fatalf("expected 1 SeedBundle rehydration fetch, got %d", fetchCalls.Load())
+		}
+		if !strings.HasPrefix(observedRoot, gw.Root) {
+			t.Fatalf("RunSession saw RootDir=%q, want under %q", observedRoot, gw.Root)
+		}
+		if res.SessionID != "sess-rehydrated" {
+			t.Fatalf("unexpected SessionID: %q", res.SessionID)
 		}
 	})
 
@@ -431,4 +489,18 @@ func TestControlPlaneEgressTokenMinterAndEgressSCMCONNECT(t *testing.T) {
 		t.Fatalf("expected pre-minted token to avoid mint call, mintCalls = %d", mintCalls)
 	}
 	mu.Unlock()
+}
+
+type stubBundleFetcherFunc func(ctx context.Context, ws WorkstreamKey, snapshotRef string, w io.Writer) error
+
+func (f stubBundleFetcherFunc) FetchBundle(ctx context.Context, ws WorkstreamKey, snapshotRef string, w io.Writer) error {
+	return f(ctx, ws, snapshotRef, w)
+}
+
+type stubCrossWorkerSessionExecutor struct {
+	runFn func(ctx context.Context, ws deliverable.WorkstreamContext, spec StorySpec, space deliverable.Workspace) (ExecutionOutput, error)
+}
+
+func (s *stubCrossWorkerSessionExecutor) RunSession(ctx context.Context, ws deliverable.WorkstreamContext, spec StorySpec, space deliverable.Workspace) (ExecutionOutput, error) {
+	return s.runFn(ctx, ws, spec, space)
 }
