@@ -30,6 +30,9 @@ func TestSupportedProviders_CanonicalCatalogValid(t *testing.T) {
 	if !ok {
 		t.Fatal("expected deepinfra in supported providers")
 	}
+	if di.Category != "api" {
+		t.Fatalf("deepinfra Category = %q, want api", di.Category)
+	}
 	if di.APIKeyEnvVar != "DEEPINFRA_API_KEY" {
 		t.Fatalf("deepinfra APIKeyEnvVar = %q, want DEEPINFRA_API_KEY", di.APIKeyEnvVar)
 	}
@@ -62,13 +65,14 @@ func TestSupportedProvider_ValidateFailClosed(t *testing.T) {
 	t.Parallel()
 
 	invalid := []SupportedProvider{
-		{ID: "", Name: "X", Category: "c", Protocol: "p", BillingMode: "api", AuthKind: ProviderAuthAPIKey, SupportedScopes: []string{"org"}},
-		{ID: "x", Name: "", Category: "c", Protocol: "p", BillingMode: "api", AuthKind: ProviderAuthAPIKey, SupportedScopes: []string{"org"}},
-		{ID: "x", Name: "X", Category: "c", Protocol: "p", BillingMode: "bad", AuthKind: ProviderAuthAPIKey, SupportedScopes: []string{"org"}},
-		{ID: "x", Name: "X", Category: "c", Protocol: "p", BillingMode: "api", AuthKind: "bad", SupportedScopes: []string{"org"}},
-		{ID: "x", Name: "X", Category: "c", Protocol: "p", BillingMode: "api", AuthKind: ProviderAuthAPIKey, SupportedScopes: nil},
-		{ID: "x", Name: "X", Category: "c", Protocol: "p", BillingMode: "api", AuthKind: ProviderAuthAPIKey, SupportedScopes: []string{"global"}},
-		{ID: "x", Name: "X", Category: "c", Protocol: "p", BillingMode: "api", AuthKind: ProviderAuthAPIKey, APIKeyEnvVar: "bad-env", SupportedScopes: []string{"org"}},
+		{ID: "", Name: "X", Category: "api", Protocol: "p", BillingMode: "api", AuthKind: ProviderAuthAPIKey, SupportedScopes: []string{"org"}},
+		{ID: "x", Name: "", Category: "api", Protocol: "p", BillingMode: "api", AuthKind: ProviderAuthAPIKey, SupportedScopes: []string{"org"}},
+		{ID: "x", Name: "X", Category: "openai-compatible", Protocol: "p", BillingMode: "api", AuthKind: ProviderAuthAPIKey, SupportedScopes: []string{"org"}},
+		{ID: "x", Name: "X", Category: "api", Protocol: "p", BillingMode: "bad", AuthKind: ProviderAuthAPIKey, SupportedScopes: []string{"org"}},
+		{ID: "x", Name: "X", Category: "api", Protocol: "p", BillingMode: "api", AuthKind: "bad", SupportedScopes: []string{"org"}},
+		{ID: "x", Name: "X", Category: "api", Protocol: "p", BillingMode: "api", AuthKind: ProviderAuthAPIKey, SupportedScopes: nil},
+		{ID: "x", Name: "X", Category: "api", Protocol: "p", BillingMode: "api", AuthKind: ProviderAuthAPIKey, SupportedScopes: []string{"global"}},
+		{ID: "x", Name: "X", Category: "api", Protocol: "p", BillingMode: "api", AuthKind: ProviderAuthAPIKey, APIKeyEnvVar: "bad-env", SupportedScopes: []string{"org"}},
 	}
 	for i, tc := range invalid {
 		if err := tc.Validate(); err == nil {
