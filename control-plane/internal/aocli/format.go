@@ -4,11 +4,15 @@ import (
 	"fmt"
 	"maps"
 	"math"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
+
+var ansiEscapeRe = regexp.MustCompile(`\x1b\[[0-9;]*[A-Za-z]`)
 
 var validInboxKinds = []string{
 	"hitl_gate",
@@ -45,16 +49,20 @@ var kindRank = map[string]int{
 	"unattached_change":    9,
 }
 
+func visibleWidth(s string) int {
+	return utf8.RuneCountInString(ansiEscapeRe.ReplaceAllString(s, ""))
+}
+
 // FormatTable renders an aligned plain-text table matching ao_cli.py.
 func FormatTable(headers []string, rows [][]string) string {
 	widths := make([]int, len(headers))
 	for i, h := range headers {
-		widths[i] = len(h)
+		widths[i] = visibleWidth(h)
 	}
 	for _, row := range rows {
 		for i := 0; i < len(headers) && i < len(row); i++ {
-			if len(row[i]) > widths[i] {
-				widths[i] = len(row[i])
+			if w := visibleWidth(row[i]); w > widths[i] {
+				widths[i] = w
 			}
 		}
 	}
@@ -83,10 +91,11 @@ func FormatTable(headers []string, rows [][]string) string {
 }
 
 func padRight(s string, width int) string {
-	if len(s) >= width {
+	w := visibleWidth(s)
+	if w >= width {
 		return s
 	}
-	return s + strings.Repeat(" ", width-len(s))
+	return s + strings.Repeat(" ", width-w)
 }
 
 // FormatGoalsTable formats operator goals for terminal display.

@@ -26,6 +26,16 @@ func TestSupportedProviders_CanonicalCatalogValid(t *testing.T) {
 			t.Fatalf("expected supported provider %q in canonical catalog", want)
 		}
 	}
+	di, ok := LookupSupportedProvider("deepinfra")
+	if !ok {
+		t.Fatal("expected deepinfra in supported providers")
+	}
+	if di.APIKeyEnvVar != "DEEPINFRA_API_KEY" {
+		t.Fatalf("deepinfra APIKeyEnvVar = %q, want DEEPINFRA_API_KEY", di.APIKeyEnvVar)
+	}
+	if di.DefaultModel != "deepseek-ai/DeepSeek-V4.1-Flash-1214" {
+		t.Fatalf("deepinfra DefaultModel = %q, want deepseek-ai/DeepSeek-V4.1-Flash-1214", di.DefaultModel)
+	}
 	// Subscription-only / unimplemented providers must not be advertised as API-key providers.
 	for _, forbidden := range []string{"openai", "codex", "anthropic"} {
 		if _, ok := LookupSupportedProvider(forbidden); ok {
@@ -44,6 +54,7 @@ func TestSupportedProvider_ValidateFailClosed(t *testing.T) {
 		{ID: "x", Name: "X", Category: "c", Protocol: "p", BillingMode: "api", AuthKind: "bad", SupportedScopes: []string{"org"}},
 		{ID: "x", Name: "X", Category: "c", Protocol: "p", BillingMode: "api", AuthKind: ProviderAuthAPIKey, SupportedScopes: nil},
 		{ID: "x", Name: "X", Category: "c", Protocol: "p", BillingMode: "api", AuthKind: ProviderAuthAPIKey, SupportedScopes: []string{"global"}},
+		{ID: "x", Name: "X", Category: "c", Protocol: "p", BillingMode: "api", AuthKind: ProviderAuthAPIKey, APIKeyEnvVar: "bad-env", SupportedScopes: []string{"org"}},
 	}
 	for i, tc := range invalid {
 		if err := tc.Validate(); err == nil {

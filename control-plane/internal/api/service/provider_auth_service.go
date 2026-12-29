@@ -72,6 +72,64 @@ func (s *ProviderAuthService) ListConnections(
 	return conns, nil
 }
 
+// ListSupportedProviders returns the canonical list of implemented providers
+// annotated with tenant/principal readiness (enabled route + connected
+// credential when required by the provider's auth kind).
+func (s *ProviderAuthService) ListSupportedProviders(
+	ctx context.Context,
+	tid domain.TenantID,
+	principalID string,
+) ([]domain.SupportedProvider, error) {
+	providers := domain.SupportedProviders()
+	if err := s.checkStore(); err != nil {
+		return nil, err
+	}
+	principalID = strings.TrimSpace(principalID)
+	if principalID == "" {
+		return nil, domain.NewError(domain.ErrCodeValidation, "principal is required")
+	}
+
+	var (
+		routes []domain.ProviderRoute
+		conns  []domain.UserProviderConnection
+	)
+	if err := s.store.Read(ctx, tid, func(repos store.Repos) error {
+		var err error
+		routes, err = repos.Catalog.ListProviderRoutes(ctx, store.ProviderRouteFilter{})
+		if err != nil {
+			return err
+		}
+		conns, err = repos.Connections.ListProviderConnections(ctx, principalID, false)
+		return err
+	}); err != nil {
+		return nil, err
+	}
+
+	hasRoute := make(map[string]bool, len(routes))
+	for _, r := range routes {
+		if r.Enabled {
+			hasRoute[strings.ToLower(strings.TrimSpace(r.Provider))] = true
+		}
+	}
+	hasConn := make(map[string]bool, len(conns))
+	for _, c := range conns {
+		if c.Status == domain.ProviderConnectionConnected {
+			hasConn[strings.ToLower(strings.TrimSpace(c.Provider))] = true
+		}
+	}
+
+	for i := range providers {
+		id := strings.ToLower(strings.TrimSpace(providers[i].ID))
+		switch providers[i].AuthKind {
+		case domain.ProviderAuthAPIKeyOptional:
+			providers[i].Ready = hasRoute[id]
+		default:
+			providers[i].Ready = hasRoute[id] && hasConn[id]
+		}
+	}
+	return providers, nil
+}
+
 // RecordConnection upserts a connected provider custody metadata record
 // (never persisting raw secrets, files, or env credentials).
 func (s *ProviderAuthService) RecordConnection(

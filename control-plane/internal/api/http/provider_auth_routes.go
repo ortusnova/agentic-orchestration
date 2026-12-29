@@ -594,10 +594,21 @@ func (rt *ProviderAuthRouter) handleListModels(w http.ResponseWriter, r *http.Re
 }
 
 func (rt *ProviderAuthRouter) handleListSupportedProviders(w http.ResponseWriter, r *http.Request) {
-	if _, _, ok := requirePrincipalTenant(w, r); !ok {
+	p, tenantID, ok := requirePrincipalTenant(w, r)
+	if !ok {
 		return
 	}
-	providers := domain.SupportedProviders()
+	var providers []domain.SupportedProvider
+	if rt.svc != nil {
+		var err error
+		providers, err = rt.svc.ListSupportedProviders(r.Context(), tenantID, p.CanonicalID())
+		if err != nil {
+			writeSessionErr(w, err)
+			return
+		}
+	} else {
+		providers = domain.SupportedProviders()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"providers": providers,
 		"total":     len(providers),

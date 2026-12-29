@@ -22,10 +22,12 @@ const testSupportedProvidersJSON = `{
       "protocol": "openai-chat",
       "billing_mode": "api",
       "auth_kind": "api_key",
+      "api_key_env_var": "DEEPINFRA_API_KEY",
       "default_base_url": "https://api.deepinfra.com/v1/openai",
-      "default_model": "deepseek-ai/DeepSeek-V3.2",
+      "default_model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
       "supported_scopes": ["org", "personal"],
-      "description": "Generic OpenAI-compatible metered inference via DeepInfra"
+      "description": "Generic OpenAI-compatible metered inference via DeepInfra",
+      "ready": true
     },
     {
       "id": "custom-openai",
@@ -36,7 +38,8 @@ const testSupportedProvidersJSON = `{
       "auth_kind": "api_key_optional",
       "requires_base_url": true,
       "supported_scopes": ["org", "personal"],
-      "description": "Any local or remote OpenAI-compatible endpoint"
+      "description": "Any local or remote OpenAI-compatible endpoint",
+      "ready": false
     },
     {
       "id": "antigravity",
@@ -47,7 +50,8 @@ const testSupportedProvidersJSON = `{
       "auth_kind": "oauth_files",
       "default_model": "gemini-2.5-pro",
       "supported_scopes": ["personal", "org"],
-      "description": "Antigravity CLI subscription"
+      "description": "Antigravity CLI subscription",
+      "ready": false
     }
   ],
   "total": 3
@@ -80,7 +84,7 @@ func TestProviderListAndNonInteractiveSetup(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// 1. ao provider list
+	// 1. ao provider list: omits internal ID column, shows READY checkmark and human Name.
 	var out, errBuf bytes.Buffer
 	rc := Run(context.Background(), []string{"--url", srv.URL, "--token", "tok", "provider", "list"}, Options{
 		Env:        func(string) string { return "" },
@@ -91,16 +95,20 @@ func TestProviderListAndNonInteractiveSetup(t *testing.T) {
 	if rc != ExitOK {
 		t.Fatalf("provider list rc=%d stderr=%s", rc, errBuf.String())
 	}
-	if !strings.Contains(out.String(), "deepinfra") || !strings.Contains(out.String(), "custom-openai") || !strings.Contains(out.String(), "antigravity") {
-		t.Fatalf("provider list output missing expected providers:\n%s", out.String())
+	listOut := out.String()
+	headerLine, _, _ := strings.Cut(listOut, "\n")
+	if strings.HasPrefix(strings.TrimSpace(headerLine), "ID ") {
+		t.Fatalf("provider list must not display internal ID column, got header: %q", headerLine)
+	}
+	if !strings.Contains(headerLine, "NAME") || !strings.Contains(headerLine, "READY") {
+		t.Fatalf("provider list header missing NAME or READY: %q", headerLine)
+	}
+	if !strings.Contains(listOut, "DeepInfra") || !strings.Contains(listOut, "✓") || !strings.Contains(listOut, "deepseek-ai/DeepSeek-V4.1-Flash-1214") {
+		t.Fatalf("provider list output missing expected name/ready/default model:\n%s", listOut)
 	}
 
-	// 2. Non-interactive DeepInfra setup with API key file.
+	// 2. Non-interactive DeepInfra setup automatically reads DEEPINFRA_API_KEY from env.
 	tmp := t.TempDir()
-	keyPath := filepath.Join(tmp, "deepinfra.key")
-	if err := os.WriteFile(keyPath, []byte("di-secret-key\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
 	out.Reset()
 	errBuf.Reset()
 	rc = Run(context.Background(), []string{
@@ -108,22 +116,29 @@ func TestProviderListAndNonInteractiveSetup(t *testing.T) {
 		"provider", "setup",
 		"--provider", "deepinfra",
 		"--alias", "build",
-		"--api-key-file", keyPath,
 		"--scope", "org",
 	}, Options{
-		Env:        func(string) string { return "" },
+		Env: func(k string) string {
+			if k == "DEEPINFRA_API_KEY" {
+				return "di-env-secret-key"
+			}
+			return ""
+		},
 		Stdout:     &out,
 		Stderr:     &errBuf,
 		HTTPClient: srv.Client(),
 	})
 	if rc != ExitOK {
-		t.Fatalf("deepinfra setup rc=%d stderr=%s", rc, errBuf.String())
+		t.Fatalf("deepinfra env setup rc=%d stderr=%s", rc, errBuf.String())
 	}
-	if len(connectBodies) != 1 || connectBodies[0]["provider"] != "deepinfra" || connectBodies[0]["credential"] != "di-secret-key" {
-		t.Fatalf("unexpected deepinfra connect payload: %+v", connectBodies)
+	if len(connectBodies) != 1 || connectBodies[0]["provider"] != "deepinfra" || connectBodies[0]["credential"] != "di-env-secret-key" {
+		t.Fatalf("unexpected deepinfra env connect payload: %+v", connectBodies)
 	}
-	if len(routeBodies) != 1 || routeBodies[0]["alias"] != "build" || routeBodies[0]["provider"] != "deepinfra" {
+	if len(routeBodies) != 1 || routeBodies[0]["alias"] != "build" || routeBodies[0]["provider"] != "deepinfra" || routeBodies[0]["model"] != "deepseek-ai/DeepSeek-V4.1-Flash-1214" {
 		t.Fatalf("unexpected deepinfra route payload: %+v", routeBodies)
+	}
+	if strings.Contains(errBuf.String(), "di-env-secret-key") {
+		t.Fatalf("stderr leaked DEEPINFRA_API_KEY value: %s", errBuf.String())
 	}
 
 	// 3. Non-interactive Custom OpenAI (local Ollama, zero API key required).
@@ -223,5 +238,58 @@ func TestProviderSetupInteractiveWizard(t *testing.T) {
 	}
 	if len(routes) != 1 || routes[0]["provider"] != "custom-openai" || routes[0]["model"] != "qwen3-coder" {
 		t.Fatalf("unexpected interactive route: %+v", routes)
+	}
+}
+
+func TestProviderSetupInteractiveDeepInfraUsesEnvKey(t *testing.T) {
+	t.Parallel()
+
+	var connects []map[string]any
+	var routes []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/providers/supported":
+			_, _ = io.WriteString(w, testSupportedProvidersJSON)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/auth/connect":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			connects = append(connects, body)
+			_, _ = io.WriteString(w, `{"connection":{"provider":"deepinfra","status":"connected"}}`)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/catalog/provider-routes":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			routes = append(routes, body)
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, `{"provider_route":{"id":"route-3"}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// Select #1 (DeepInfra), press Enter for default org scope, default base URL, env API key, default alias, default model.
+	stdin := strings.NewReader("1\n\n\n\n\n\n")
+	var out, errBuf bytes.Buffer
+	rc := Run(context.Background(), []string{"--url", srv.URL, "--token", "tok", "provider", "setup"}, Options{
+		Env: func(k string) string {
+			if k == "DEEPINFRA_API_KEY" {
+				return "di-interactive-env-key"
+			}
+			return ""
+		},
+		Stdin:      stdin,
+		Stdout:     &out,
+		Stderr:     &errBuf,
+		HTTPClient: srv.Client(),
+	})
+	if rc != ExitOK {
+		t.Fatalf("interactive deepinfra setup rc=%d stderr=%s", rc, errBuf.String())
+	}
+	if len(connects) != 1 || connects[0]["credential"] != "di-interactive-env-key" {
+		t.Fatalf("expected env key used interactively, got %+v", connects)
+	}
+	if len(routes) != 1 || routes[0]["model"] != "deepseek-ai/DeepSeek-V4.1-Flash-1214" {
+		t.Fatalf("expected default deepseek 4.1 flash 1214 model, got %+v", routes)
 	}
 }
