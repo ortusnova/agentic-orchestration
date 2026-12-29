@@ -19,14 +19,28 @@ import (
 // overridable via --config or AO_CONFIG). Zero secrets belong in this file;
 // authentication tokens live in 0600 credentials.json via `ao login`.
 type ClientConfigFile struct {
-	ControlPlaneURL string                `yaml:"control_plane_url,omitempty" json:"control_plane_url,omitempty"`
-	URL             string                `yaml:"url,omitempty" json:"-"`
-	Tenant          string                `yaml:"tenant,omitempty" json:"tenant,omitempty"`
-	Project         string                `yaml:"project,omitempty" json:"project,omitempty"`
-	CredentialsFile string                `yaml:"credentials_file,omitempty" json:"credentials_file,omitempty"`
-	TimeoutSeconds  float64               `yaml:"timeout_seconds,omitempty" json:"timeout_seconds,omitempty"`
-	ForgeAccess     string                `yaml:"forge_access,omitempty" json:"forge_access,omitempty"`
-	Telemetry       TelemetryClientConfig `yaml:"telemetry,omitempty" json:"telemetry"`
+	ControlPlaneURL string                              `yaml:"control_plane_url,omitempty" json:"control_plane_url,omitempty"`
+	URL             string                              `yaml:"url,omitempty" json:"-"`
+	Tenant          string                              `yaml:"tenant,omitempty" json:"tenant,omitempty"`
+	Project         string                              `yaml:"project,omitempty" json:"project,omitempty"`
+	CredentialsFile string                              `yaml:"credentials_file,omitempty" json:"credentials_file,omitempty"`
+	TimeoutSeconds  float64                             `yaml:"timeout_seconds,omitempty" json:"timeout_seconds,omitempty"`
+	ForgeAccess     string                              `yaml:"forge_access,omitempty" json:"forge_access,omitempty"`
+	AuthProviders   map[string]AuthProviderClientConfig `yaml:"auth_providers,omitempty" json:"auth_providers,omitempty"`
+	Telemetry       TelemetryClientConfig               `yaml:"telemetry,omitempty" json:"telemetry"`
+}
+
+// AuthProviderClientConfig declares non-secret credential discovery rules for
+// `ao auth connect <provider>` in ~/.config/ao/config.yml (never stores raw
+// secrets in config.yml).
+type AuthProviderClientConfig struct {
+	CredentialFile    string   `yaml:"credential_file,omitempty" json:"credential_file,omitempty"`
+	CredentialEnv     string   `yaml:"credential_env,omitempty" json:"credential_env,omitempty"`
+	CredentialCommand string   `yaml:"credential_command,omitempty" json:"credential_command,omitempty"`
+	CredentialDir     string   `yaml:"credential_dir,omitempty" json:"credential_dir,omitempty"`
+	Account           string   `yaml:"account,omitempty" json:"account,omitempty"`
+	OptInAutonomous   bool     `yaml:"opt_in_autonomous,omitempty" json:"opt_in_autonomous,omitempty"`
+	Scopes            []string `yaml:"scopes,omitempty" json:"scopes,omitempty"`
 }
 
 // TelemetryClientConfig declares local loopback OTLP proxy settings shared by

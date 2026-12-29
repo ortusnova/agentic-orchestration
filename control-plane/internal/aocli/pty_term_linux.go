@@ -3,8 +3,12 @@
 package aocli
 
 import (
+	"bufio"
+	"errors"
+	"io"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -60,4 +64,24 @@ func makeRawTerm(fd uintptr) (func(), error) {
 
 func notifyWindowResize(ch chan<- os.Signal) {
 	signal.Notify(ch, syscall.SIGWINCH)
+}
+
+func readNoEchoLine(r io.Reader) (string, error) {
+	if f, ok := r.(*os.File); ok && isTerminalFD(f.Fd()) {
+		var oldState syscall.Termios
+		if _, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), syscall.TCGETS, uintptr(unsafe.Pointer(&oldState))); errno == 0 { // #nosec G103 -- standard Linux TCGETS ioctl
+			noEcho := oldState
+			noEcho.Lflag &^= syscall.ECHO
+			if _, _, errno2 := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), syscall.TCSETS, uintptr(unsafe.Pointer(&noEcho))); errno2 == 0 { // #nosec G103 -- disable echo during token prompt
+				defer func() {
+					_, _, _ = syscall.Syscall(syscall.SYS_IOCTL, f.Fd(), syscall.TCSETS, uintptr(unsafe.Pointer(&oldState))) // #nosec G103 -- restore terminal echo
+				}()
+			}
+		}
+	}
+	line, err := bufio.NewReader(r).ReadString('\n')
+	if err != nil && !errors.Is(err, io.EOF) {
+		return "", err
+	}
+	return strings.TrimSpace(line), nil
 }

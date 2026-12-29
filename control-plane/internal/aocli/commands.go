@@ -1707,24 +1707,49 @@ func runAuthCmd(ctx context.Context, args []string, g *globalFlags, opts Options
 			_, _ = fmt.Fprintln(opts.Stderr, "ao: auth connect requires a provider name")
 			return ExitUsage
 		}
-		provider := fs.Arg(0)
-		cred := strings.TrimSpace(credential)
-		if cred == "" && strings.TrimSpace(credentialFile) != "" {
-			var err error
-			cred, err = readTrimmedFile(credentialFile, opts.Env)
-			if err != nil {
-				_, _ = fmt.Fprintf(opts.Stderr, "ao: cannot read credential file %s: %v\n", credentialFile, err)
-				return ExitUsage
-			}
+		provider := strings.ToLower(strings.TrimSpace(fs.Arg(0)))
+		cfg, _, _, cfgRC := loadClientConfigOrReport(g, opts)
+		if cfgRC != ExitOK {
+			return cfgRC
+		}
+		provCfg := lookupAuthProviderConfig(cfg, provider)
+		if strings.TrimSpace(account) == "" && strings.TrimSpace(provCfg.Account) != "" {
+			account = strings.TrimSpace(provCfg.Account)
+		}
+		if !optInAutonomous && provCfg.OptInAutonomous {
+			optInAutonomous = true
+		}
+		if len(scopes) == 0 && len(provCfg.Scopes) > 0 {
+			scopes = append(scopes, provCfg.Scopes...)
+		}
+		if strings.TrimSpace(credentialFile) == "" && strings.TrimSpace(provCfg.CredentialFile) != "" {
+			credentialFile = strings.TrimSpace(provCfg.CredentialFile)
+		}
+		if strings.TrimSpace(credentialDir) == "" && strings.TrimSpace(provCfg.CredentialDir) != "" {
+			credentialDir = strings.TrimSpace(provCfg.CredentialDir)
+		}
+
+		cred, credSource, err := resolveAuthConnectCredential(ctx, provider, credential, credentialFile, provCfg, opts)
+		if err != nil {
+			_, _ = fmt.Fprintf(opts.Stderr, "ao: %v\n", err)
+			return ExitUsage
 		}
 		var files map[string]string
 		if strings.TrimSpace(credentialDir) != "" {
-			var err error
-			files, err = loadCredentialFilesDir(credentialDir, opts.Env)
-			if err != nil {
-				_, _ = fmt.Fprintf(opts.Stderr, "ao: cannot read credential directory %s: %v\n", credentialDir, err)
+			var dirErr error
+			files, dirErr = loadCredentialFilesDir(credentialDir, opts.Env)
+			if dirErr != nil {
+				_, _ = fmt.Fprintf(opts.Stderr, "ao: cannot read credential directory %s: %v\n", credentialDir, dirErr)
 				return ExitUsage
 			}
+		}
+		if cred == "" && len(files) == 0 {
+			_, _ = fmt.Fprintf(opts.Stderr, "ao: no credential found for %s (set auth_providers.%s in %s, export the provider token env var, or run interactively to enter it)\n",
+				provider, provider, DefaultConfigPath(opts.Env))
+			return ExitUsage
+		}
+		if credSource != "" && !g.JSON {
+			_, _ = fmt.Fprintf(opts.Stderr, "ao: using %s credential from %s\n", provider, credSource)
 		}
 		client, _, code := newClientFromFlags(ctx, g, opts)
 		if code != ExitOK {
