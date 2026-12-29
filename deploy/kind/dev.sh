@@ -15,6 +15,7 @@ WARM_POOL_REPLICAS="${WARM_POOL_REPLICAS:-1}"
 HATCHET_UI_REPLICAS="${HATCHET_UI_REPLICAS:-1}"
 WAIT_TIMEOUT="${WAIT_TIMEOUT:-300s}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
+FORCE_LOAD="${FORCE_LOAD:-0}"
 IMAGE_JOBS="${IMAGE_JOBS:-4}"
 AUTO_RECREATE_CLUSTER="${AUTO_RECREATE_CLUSTER:-1}"
 
@@ -1055,6 +1056,21 @@ load_image() {
   local name="$1"
   local ref="localhost/ao-dev/${name}:dev"
   local node="${CLUSTER_NAME}-control-plane"
+
+  if [[ "$FORCE_LOAD" != "1" ]]; then
+    local local_id node_id
+    local_id="$("$CONTAINER_ENGINE" image inspect --format '{{.Id}}' "$ref" 2>/dev/null | tr -d '[:space:]' || true)"
+    local_id="${local_id#sha256:}"
+    if [[ -n "$local_id" ]]; then
+      node_id="$("$CONTAINER_ENGINE" exec "$node" crictl inspecti -o go-template --template '{{.status.id}}' "$ref" 2>/dev/null | tr -d '[:space:]' || true)"
+      node_id="${node_id#sha256:}"
+      if [[ "$local_id" == "$node_id" ]]; then
+        log "Image $ref already up to date in kind node $node (${local_id:0:12}); skipping load"
+        return 0
+      fi
+    fi
+  fi
+
   log "Loading $ref into kind node $node"
 
   if "$CONTAINER_ENGINE" save "$ref" \
@@ -1621,12 +1637,29 @@ for u in users:
 print("\n".join(lines))
 PY
 
-  log "Configuring Dex OIDC identity provider"
-  kube -n ao-dev create configmap dex-config \
-    --from-file=config.yaml="$tmp_dex" \
-    --dry-run=client -o yaml | kube apply --server-side --force-conflicts -f - >/dev/null
+  local prev_dex_hash="${2:-}"
+  if [[ -z "$prev_dex_hash" ]]; then
+    prev_dex_hash="$(kube -n ao-dev get configmap dex-config -o jsonpath='{.data.config\.yaml}' 2>/dev/null | sha256sum | awk '{print $1}' || true)"
+  fi
+  local cur_dex_hash new_dex_hash dex_ready
+  cur_dex_hash="$(kube -n ao-dev get configmap dex-config -o jsonpath='{.data.config\.yaml}' 2>/dev/null | sha256sum | awk '{print $1}' || true)"
+  new_dex_hash="$(sha256sum "$tmp_dex" | awk '{print $1}')"
+  dex_ready="$(kube -n ao-dev get deployment dex -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)"
+
+  if [[ "$cur_dex_hash" != "$new_dex_hash" ]]; then
+    log "Configuring Dex OIDC identity provider"
+    kube -n ao-dev create configmap dex-config \
+      --from-file=config.yaml="$tmp_dex" \
+      --dry-run=client -o yaml | kube apply --server-side --force-conflicts -f - >/dev/null
+  fi
   rm -f "$tmp_dex"
   trap - RETURN
+
+  if [[ "$prev_dex_hash" == "$new_dex_hash" && -n "$dex_ready" && "$dex_ready" != "0" ]]; then
+    log "Dex OIDC config unchanged; skipping restart"
+    return 0
+  fi
+
   kube -n ao-dev rollout restart deployment/dex >/dev/null
   wait_rollout ao-dev deployment/dex
 }
@@ -1721,6 +1754,40 @@ PY
   done
   if [[ "$ready_ok" != "1" ]]; then
     die "ao-control NodePort http://127.0.0.1:8793/readyz did not become ready within 30s"
+  fi
+
+  # Reuse the existing tenant-scoped steward token when it is still active for
+  # this org with >=4h TTL remaining, avoiding unnecessary worker-daemon restarts.
+  local existing_steward_tok control_tok introspect_resp worker_ready
+  existing_steward_tok="$(read_secret_key agent-sandboxes hatchet-client-secret steward-token 2>/dev/null || true)"
+  control_tok="$(read_secret_key ao-dev ao-dev-secrets control-token 2>/dev/null || true)"
+  worker_ready="$(kube -n agent-sandboxes get deployment worker-daemon -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)"
+  if [[ -n "$existing_steward_tok" && -n "$control_tok" && -n "$worker_ready" && "$worker_ready" != "0" ]]; then
+    local introspect_body
+    introspect_body="$(TOK="$existing_steward_tok" python3 -c 'import json, os; print(json.dumps({"token": os.environ["TOK"]}))')"
+    if introspect_resp="$(curl -fsS --max-time 3 \
+      -X POST http://127.0.0.1:8793/api/v1/tokens/introspect \
+      -H "Authorization: Bearer ${control_tok}" \
+      -H "Content-Type: application/json" \
+      -d "$introspect_body" 2>/dev/null)"; then
+      if INTROSPECT_RESP="$introspect_resp" ORG_TID="$org_tid" python3 - <<'PY'
+import datetime, json, os, sys
+doc = json.loads(os.environ["INTROSPECT_RESP"])
+if doc.get("tenant_id") != os.environ["ORG_TID"] or doc.get("job") != "kind-steward":
+    sys.exit(1)
+exp_raw = (doc.get("expires_at") or "").strip()
+if not exp_raw:
+    sys.exit(1)
+exp = datetime.datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
+now = datetime.datetime.now(datetime.timezone.utc)
+if (exp - now).total_seconds() < 4 * 3600:
+    sys.exit(1)
+PY
+      then
+        log "Reusing valid steward token for '${org_tid}' (worker-daemon unchanged)"
+        return 0
+      fi
+    fi
   fi
 
   # Mint a tenant-scoped steward token via ao-control using the dedicated worker-token
@@ -2048,17 +2115,22 @@ cmd_up() {
   ensure_ao_secrets
   ensure_hatchet_keysets
 
-  log "[2/5] Hatchet bootstrap: starting PostgreSQL"
-  kube apply -f "$MANIFESTS_DIR/postgres.yaml" >/dev/null
-  wait_rollout ao-dev deployment/postgres
+  if ! hatchet_secrets_ready; then
+    log "[2/5] Hatchet bootstrap: starting PostgreSQL"
+    kube apply -f "$MANIFESTS_DIR/postgres.yaml" >/dev/null
+    wait_rollout ao-dev deployment/postgres
+  fi
 
   ensure_hatchet_seed_and_token
+
+  local pre_apply_dex_hash=""
+  pre_apply_dex_hash="$(kube -n ao-dev get configmap dex-config -o jsonpath='{.data.config\.yaml}' 2>/dev/null | sha256sum | awk '{print $1}' || true)"
 
   log "Applying full split-role Kustomize stack"
   kube apply --server-side -k "$MANIFESTS_DIR" >/dev/null
 
   apply_env_local_overrides
-  apply_dex_dev_user 0
+  apply_dex_dev_user 0 "$pre_apply_dex_hash"
 
   kube -n agent-sandboxes patch sandboxwarmpool ao-sandbox-warm --type=merge \
     -p "{\"spec\":{\"replicas\":${WARM_POOL_REPLICAS}}}" >/dev/null
