@@ -252,8 +252,9 @@ func probeInteractiveProviderFallback(ctx context.Context, r *Runner, _ FlowSpec
 	if calls := sandboxToolCalls.Load(); calls < 1 {
 		return ProbeResult{}, fmt.Errorf("fallback pi-http turn completed without calling preserved sandbox read_file tool (calls=%d, output=%s)", calls, truncateStr(promptOutput, 300))
 	}
-	if !strings.Contains(promptOutput, sentinel) {
-		return ProbeResult{}, fmt.Errorf("fallback pi-http reply missing preserved workspace sentinel %q (output=%s)", sentinel, truncateStr(promptOutput, 300))
+	assembledReply := extractACPMessageText(promptOutput)
+	if !strings.Contains(assembledReply, sentinel) && !strings.Contains(promptOutput, sentinel) {
+		return ProbeResult{}, fmt.Errorf("fallback pi-http reply missing preserved workspace sentinel %q (reply=%q, output=%s)", sentinel, truncateStr(assembledReply, 200), truncateStr(promptOutput, 300))
 	}
 
 	return ProbeResult{
@@ -265,6 +266,38 @@ func probeInteractiveProviderFallback(ctx context.Context, r *Runner, _ FlowSpec
 			"sandbox_tool_calls": sandboxToolCalls.Load(),
 		},
 	}, nil
+}
+
+// extractACPMessageText reassembles streamed `agent_message_chunk` text deltas
+// across NDJSON `session/update` notifications (streaming LLM replies split
+// tokens across multiple JSON-RPC frames).
+func extractACPMessageText(ndjson string) string {
+	var b strings.Builder
+	for line := range strings.SplitSeq(ndjson, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var msg struct {
+			Method string `json:"method"`
+			Params struct {
+				Update struct {
+					SessionUpdate string `json:"sessionUpdate"`
+					Content       *struct {
+						Type string `json:"type"`
+						Text string `json:"text"`
+					} `json:"content"`
+				} `json:"update"`
+			} `json:"params"`
+		}
+		if json.Unmarshal([]byte(line), &msg) != nil {
+			continue
+		}
+		if msg.Method == "session/update" && msg.Params.Update.SessionUpdate == "agent_message_chunk" && msg.Params.Update.Content != nil {
+			b.WriteString(msg.Params.Update.Content.Text)
+		}
+	}
+	return b.String()
 }
 
 func startProbeSandboxMCPServer(ctx context.Context, sentinel, sandboxTok string, calls *atomic.Int32) (*http.Server, string, func(), error) {

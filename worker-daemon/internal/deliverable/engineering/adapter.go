@@ -469,6 +469,36 @@ func (a *Adapter) ExecuteSession(ctx context.Context, ws deliverable.WorkstreamC
 	if a.Sessions == nil {
 		return deliverable.SessionResult{}, errors.New("engineering: session executor is not configured")
 	}
+	// When Hatchet schedules execute_session onto a different worker host/pod
+	// than prepare_workspace, space.RootDir will not exist locally. Rehydrate
+	// the workspace via GitWorkspaces from the snapshot or seed bundle on this
+	// worker so multi-worker DAG execution survives cross-worker step placement.
+	if gw, ok := a.Workspaces.(*GitWorkspaces); ok && gw != nil && strings.TrimSpace(space.RootDir) != "" {
+		if _, statErr := os.Stat(space.RootDir); errors.Is(statErr, os.ErrNotExist) {
+			var (
+				rehydratedRoot string
+				rehydrateErr   error
+			)
+			if snapRef := firstNonEmpty(space.SnapshotRef, spec.ResumeSnapshotRef); snapRef != "" {
+				rehydratedRoot, rehydrateErr = gw.RestoreSnapshot(ctx, ws, spec, snapRef)
+			} else {
+				var baseSHA string
+				rehydratedRoot, baseSHA, rehydrateErr = gw.SeedBundle(ctx, ws, spec)
+				if rehydrateErr == nil && baseSHA != "" {
+					if space.Metadata == nil {
+						space.Metadata = map[string]string{}
+					}
+					if space.Metadata["base_sha"] == "" {
+						space.Metadata["base_sha"] = baseSHA
+					}
+				}
+			}
+			if rehydrateErr != nil {
+				return deliverable.SessionResult{}, fmt.Errorf("engineering: rehydrate workspace on worker failover: %w", rehydrateErr)
+			}
+			space.RootDir = rehydratedRoot
+		}
+	}
 	out, err := a.Sessions.RunSession(ctx, ws, spec, space)
 	if a.Telemetry != nil {
 		sp := cp.OTLPSpan{
@@ -1326,6 +1356,14 @@ func (a *Adapter) inspectLocalWorkspaceDiff(ctx context.Context, spec StorySpec,
 		if gw.Root != "" {
 			confined, err := confineDir(gw.Root, rootDir)
 			if err != nil {
+				// When verify_gate executes on a different worker host/pod from
+				// prepare_workspace, neither gw.Root nor space.RootDir may exist
+				// locally. Treat missing paths as "no local checkout" so callers
+				// fall through to PR diff / cross-worker zero-commit checks, while
+				// keeping path-escape and symlink errors strictly fail-closed.
+				if errors.Is(err, os.ErrNotExist) {
+					return PRDiff{}, false, nil
+				}
 				return PRDiff{}, false, fmt.Errorf("engineering: invalid workspace root for diff inspection: %w", err)
 			}
 			rootDir = confined
