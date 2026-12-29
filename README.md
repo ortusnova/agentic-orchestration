@@ -47,9 +47,8 @@ directly. Re-run setup anytime with `make dev-setup` (or pass
 
 Provider onboarding lives in the `ao` CLI and reads the live list of
 implemented providers directly from `ao-control` (`GET /api/v1/providers/supported`
-— currently **DeepInfra**, **Custom OpenAI-Compatible (Local or Remote)**,
-**Anthropic**, and **Antigravity (`agy`)** per-user or tenant-shared
-subscriptions):
+— currently **DeepInfra**, **Custom OpenAI-Compatible (Local or Remote)**, and
+**Antigravity (`agy`)** per-user or tenant-shared subscriptions):
 
 ```sh
 ao provider list     # show implemented providers advertised by ao-control

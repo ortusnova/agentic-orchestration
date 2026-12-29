@@ -96,18 +96,6 @@ func SupportedProviders() []SupportedProvider {
 			Description:     "Any local (Ollama/vLLM/llama.cpp) or remote OpenAI-compatible endpoint",
 		},
 		{
-			ID:              "anthropic",
-			Name:            "Anthropic",
-			Category:        "anthropic",
-			Protocol:        "anthropic-messages",
-			BillingMode:     "api",
-			AuthKind:        ProviderAuthAPIKey,
-			DefaultBaseURL:  "https://api.anthropic.com/v1",
-			DefaultModel:    "claude-sonnet-4-20250514",
-			SupportedScopes: []string{"org", "personal"},
-			Description:     "Anthropic Messages API (Claude models)",
-		},
-		{
 			ID:              "antigravity",
 			Name:            "Antigravity (agy)",
 			Category:        "subscription",
