@@ -195,6 +195,7 @@ func (rt *InteractiveSessionRouter) RegisterRoutes(mux *http.ServeMux) {
 	tr.HandleTenantFunc("POST /api/v1/sessions/{id}/stop", RouteSecurity{Role: domain.RoleOperator, AuditAction: "session.stop"}, rt.handleStopSession)
 	tr.HandleTenantFunc("POST /api/v1/sessions/{id}/grant", RouteSecurity{Role: domain.RoleOperator, AuditAction: "session.grant"}, rt.handleGrantSession)
 	tr.HandleTenantFunc("GET /api/v1/sessions/{id}/events", RouteSecurity{Role: domain.RoleOperator, AuditAction: "session.events"}, rt.handleSessionEvents)
+	tr.HandleTenantFunc("GET /api/v1/sessions/{id}/pty", RouteSecurity{Role: domain.RoleOperator, RequireOrigin: true, AuditAction: "session.pty"}, rt.handleSessionPTY)
 
 	// Tenant-scoped local workspace snapshot & checkpoint archive endpoints
 	// (Tier 1 Host-RO -> Sandbox-RW snapshot sync and ao session diff/apply).
