@@ -1,6 +1,22 @@
-# Local PostgreSQL 17 with pgvector for ao_control, hatchet, and org_context.
+# Local PostgreSQL 17 with pgvector for ao_control, hatchet, dex, and org_context.
 # Dedicated non-superuser NOBYPASSRLS runtime roles (ao_app, orgctx_app) ensure
 # PostgreSQL FORCE ROW LEVEL SECURITY is genuinely enforced on every query.
+# Backed by an RWO PersistentVolumeClaim so databases persist across pod restarts and reboots.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-data
+  namespace: ao-dev
+  labels:
+    app.kubernetes.io/name: postgres
+    app.kubernetes.io/part-of: agentic-orchestration
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 2Gi
+---
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -156,8 +172,8 @@ spec:
               readOnly: true
       volumes:
         - name: pgdata
-          emptyDir:
-            sizeLimit: 2Gi
+          persistentVolumeClaim:
+            claimName: postgres-data
         - name: pgrun
           emptyDir:
             sizeLimit: 32Mi

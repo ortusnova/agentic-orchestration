@@ -1,4 +1,45 @@
-# Disposable OpenBao dev server for personal provider credential custody in ao-dev.
+# Persistent local OpenBao server (storage "file" on RWO PVC) for per-user
+# provider credential custody in ao-dev. Auto-initializes on first boot with
+# the deterministic dev root token (ao-dev-secrets/openbao-token) and auto-
+# unseals across pod restarts and host reboots so connected credentials persist.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: openbao-data
+  namespace: ao-dev
+  labels:
+    app.kubernetes.io/name: openbao
+    app.kubernetes.io/part-of: agentic-orchestration
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 256Mi
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbao-config
+  namespace: ao-dev
+  labels:
+    app.kubernetes.io/name: openbao
+    app.kubernetes.io/part-of: agentic-orchestration
+data:
+  config.hcl: |
+    ui = false
+    disable_mlock = true
+    api_addr = "http://openbao.ao-dev.svc:8200"
+
+    storage "file" {
+      path = "/openbao/file"
+    }
+
+    listener "tcp" {
+      address     = "0.0.0.0:8200"
+      tls_disable = 1
+    }
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -9,6 +50,8 @@ metadata:
     app.kubernetes.io/part-of: agentic-orchestration
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: openbao
@@ -20,12 +63,13 @@ spec:
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
-      terminationGracePeriodSeconds: 10
+      terminationGracePeriodSeconds: 15
       securityContext:
         runAsNonRoot: true
         runAsUser: 100
         runAsGroup: 1000
         fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -33,11 +77,68 @@ spec:
           image: ghcr.io/openbao/openbao:2.2.0@sha256:19612d67a4a95d05a7b77c6ebc6c2ac5dac67a8712d8df2e4c31ad28bee7edaa
           imagePullPolicy: IfNotPresent
           command:
-            - bao
-          args:
-            - server
-            - -dev
-            - -dev-listen-address=0.0.0.0:8200
+            - /bin/sh
+            - -eu
+            - -c
+            - |
+              export BAO_ADDR="http://127.0.0.1:8200"
+              KEY_FILE="/openbao/file/.dev-unseal-key"
+
+              bao server -config=/etc/openbao/config.hcl &
+              BAO_PID=$!
+              trap 'kill -TERM "$BAO_PID" 2>/dev/null || true; wait "$BAO_PID"' TERM INT
+
+              # Wait for OpenBao HTTP listener to accept status checks.
+              i=0
+              while [ "$i" -lt 60 ]; do
+                if ! kill -0 "$BAO_PID" 2>/dev/null; then
+                  wait "$BAO_PID"
+                  exit 1
+                fi
+                rc=0
+                bao status >/dev/null 2>&1 || rc=$?
+                # Exit codes: 0=unsealed, 2=sealed (or uninitialized)
+                if [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]; then
+                  break
+                fi
+                i=$((i + 1))
+                sleep 0.5
+              done
+
+              STATUS_OUT="$(bao status 2>&1 || true)"
+              if printf '%s\n' "$STATUS_OUT" | grep -q 'Initialized.*false'; then
+                INIT_OUT="$(bao operator init -key-shares=1 -key-threshold=1)"
+                UNSEAL_KEY="$(printf '%s\n' "$INIT_OUT" | awk '/^Unseal Key 1:/ {print $4}')"
+                INIT_ROOT="$(printf '%s\n' "$INIT_OUT" | awk '/^Initial Root Token:/ {print $4}')"
+                umask 077
+                printf '%s\n' "$UNSEAL_KEY" > "$KEY_FILE"
+                bao operator unseal "$UNSEAL_KEY" >/dev/null
+                export BAO_TOKEN="$INIT_ROOT"
+                bao secrets enable -path=secret kv-v2 >/dev/null 2>&1 || true
+                if [ -n "${BAO_DEV_ROOT_TOKEN_ID:-}" ]; then
+                  bao token create -id="$BAO_DEV_ROOT_TOKEN_ID" -policy=root -no-default-policy=false >/dev/null
+                  bao token revoke -self >/dev/null 2>&1 || true
+                fi
+                unset BAO_TOKEN INIT_ROOT INIT_OUT UNSEAL_KEY
+              elif printf '%s\n' "$STATUS_OUT" | grep -q 'Sealed.*true'; then
+                if [ ! -f "$KEY_FILE" ]; then
+                  echo "openbao: sealed but missing $KEY_FILE" >&2
+                  kill -TERM "$BAO_PID" 2>/dev/null || true
+                  wait "$BAO_PID" || true
+                  exit 1
+                fi
+                UNSEAL_KEY="$(tr -d '\r\n' < "$KEY_FILE")"
+                bao operator unseal "$UNSEAL_KEY" >/dev/null
+                unset UNSEAL_KEY
+              fi
+
+              # Ensure kv-v2 mount at secret/ exists when unsealed.
+              if [ -n "${BAO_DEV_ROOT_TOKEN_ID:-}" ]; then
+                BAO_TOKEN="$BAO_DEV_ROOT_TOKEN_ID" bao secrets list 2>/dev/null | grep -q '^secret/' \
+                  || BAO_TOKEN="$BAO_DEV_ROOT_TOKEN_ID" bao secrets enable -path=secret kv-v2 >/dev/null 2>&1 || true
+              fi
+
+              wait "$BAO_PID"
           env:
             - name: BAO_DEV_ROOT_TOKEN_ID
               valueFrom:
@@ -63,7 +164,7 @@ spec:
             httpGet:
               path: /v1/sys/health?standbyok=true
               port: http
-            initialDelaySeconds: 5
+            initialDelaySeconds: 10
             periodSeconds: 10
             timeoutSeconds: 2
           resources:
@@ -80,9 +181,21 @@ spec:
               drop:
                 - ALL
           volumeMounts:
+            - name: config
+              mountPath: /etc/openbao/config.hcl
+              subPath: config.hcl
+              readOnly: true
+            - name: data
+              mountPath: /openbao/file
             - name: tmp
               mountPath: /tmp
       volumes:
+        - name: config
+          configMap:
+            name: openbao-config
+        - name: data
+          persistentVolumeClaim:
+            claimName: openbao-data
         - name: tmp
           emptyDir:
             sizeLimit: 64Mi

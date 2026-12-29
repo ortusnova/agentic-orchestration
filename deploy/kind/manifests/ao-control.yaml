@@ -98,6 +98,21 @@ subjects:
     name: ao-cluster-ro
     namespace: ao-dev
 ---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ao-control-data
+  namespace: ao-dev
+  labels:
+    app.kubernetes.io/name: ao-control
+    app.kubernetes.io/part-of: agentic-orchestration
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -108,6 +123,8 @@ metadata:
     app.kubernetes.io/part-of: agentic-orchestration
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: ao-control
@@ -299,8 +316,8 @@ spec:
               mountPath: /tmp
       volumes:
         - name: data
-          emptyDir:
-            sizeLimit: 512Mi
+          persistentVolumeClaim:
+            claimName: ao-control-data
         - name: romcp-config
           configMap:
             name: ao-control-romcp

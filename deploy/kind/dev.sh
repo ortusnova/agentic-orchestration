@@ -2505,11 +2505,15 @@ cmd_reset() {
     if ((has_cluster == 0)); then
       warn "kind cluster '$CLUSTER_NAME' is not running; cannot reset in-cluster DB"
     else
-      log "Wiping PostgreSQL databases, OpenBao vault, and Hatchet bootstrap secrets in kind"
+      log "Wiping PostgreSQL databases, OpenBao vault, control-plane bundle storage, and Hatchet bootstrap secrets in kind"
       kube -n ao-dev delete secret hatchet-secrets hatchet-client-secret --ignore-not-found >/dev/null
       kube -n agent-sandboxes delete secret hatchet-client-secret --ignore-not-found >/dev/null
       kube -n ao-dev delete job hatchet-bootstrap --ignore-not-found >/dev/null
-      kube -n ao-dev rollout restart deployment/postgres deployment/openbao deployment/dex >/dev/null
+      kube -n ao-dev scale deployment/postgres deployment/openbao deployment/ao-control deployment/dex --replicas=0 >/dev/null 2>&1 || true
+      kube -n ao-dev wait --for=delete pod -l 'app.kubernetes.io/name in (postgres,openbao,ao-control,dex)' --timeout=60s >/dev/null 2>&1 || true
+      kube -n ao-dev delete pvc postgres-data openbao-data ao-control-data --ignore-not-found >/dev/null
+      kube apply --server-side -f "$MANIFESTS_DIR/postgres.yaml" -f "$MANIFESTS_DIR/openbao.yaml" -f "$MANIFESTS_DIR/ao-control.yaml" >/dev/null
+      kube -n ao-dev scale deployment/postgres deployment/openbao deployment/ao-control deployment/dex --replicas=1 >/dev/null 2>&1 || true
       wait_rollout ao-dev deployment/postgres
       wait_rollout ao-dev deployment/openbao
       wait_rollout ao-dev deployment/dex
