@@ -236,7 +236,27 @@ func runBroker(args []string) int {
 		recorder = tel.recorder
 	}
 
-	agent, err := startAgent(ctx, agentArgv, sessionclient.AgentEnv(os.Environ()))
+	var forgeProxyURL string
+	if !passThrough && strings.TrimSpace(os.Getenv("AO_FORGE_ENABLED")) == "1" {
+		egURL := strings.TrimSpace(os.Getenv("AO_EGRESS_URL"))
+		egTok := strings.TrimSpace(os.Getenv("AO_EGRESS_TOKEN"))
+		if egURL != "" && egTok != "" {
+			fp, fpErr := transport.StartForgeProxy(ctx, egURL, secret.New(egTok), logger)
+			if fpErr != nil {
+				logger.Warn("failed starting sandbox loopback forge proxy", slog.String("error", fpErr.Error()))
+			} else {
+				forgeProxyURL = fp.ProxyURL()
+				defer func() { _ = fp.Close() }()
+				logger.Info("sandbox loopback forge proxy started", slog.String("proxy_url", forgeProxyURL))
+			}
+		}
+	}
+
+	agentEnv := sessionclient.AgentEnv(os.Environ())
+	if forgeProxyURL != "" {
+		agentEnv = append(agentEnv, "AO_FORGE_PROXY_URL="+forgeProxyURL)
+	}
+	agent, err := startAgent(ctx, agentArgv, agentEnv)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "acp-broker:", err)
 		return 1
@@ -302,7 +322,7 @@ func runBroker(args []string) int {
 		go func() { _ = transport.ServeUnix(ln, b) }()
 		if f.httpAddr != "" {
 			srv, err := serveHTTP(ctx, b, f.httpAddr, transport.HTTPConfig{
-				Token: viewerToken, PublicURL: f.publicURL, CookieTTL: f.cookieTTL, SourceURL: f.sourceURL, Workdir: workspaceDir(), Logger: logger,
+				Token: viewerToken, PublicURL: f.publicURL, CookieTTL: f.cookieTTL, SourceURL: f.sourceURL, Workdir: workspaceDir(), ForgeProxyURL: forgeProxyURL, Logger: logger,
 			})
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "acp-broker:", err)

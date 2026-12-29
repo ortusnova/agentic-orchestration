@@ -822,14 +822,23 @@ func (b *boundedBuffer) String() string {
 }
 
 func sandboxToolChildEnv() []string {
+	forgeProxy := strings.TrimSpace(os.Getenv("AO_FORGE_PROXY_URL"))
 	stripped := map[string]struct{}{
 		"AO_SESSION_TOKEN":     {},
 		"AO_EGRESS_TOKEN":      {},
 		"AO_CONTROL_TOKEN":     {},
 		"AO_OTLP_BEARER_TOKEN": {},
 	}
+	if forgeProxy != "" {
+		stripped["HTTP_PROXY"] = struct{}{}
+		stripped["HTTPS_PROXY"] = struct{}{}
+		stripped["http_proxy"] = struct{}{}
+		stripped["https_proxy"] = struct{}{}
+		stripped["GH_TOKEN"] = struct{}{}
+		stripped["GITHUB_TOKEN"] = struct{}{}
+	}
 	env := os.Environ()
-	out := make([]string, 0, len(env))
+	out := make([]string, 0, len(env)+6)
 	for _, kv := range env {
 		k, _, ok := strings.Cut(kv, "=")
 		if ok {
@@ -838,6 +847,16 @@ func sandboxToolChildEnv() []string {
 			}
 		}
 		out = append(out, kv)
+	}
+	if forgeProxy != "" {
+		out = append(out,
+			"HTTP_PROXY="+forgeProxy,
+			"HTTPS_PROXY="+forgeProxy,
+			"http_proxy="+forgeProxy,
+			"https_proxy="+forgeProxy,
+			"GH_TOKEN=ao-egress-injected",
+			"GIT_TERMINAL_PROMPT=0",
+		)
 	}
 	return out
 }

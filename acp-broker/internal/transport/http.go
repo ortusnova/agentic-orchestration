@@ -55,6 +55,10 @@ type HTTPConfig struct {
 	// GET /pty. Empty defaults to the broker process working directory.
 	Workdir string
 
+	// ForgeProxyURL, when non-empty, is the loopback HTTP CONNECT forwarder
+	// started by acp-broker for zero-credential GitHub egress via ao-egress.
+	ForgeProxyURL string
+
 	Logger *slog.Logger
 }
 
