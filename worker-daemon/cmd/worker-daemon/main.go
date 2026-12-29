@@ -45,7 +45,7 @@ func main() {
 }
 
 func usage(w io.Writer) {
-	_, _ = fmt.Fprintln(w, "usage: worker-daemon version | run -config FILE | check -config FILE | check -workflows FILE [-release-steward FILE] [-workclasses FILE] [-steward-roles ROLES] [-dry-run] | run -workflows FILE [-release-steward FILE] [-workclasses FILE] [-steward-roles ROLES] [-dry-run] [-register-workflows]")
+	_, _ = fmt.Fprintln(w, "usage: worker-daemon version | configure [flags] | run -config FILE | check -config FILE | check -workflows FILE [-release-steward FILE] [-workclasses FILE] [-steward-roles ROLES] [-dry-run] | run -workflows FILE [-release-steward FILE] [-workclasses FILE] [-steward-roles ROLES] [-dry-run] [-register-workflows]")
 }
 
 func run(args []string, stdout, stderr io.Writer) int {
@@ -57,6 +57,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "version", "-version", "--version":
 		printVersion(stdout)
 		return 0
+	case "configure":
+		return runConfigure(args[1:], stdout, stderr)
 	case "run", "check":
 		fs := flag.NewFlagSet(args[0], flag.ContinueOnError)
 		fs.SetOutput(stderr)
@@ -351,5 +353,134 @@ func serve(cfg config.Config, stderr io.Writer) int {
 		log.Error("stopped", slog.String("error", err.Error()))
 		return 1
 	}
+	return 0
+}
+
+func runConfigure(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("configure", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+
+	configPath := fs.String("config", "", "target worker.json path")
+	workerID := fs.String("worker-id", "", "worker identity name")
+	deployEnv := fs.String("deploy-env", "prod", "worker deploy environment (e.g. prod, dev)")
+	stateRoot := fs.String("state-root", "", "absolute worker state root directory")
+	cpURL := fs.String("control-plane-url", "", "control plane HTTPS URL")
+	hatchetTenantID := fs.String("hatchet-tenant-id", "", "optional Hatchet tenant UUID")
+	smolvmBinary := fs.String("smolvm-binary", "smolvm", "smolvm binary path")
+	baselineName := fs.String("baseline-name", "ci-base", "warm baseline name")
+	baselineCompatHash := fs.String("baseline-compat-hash", "", "optional baseline storage compat hash")
+	ciRehearsalJSON := fs.String("ci-rehearsal-cmd", "", "optional JSON string array for ci_rehearsal_command")
+	baselineRefreshJSON := fs.String("baseline-refresh-cmd", "", "optional JSON string array for baseline_refresh_command")
+	orphanGCJSON := fs.String("orphan-gc-cmd", "", "optional JSON string array for orphan_gc_command")
+	runSlots := fs.Int("run-slots", 0, "explicit run_slots override (when passed)")
+	smallestMem := fs.Int("smallest-job-mem-gib", 18, "explicit smallest_job.mem_gib override (when passed)")
+	dryRun := fs.Bool("dry-run", false, "print merged worker.json to stdout without writing")
+	renderSystemd := fs.Bool("render-systemd", false, "print canonical systemd user service unit to stdout and exit")
+	binaryPath := fs.String("binary-path", "", "binary path for -render-systemd (defaults to <state-root>/bin/worker-daemon)")
+
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	visited := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+	})
+
+	root := strings.TrimRight(strings.TrimSpace(*stateRoot), "/")
+	cfgFile := strings.TrimSpace(*configPath)
+	if cfgFile == "" && root != "" {
+		cfgFile = filepath.Join(root, "worker.json")
+	}
+
+	if *renderSystemd {
+		if root == "" {
+			_, _ = fmt.Fprintln(stderr, "configure: -state-root is required for -render-systemd")
+			return 2
+		}
+		bin := strings.TrimSpace(*binaryPath)
+		if bin == "" {
+			bin = filepath.Join(root, "bin", "worker-daemon")
+		}
+		_, _ = io.WriteString(stdout, config.RenderSystemdUnit(strings.TrimSpace(*deployEnv), filepath.Dir(bin), bin, cfgFile))
+		return 0
+	}
+
+	parseCmdJSON := func(name, raw string) ([]string, error) {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			return nil, nil
+		}
+		var out []string
+		if err := json.Unmarshal([]byte(raw), &out); err != nil {
+			return nil, fmt.Errorf("configure: invalid -%s JSON string array: %w", name, err)
+		}
+		return out, nil
+	}
+	ciCmd, err := parseCmdJSON("ci-rehearsal-cmd", *ciRehearsalJSON)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
+		return 2
+	}
+	refreshCmd, err := parseCmdJSON("baseline-refresh-cmd", *baselineRefreshJSON)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
+		return 2
+	}
+	orphanCmd, err := parseCmdJSON("orphan-gc-cmd", *orphanGCJSON)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
+		return 2
+	}
+
+	opts := config.ConfigureOptions{
+		WorkerID:               *workerID,
+		DeployEnv:              *deployEnv,
+		StateRoot:              root,
+		ControlPlaneURL:        *cpURL,
+		HatchetTenantID:        *hatchetTenantID,
+		SmolvmBinary:           *smolvmBinary,
+		BaselineName:           *baselineName,
+		BaselineCompatHash:     *baselineCompatHash,
+		CIRehearsalCommand:     ciCmd,
+		BaselineRefreshCommand: refreshCmd,
+		OrphanGCCommand:        orphanCmd,
+	}
+	if visited["run-slots"] {
+		v := *runSlots
+		opts.RunSlots = &v
+	}
+	if visited["smallest-job-mem-gib"] {
+		v := *smallestMem
+		opts.SmallestJobMemGiB = &v
+	}
+
+	var existing []byte
+	if cfgFile != "" {
+		if b, rerr := os.ReadFile(cfgFile); rerr == nil { // #nosec G304 -- operator-specified config path
+			existing = b
+		} else if !os.IsNotExist(rerr) {
+			_, _ = fmt.Fprintf(stderr, "configure: read %s: %v\n", cfgFile, rerr)
+			return 1
+		}
+	}
+
+	rendered, err := config.ConfigureJSON(existing, opts)
+	if err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
+		return 1
+	}
+	if *dryRun {
+		_, _ = stdout.Write(rendered)
+		return 0
+	}
+	if cfgFile == "" {
+		_, _ = fmt.Fprintln(stderr, "configure: -config or -state-root is required when not using -dry-run")
+		return 2
+	}
+	if err := config.WriteConfigAtomic(cfgFile, rendered); err != nil {
+		_, _ = fmt.Fprintln(stderr, err)
+		return 1
+	}
+	_, _ = fmt.Fprintf(stdout, "%s: configured and validated\n", cfgFile)
 	return 0
 }

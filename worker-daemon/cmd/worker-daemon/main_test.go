@@ -311,3 +311,62 @@ workflows:
 		t.Fatal("expected non-zero exit for missing workflows file")
 	}
 }
+
+func TestRunConfigureSubcommand(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "worker.json")
+	var stdout, stderr bytes.Buffer
+
+	// 1. Dry-run prints validated JSON without creating worker.json.
+	code := run([]string{
+		"configure",
+		"-config", cfgPath,
+		"-worker-id", "worker-cli-test",
+		"-deploy-env", "prod",
+		"-state-root", dir,
+		"-control-plane-url", "https://cp.example.invalid:31443",
+		"-hatchet-tenant-id", "11111111-2222-3333-4444-555555555555",
+		"-dry-run",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("configure -dry-run exit = %d, stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), `"identity_header": "X-AO-Worker-Identity"`) {
+		t.Fatalf("dry-run stdout missing canonical identity_header: %s", stdout.String())
+	}
+	if _, err := os.Stat(cfgPath); !os.IsNotExist(err) {
+		t.Fatalf("expected dry-run not to write %s", cfgPath)
+	}
+
+	// 2. Real configure writes worker.json that passes `worker-daemon check -config`.
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{
+		"configure",
+		"-config", cfgPath,
+		"-worker-id", "worker-cli-test",
+		"-deploy-env", "prod",
+		"-state-root", dir,
+		"-control-plane-url", "https://cp.example.invalid:31443",
+		"-hatchet-tenant-id", "11111111-2222-3333-4444-555555555555",
+		"-run-slots", "2",
+	}, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("configure exit = %d, stderr=%s", code, stderr.String())
+	}
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"check", "-config", cfgPath}, &stdout, &stderr); code != 0 {
+		t.Fatalf("check after configure exit = %d, stderr=%s", code, stderr.String())
+	}
+
+	// 3. -render-systemd prints the canonical user service unit.
+	stdout.Reset()
+	stderr.Reset()
+	if code := run([]string{"configure", "-render-systemd", "-deploy-env", "prod", "-state-root", dir}, &stdout, &stderr); code != 0 {
+		t.Fatalf("configure -render-systemd exit = %d, stderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "ExecStart="+filepath.Join(dir, "bin", "worker-daemon")+" run -config "+cfgPath) {
+		t.Fatalf("unexpected systemd unit:\n%s", stdout.String())
+	}
+}
