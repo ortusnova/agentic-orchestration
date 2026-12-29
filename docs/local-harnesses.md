@@ -1,12 +1,11 @@
-# Local Harness Integration & 3-Mode Workflow
+# Local Harness Integration & 2-Mode Workflow
 
-Developers on a workstation can run any coding harness (`claude`, `codex`, `opencode`, `pi`, `agy`) across **three explicit execution modes** while **always** sending OpenTelemetry traces, metrics, and logs to the control plane's observability backend:
+Developers on a workstation can run any coding harness (`pi`, `claude`, `codex`, `opencode`, `agy`) in **two explicit execution modes** while **always** sending OpenTelemetry traces, metrics, and logs to the control plane's observability backend:
 
-| Mode | `ao.execution_mode` | Where the Harness Runs | Where LLM Calls Go | Sandboxing / Delegation |
-|---|---|---|---|---|
-| **Mode 1: Direct** *(default)* | `direct` | Localhost | Harness's own configured provider(s) directly | None — zero AO execution overhead; **only OTLP telemetry** is forwarded to `ao-control` |
-| **Mode 2: Delegated** | `delegated` | Localhost | Local provider(s) and/or AO egress gateway | Local harness delegates heavy builds, tests, PRs, and subagents to AO workers via `ao mcp-serve` (`/mcp/remote`) |
-| **Mode 3: Sandbox** | `sandbox` | Remote AO Worker (`gVisor` warm pool or `smolvm` KVM) | Exclusively via `ao-control --role=egress` → Credential Proxy (`nono`) | Full zero-credential isolated sandbox (`ao session` / `ao launch --mode sandbox` / `ao acp-proxy`) |
+| Mode | `ao.execution_mode` | Where Execution & Subagents Run | Where LLM Calls Go |
+|---|---|---|---|
+| **AO Mode** *(sandboxed)* | `ao` | Isolated AO Sandboxes (`ao-sandbox` / `smolvm`); subagents also delegate via `ao mcp-serve` (`/mcp/remote`) into AO sandboxes | Exclusively via AO's advertised models (`GET /api/v1/models`) through `ao-egress` → `nono` / `ao-acp` → OpenBao |
+| **Direct Mode** | `direct` | Localhost | Harness's own configured provider(s) directly; AO receives OTLP telemetry only |
 
 ---
 
@@ -78,23 +77,23 @@ export CLAUDE_CODE_ENABLE_TELEMETRY="1"
 
 ---
 
-## 3. Starting Sessions in Any Mode (`ao launch`)
+## 3. Starting Sessions in Either Mode (`ao launch`)
 
-Use `ao launch` to switch cleanly between Mode 1, Mode 2, and Mode 3 from any repository directory:
+Use `ao launch` to switch cleanly between `ao` and `direct` mode from any repository directory:
 
 ```bash
-# Mode 1: Direct localhost execution (native providers + always-on OTLP telemetry)
+# AO mode: launch a harness locked into AO sandboxes & AO models
+ao launch --mode ao -- pi
+ao launch --mode ao -- claude
+
+# AO mode: open an interactive AO sandbox session directly (auto-detects git://owner/repo from cwd)
+ao launch --mode ao --model build
+ao launch --mode ao --nested --model build       # request KVM smolvm worker
+ao launch --mode ao --acp                        # bridge stdio to WS /api/v1/acp
+
+# Direct mode: localhost execution (native providers + always-on OTLP telemetry)
+ao launch --mode direct -- pi
 ao launch --mode direct -- claude
-ao launch --mode direct -- opencode
-
-# Mode 2: Localhost execution with AO MCP delegation & AO_EXECUTION_MODE=delegated
-ao launch --mode delegated -- claude
-ao launch --mode delegated -- pi
-
-# Mode 3: Full remote AO sandbox session (auto-detects git://owner/repo from cwd)
-ao launch --mode sandbox --model build
-ao launch --mode sandbox --nested --model build       # request KVM smolvm worker
-ao launch --mode sandbox --acp                        # bridge stdio to WS /api/v1/acp
 ```
 
 ---

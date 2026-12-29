@@ -27,7 +27,7 @@ project: core
 timeout_seconds: 22
 telemetry:
   listen: 127.0.0.1:4399
-  execution_mode: delegated
+  execution_mode: ao
   host_name: dev-laptop
 `
 	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
@@ -60,8 +60,11 @@ telemetry:
 	if cfg.EffectiveTelemetryProxyURL() != "http://127.0.0.1:4399" {
 		t.Fatalf("proxy_url = %q, want http://127.0.0.1:4399", cfg.EffectiveTelemetryProxyURL())
 	}
-	if cfg.EffectiveExecutionMode() != "delegated" || cfg.Telemetry.HostName != "dev-laptop" {
+	if cfg.EffectiveExecutionMode() != "ao" || cfg.Telemetry.HostName != "dev-laptop" {
 		t.Fatalf("unexpected telemetry config: %+v", cfg.Telemetry)
+	}
+	if got := NormalizeExecutionMode("sandbox"); got != "ao" {
+		t.Fatalf("NormalizeExecutionMode(sandbox) = %q, want ao", got)
 	}
 
 	// Verify strict precedence: flag > env > config.yml.
