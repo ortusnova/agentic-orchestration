@@ -211,8 +211,13 @@ func TestForgeAccessParsingAndGitHubURLDetection(t *testing.T) {
 	if len(repos) != 2 || repos[0].Access != "write" || repos[1].Access != "read" {
 		t.Fatalf("unexpected repos: %+v", repos)
 	}
-	cfg := buildSanitizedGitConfig("ortusnova/agentic-orchestration")
+	cfg := buildSanitizedGitConfig("ortusnova/agentic-orchestration", []sanitizedBranchTrack{
+		{Branch: "main", MergeRef: "refs/heads/main"},
+	})
 	if !strings.Contains(cfg, "url = https://github.com/ortusnova/agentic-orchestration.git") {
 		t.Fatalf("sanitized git config missing HTTPS origin: %q", cfg)
+	}
+	if !strings.Contains(cfg, "[branch \"main\"]\n\tremote = origin\n\tmerge = refs/heads/main\n") {
+		t.Fatalf("sanitized git config missing branch tracking section: %q", cfg)
 	}
 }

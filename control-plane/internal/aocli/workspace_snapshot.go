@@ -284,12 +284,56 @@ func DetectGitHubOriginRepo(ctx context.Context, dir string) string {
 	return ParseGitHubRepoURL(string(out))
 }
 
-func buildSanitizedGitConfig(originGitHubRepo string) string {
+type sanitizedBranchTrack struct {
+	Branch   string
+	MergeRef string
+}
+
+func collectSanitizedBranchTracking(ctx context.Context, absDir string) []sanitizedBranchTrack {
+	cmd := exec.CommandContext(ctx, "git", "-C", absDir, "for-each-ref", "--format=%(refname:short)\t%(upstream:remotename)\t%(upstream:remoteref)", "refs/heads/") // #nosec G204 -- fixed git binary inspecting local branch tracking refs
+	out, err := cmd.Output()
+	if err != nil {
+		return nil
+	}
+	var tracks []sanitizedBranchTrack
+	for line := range strings.SplitSeq(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		parts := strings.Split(line, "\t")
+		if len(parts) != 3 {
+			continue
+		}
+		branch := strings.TrimSpace(parts[0])
+		remote := strings.TrimSpace(parts[1])
+		mergeRef := strings.TrimSpace(parts[2])
+		if remote != "origin" || branch == "" || !strings.HasPrefix(mergeRef, "refs/heads/") {
+			continue
+		}
+		if strings.ContainsAny(branch, "\"\r\n\\[]") || strings.ContainsAny(mergeRef, "\"\r\n\\[]") {
+			continue
+		}
+		tracks = append(tracks, sanitizedBranchTrack{
+			Branch:   branch,
+			MergeRef: mergeRef,
+		})
+	}
+	return tracks
+}
+
+func buildSanitizedGitConfig(originGitHubRepo string, tracks []sanitizedBranchTrack) string {
 	repo := strings.TrimSpace(originGitHubRepo)
 	if repo == "" {
 		return sanitizedGitConfig
 	}
-	return sanitizedGitConfig + fmt.Sprintf("[remote \"origin\"]\n\turl = https://github.com/%s.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n", repo)
+	var b strings.Builder
+	b.WriteString(sanitizedGitConfig)
+	fmt.Fprintf(&b, "[remote \"origin\"]\n\turl = https://github.com/%s.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n", repo)
+	for _, tr := range tracks {
+		fmt.Fprintf(&b, "[branch \"%s\"]\n\tremote = origin\n\tmerge = %s\n", tr.Branch, tr.MergeRef)
+	}
+	return b.String()
 }
 
 // ParseForgeRepoFlags parses repeatable "--forge-repo owner/repo[:read|write]"
@@ -385,7 +429,11 @@ func PackWorkspaceSnapshotWithOrigin(ctx context.Context, dir string, maxUncompr
 	var uncompressed int64
 	zeroTime := time.Unix(0, 0).UTC()
 	if hasGitDir {
-		cfgBytes := []byte(buildSanitizedGitConfig(originGitHubRepo))
+		var tracks []sanitizedBranchTrack
+		if strings.TrimSpace(originGitHubRepo) != "" {
+			tracks = collectSanitizedBranchTracking(ctx, absDir)
+		}
+		cfgBytes := []byte(buildSanitizedGitConfig(originGitHubRepo, tracks))
 		uncompressed += int64(len(cfgBytes))
 		if err := tw.WriteHeader(&tar.Header{
 			Name:     ".git/config",
