@@ -46,8 +46,10 @@ func (p SupportedProvider) Validate() error {
 	if strings.TrimSpace(p.Name) == "" {
 		return NewError(ErrCodeValidation, "supported provider name is required")
 	}
-	if strings.TrimSpace(p.Category) == "" {
-		return NewError(ErrCodeValidation, "supported provider category is required")
+	switch p.Category {
+	case "api", "subscription":
+	default:
+		return NewError(ErrCodeValidation, fmt.Sprintf("invalid supported provider category %q", p.Category))
 	}
 	if strings.TrimSpace(p.Protocol) == "" {
 		return NewError(ErrCodeValidation, "supported provider protocol is required")
@@ -83,7 +85,7 @@ func SupportedProviders() []SupportedProvider {
 		{ //nolint:gosec // G101: APIKeyEnvVar holds an environment variable name, not a credential
 			ID:              "deepinfra",
 			Name:            "DeepInfra",
-			Category:        "openai-compatible",
+			Category:        "api",
 			Protocol:        "openai-chat",
 			BillingMode:     "api",
 			AuthKind:        ProviderAuthAPIKey,

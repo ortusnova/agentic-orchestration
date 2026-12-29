@@ -163,14 +163,12 @@ func runProviderListCmd(ctx context.Context, args []string, g *globalFlags, opts
 		}
 		rows = append(rows, []string{
 			p.Name,
-			formatReadyCell(providerIsReady(p, opts.Env), color),
 			p.Category,
-			p.AuthKind,
-			strings.Join(p.SupportedScopes, ","),
 			model,
+			formatReadyCell(providerIsReady(p, opts.Env), color),
 		})
 	}
-	_, _ = fmt.Fprintln(opts.Stdout, FormatTable([]string{"NAME", "READY", "CATEGORY", "AUTH", "SCOPES", "DEFAULT MODEL"}, rows))
+	_, _ = fmt.Fprintln(opts.Stdout, FormatTable([]string{"NAME", "CATEGORY", "DEFAULT MODEL", "READY"}, rows))
 	return ExitOK
 }
 

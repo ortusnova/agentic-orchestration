@@ -18,7 +18,7 @@ const testSupportedProvidersJSON = `{
     {
       "id": "deepinfra",
       "name": "DeepInfra",
-      "category": "openai-compatible",
+      "category": "api",
       "protocol": "openai-chat",
       "billing_mode": "api",
       "auth_kind": "api_key",
@@ -97,11 +97,18 @@ func TestProviderListAndNonInteractiveSetup(t *testing.T) {
 	}
 	listOut := out.String()
 	headerLine, _, _ := strings.Cut(listOut, "\n")
-	if strings.HasPrefix(strings.TrimSpace(headerLine), "ID ") {
-		t.Fatalf("provider list must not display internal ID column, got header: %q", headerLine)
+	for _, forbiddenCol := range []string{"ID", "AUTH", "SCOPES"} {
+		for field := range strings.FieldsSeq(headerLine) {
+			if field == forbiddenCol {
+				t.Fatalf("provider list must not display %s column, got header: %q", forbiddenCol, headerLine)
+			}
+		}
 	}
-	if !strings.Contains(headerLine, "NAME") || !strings.Contains(headerLine, "READY") {
-		t.Fatalf("provider list header missing NAME or READY: %q", headerLine)
+	if !strings.HasSuffix(strings.TrimSpace(headerLine), "READY") {
+		t.Fatalf("provider list must place READY as the last column, got header: %q", headerLine)
+	}
+	if !strings.Contains(headerLine, "NAME") || !strings.Contains(headerLine, "CATEGORY") || !strings.Contains(headerLine, "DEFAULT MODEL") {
+		t.Fatalf("provider list header missing expected columns: %q", headerLine)
 	}
 	if strings.Contains(listOut, "✓") {
 		t.Fatalf("expected no ready checkmarks when unconfigured and env unset:\n%s", listOut)
