@@ -12,8 +12,10 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"syscall"
@@ -23,10 +25,13 @@ import (
 )
 
 const (
-	maxSandboxAgentLineBytes = 4 << 20
-	maxSandboxAgentRespBytes = 4 << 20
-	maxSandboxToolIterations = 8
-	maxSandboxFileReadBytes  = 256 << 10
+	maxSandboxAgentLineBytes  = 4 << 20
+	maxSandboxAgentRespBytes  = 4 << 20
+	maxSandboxToolIterations  = 24
+	maxSandboxFileReadBytes   = 256 << 10
+	maxSandboxToolOutputBytes = 64 << 10
+	defaultSandboxBashTimeout = 30 * time.Second
+	maxSandboxBashTimeout     = 120 * time.Second
 )
 
 type sandboxAgentConfig struct {
@@ -401,6 +406,53 @@ func sandboxWorkspaceTools() []map[string]any {
 		{
 			"type": "function",
 			"function": map[string]any{
+				"name":        "edit_file",
+				"description": "Replace exact text in a UTF-8 file relative to the sandbox workspace.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"path":        map[string]any{"type": "string"},
+						"target":      map[string]any{"type": "string"},
+						"replacement": map[string]any{"type": "string"},
+					},
+					"required": []string{"path", "target", "replacement"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "grep",
+				"description": "Search files inside the sandbox workspace using ripgrep (rg) or regex.",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"pattern": map[string]any{"type": "string"},
+						"path":    map[string]any{"type": "string"},
+						"glob":    map[string]any{"type": "string"},
+					},
+					"required": []string{"pattern"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
+				"name":        "bash",
+				"description": "Execute a shell command inside the isolated sandbox workspace (for git, tests, builds, etc.).",
+				"parameters": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"command":         map[string]any{"type": "string"},
+						"timeout_seconds": map[string]any{"type": "integer"},
+					},
+					"required": []string{"command"},
+				},
+			},
+		},
+		{
+			"type": "function",
+			"function": map[string]any{
 				"name":        "list_files",
 				"description": "List entries inside a directory relative to the sandbox workspace.",
 				"parameters": map[string]any{
@@ -560,7 +612,7 @@ func runSandboxLLMTurn(
 		}
 
 		for _, tc := range calls {
-			toolOut, toolErr := executeSandboxWorkspaceTool(workdir, tc.Function.Name, tc.Function.Arguments)
+			toolOut, toolErr := executeSandboxWorkspaceTool(ctx, workdir, tc.Function.Name, tc.Function.Arguments)
 			status := "completed"
 			if toolErr != nil {
 				status = "failed"
@@ -611,7 +663,7 @@ func runSandboxLLMTurn(
 	}, history, nil
 }
 
-func executeSandboxWorkspaceTool(workdir, name, rawArgs string) (string, error) {
+func executeSandboxWorkspaceTool(ctx context.Context, workdir, name, rawArgs string) (string, error) {
 	var args map[string]any
 	if strings.TrimSpace(rawArgs) != "" {
 		if err := json.Unmarshal([]byte(rawArgs), &args); err != nil {
@@ -659,6 +711,59 @@ func executeSandboxWorkspaceTool(workdir, name, rawArgs string) (string, error) 
 		}
 		return fmt.Sprintf("wrote %d bytes to %s", len(content), relPath), nil
 
+	case "edit_file":
+		targetPath, err := confineSandboxPath(workdir, relPath)
+		if err != nil {
+			return "", err
+		}
+		targetText, _ := args["target"].(string)
+		replacement, _ := args["replacement"].(string)
+		if targetText == "" {
+			return "", errors.New("edit_file requires non-empty target")
+		}
+		raw, err := os.ReadFile(targetPath) // #nosec G304 -- confined to workspace root
+		if err != nil {
+			return "", err
+		}
+		orig := string(raw)
+		count := strings.Count(orig, targetText)
+		if count == 0 {
+			return "", fmt.Errorf("target text not found in %s", relPath)
+		}
+		updated := strings.ReplaceAll(orig, targetText, replacement)
+		if err := os.WriteFile(targetPath, []byte(updated), 0o600); err != nil { // #nosec G703 -- targetPath confined to workspace root by confineSandboxPath
+			return "", err
+		}
+		return fmt.Sprintf("replaced %d occurrence(s) in %s", count, relPath), nil
+
+	case "grep":
+		pattern, _ := args["pattern"].(string)
+		if strings.TrimSpace(pattern) == "" {
+			return "", errors.New("grep requires non-empty pattern")
+		}
+		searchRel := strings.TrimSpace(relPath)
+		if searchRel == "" {
+			searchRel = "."
+		}
+		searchRoot, err := confineSandboxPath(workdir, searchRel)
+		if err != nil {
+			return "", err
+		}
+		globFilter, _ := args["glob"].(string)
+		return executeSandboxGrep(ctx, workdir, searchRoot, pattern, globFilter)
+
+	case "bash":
+		command, _ := args["command"].(string)
+		if strings.TrimSpace(command) == "" {
+			return "", errors.New("bash requires non-empty command")
+		}
+		timeout := defaultSandboxBashTimeout
+		if rawSecs, ok := args["timeout_seconds"].(float64); ok && rawSecs > 0 {
+			d := time.Duration(rawSecs) * time.Second
+			timeout = min(d, maxSandboxBashTimeout)
+		}
+		return executeSandboxBash(ctx, workdir, command, timeout)
+
 	case "list_files":
 		if strings.TrimSpace(relPath) == "" {
 			relPath = "."
@@ -685,6 +790,224 @@ func executeSandboxWorkspaceTool(workdir, name, rawArgs string) (string, error) 
 	default:
 		return "", fmt.Errorf("unsupported workspace tool %q", name)
 	}
+}
+
+type boundedBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	rem := b.limit - b.buf.Len()
+	if rem > 0 {
+		if len(p) > rem {
+			_, _ = b.buf.Write(p[:rem])
+			b.truncated = true
+		} else {
+			_, _ = b.buf.Write(p)
+		}
+	} else if len(p) > 0 {
+		b.truncated = true
+	}
+	return len(p), nil
+}
+
+func (b *boundedBuffer) String() string {
+	s := b.buf.String()
+	if b.truncated {
+		s += "\n... (output truncated)"
+	}
+	return s
+}
+
+func sandboxToolChildEnv() []string {
+	stripped := map[string]struct{}{
+		"AO_SESSION_TOKEN":     {},
+		"AO_EGRESS_TOKEN":      {},
+		"AO_CONTROL_TOKEN":     {},
+		"AO_OTLP_BEARER_TOKEN": {},
+	}
+	env := os.Environ()
+	out := make([]string, 0, len(env))
+	for _, kv := range env {
+		k, _, ok := strings.Cut(kv, "=")
+		if ok {
+			if _, drop := stripped[k]; drop {
+				continue
+			}
+		}
+		out = append(out, kv)
+	}
+	return out
+}
+
+func executeSandboxGrep(ctx context.Context, workdir, searchRoot, pattern, globFilter string) (string, error) {
+	if rgBin, err := exec.LookPath("rg"); err == nil {
+		grepCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+		defer cancel()
+
+		args := []string{
+			"--line-number",
+			"--no-heading",
+			"--color=never",
+			"--max-count=50",
+			"--max-filesize=1M",
+			"--glob", "!.git/**",
+		}
+		if g := strings.TrimSpace(globFilter); g != "" {
+			args = append(args, "--glob", g)
+		}
+		args = append(args, "--", pattern, searchRoot)
+
+		cmd := exec.CommandContext(grepCtx, rgBin, args...) // #nosec G204 -- rgBin resolved via LookPath with fixed flags and '--' separator
+		cmd.Dir = workdir
+		cmd.Env = sandboxToolChildEnv()
+		outBuf := &boundedBuffer{limit: maxSandboxToolOutputBytes}
+		cmd.Stdout = outBuf
+		cmd.Stderr = outBuf
+		runErr := cmd.Run()
+		if runErr != nil {
+			if exitErr, ok := errors.AsType[*exec.ExitError](runErr); ok && exitErr.ExitCode() == 1 {
+				return "(no matches)", nil
+			}
+			out := strings.TrimSpace(outBuf.String())
+			if out != "" {
+				return "", fmt.Errorf("rg failed: %s", out)
+			}
+			return "", fmt.Errorf("rg failed: %w", runErr)
+		}
+		// Normalize absolute prefix to workspace-relative paths.
+		relOut := strings.ReplaceAll(outBuf.String(), workdir+string(filepath.Separator), "")
+		if strings.TrimSpace(relOut) == "" {
+			return "(no matches)", nil
+		}
+		return strings.TrimRight(relOut, "\n"), nil
+	}
+
+	return executeSandboxGrepGo(workdir, searchRoot, pattern, globFilter)
+}
+
+func executeSandboxGrepGo(workdir, searchRoot, pattern, globFilter string) (string, error) {
+	re, err := regexp.Compile(pattern)
+	if err != nil {
+		return "", fmt.Errorf("invalid grep pattern: %w", err)
+	}
+	root, err := os.OpenRoot(workdir)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = root.Close() }()
+
+	var out boundedBuffer
+	out.limit = maxSandboxToolOutputBytes
+	matches := 0
+	const maxTotalMatches = 200
+
+	walkErr := filepath.WalkDir(searchRoot, func(path string, d os.DirEntry, werr error) error {
+		if werr != nil {
+			return nil //nolint:nilerr // skip unreadable files during workspace grep
+		}
+		if d.IsDir() {
+			if d.Name() == ".git" || d.Name() == "node_modules" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if matches >= maxTotalMatches || out.truncated {
+			return filepath.SkipAll
+		}
+		info, ierr := d.Info()
+		if ierr != nil {
+			return nil //nolint:nilerr // skip vanished/unstatable entry during grep
+		}
+		if !info.Mode().IsRegular() || info.Size() > 1<<20 {
+			return nil
+		}
+		rel, rerr := filepath.Rel(workdir, path)
+		if rerr != nil {
+			return nil //nolint:nilerr // skip paths outside workspace root
+		}
+		if g := strings.TrimSpace(globFilter); g != "" {
+			matched, merr := filepath.Match(g, filepath.Base(rel))
+			if merr != nil {
+				return fmt.Errorf("invalid glob %q: %w", g, merr)
+			}
+			if !matched {
+				return nil
+			}
+		}
+		data, rerr := root.ReadFile(rel)
+		if rerr != nil {
+			return nil //nolint:nilerr // skip unreadable files during workspace grep
+		}
+		if bytes.IndexByte(data, 0) >= 0 {
+			return nil
+		}
+		scanner := bufio.NewScanner(bytes.NewReader(data))
+		scanner.Buffer(make([]byte, 0, 64<<10), 1<<20)
+		lineNo := 0
+		for scanner.Scan() {
+			lineNo++
+			line := scanner.Text()
+			if re.MatchString(line) {
+				_, _ = fmt.Fprintf(&out, "%s:%d:%s\n", rel, lineNo, line)
+				matches++
+				if matches >= maxTotalMatches || out.truncated {
+					break
+				}
+			}
+		}
+		return nil
+	})
+	if walkErr != nil && !errors.Is(walkErr, filepath.SkipAll) {
+		return "", walkErr
+	}
+	if matches == 0 {
+		return "(no matches)", nil
+	}
+	return strings.TrimRight(out.String(), "\n"), nil
+}
+
+func executeSandboxBash(ctx context.Context, workdir, command string, timeout time.Duration) (string, error) {
+	if strings.TrimSpace(workdir) == "" {
+		return "", errors.New("workspace directory is not configured")
+	}
+	bashCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	shellBin := "/bin/bash"
+	if _, err := os.Stat(shellBin); err != nil {
+		shellBin = "/bin/sh"
+	}
+	cmd := exec.CommandContext(bashCtx, shellBin, "-lc", command) // #nosec G204 -- intentional sandboxed bash tool execution inside isolated ao-sandbox container
+	cmd.Dir = workdir
+	cmd.Env = sandboxToolChildEnv()
+	outBuf := &boundedBuffer{limit: maxSandboxToolOutputBytes}
+	cmd.Stdout = outBuf
+	cmd.Stderr = outBuf
+
+	err := cmd.Run()
+	output := strings.TrimRight(outBuf.String(), "\n")
+	if err != nil {
+		if errors.Is(bashCtx.Err(), context.DeadlineExceeded) {
+			if output != "" {
+				return "", fmt.Errorf("command timed out after %s:\n%s", timeout, output)
+			}
+			return "", fmt.Errorf("command timed out after %s", timeout)
+		}
+		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+			if output != "" {
+				return fmt.Sprintf("exit_code=%d\n%s", exitErr.ExitCode(), output), nil
+			}
+			return fmt.Sprintf("exit_code=%d", exitErr.ExitCode()), nil
+		}
+		return "", fmt.Errorf("bash execution failed: %w", err)
+	}
+	if output == "" {
+		return "exit_code=0", nil
+	}
+	return fmt.Sprintf("exit_code=0\n%s", output), nil
 }
 
 func confineSandboxPath(workdir, rel string) (string, error) {
