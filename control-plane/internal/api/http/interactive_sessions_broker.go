@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -429,9 +430,12 @@ func (m *InteractiveSessionManager) ForwardPromptToBroker(
 ) (map[string]any, error) {
 	base := strings.TrimRight(strings.TrimSpace(sess.BrokerURL), "/")
 	tok := m.getBrokerToken(sess.ID.String())
+	lastSeq := m.getBrokerLastSeq(sess.ID.String())
 
 	// Best-effort attach to GET /events SSE before posting /commands so fast
 	// updates and prompt results from a real acp-broker are never missed.
+	// Passing Last-Event-ID skips replaying prior turns' buffered updates and
+	// results so multi-turn conversations stream only the new turn.
 	var sseResp *http.Response
 	var sseScanner *bufio.Scanner
 	sseCtx, sseCancel := context.WithCancel(ctx)
@@ -440,6 +444,9 @@ func (m *InteractiveSessionManager) ForwardPromptToBroker(
 		evReq.Header.Set("Accept", "text/event-stream")
 		if tok != "" {
 			evReq.Header.Set("Authorization", "Bearer "+tok)
+		}
+		if lastSeq > 0 {
+			evReq.Header.Set("Last-Event-ID", strconv.FormatInt(lastSeq, 10))
 		}
 		streamClient := &http.Client{Transport: m.brokerClient.Transport}
 		if r, rerr := streamClient.Do(evReq); rerr == nil { // #nosec G704 -- broker URL validated on registration
@@ -510,8 +517,20 @@ func (m *InteractiveSessionManager) ForwardPromptToBroker(
 	// Stream real acp-broker SSE events until the prompt result arrives.
 	var outChunks []string
 	var lastUsage map[string]any
+	var curEventID int64
+	highSeq := lastSeq
 	for sseScanner.Scan() {
 		line := sseScanner.Text()
+		if line == "" {
+			curEventID = 0
+			continue
+		}
+		if idRaw, ok := strings.CutPrefix(line, "id:"); ok {
+			if n, perr := strconv.ParseInt(strings.TrimSpace(idRaw), 10, 64); perr == nil && n > 0 {
+				curEventID = n
+			}
+			continue
+		}
 		after, ok := strings.CutPrefix(line, "data:")
 		if !ok {
 			continue
@@ -522,6 +541,19 @@ func (m *InteractiveSessionManager) ForwardPromptToBroker(
 		}
 		var ev map[string]any
 		if json.Unmarshal([]byte(payload), &ev) != nil {
+			continue
+		}
+		evSeq := curEventID
+		if s, ok := parseIntAny(ev["seq"]); ok && int64(s) > evSeq {
+			evSeq = int64(s)
+		}
+		if evSeq > highSeq {
+			highSeq = evSeq
+			m.setBrokerLastSeq(sess.ID.String(), highSeq)
+		}
+		// Defense-in-depth: skip any replayed frame from an earlier turn even
+		// if an upstream broker did not honor Last-Event-ID.
+		if evSeq > 0 && evSeq <= lastSeq {
 			continue
 		}
 		switch asString(ev["type"]) {
@@ -615,6 +647,25 @@ func (m *InteractiveSessionManager) getBrokerToken(sessionID string) string {
 func (m *InteractiveSessionManager) deleteBrokerToken(sessionID string) {
 	m.brokerTokensMu.Lock()
 	delete(m.brokerTokens, sessionID)
+	delete(m.brokerLastSeq, sessionID)
+	m.brokerTokensMu.Unlock()
+}
+
+func (m *InteractiveSessionManager) getBrokerLastSeq(sessionID string) int64 {
+	m.brokerTokensMu.RLock()
+	seq := m.brokerLastSeq[sessionID]
+	m.brokerTokensMu.RUnlock()
+	return seq
+}
+
+func (m *InteractiveSessionManager) setBrokerLastSeq(sessionID string, seq int64) {
+	if seq <= 0 {
+		return
+	}
+	m.brokerTokensMu.Lock()
+	if seq > m.brokerLastSeq[sessionID] {
+		m.brokerLastSeq[sessionID] = seq
+	}
 	m.brokerTokensMu.Unlock()
 }
 
