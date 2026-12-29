@@ -144,8 +144,8 @@ dev-destroy: ## Delete the local kind dev cluster completely
 dev-reload: ## Rebuild and reload one component in kind (usage: make dev-reload COMPONENT=ao-control)
 	@./deploy/kind/dev.sh reload "$(COMPONENT)"
 
-dev-reset: ## Reset fake-llm/fake-git fixture state and resync ao-control without recreating kind
-	@./deploy/kind/dev.sh reset
+dev-reset: ## Interactively reset local AO config, in-cluster DB/vault, and/or fixtures (prompts to confirm each)
+	@./deploy/kind/dev.sh reset $(RESET_ARGS)
 
 dev-status: ## Show kind pod status, *.localhost URLs, Dex personas, and ao CLI quickstart
 	@./deploy/kind/dev.sh status

@@ -2188,22 +2188,134 @@ cmd_reload() {
   esac
 }
 
-cmd_reset() {
-  require_cmd kubectl
-  detect_engine
-  cluster_exists || die "kind cluster '$CLUSTER_NAME' is not running"
+prompt_confirm() {
+  local __prompt="$1"
+  local __reply=""
+  printf '%s [y/N]: ' "$__prompt" >&2
+  IFS= read -r __reply || true
+  [[ "$__reply" =~ ^[Yy]([Ee][Ss])?$ ]]
+}
 
-  log "Resetting fake-llm and fake-git fixture state"
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsS -X POST http://127.0.0.1:8090/__admin/reset >/dev/null || warn "fake-llm reset endpoint unavailable"
-    curl -fsS -X POST http://127.0.0.1:8091/__admin/reset >/dev/null || warn "fake-git reset endpoint unavailable"
-  else
-    warn "curl not found on PATH; skipping HTTP fixture reset"
+cmd_reset() {
+  local want_config=0 want_db=0 want_fixtures=0 assume_yes=0 explicit=0
+  while (($# > 0)); do
+    case "$1" in
+      --config)   want_config=1; explicit=1 ;;
+      --db)       want_db=1; explicit=1 ;;
+      --fixtures) want_fixtures=1; explicit=1 ;;
+      --all)      want_config=1; want_db=1; want_fixtures=1; explicit=1 ;;
+      --yes|-y)   assume_yes=1 ;;
+      -h|--help)
+        printf 'Usage: %s reset [--config] [--db] [--fixtures] [--all] [--yes]\n' "$0" >&2
+        return 0
+        ;;
+      *)
+        die "unknown reset option '$1' (supported: --config, --db, --fixtures, --all, --yes)"
+        ;;
+    esac
+    shift
+  done
+
+  local has_cluster=0
+  if command -v kubectl >/dev/null 2>&1 && command -v kind >/dev/null 2>&1; then
+    detect_engine
+    if cluster_exists && kube cluster-info >/dev/null 2>&1; then
+      has_cluster=1
+    fi
   fi
 
-  log "Restarting ao-control to resync seeded specs and deliveries"
-  kube -n ao-dev rollout restart deployment/ao-control >/dev/null
-  wait_rollout ao-dev deployment/ao-control
+  if ((explicit == 0)); then
+    if ! is_interactive && ((assume_yes == 0)); then
+      die "'reset' requires an interactive terminal for confirmations (or pass explicit flags like --fixtures --yes)"
+    fi
+    if ((assume_yes == 1)); then
+      want_config=1
+      want_db=1
+      want_fixtures=1
+    else
+      printf '\n=== Local Dev Reset (destructive actions require confirmation) ===\n' >&2
+      if prompt_confirm "Reset local AO config, credentials, and onboarding state (~/.config/ao, ~/.local/state/ao, deploy/kind/.env.local)?"; then
+        want_config=1
+      fi
+      if ((has_cluster == 1)); then
+        if prompt_confirm "Reset PostgreSQL databases (ao_control, hatchet, org_context) and OpenBao vault in kind?"; then
+          want_db=1
+        fi
+        if prompt_confirm "Reset fake-llm and fake-git fixture state?"; then
+          want_fixtures=1
+        fi
+      else
+        log "kind cluster '$CLUSTER_NAME' is not running; skipping cluster DB/fixture reset prompts"
+      fi
+    fi
+  elif ((assume_yes == 0)); then
+    if ! is_interactive; then
+      die "destructive reset flags require --yes when non-interactive"
+    fi
+    if ((want_config == 1)) && ! prompt_confirm "Confirm: reset local AO config, credentials, and onboarding state?"; then
+      want_config=0
+    fi
+    if ((want_db == 1)) && ! prompt_confirm "Confirm: wipe PostgreSQL databases and OpenBao vault in kind?"; then
+      want_db=0
+    fi
+    if ((want_fixtures == 1)) && ! prompt_confirm "Confirm: reset fake-llm and fake-git fixture state?"; then
+      want_fixtures=0
+    fi
+  fi
+
+  if ((want_config == 0 && want_db == 0 && want_fixtures == 0)); then
+    log "Nothing selected to reset."
+    return 0
+  fi
+
+  if ((want_config == 1)); then
+    local cfg_path cfg_dir marker user_file
+    cfg_path="$(ao_config_path)"
+    cfg_dir="$(dirname "$cfg_path")"
+    marker="$(dev_onboard_marker)"
+    user_file="$(dev_user_state_file)"
+    rm -f "$cfg_path" "${cfg_dir}/credentials.json" "$marker" "$user_file" "$ENV_LOCAL"
+    log "Reset local AO config, credentials, and onboarding state"
+  fi
+
+  if ((want_db == 1)); then
+    if ((has_cluster == 0)); then
+      warn "kind cluster '$CLUSTER_NAME' is not running; cannot reset in-cluster DB"
+    else
+      log "Wiping PostgreSQL databases, OpenBao vault, and Hatchet bootstrap secrets in kind"
+      kube -n ao-dev delete secret hatchet-secrets hatchet-client-secret --ignore-not-found >/dev/null
+      kube -n agent-sandboxes delete secret hatchet-client-secret --ignore-not-found >/dev/null
+      kube -n ao-dev delete job hatchet-bootstrap --ignore-not-found >/dev/null
+      kube -n ao-dev rollout restart deployment/postgres deployment/openbao deployment/dex >/dev/null
+      wait_rollout ao-dev deployment/postgres
+      wait_rollout ao-dev deployment/openbao
+      wait_rollout ao-dev deployment/dex
+      log "Database and vault reset complete (kind cluster and loaded images preserved)"
+    fi
+  fi
+
+  if ((want_fixtures == 1)); then
+    if ((has_cluster == 0)); then
+      warn "kind cluster '$CLUSTER_NAME' is not running; cannot reset fixtures"
+    else
+      log "Resetting fake-llm and fake-git fixture state"
+      if command -v curl >/dev/null 2>&1; then
+        curl -fsS -X POST http://127.0.0.1:8090/__admin/reset >/dev/null || warn "fake-llm reset endpoint unavailable"
+        curl -fsS -X POST http://127.0.0.1:8091/__admin/reset >/dev/null || warn "fake-git reset endpoint unavailable"
+      else
+        warn "curl not found on PATH; skipping HTTP fixture reset"
+      fi
+      if ((want_db == 0)); then
+        log "Restarting ao-control to resync seeded specs and deliveries"
+        kube -n ao-dev rollout restart deployment/ao-control >/dev/null
+        wait_rollout ao-dev deployment/ao-control
+      fi
+    fi
+  fi
+
+  if ((want_config == 1 || want_db == 1)); then
+    log "Reset complete. Run 'make dev-up' to re-bootstrap and onboard cleanly."
+  fi
 }
 
 cmd_status() {
@@ -2391,7 +2503,7 @@ main() {
     logs)    cmd_logs "$@" ;;
     e2e)     cmd_e2e "$@" ;;
     *)
-      die "usage: $0 <up|setup|down|destroy|reload <component>|reset|status|logs [component]|e2e [ao e2e flags...]>"
+      die "usage: $0 <up|setup|down|destroy|reload <component>|reset [--config|--db|--fixtures|--all|--yes]|status|logs [component]|e2e [ao e2e flags...]>"
       ;;
   esac
 }
