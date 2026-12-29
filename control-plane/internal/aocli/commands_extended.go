@@ -472,7 +472,7 @@ func readCatalogJSONPayload(rawData, file, resource, action string, opts Options
 
 func runCatalogCmd(ctx context.Context, args []string, g *globalFlags, opts Options) int {
 	if len(args) < 2 || args[0] == "-h" || args[0] == "--help" {
-		_, _ = fmt.Fprintln(opts.Stderr, "Usage: ao catalog <flows|workclasses|projects|repos|quotas> <list|get|create|set|update|delete> [flags] [args]")
+		_, _ = fmt.Fprintln(opts.Stderr, "Usage: ao catalog <flows|workclasses|projects|repos|quotas|provider-routes> <list|get|create|set|update|delete> [flags] [args]")
 		if len(args) > 0 && (args[0] == "-h" || args[0] == "--help") {
 			return ExitOK
 		}
@@ -484,7 +484,7 @@ func runCatalogCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 
 	spec, ok := catalogResourceEndpoints(resource)
 	if !ok {
-		_, _ = fmt.Fprintf(opts.Stderr, "ao: unknown catalog resource %q (expected flows, workclasses, projects, repos, quotas)\n", resource)
+		_, _ = fmt.Fprintf(opts.Stderr, "ao: unknown catalog resource %q (expected flows, workclasses, projects, repos, quotas, provider-routes)\n", resource)
 		return ExitUsage
 	}
 

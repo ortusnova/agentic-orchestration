@@ -1535,12 +1535,14 @@ func runAuthCmd(ctx context.Context, args []string, g *globalFlags, opts Options
 		var (
 			credential      string
 			credentialFile  string
+			credentialDir   string
 			account         string
 			optInAutonomous bool
 			scopes          stringSliceFlag
 		)
 		fs.StringVar(&credential, "credential", "", "provider credential/token (prefer --credential-file)")
 		fs.StringVar(&credentialFile, "credential-file", "", "file holding the provider credential")
+		fs.StringVar(&credentialDir, "dir", "", "directory of credential files (e.g. ~/.gemini/antigravity) to bundle into OpenBao custody")
 		fs.StringVar(&account, "account", "", "optional account label")
 		fs.BoolVar(&optInAutonomous, "opt-in-autonomous", false, "opt in to delegated autonomous use")
 		fs.Var(&scopes, "scope", "scope tag (repeatable)")
@@ -1565,11 +1567,20 @@ func runAuthCmd(ctx context.Context, args []string, g *globalFlags, opts Options
 				return ExitUsage
 			}
 		}
+		var files map[string]string
+		if strings.TrimSpace(credentialDir) != "" {
+			var err error
+			files, err = loadCredentialFilesDir(credentialDir, opts.Env)
+			if err != nil {
+				_, _ = fmt.Fprintf(opts.Stderr, "ao: cannot read credential directory %s: %v\n", credentialDir, err)
+				return ExitUsage
+			}
+		}
 		client, _, code := newClientFromFlags(ctx, g, opts)
 		if code != ExitOK {
 			return code
 		}
-		data, err := client.ConnectAuthProvider(ctx, provider, cred, account, optInAutonomous, scopes)
+		data, err := client.ConnectAuthProviderWithFiles(ctx, provider, cred, account, optInAutonomous, scopes, files, nil)
 		if err != nil {
 			return handleClientError(err, opts.Stderr)
 		}
