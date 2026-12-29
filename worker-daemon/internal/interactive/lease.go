@@ -60,6 +60,14 @@ type SandboxLeaser interface {
 	Release(ctx context.Context, handle SandboxHandle) error
 }
 
+// SandboxMountSyncer is optionally implemented by SandboxLeaser backends
+// (such as k8s-sandbox) whose workspace mounts are copied into the guest
+// filesystem rather than shared live, so edits inside the sandbox are synced
+// back to the worker host directory before checkpointing.
+type SandboxMountSyncer interface {
+	SyncFromGuest(ctx context.Context, handle SandboxHandle, hostDir, guestPath string) error
+}
+
 // BrokerSpec configures the human-first acp-broker attached to a leased sandbox.
 type BrokerSpec struct {
 	SessionID    string
@@ -402,6 +410,9 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 		_ = os.RemoveAll(sessionRoot)
 	}
 
+	if strings.TrimSpace(req.TenantID) != "" {
+		ctx = cp.WithTenantID(ctx, req.TenantID)
+	}
 	mergedEnv := map[string]string{
 		"ACP_SESSION_MODE": SessionModeInteractive,
 		"AO_SESSION_ID":    req.SessionID,
@@ -541,9 +552,15 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 			primaryRef string
 			results    []workspace.SyncResult
 		)
-		for _, ws := range materialized {
+		syncer, hasSyncer := m.leaser.(SandboxMountSyncer)
+		for i, ws := range materialized {
 			if ws.ReadOnly {
 				continue
+			}
+			if hasSyncer {
+				if serr := syncer.SyncFromGuest(cctx, sb, ws.LocalDir, mounts[i].MountPath); serr != nil {
+					return "", results, fmt.Errorf("interactive: sync guest workspace %q before checkpoint: %w", mounts[i].MountPath, serr)
+				}
 			}
 			sr, cerr := m.workspaces.Checkpoint(cctx, ws)
 			if cerr != nil {
