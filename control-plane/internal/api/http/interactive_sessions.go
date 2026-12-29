@@ -182,6 +182,7 @@ type CreateSessionRequest struct {
 	Profile            string                       `json:"profile"`
 	WorkspaceURI       string                       `json:"workspace_uri"`
 	SeedCheckpointRef  string                       `json:"seed_checkpoint_ref,omitempty"`
+	LocalCoWHost       string                       `json:"local_cow_host,omitempty"`
 	Bindings           []filespolicy.BindingRequest `json:"bindings"`
 	ForgeRepos         []ForgeRepoSpec              `json:"forge_repos,omitempty"`
 	Model              string                       `json:"model"`

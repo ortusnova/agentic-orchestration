@@ -99,6 +99,7 @@ type LeasePlacement struct {
 	WorkClass         string            `json:"workclass,omitempty"`
 	Packs             []string          `json:"packs,omitempty"`
 	WarmBaselines     []string          `json:"warm_baselines,omitempty"`
+	LocalCoWHost      string            `json:"local_cow_host,omitempty"`
 	ExtraLabels       map[string]string `json:"extra_labels,omitempty"`
 	PreferredWorkerID string            `json:"preferred_worker_id,omitempty"`
 }
@@ -169,7 +170,7 @@ func (p LeasePlacement) DesiredWorkerLabels() map[string]LeaseDesiredWorkerLabel
 	}
 	reqStr("pressure_gate_open", "true", hatchetComparatorEqual)
 
-	if p.Nested {
+	if p.Nested || strings.TrimSpace(p.LocalCoWHost) != "" {
 		reqStr("nested", "true", hatchetComparatorEqual)
 		reqStr("backend", LeaseBackendSmolvm, hatchetComparatorEqual)
 	} else {
@@ -178,6 +179,10 @@ func (p LeasePlacement) DesiredWorkerLabels() map[string]LeaseDesiredWorkerLabel
 			backend = LeaseBackendGVisor
 		}
 		reqStr("backend", backend, hatchetComparatorEqual)
+	}
+	if cowHost := strings.ToLower(strings.TrimSpace(p.LocalCoWHost)); cowHost != "" {
+		reqStr("local_cow", "true", hatchetComparatorEqual)
+		reqStr("local_cow_host", cowHost, hatchetComparatorEqual)
 	}
 
 	if wc := strings.TrimSpace(p.WorkClass); wc != "" {
@@ -348,6 +353,15 @@ func (c *HTTPHatchetLeaseClient) Close() error {
 		return c.orch.Close()
 	}
 	return nil
+}
+
+// ListWorkers returns active workers registered with Hatchet so workspace
+// capability discovery can check for online Tier 2 local CoW smolvm workers.
+func (c *HTTPHatchetLeaseClient) ListWorkers(ctx context.Context) ([]ports.WorkerInfo, error) {
+	if c == nil || c.orch == nil {
+		return nil, nil
+	}
+	return c.orch.ListWorkers(ctx)
 }
 
 // StartLease triggers a new Hatchet v1 interactive:sandbox-lease workflow run

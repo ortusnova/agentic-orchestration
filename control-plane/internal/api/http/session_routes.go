@@ -110,26 +110,32 @@ func isSessionCallbackPrincipal(principal domain.Principal, sessionID string) bo
 
 // InteractiveSessionRouteDeps supplies dependencies for RegisterInteractiveSessionRoutes.
 type InteractiveSessionRouteDeps struct {
-	Manager           *InteractiveSessionManager
-	FilesPolicy       *filespolicy.Engine
-	CallbackTokens    CallbackTokenVerifier
-	SnapshotStore     WorkspaceSnapshotStore
-	MaxSnapshotBytes  int64
-	HeartbeatInterval time.Duration
-	Logger            *slog.Logger
+	Manager                      *InteractiveSessionManager
+	FilesPolicy                  *filespolicy.Engine
+	CallbackTokens               CallbackTokenVerifier
+	SnapshotStore                WorkspaceSnapshotStore
+	MaxSnapshotBytes             int64
+	MaxSnapshotUncompressedBytes int64
+	DeployEnv                    string
+	WorkerLister                 WorkspaceWorkerLister
+	HeartbeatInterval            time.Duration
+	Logger                       *slog.Logger
 }
 
 // InteractiveSessionRouter exposes the live /api/v1/sessions* HTTP & SSE routes
 // plus mounted filespolicy validation and capability-grant endpoints.
 type InteractiveSessionRouter struct {
-	auth                  *Authenticator
-	manager               *InteractiveSessionManager
-	fpHandler             *filespolicy.HTTPHandler
-	callbacks             CallbackTokenVerifier
-	snapshots             WorkspaceSnapshotStore
-	maxSnapshotBytesLimit int64
-	heartbeat             time.Duration
-	log                   *slog.Logger
+	auth                         *Authenticator
+	manager                      *InteractiveSessionManager
+	fpHandler                    *filespolicy.HTTPHandler
+	callbacks                    CallbackTokenVerifier
+	snapshots                    WorkspaceSnapshotStore
+	maxSnapshotBytesLimit        int64
+	maxSnapshotUncompressedLimit int64
+	deployEnv                    string
+	workerLister                 WorkspaceWorkerLister
+	heartbeat                    time.Duration
+	log                          *slog.Logger
 }
 
 // RegisterInteractiveSessionRoutes mounts all interactive session REST, SSE,
@@ -167,14 +173,17 @@ func NewInteractiveSessionRouter(auth *Authenticator, deps InteractiveSessionRou
 	}, log)
 
 	return &InteractiveSessionRouter{
-		auth:                  auth,
-		manager:               deps.Manager,
-		fpHandler:             fpHandler,
-		callbacks:             deps.CallbackTokens,
-		snapshots:             deps.SnapshotStore,
-		maxSnapshotBytesLimit: deps.MaxSnapshotBytes,
-		heartbeat:             hb,
-		log:                   log,
+		auth:                         auth,
+		manager:                      deps.Manager,
+		fpHandler:                    fpHandler,
+		callbacks:                    deps.CallbackTokens,
+		snapshots:                    deps.SnapshotStore,
+		maxSnapshotBytesLimit:        deps.MaxSnapshotBytes,
+		maxSnapshotUncompressedLimit: deps.MaxSnapshotUncompressedBytes,
+		deployEnv:                    strings.TrimSpace(deps.DeployEnv),
+		workerLister:                 deps.WorkerLister,
+		heartbeat:                    hb,
+		log:                          log,
 	}
 }
 
@@ -197,8 +206,9 @@ func (rt *InteractiveSessionRouter) RegisterRoutes(mux *http.ServeMux) {
 	tr.HandleTenantFunc("GET /api/v1/sessions/{id}/events", RouteSecurity{Role: domain.RoleOperator, AuditAction: "session.events"}, rt.handleSessionEvents)
 	tr.HandleTenantFunc("GET /api/v1/sessions/{id}/pty", RouteSecurity{Role: domain.RoleOperator, RequireOrigin: true, AuditAction: "session.pty"}, rt.handleSessionPTY)
 
-	// Tenant-scoped local workspace snapshot & checkpoint archive endpoints
-	// (Tier 1 Host-RO -> Sandbox-RW snapshot sync and ao session diff/apply).
+	// Tenant-scoped local workspace snapshot, capabilities, and checkpoint archive endpoints
+	// (Tier 1 Host-RO -> Sandbox-RW snapshot sync, Tier 2 local CoW discovery, and ao session diff/apply).
+	tr.HandleTenantFunc("GET /api/v1/workspaces/capabilities", RouteSecurity{Role: domain.RoleOperator, AuditAction: "workspace.capabilities.get"}, rt.handleGetWorkspaceCapabilities)
 	tr.HandleTenantFunc("HEAD /api/v1/workspaces/snapshots/{ref}", RouteSecurity{Role: domain.RoleOperator, AuditAction: "workspace.snapshot.head"}, rt.handleHeadWorkspaceSnapshot)
 	tr.HandleTenantFunc("POST /api/v1/workspaces/snapshots", RouteSecurity{Role: domain.RoleOperator, AuditAction: "workspace.snapshot.put"}, rt.handlePostWorkspaceSnapshot)
 	tr.HandleTenantFunc("GET /api/v1/workspaces/snapshots/{ref}", RouteSecurity{Role: domain.RoleOperator, AuditAction: "workspace.snapshot.get"}, rt.handleGetWorkspaceSnapshot)

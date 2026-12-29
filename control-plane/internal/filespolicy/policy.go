@@ -28,6 +28,7 @@ const (
 	FilesScheme   = "files"
 	GitScheme     = "git"
 	ScratchScheme = "scratch"
+	LocalScheme   = "local"
 
 	ModeReadOnly  = "ro"
 	ModeReadWrite = "rw"
@@ -396,8 +397,31 @@ func ValidateWorkspaceURI(raw string) (ParsedWorkspaceURI, error) {
 			RepoSlug:     owner + "/" + repo,
 		}, nil
 
+	case LocalScheme:
+		after, ok := strings.CutPrefix(trimmed, LocalScheme+"://")
+		if !ok || after == "" {
+			return ParsedWorkspaceURI{}, newPolicyError(400, "invalid_workspace_uri", "local:// URI must include an absolute path")
+		}
+		if !strings.HasPrefix(after, "/") {
+			return ParsedWorkspaceURI{}, newPolicyError(400, "invalid_workspace_uri", fmt.Sprintf("local:// path must be absolute: %q", raw))
+		}
+		for seg := range strings.SplitSeq(after, "/") {
+			if seg == ".." {
+				return ParsedWorkspaceURI{}, newPolicyError(400, "path_traversal", fmt.Sprintf("traversal segment in local:// URI %q", raw))
+			}
+		}
+		cleanPath := path.Clean(after)
+		if !strings.HasPrefix(cleanPath, "/") || cleanPath == "/" {
+			return ParsedWorkspaceURI{}, newPolicyError(400, "invalid_workspace_uri", fmt.Sprintf("local:// path must name a non-root directory: %q", raw))
+		}
+		return ParsedWorkspaceURI{
+			Scheme:       LocalScheme,
+			CanonicalURI: LocalScheme + "://" + cleanPath,
+			Subpath:      cleanPath,
+		}, nil
+
 	default:
-		return ParsedWorkspaceURI{}, newPolicyError(400, "unsupported_workspace_scheme", fmt.Sprintf("unsupported workspace scheme %q; expected one of git, scratch, files", scheme))
+		return ParsedWorkspaceURI{}, newPolicyError(400, "unsupported_workspace_scheme", fmt.Sprintf("unsupported workspace scheme %q; expected one of git, scratch, files, local", scheme))
 	}
 }
 
@@ -646,7 +670,7 @@ func (p *SessionProfile) NormalizeAndValidate(name string, maxTTL int) error {
 			if cs == "" {
 				continue
 			}
-			if cs != FilesScheme && cs != GitScheme && cs != ScratchScheme {
+			if cs != FilesScheme && cs != GitScheme && cs != ScratchScheme && cs != LocalScheme {
 				return fmt.Errorf("filespolicy: session profile %q: unsupported scheme %q", cleanName, sc)
 			}
 			if !slices.Contains(normSchemes, cs) {
@@ -946,7 +970,7 @@ func DefaultSessionProfiles() map[string]SessionProfile {
 		"nested": {
 			Name:                    "nested",
 			WorkClass:               workclass.PresetAutonomousFeature,
-			AllowedSchemes:          []string{FilesScheme, GitScheme, ScratchScheme},
+			AllowedSchemes:          []string{FilesScheme, GitScheme, ScratchScheme, LocalScheme},
 			AllowedModes:            []string{ModeReadOnly, ModeReadWrite},
 			AllowFilesBindings:      trueVal(),
 			AllowNested:             true,

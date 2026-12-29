@@ -248,6 +248,7 @@ func buildPlanSyncBackgroundTask(
 func buildBundlesHandler(cfg Config, st *store.Store, tokenSvc *tokens.Service, resolvedControlToken string, log *slog.Logger) (bundles.Store, *bundles.Handler, error) {
 	var bStore bundles.Store
 	var err error
+	maxObjBytes := max(bundles.DefaultMaxObjectBytes, cfg.WorkspaceSnapshotMaxBytes)
 	switch {
 	case strings.TrimSpace(cfg.BundlesS3Endpoint) != "" && strings.TrimSpace(cfg.BundlesS3Bucket) != "":
 		bStore, err = bundles.NewS3Store(bundles.S3StoreConfig{
@@ -256,10 +257,12 @@ func buildBundlesHandler(cfg Config, st *store.Store, tokenSvc *tokens.Service, 
 			Region:          cfg.BundlesS3Region,
 			AccessKeyID:     cfg.BundlesS3Access,
 			SecretAccessKey: cfg.BundlesS3Secret,
+			MaxBytes:        maxObjBytes,
 		})
 	case strings.TrimSpace(cfg.BundlesDir) != "":
 		bStore, err = bundles.NewLocalStore(bundles.LocalStoreConfig{
-			RootDir: cfg.BundlesDir,
+			RootDir:  cfg.BundlesDir,
+			MaxBytes: maxObjBytes,
 		})
 	default:
 		return nil, nil, nil

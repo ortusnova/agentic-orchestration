@@ -129,7 +129,27 @@ func (m *InteractiveSessionManager) Create(ctx context.Context, principal domain
 	}
 
 	primaryURI := validated.Bindings[0].URI
+	localCoWHost, lerr := normalizeLocalCoWHostID(req.LocalCoWHost)
+	if lerr != nil {
+		return CreateSessionResponse{}, newSessionError(http.StatusBadRequest, "invalid_local_cow_host", lerr.Error())
+	}
+	hasLocalBinding := false
+	for _, b := range validated.Bindings {
+		if strings.EqualFold(b.Scheme, filespolicy.LocalScheme) || strings.HasPrefix(strings.ToLower(strings.TrimSpace(b.URI)), filespolicy.LocalScheme+"://") {
+			hasLocalBinding = true
+			break
+		}
+	}
+	if hasLocalBinding && localCoWHost == "" {
+		return CreateSessionResponse{}, newSessionError(http.StatusBadRequest, "missing_local_cow_host", "local:// workspace bindings require local_cow_host affinity so the session schedules strictly on the matching host worker")
+	}
+
 	placement := BuildLeasePlacement(m.deployEnv, m.catalog, validated, req.Packs, req.WarmBaselines, "")
+	if localCoWHost != "" {
+		placement.LocalCoWHost = localCoWHost
+		placement.Nested = true
+		placement.Backend = LeaseBackendSmolvm
+	}
 
 	forgeRepos, ferr := normalizeForgeRepoSpecs(req.ForgeRepos)
 	if ferr != nil {
@@ -171,6 +191,9 @@ func (m *InteractiveSessionManager) Create(ctx context.Context, principal domain
 	}
 	if len(placement.WarmBaselines) > 0 {
 		meta["warm_baselines"] = placement.WarmBaselines
+	}
+	if placement.LocalCoWHost != "" {
+		meta["local_cow_host"] = placement.LocalCoWHost
 	}
 
 	// Persist the session row BEFORE triggering Hatchet interactive:sandbox-lease

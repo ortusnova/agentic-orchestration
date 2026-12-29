@@ -118,12 +118,14 @@ type Config struct {
 	FilesPolicyFile    string
 	FilesSigningSecret secret.Secret
 
-	BundlesDir        string
-	BundlesS3Endpoint string
-	BundlesS3Bucket   string
-	BundlesS3Region   string
-	BundlesS3Access   secret.Secret
-	BundlesS3Secret   secret.Secret
+	BundlesDir                            string
+	BundlesS3Endpoint                     string
+	BundlesS3Bucket                       string
+	BundlesS3Region                       string
+	BundlesS3Access                       secret.Secret
+	BundlesS3Secret                       secret.Secret
+	WorkspaceSnapshotMaxBytes             int64
+	WorkspaceSnapshotMaxUncompressedBytes int64
 
 	HatchetURL       string
 	HatchetGRPCURL   string
@@ -263,6 +265,8 @@ func parseFlags(args []string, stderr io.Writer) (Config, error) {
 	fs.StringVar(&cfg.BundlesS3Region, "bundles-s3-region", firstNonEmpty(os.Getenv("AO_BUNDLES_S3_REGION"), "us-east-1"), "S3/MinIO region")
 	fs.TextVar(&cfg.BundlesS3Access, "bundles-s3-access-key", secret.New(os.Getenv("AO_BUNDLES_S3_ACCESS_KEY")), "S3/MinIO access key")
 	fs.TextVar(&cfg.BundlesS3Secret, "bundles-s3-secret-key", secret.New(os.Getenv("AO_BUNDLES_S3_SECRET_KEY")), "S3/MinIO secret key")
+	fs.Int64Var(&cfg.WorkspaceSnapshotMaxBytes, "workspace-snapshot-max-bytes", parseInt64EnvOr("AO_WORKSPACE_SNAPSHOT_MAX_BYTES", apihttp.DefaultMaxWorkspaceSnapshotBytes), "maximum compressed .tar.gz Tier 1 workspace snapshot upload size in bytes")
+	fs.Int64Var(&cfg.WorkspaceSnapshotMaxUncompressedBytes, "workspace-snapshot-max-uncompressed-bytes", parseInt64EnvOr("AO_WORKSPACE_SNAPSHOT_MAX_UNCOMPRESSED_BYTES", apihttp.DefaultMaxWorkspaceSnapshotUncompressedBytes), "maximum uncompressed Tier 1 workspace snapshot size threshold in bytes")
 
 	// Hatchet, forge sync, CI rehearsal, dispatcher, escalations, split-role URLs
 	fs.StringVar(&cfg.HatchetURL, "hatchet-url", firstNonEmpty(os.Getenv("CP_HATCHET_URL"), os.Getenv("HATCHET_URL")), "Hatchet v1 REST API base URL")
@@ -765,13 +769,17 @@ func parseBoolEnv(envKey string) bool {
 }
 
 func parseInt64Env(envKey string) int64 {
+	return parseInt64EnvOr(envKey, 0)
+}
+
+func parseInt64EnvOr(envKey string, fallback int64) int64 {
 	raw := strings.TrimSpace(os.Getenv(envKey))
 	if raw == "" {
-		return 0
+		return fallback
 	}
 	v, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil {
-		return 0
+	if err != nil || v <= 0 {
+		return fallback
 	}
 	return v
 }
