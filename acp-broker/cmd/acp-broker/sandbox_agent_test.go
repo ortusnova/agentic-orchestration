@@ -315,7 +315,60 @@ func TestServeSandboxAgentExecutesRealLLMTurnAndWorkspaceTool(t *testing.T) {
 	}
 
 	// Path traversal outside workspace must fail closed.
-	if _, err := executeSandboxWorkspaceTool(workdir, "read_file", `{"path":"../etc/passwd"}`); err == nil {
+	if _, err := executeSandboxWorkspaceTool(t.Context(), workdir, "read_file", `{"path":"../etc/passwd"}`); err == nil {
 		t.Fatal("expected workspace escape to fail closed")
+	}
+}
+
+func TestExecuteSandboxWorkspaceToolsEditGrepBash(t *testing.T) {
+	workdir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workdir, "notes.txt"), []byte("alpha\nbeta commit line\ngamma\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// edit_file replaces target text in place.
+	editOut, err := executeSandboxWorkspaceTool(t.Context(), workdir, "edit_file", `{"path":"notes.txt","target":"beta","replacement":"BETA"}`)
+	if err != nil {
+		t.Fatalf("edit_file: %v", err)
+	}
+	if !strings.Contains(editOut, "replaced 1") {
+		t.Fatalf("unexpected edit_file output: %q", editOut)
+	}
+	raw, err := os.ReadFile(filepath.Join(workdir, "notes.txt"))
+	if err != nil || !strings.Contains(string(raw), "BETA commit line") {
+		t.Fatalf("edit_file did not update file: %q (err=%v)", string(raw), err)
+	}
+
+	// grep finds matches inside workspace.
+	grepOut, err := executeSandboxWorkspaceTool(t.Context(), workdir, "grep", `{"pattern":"commit"}`)
+	if err != nil {
+		t.Fatalf("grep: %v", err)
+	}
+	if !strings.Contains(grepOut, "notes.txt:2:BETA commit line") {
+		t.Fatalf("unexpected grep output: %q", grepOut)
+	}
+
+	// bash runs commands in workdir and strips AO supervisor/egress tokens from child env.
+	t.Setenv("AO_SESSION_TOKEN", "secret-session-tok")
+	t.Setenv("AO_EGRESS_TOKEN", "secret-egress-tok")
+	t.Setenv("AO_CONTROL_TOKEN", "secret-control-tok")
+	bashOut, err := executeSandboxWorkspaceTool(t.Context(), workdir, "bash", `{"command":"pwd && echo tok=$AO_SESSION_TOKEN:$AO_EGRESS_TOKEN:$AO_CONTROL_TOKEN"}`)
+	if err != nil {
+		t.Fatalf("bash: %v", err)
+	}
+	if !strings.Contains(bashOut, "exit_code=0") || !strings.Contains(bashOut, "tok=::") {
+		t.Fatalf("unexpected bash output (tokens must be stripped): %q", bashOut)
+	}
+	if strings.Contains(bashOut, "secret-") {
+		t.Fatalf("bash leaked stripped AO tokens: %q", bashOut)
+	}
+
+	// Non-zero exit code is returned to the model cleanly with output rather than aborting.
+	failOut, err := executeSandboxWorkspaceTool(t.Context(), workdir, "bash", `{"command":"echo oops >&2; exit 7"}`)
+	if err != nil {
+		t.Fatalf("bash non-zero exit should return result string, got err: %v", err)
+	}
+	if !strings.Contains(failOut, "exit_code=7") || !strings.Contains(failOut, "oops") {
+		t.Fatalf("unexpected non-zero bash output: %q", failOut)
 	}
 }
