@@ -232,3 +232,21 @@ func TestPrincipalContext_AllowsMixedCaseOIDCSubject(t *testing.T) {
 		t.Fatalf("ParseUserPrincipal(%q) = (%q, %v), want valid uid", ctx.Principal, uid, ok)
 	}
 }
+
+func TestParsePolicyAllowsEmptyStaticCatalogForDynamicProviders(t *testing.T) {
+	pol, err := ParsePolicy([]byte(`{
+		"agents": {},
+		"policies": {},
+		"egress": {"llm_gateway_url": "http://ao-egress.ao-dev.svc:7691/v1/llm"}
+	}`), DefaultDrivers())
+	if err != nil {
+		t.Fatalf("ParsePolicy empty static catalog: %v", err)
+	}
+	if len(pol.Agents) != 0 || len(pol.Policies) != 0 {
+		t.Fatalf("expected empty static agents/policies, got agents=%d policies=%d", len(pol.Agents), len(pol.Policies))
+	}
+	// Dangling default_policy with empty catalog must still fail closed.
+	if _, err := ParsePolicy([]byte(`{"default_policy":"default","agents":{},"policies":{}}`), DefaultDrivers()); err == nil {
+		t.Fatal("expected dangling default_policy on empty catalog to fail closed")
+	}
+}

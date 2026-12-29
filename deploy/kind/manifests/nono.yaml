@@ -16,25 +16,12 @@ data:
     {
       "meta": {
         "name": "ao-dev-egress",
-        "description": "Local kind dev egress profile for unmodified nono behind ao-egress: allows credentialed LLM upstreams (defaulting to local HTTPS fake-llm)."
+        "description": "Local kind dev egress profile for unmodified nono behind ao-egress: real LLM upstreams are wired via deploy/kind/.env.local or ao provider setup."
       },
       "network": {
-        "allow_domain": [
-          "fake-llm.ao-dev.svc",
-          "fake-llm.ao-dev.svc.cluster.local",
-          "fake-llm"
-        ],
-        "credentials": [
-          "fake_llm"
-        ],
-        "custom_credentials": {
-          "fake_llm": {
-            "upstream": "https://fake-llm.ao-dev.svc:8443",
-            "credential_key": "env://CP_EGRESS_FAKE_LLM",
-            "inject_header": "Authorization",
-            "credential_format": "Bearer {}"
-          }
-        }
+        "allow_domain": [],
+        "credentials": [],
+        "custom_credentials": {}
       }
     }
 ---
@@ -98,11 +85,6 @@ spec:
                 secretKeyRef:
                   name: ao-dev-secrets
                   key: nono-pass
-            - name: CP_EGRESS_FAKE_LLM
-              valueFrom:
-                secretKeyRef:
-                  name: ao-dev-secrets
-                  key: fake-llm-api-key
           ports:
             - name: proxy
               containerPort: 7690

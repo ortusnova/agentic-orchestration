@@ -1,0 +1,16 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nono
+  namespace: ao-dev
+spec:
+  template:
+    spec:
+      containers:
+        - name: nono
+          env:
+            - name: CP_EGRESS_FAKE_LLM
+              valueFrom:
+                secretKeyRef:
+                  name: ao-dev-secrets
+                  key: fake-llm-api-key

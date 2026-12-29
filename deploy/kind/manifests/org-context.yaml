@@ -10,28 +10,7 @@ metadata:
 data:
   sources.json: |
     {
-      "sources": [
-        {
-          "id": "demo-sample-app",
-          "name": "Demo Sample App",
-          "repo_url": "http://fake-git.ao-dev.svc:8091/demo/sample-app.git",
-          "branch": "main",
-          "source_type": "git",
-          "acl_scope": "public",
-          "namespace": "default",
-          "tenant_id": "tenant-a"
-        },
-        {
-          "id": "demo-sample-specs",
-          "name": "Demo Sample Specs",
-          "repo_url": "http://fake-git.ao-dev.svc:8091/demo/sample-specs.git",
-          "branch": "main",
-          "source_type": "git",
-          "acl_scope": "public",
-          "namespace": "default",
-          "tenant_id": "tenant-a"
-        }
-      ]
+      "sources": []
     }
 ---
 apiVersion: apps/v1

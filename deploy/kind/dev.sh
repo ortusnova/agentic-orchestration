@@ -6,6 +6,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 MANIFESTS_DIR="$SCRIPT_DIR/manifests"
+E2E_OVERLAY_DIR="$SCRIPT_DIR/overlays/e2e"
 KIND_CONFIG="$SCRIPT_DIR/kind-config.yaml"
 ENV_LOCAL="$SCRIPT_DIR/.env.local"
 
@@ -18,6 +19,7 @@ SKIP_BUILD="${SKIP_BUILD:-0}"
 FORCE_LOAD="${FORCE_LOAD:-0}"
 IMAGE_JOBS="${IMAGE_JOBS:-4}"
 AUTO_RECREATE_CLUSTER="${AUTO_RECREATE_CLUSTER:-1}"
+AO_DEV_E2E_FIXTURES="${AO_DEV_E2E_FIXTURES:-0}"
 
 HATCHET_TENANT_ID="707d0855-80ab-4e1f-a156-f1c4546cbf52"
 HATCHET_ADMIN_IMAGE="ghcr.io/hatchet-dev/hatchet/hatchet-admin:v0.124.6@sha256:fb2bde4817a811f9be3968b5c58a24e72262cb0d715e0d3d0f3891796ac36c90"
@@ -1298,15 +1300,17 @@ build_and_load_all() {
   fi
 
   local -a imgs=("${CORE_IMAGES[@]}")
-  local img df
-  for img in "${FIXTURE_IMAGES[@]}"; do
-    df="$(dockerfile_for_image "$img")"
-    if [[ -f "$df" ]]; then
-      imgs+=("$img")
-    else
-      warn "Fixture Dockerfile $df not yet present; skipping build for $img"
-    fi
-  done
+  if [[ "$AO_DEV_E2E_FIXTURES" == "1" ]]; then
+    local img df
+    for img in "${FIXTURE_IMAGES[@]}"; do
+      df="$(dockerfile_for_image "$img")"
+      if [[ -f "$df" ]]; then
+        imgs+=("$img")
+      else
+        warn "Fixture Dockerfile $df not yet present; skipping build for $img"
+      fi
+    done
+  fi
 
   local jobs="$IMAGE_JOBS"
   if ! [[ "$jobs" =~ ^[0-9]+$ ]] || ((jobs < 1)); then
@@ -2152,6 +2156,7 @@ PY
 apply_env_local_overrides() {
   local prev_nono_hash="${1:-}"
   local prev_egress_hash="${2:-}"
+  local skip_restart="${3:-0}"
   if [[ ! -f "$ENV_LOCAL" && -z "${DEEPINFRA_API_KEY:-}" ]]; then
     return 0
   fi
@@ -2162,11 +2167,12 @@ apply_env_local_overrides() {
   chmod 700 "$workdir"
   trap 'rm -rf "$workdir"' RETURN
 
-  ENV_LOCAL_PATH="$ENV_LOCAL" OUT_DIR="$workdir" python3 - <<'PY'
+  ENV_LOCAL_PATH="$ENV_LOCAL" OUT_DIR="$workdir" INCLUDE_E2E_FIXTURES="$AO_DEV_E2E_FIXTURES" python3 - <<'PY'
 import json, os, pathlib, urllib.parse
 
 env_path = pathlib.Path(os.environ["ENV_LOCAL_PATH"])
 out_dir = pathlib.Path(os.environ["OUT_DIR"])
+include_fixtures = os.environ.get("INCLUDE_E2E_FIXTURES", "0") == "1"
 vals = {}
 if env_path.is_file():
     for raw_line in env_path.read_text(encoding="utf-8").splitlines():
@@ -2187,29 +2193,34 @@ if env_path.is_file():
 # Only opt-in provider keys placed explicitly in deploy/kind/.env.local are
 # wired automatically (never silently scrape ambient shell environment variables).
 
-allow_domains = [
-    "fake-llm.ao-dev.svc",
-    "fake-llm.ao-dev.svc.cluster.local",
-    "fake-llm",
-]
-credentials = ["fake_llm"]
-custom_creds = {
-    "fake_llm": {
-        "upstream": "https://fake-llm.ao-dev.svc:8443",
-        "credential_key": "env://CP_EGRESS_FAKE_LLM",
-        "inject_header": "Authorization",
-        "credential_format": "Bearer {}",
+allow_domains = []
+credentials = []
+custom_creds = {}
+backends = {}
+if include_fixtures:
+    allow_domains = [
+        "fake-llm.ao-dev.svc",
+        "fake-llm.ao-dev.svc.cluster.local",
+        "fake-llm",
+    ]
+    credentials = ["fake_llm"]
+    custom_creds = {
+        "fake_llm": {
+            "upstream": "https://fake-llm.ao-dev.svc:8443",
+            "credential_key": "env://CP_EGRESS_FAKE_LLM",
+            "inject_header": "Authorization",
+            "credential_format": "Bearer {}",
+        }
     }
-}
-backends = {
-    "fake-llm": {
-        "base_url": "https://fake-llm.ao-dev.svc:8443/v1",
-        "protocol": "openai-chat",
-        "transport": "nono",
-        "billing_mode": "api",
-        "timeout": "60s",
+    backends = {
+        "fake-llm": {
+            "base_url": "https://fake-llm.ao-dev.svc:8443/v1",
+            "protocol": "openai-chat",
+            "transport": "nono",
+            "billing_mode": "api",
+            "timeout": "60s",
+        }
     }
-}
 secret_env = {}
 chat_backend = None
 chat_model = None
@@ -2287,8 +2298,8 @@ if vals.get("AO_DEV_ANTHROPIC_API_KEY"):
         chat_backend = "anthropic"
         chat_model = vals.get("AO_DEV_ANTHROPIC_MODEL", "claude-sonnet-4-20250514")
 
-embed_backend = "fake-llm"
-embed_model = "dev-embed"
+embed_backend = "fake-llm" if include_fixtures else None
+embed_model = "dev-embed" if include_fixtures else None
 if vals.get("AO_DEV_EMBED_BASE_URL") and vals.get("AO_DEV_EMBED_API_KEY"):
     ebase = vals["AO_DEV_EMBED_BASE_URL"].rstrip("/")
     origin = add_domain(ebase)
@@ -2316,7 +2327,7 @@ else:
     nono_profile = {
         "meta": {
             "name": "ao-dev-egress-local",
-            "description": "Local kind dev egress profile with .env.local provider overrides.",
+            "description": "Local kind dev egress profile with configured real providers.",
         },
         "network": {
             "allow_domain": allow_domains,
@@ -2324,21 +2335,24 @@ else:
             "custom_credentials": custom_creds,
         },
     }
+    aliases = {
+        "build": [{"backend": chat_backend, "model": chat_model}],
+        "plan": [{"backend": chat_backend, "model": chat_model}],
+        "review": [{"backend": chat_backend, "model": chat_model}],
+        "default": [{"backend": chat_backend, "model": chat_model}],
+    }
+    if embed_backend and embed_model:
+        aliases["embed"] = [{"backend": embed_backend, "model": embed_model}]
+    if include_fixtures:
+        aliases["local"] = [{"backend": "fake-llm", "model": "dev-local"}]
+        aliases["fault-primary"] = [
+            {"backend": "fake-llm", "model": "fault-primary"},
+            {"backend": "fake-llm", "model": "dev-fallback"},
+        ]
+        aliases["fallback"] = [{"backend": "fake-llm", "model": "dev-fallback"}]
     gateway_cfg = {
         "backends": backends,
-        "aliases": {
-            "build": [{"backend": chat_backend, "model": chat_model}],
-            "plan": [{"backend": chat_backend, "model": chat_model}],
-            "review": [{"backend": chat_backend, "model": chat_model}],
-            "default": [{"backend": chat_backend, "model": chat_model}],
-            "local": [{"backend": "fake-llm", "model": "dev-local"}],
-            "embed": [{"backend": embed_backend, "model": embed_model}],
-            "fault-primary": [
-                {"backend": "fake-llm", "model": "fault-primary"},
-                {"backend": "fake-llm", "model": "dev-fallback"},
-            ],
-            "fallback": [{"backend": "fake-llm", "model": "dev-fallback"}],
-        },
+        "aliases": aliases,
     }
     (out_dir / "egress-profile.json").write_text(json.dumps(nono_profile, indent=2) + "\n", encoding="utf-8")
     (out_dir / "gateway-config.json").write_text(json.dumps(gateway_cfg, indent=2) + "\n", encoding="utf-8")
@@ -2370,11 +2384,15 @@ PY
       --from-file=gateway-config.json="$workdir/gateway-config.json" \
       --dry-run=client -o yaml | kube apply --server-side --force-conflicts -f - >/dev/null
 
-    if [[ "$prev_nono_hash" != "$new_nono_hash" || "$had_provider_env" == "0" ]]; then
+    if [[ "$skip_restart" != "1" ]]; then
+      if [[ "$prev_nono_hash" != "$new_nono_hash" || "$had_provider_env" == "0" ]]; then
+        kube -n ao-dev rollout restart deployment/nono >/dev/null
+      fi
+      if [[ "$prev_egress_hash" != "$new_egress_hash" ]]; then
+        kube -n ao-dev rollout restart deployment/ao-egress >/dev/null
+      fi
+    elif [[ "$had_provider_env" == "0" ]]; then
       kube -n ao-dev rollout restart deployment/nono >/dev/null
-    fi
-    if [[ "$prev_egress_hash" != "$new_egress_hash" ]]; then
-      kube -n ao-dev rollout restart deployment/ao-egress >/dev/null
     fi
   fi
 
@@ -2393,14 +2411,62 @@ wait_for_stack() {
   if [[ "$HATCHET_UI_REPLICAS" != "0" ]]; then
     wait_rollout ao-dev deployment/hatchet-frontend
   fi
-  wait_rollout ao-dev deployment/fake-llm
-  wait_rollout ao-dev deployment/fake-git
+  if [[ "$AO_DEV_E2E_FIXTURES" == "1" ]]; then
+    wait_rollout ao-dev deployment/fake-llm
+    wait_rollout ao-dev deployment/fake-git
+  fi
   wait_rollout ao-dev deployment/nono
   wait_rollout ao-dev deployment/ao-control
   wait_rollout ao-dev deployment/ao-egress
   wait_rollout ao-dev deployment/ao-acp
   wait_rollout ao-dev deployment/org-context
   wait_rollout agent-sandboxes deployment/worker-daemon
+}
+
+apply_kustomize_stack() {
+  local pre_apply_dex_hash="" pre_apply_nono_hash="" pre_apply_egress_hash=""
+  local pre_apply_acp_hash="" pre_apply_org_context_hash="" pre_apply_worker_hash=""
+  pre_apply_dex_hash="$(kube -n ao-dev get configmap dex-config -o jsonpath='{.data.config\.yaml}' 2>/dev/null | sha256sum | awk '{print $1}' || true)"
+  pre_apply_nono_hash="$(kube -n ao-dev get configmap nono-config -o jsonpath='{.data.egress-profile\.json}' 2>/dev/null | sha256sum | awk '{print $1}' || true)"
+  pre_apply_egress_hash="$(kube -n ao-dev get configmap ao-egress-config -o jsonpath='{.data.gateway-config\.json}' 2>/dev/null | sha256sum | awk '{print $1}' || true)"
+  pre_apply_acp_hash="$(kube -n ao-dev get configmap ao-acp-config -o jsonpath='{.data.acp-gateway\.json}' 2>/dev/null | sha256sum | awk '{print $1}' || true)"
+  pre_apply_org_context_hash="$(kube -n ao-dev get configmap org-context-config -o jsonpath='{.data.sources\.json}' 2>/dev/null | sha256sum | awk '{print $1}' || true)"
+  pre_apply_worker_hash="$(kube -n agent-sandboxes get configmap worker-daemon-config -o jsonpath='{.data.config\.json}' 2>/dev/null | sha256sum | awk '{print $1}' || true)"
+
+  if [[ "$AO_DEV_E2E_FIXTURES" == "1" ]]; then
+    log "Applying full split-role Kustomize stack with E2E test fixtures overlay"
+    kube apply --server-side --force-conflicts -k "$E2E_OVERLAY_DIR" >/dev/null
+  else
+    log "Applying full split-role Kustomize stack (clean local dev, no fake E2E fixtures)"
+    kube apply --server-side --force-conflicts -k "$MANIFESTS_DIR" >/dev/null
+    kube -n ao-dev delete deployment/fake-llm deployment/fake-git service/fake-llm service/fake-git --ignore-not-found >/dev/null
+  fi
+
+  apply_env_local_overrides "$pre_apply_nono_hash" "$pre_apply_egress_hash" 1
+  apply_dex_dev_user 0 "$pre_apply_dex_hash"
+
+  local post_nono_hash post_egress_hash post_acp_hash post_org_context_hash post_worker_hash
+  post_nono_hash="$(kube -n ao-dev get configmap nono-config -o jsonpath='{.data.egress-profile\.json}' 2>/dev/null | sha256sum | awk '{print $1}' || true)"
+  post_egress_hash="$(kube -n ao-dev get configmap ao-egress-config -o jsonpath='{.data.gateway-config\.json}' 2>/dev/null | sha256sum | awk '{print $1}' || true)"
+  post_acp_hash="$(kube -n ao-dev get configmap ao-acp-config -o jsonpath='{.data.acp-gateway\.json}' 2>/dev/null | sha256sum | awk '{print $1}' || true)"
+  post_org_context_hash="$(kube -n ao-dev get configmap org-context-config -o jsonpath='{.data.sources\.json}' 2>/dev/null | sha256sum | awk '{print $1}' || true)"
+  post_worker_hash="$(kube -n agent-sandboxes get configmap worker-daemon-config -o jsonpath='{.data.config\.json}' 2>/dev/null | sha256sum | awk '{print $1}' || true)"
+
+  if [[ -n "$pre_apply_nono_hash" && "$pre_apply_nono_hash" != "$post_nono_hash" ]]; then
+    kube -n ao-dev rollout restart deployment/nono >/dev/null
+  fi
+  if [[ -n "$pre_apply_egress_hash" && "$pre_apply_egress_hash" != "$post_egress_hash" ]]; then
+    kube -n ao-dev rollout restart deployment/ao-egress >/dev/null
+  fi
+  if [[ -n "$pre_apply_acp_hash" && "$pre_apply_acp_hash" != "$post_acp_hash" ]]; then
+    kube -n ao-dev rollout restart deployment/ao-acp >/dev/null
+  fi
+  if [[ -n "$pre_apply_org_context_hash" && "$pre_apply_org_context_hash" != "$post_org_context_hash" ]]; then
+    kube -n ao-dev rollout restart deployment/org-context >/dev/null
+  fi
+  if [[ -n "$pre_apply_worker_hash" && "$pre_apply_worker_hash" != "$post_worker_hash" ]]; then
+    kube -n agent-sandboxes rollout restart deployment/worker-daemon >/dev/null
+  fi
 }
 
 cmd_up() {
@@ -2434,16 +2500,7 @@ cmd_up() {
 
   ensure_hatchet_seed_and_token
 
-  local pre_apply_dex_hash="" pre_apply_nono_hash="" pre_apply_egress_hash=""
-  pre_apply_dex_hash="$(kube -n ao-dev get configmap dex-config -o jsonpath='{.data.config\.yaml}' 2>/dev/null | sha256sum | awk '{print $1}' || true)"
-  pre_apply_nono_hash="$(kube -n ao-dev get configmap nono-config -o jsonpath='{.data.egress-profile\.json}' 2>/dev/null | sha256sum | awk '{print $1}' || true)"
-  pre_apply_egress_hash="$(kube -n ao-dev get configmap ao-egress-config -o jsonpath='{.data.gateway-config\.json}' 2>/dev/null | sha256sum | awk '{print $1}' || true)"
-
-  log "Applying full split-role Kustomize stack"
-  kube apply --server-side -k "$MANIFESTS_DIR" >/dev/null
-
-  apply_env_local_overrides "$pre_apply_nono_hash" "$pre_apply_egress_hash"
-  apply_dex_dev_user 0 "$pre_apply_dex_hash"
+  apply_kustomize_stack
 
   kube -n agent-sandboxes patch sandboxwarmpool ao-sandbox-warm --type=merge \
     -p "{\"spec\":{\"replicas\":${WARM_POOL_REPLICAS}}}" >/dev/null
@@ -2671,8 +2728,10 @@ cmd_reset() {
         if prompt_confirm "Reset PostgreSQL databases (ao_control, hatchet, org_context) and OpenBao vault in kind?"; then
           want_db=1
         fi
-        if prompt_confirm "Reset fake-llm and fake-git fixture state?"; then
-          want_fixtures=1
+        if kube -n ao-dev get deployment fake-llm >/dev/null 2>&1 || kube -n ao-dev get deployment fake-git >/dev/null 2>&1; then
+          if prompt_confirm "Reset fake-llm and fake-git E2E fixture state?"; then
+            want_fixtures=1
+          fi
         fi
       else
         log "kind cluster '$CLUSTER_NAME' is not running; skipping cluster DB/fixture reset prompts"
@@ -2779,12 +2838,19 @@ cmd_status() {
   kube get pods -n agent-sandbox-system -o wide
   kube get pods -n agent-sandboxes -o wide
 
+  local has_fixtures=0
+  if kube -n ao-dev get deployment fake-llm >/dev/null 2>&1 || kube -n ao-dev get deployment fake-git >/dev/null 2>&1; then
+    has_fixtures=1
+  fi
+
   printf '\n=== Local URLs (127.0.0.1 extraPortMappings) ===\n'
   printf '  AO Workbench & API : http://ao.localhost:8793\n'
   printf '  Dex OIDC Provider  : http://dex.localhost:5556/dex\n'
   printf '  Hatchet Dashboard  : http://hatchet.localhost:8088\n'
-  printf '  fake-llm Admin     : http://fake-llm.localhost:8090/__admin/requests\n'
-  printf '  fake-git Repos/PRs : http://fake-git.localhost:8091\n'
+  if ((has_fixtures == 1)); then
+    printf '  fake-llm Admin     : http://fake-llm.localhost:8090/__admin/requests\n'
+    printf '  fake-git Repos/PRs : http://fake-git.localhost:8091\n'
+  fi
   printf '  org-context MCP    : http://org-context.localhost:8092/mcp/org-context\n'
 
   local active_org onboarded_email
@@ -2818,7 +2884,11 @@ cmd_status() {
   printf '  ao provider setup\n'
 
   printf '\n=== Non-RFC-6761 DNS Fallback (/etc/hosts) ===\n'
-  printf '  127.0.0.1 ao.localhost dex.localhost hatchet.localhost fake-llm.localhost fake-git.localhost org-context.localhost\n\n'
+  if ((has_fixtures == 1)); then
+    printf '  127.0.0.1 ao.localhost dex.localhost hatchet.localhost fake-llm.localhost fake-git.localhost org-context.localhost\n\n'
+  else
+    printf '  127.0.0.1 ao.localhost dex.localhost hatchet.localhost org-context.localhost\n\n'
+  fi
 }
 
 cmd_logs() {
@@ -2862,6 +2932,22 @@ cmd_e2e() {
     build_ao_cli
   fi
 
+  _E2E_TEMP_FIXTURES=0
+  if ! kube -n ao-dev get deployment fake-llm >/dev/null 2>&1 || ! kube -n ao-dev get deployment fake-git >/dev/null 2>&1; then
+    log "Enabling temporary E2E test fixtures overlay (fake-llm, fake-git) for make e2e"
+    _E2E_TEMP_FIXTURES=1
+    AO_DEV_E2E_FIXTURES=1
+    if [[ "$SKIP_BUILD" != "1" ]]; then
+      local img
+      for img in "${FIXTURE_IMAGES[@]}"; do
+        build_image "$img"
+        load_image "$img"
+      done
+    fi
+    apply_kustomize_stack
+    wait_for_stack
+  fi
+
   seed_e2e_tenants
 
   _E2E_WORKDIR="$(mktemp -d)"
@@ -2877,6 +2963,12 @@ cmd_e2e() {
     fi
     if [[ -n "${_E2E_WORKDIR:-}" ]]; then
       rm -rf "$_E2E_WORKDIR"
+    fi
+    if [[ "${_E2E_TEMP_FIXTURES:-0}" == "1" ]]; then
+      log "Removing temporary E2E test fixtures and restoring clean local dev stack"
+      AO_DEV_E2E_FIXTURES=0
+      apply_kustomize_stack >/dev/null 2>&1 || true
+      wait_for_stack >/dev/null 2>&1 || true
     fi
   }
   trap cleanup_e2e EXIT
