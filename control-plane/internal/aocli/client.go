@@ -568,6 +568,10 @@ func (c *ControlPlaneClient) ListModels(ctx context.Context, profile string) (ma
 	return c.doJSON(ctx, http.MethodGet, "/api/v1/models", q, nil)
 }
 
+func (c *ControlPlaneClient) ListSupportedProviders(ctx context.Context) (map[string]any, error) {
+	return c.doJSON(ctx, http.MethodGet, "/api/v1/providers/supported", nil, nil)
+}
+
 // Per-User Provider Custody (OpenBao via acp-gateway)
 
 func (c *ControlPlaneClient) ListAuthProviders(ctx context.Context, includeRevoked bool) (map[string]any, error) {
@@ -586,6 +590,19 @@ func (c *ControlPlaneClient) ConnectAuthProvider(
 	optInAutonomous bool,
 	scopes []string,
 ) (map[string]any, error) {
+	return c.ConnectAuthProviderWithFiles(ctx, provider, credential, account, optInAutonomous, scopes, nil, nil)
+}
+
+func (c *ControlPlaneClient) ConnectAuthProviderWithFiles(
+	ctx context.Context,
+	provider string,
+	credential string,
+	account string,
+	optInAutonomous bool,
+	scopes []string,
+	files map[string]string,
+	env map[string]string,
+) (map[string]any, error) {
 	if scopes == nil {
 		scopes = []string{}
 	}
@@ -595,8 +612,14 @@ func (c *ControlPlaneClient) ConnectAuthProvider(
 		"opt_in_autonomous": optInAutonomous,
 		"scopes":            scopes,
 	}
-	if credential != "" {
+	if strings.TrimSpace(credential) != "" {
 		payload["credential"] = credential
+	}
+	if len(files) > 0 {
+		payload["files"] = files
+	}
+	if len(env) > 0 {
+		payload["env"] = env
 	}
 	return c.doJSON(ctx, http.MethodPost, "/api/v1/auth/connect", nil, payload)
 }
@@ -703,6 +726,12 @@ func catalogResourceEndpoints(resource string) (catalogResourceSpec, bool) {
 		return catalogResourceSpec{
 			basePath:     "/api/v1/metering/quotas",
 			createMethod: http.MethodPut,
+		}, true
+	case "provider-routes", "provider-route", "routes":
+		return catalogResourceSpec{
+			basePath:     "/api/v1/catalog/provider-routes",
+			createMethod: http.MethodPost,
+			supportsDel:  true,
 		}, true
 	default:
 		return catalogResourceSpec{}, false

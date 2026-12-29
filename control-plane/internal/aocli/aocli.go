@@ -40,7 +40,8 @@ Commands:
   goal             manage operator goals (list, add, pause, resume, reprioritize)
   workstream       manage durable workstreams (list, get, create, cancel)
   budget-override  grant additional USD/token budget or reset runaway lock
-  catalog          manage tenant catalog resources (flows, workclasses, projects, repos, quotas)
+  catalog          manage tenant catalog resources (flows, workclasses, projects, repos, quotas, provider-routes)
+  provider         list and onboard implemented LLM/ACP providers (list, setup)
   tenant           manage tenants and user RBAC memberships (list, create, members)
   onboard          inspect readiness or declaratively bootstrap a tenant (status, bootstrap)
   inbox            show unified ranked human-attention & backlog inbox
@@ -136,6 +137,8 @@ func Run(ctx context.Context, argv []string, opts Options) int {
 		return runBudgetOverrideCmd(ctx, cmdArgs, g, opts)
 	case "catalog":
 		return runCatalogCmd(ctx, cmdArgs, g, opts)
+	case "provider", "providers":
+		return runProviderCmd(ctx, cmdArgs, g, opts)
 	case "tenant", "tenants":
 		return runTenantCmd(ctx, cmdArgs, g, opts)
 	case "onboard", "onboarding":
