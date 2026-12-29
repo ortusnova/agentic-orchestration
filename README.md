@@ -32,12 +32,11 @@ make dev-up
 On first interactive run, `make dev-up` runs a short onboarding wizard that:
 - detects installed local harnesses (pre-checking `pi`) and installs their AO
   integration,
-- writes `~/.config/ao/config.yml` (`http://ao.localhost:8793`, your
-  company/organization, and default mode `ao` or `direct`),
+- onboards your company/organization and first admin user (email, username, and
+  bcrypt-hashed password for local Dex OIDC), writing `~/.config/ao/config.yml`,
 - links `ao` into your `$PATH`, boots the stack, signs you in with `ao login`
-  (default Dex persona: `approver@example.local` / `dev-password`; Web UI at
-  `http://ao.localhost:8793`), and launches `ao provider setup` + `ao doctor` +
-  `ao session models`.
+  (Web UI at `http://ao.localhost:8793`), and launches `ao provider setup` +
+  `ao doctor` + `ao session models`.
 
 Subsequent `make dev-up` runs skip the wizard and bring up the `kind` stack
 directly. Re-run setup anytime with `make dev-setup` (or pass
