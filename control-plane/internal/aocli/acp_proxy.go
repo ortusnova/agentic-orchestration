@@ -254,11 +254,15 @@ func parseJSONObject(line string) (map[string]any, bool) {
 }
 
 // newACPProxyLocalWorkspaceTransformerWithForge returns a TransformClientFrame
-// hook that transparently packs and CAS-syncs a local Host-RO workspace
-// snapshot whenever any ACP harness sends `session/new` targeting a local
-// directory (via `cwd` or `local://<path>`), rewriting it to `scratch://<slug>`
-// + `seedCheckpointRef` and attaching any opted-in forge_repos.
+// hook with default workspace auto-tier options and explicit forge settings.
 func newACPProxyLocalWorkspaceTransformerWithForge(client *ControlPlaneClient, forgeAccess string, explicitRepos []ForgeRepoSpec) func(ctx context.Context, line string) (string, error) {
+	return newACPProxyLocalWorkspaceTransformerWithOptions(client, forgeAccess, explicitRepos, ResolvedWorkspaceConfig{
+		Tier:          "auto",
+		Tier1GitDepth: DefaultTier1GitDepth,
+	})
+}
+
+func newACPProxyLocalWorkspaceTransformerWithOptions(client *ControlPlaneClient, forgeAccess string, explicitRepos []ForgeRepoSpec, wsCfg ResolvedWorkspaceConfig) func(ctx context.Context, line string) (string, error) {
 	return func(ctx context.Context, line string) (string, error) {
 		frame, ok := parseJSONObject(line)
 		if !ok {
@@ -309,12 +313,11 @@ func newACPProxyLocalWorkspaceTransformerWithForge(client *ControlPlaneClient, f
 			}
 		}
 
-		synced, err := client.SyncLocalWorkspaceSnapshotWithOrigin(ctx, localDir, originRepo)
+		resolved, err := ResolveLocalWorkspaceForSession(ctx, client, localDir, originRepo, wsCfg)
 		if err != nil {
-			return "", fmt.Errorf("local workspace snapshot sync failed: %w", err)
+			return "", fmt.Errorf("local workspace sync failed: %w", err)
 		}
-		params["workspaceUri"] = synced.WorkspaceURI
-		params["seedCheckpointRef"] = synced.SnapshotRef
+		params["workspaceUri"] = resolved.WorkspaceURI
 		if len(forgeRepos) > 0 {
 			params["forgeRepos"] = forgeRepos
 		}
@@ -322,11 +325,24 @@ func newACPProxyLocalWorkspaceTransformerWithForge(client *ControlPlaneClient, f
 		if meta == nil {
 			meta = map[string]any{}
 		}
-		meta["local_workspace_path"] = synced.RootDir
-		meta["workspace_tier"] = "remote-snapshot"
-		meta["workspace_file_count"] = synced.FileCount
-		meta["workspace_compressed_bytes"] = synced.CompressedBytes
-		meta["workspace_snapshot_cached"] = synced.Cached
+		meta["local_workspace_path"] = resolved.RootDir
+		meta["workspace_tier"] = resolved.Tier
+		if resolved.Tier == "local-cow" {
+			params["localCowHost"] = resolved.LocalCoWHost
+			params["nested"] = true
+			prof := strings.TrimSpace(stringField(params, "profile", ""))
+			if prof == "" || prof == "standard" {
+				params["profile"] = "nested"
+			}
+			if resolved.Tier2WorkerID != "" {
+				meta["tier2_worker_id"] = resolved.Tier2WorkerID
+			}
+		} else {
+			params["seedCheckpointRef"] = resolved.SnapshotRef
+			meta["workspace_file_count"] = resolved.FileCount
+			meta["workspace_compressed_bytes"] = resolved.CompressedBytes
+			meta["workspace_snapshot_cached"] = resolved.Cached
+		}
 		params["metadata"] = meta
 		frame["params"] = params
 		out, err := json.Marshal(frame)
