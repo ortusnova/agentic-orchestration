@@ -21,6 +21,7 @@ data:
 
     CREATE DATABASE ao_control OWNER ao_app;
     CREATE DATABASE hatchet;
+    CREATE DATABASE dex;
     CREATE DATABASE org_context OWNER orgctx_app;
 
     REVOKE ALL ON DATABASE ao_control FROM PUBLIC;
