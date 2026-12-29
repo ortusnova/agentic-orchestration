@@ -30,6 +30,17 @@ func TestProbeInteractiveProviderFallback_WireProtocolEndToEnd(t *testing.T) {
 		}
 		switch r.URL.Path {
 		case "/api/v1/tokens/mint":
+			var mintReq map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&mintReq); err != nil {
+				http.Error(w, "bad json", http.StatusBadRequest)
+				return
+			}
+			if tid, _ := mintReq["tenant_id"].(string); strings.TrimSpace(tid) == "" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"invalid_request","message":"tokens: invalid request: tenant_id is required"}`))
+				return
+			}
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{"token": "sess-mint-tok"})
 		case "/api/v1/tokens/revoke":
