@@ -372,7 +372,28 @@ func sandboxEgressChatURL(base string) string {
 	}
 }
 
-func sandboxWorkspaceTools() []map[string]any {
+func sandboxSystemPrompt(forgeEnabled bool) string {
+	var b strings.Builder
+	b.WriteString("You are running inside an isolated AO sandbox workspace (/workspace). ")
+	b.WriteString("File edits happen inside this sandbox and do not modify the user's host workspace until they apply changes (e.g. `ao session diff` / `ao session apply`).\n")
+	if forgeEnabled {
+		b.WriteString("Zero-credential GitHub egress is enabled for this session via `ao-egress` -> `nono`:\n")
+		b.WriteString("- No real GitHub credentials exist inside this sandbox. `$GH_TOKEN` is an intentional placeholder (`ao-egress-injected`); do not treat it as an error or run `gh auth status`.\n")
+		b.WriteString("- `git fetch`, `git ls-remote`, and `git push` against `origin` authenticate automatically through the egress proxy (subject to the session's read/write repository policy).\n")
+		b.WriteString("- For GitHub PRs, issues, comments, and checks, use REST paths under `/repos/<owner>/<repo>/...` via `gh api repos/<owner>/<repo>/...` (or `curl https://api.github.com/repos/<owner>/<repo>/...`).\n")
+		b.WriteString("- Do NOT use high-level `gh` subcommands that call `/graphql` or `/user` (`gh pr create`, `gh issue create`, `gh pr list`, `gh auth status`): `ao-egress` intentionally blocks `/graphql` and non-repo endpoints to enforce strict per-repository isolation. Example PR creation: `gh api repos/<owner>/<repo>/pulls -f title=\"...\" -f head=\"<branch>\" -f base=\"main\" -f body=\"...\"`.\n")
+	} else {
+		b.WriteString("Outbound GitHub/internet egress is disabled by policy for this session (zero-credential offline sandbox). ")
+		b.WriteString("Local file, git, build, and test commands work inside `/workspace`. If the user wants sandbox-initiated `git fetch`/`git push`/GitHub API access, tell them to enable `forge_access: read` or `write` in `~/.config/ao/config.yml` or pass `--forge-access read|write`.\n")
+	}
+	return b.String()
+}
+
+func sandboxWorkspaceTools(forgeEnabled bool) []map[string]any {
+	bashDesc := "Execute a shell command inside the isolated sandbox workspace (for git, tests, builds, etc.)."
+	if forgeEnabled {
+		bashDesc += " Git fetch/push authenticate via the zero-credential egress proxy; for GitHub PRs/issues use REST via `gh api repos/<owner>/<repo>/...` (not GraphQL subcommands like `gh pr create` or `gh auth status`)."
+	}
 	return []map[string]any{
 		{
 			"type": "function",
@@ -439,7 +460,7 @@ func sandboxWorkspaceTools() []map[string]any {
 			"type": "function",
 			"function": map[string]any{
 				"name":        "bash",
-				"description": "Execute a shell command inside the isolated sandbox workspace (for git, tests, builds, etc.).",
+				"description": bashDesc,
 				"parameters": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
@@ -478,13 +499,21 @@ func runSandboxLLMTurn(
 	writeMsg func(any) error,
 ) (map[string]any, []sandboxChatMessage, error) {
 	endpoint := sandboxEgressChatURL(egressURL)
-	tools := sandboxWorkspaceTools()
+	forgeEnabled := strings.TrimSpace(os.Getenv("AO_FORGE_PROXY_URL")) != ""
+	tools := sandboxWorkspaceTools(forgeEnabled)
+	sysMsg := sandboxChatMessage{
+		Role:    "system",
+		Content: sandboxSystemPrompt(forgeEnabled),
+	}
 	var totalIn, totalOut int64
 
 	for step := range maxSandboxToolIterations {
+		outbound := make([]sandboxChatMessage, 0, 1+len(history))
+		outbound = append(outbound, sysMsg)
+		outbound = append(outbound, history...)
 		payload := map[string]any{
 			"model":    model,
-			"messages": history,
+			"messages": outbound,
 			"tools":    tools,
 			"stream":   false,
 		}
