@@ -372,3 +372,16 @@ func TestExecuteSandboxWorkspaceToolsEditGrepBash(t *testing.T) {
 		t.Fatalf("unexpected non-zero bash output: %q", failOut)
 	}
 }
+
+func TestSandboxSystemPromptReflectsForgeEgressMode(t *testing.T) {
+	t.Parallel()
+
+	enabled := sandboxSystemPrompt(true)
+	if !strings.Contains(enabled, "gh api repos/<owner>/<repo>/...") || !strings.Contains(enabled, "/graphql") {
+		t.Fatalf("forge-enabled system prompt missing REST/GraphQL guidance: %q", enabled)
+	}
+	disabled := sandboxSystemPrompt(false)
+	if !strings.Contains(disabled, "forge_access") || strings.Contains(disabled, "Zero-credential GitHub egress is enabled") {
+		t.Fatalf("forge-disabled system prompt unexpected: %q", disabled)
+	}
+}
