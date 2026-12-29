@@ -580,29 +580,67 @@ export default function (pi: ExtensionAPI) {
         try {
           stream.push({ type: "start", partial });
           const promptText = extractLatestUserPrompt(context);
+          let thinkingIdx = -1;
+          let thinkingEnded = false;
           let textIdx = -1;
+          let streamedAnyThinking = false;
           let streamedAnyText = false;
 
-          const res = await bridge.prompt(lastCwd, model.id, promptText, options?.signal, (upd) => {
-            const { text } = extractUpdateDelta(upd);
-            if (!text) return;
+          const closeThinkingIfOpen = () => {
+            if (thinkingIdx >= 0 && !thinkingEnded) {
+              thinkingEnded = true;
+              stream.push({
+                type: "thinking_end",
+                contentIndex: thinkingIdx,
+                content: partial.content[thinkingIdx].thinking,
+                partial,
+              });
+            }
+          };
+
+          const emitThinkingDelta = (chunk: string) => {
+            if (!chunk) return;
+            streamedAnyThinking = true;
+            if (thinkingIdx < 0) {
+              thinkingIdx = partial.content.length;
+              partial.content.push({ type: "thinking", thinking: "" });
+              stream.push({ type: "thinking_start", contentIndex: thinkingIdx, partial });
+            }
+            partial.content[thinkingIdx].thinking += chunk;
+            stream.push({ type: "thinking_delta", contentIndex: thinkingIdx, delta: chunk, partial });
+          };
+
+          const emitTextDelta = (chunk: string) => {
+            if (!chunk) return;
+            closeThinkingIfOpen();
             streamedAnyText = true;
             if (textIdx < 0) {
               textIdx = partial.content.length;
               partial.content.push({ type: "text", text: "" });
               stream.push({ type: "text_start", contentIndex: textIdx, partial });
             }
-            partial.content[textIdx].text += text;
-            stream.push({ type: "text_delta", contentIndex: textIdx, delta: text, partial });
+            partial.content[textIdx].text += chunk;
+            stream.push({ type: "text_delta", contentIndex: textIdx, delta: chunk, partial });
+          };
+
+          const res = await bridge.prompt(lastCwd, model.id, promptText, options?.signal, (upd) => {
+            const { text, thinking } = extractUpdateDelta(upd);
+            if (thinking) emitThinkingDelta(thinking);
+            if (text) emitTextDelta(text);
           });
+
+          if (!streamedAnyThinking) {
+            const fallbackThinking = String(res?.thinking || res?.reasoning || "").trim();
+            if (fallbackThinking) {
+              emitThinkingDelta(fallbackThinking);
+            }
+          }
+          closeThinkingIfOpen();
 
           if (!streamedAnyText) {
             const fallbackReply = String(res?.reply || res?.text || res?.output || "").trim();
             if (fallbackReply) {
-              textIdx = partial.content.length;
-              partial.content.push({ type: "text", text: fallbackReply });
-              stream.push({ type: "text_start", contentIndex: textIdx, partial });
-              stream.push({ type: "text_delta", contentIndex: textIdx, delta: fallbackReply, partial });
+              emitTextDelta(fallbackReply);
             }
           }
           if (textIdx >= 0) {
