@@ -327,6 +327,7 @@ func (s *ACPBrokerStarter) Start(ctx context.Context, spec BrokerSpec) (BrokerHa
 		argv = append(argv, "-public-url", brokerURL)
 	case podIP != "":
 		brokerURL = "http://" + net.JoinHostPort(podIP, listenPort)
+		argv = append(argv, "-public-url", brokerURL)
 	default:
 		brokerURL = "http://" + listenAddr
 	}
@@ -434,7 +435,7 @@ func (s *ACPBrokerStarter) Start(ctx context.Context, spec BrokerSpec) (BrokerHa
 
 	if podIP != "" && s.cfg.ReadyProbe != nil {
 		targetAddr := net.JoinHostPort(podIP, listenPort)
-		if err := waitForBrokerReady(ctx, targetAddr, 5*time.Second, done, s.cfg.ReadyProbe); err != nil {
+		if probeErr := waitForBrokerReady(ctx, targetAddr, 5*time.Second, done, s.cfg.ReadyProbe); probeErr != nil {
 			cancel()
 			<-done
 			exitMu.Lock()
@@ -443,10 +444,10 @@ func (s *ACPBrokerStarter) Start(ctx context.Context, spec BrokerSpec) (BrokerHa
 			if msg != "" {
 				return BrokerHandle{}, fmt.Errorf("interactive: acp-broker failed to start (exit=%d): %s", code, msg)
 			}
-			if errVal != nil {
+			if errVal != nil && !errors.Is(errVal, context.Canceled) {
 				return BrokerHandle{}, fmt.Errorf("interactive: acp-broker failed to start: %w", errVal)
 			}
-			return BrokerHandle{}, fmt.Errorf("interactive: acp-broker at %s did not become ready: %w", brokerURL, err)
+			return BrokerHandle{}, fmt.Errorf("interactive: acp-broker at %s did not become ready: %w", brokerURL, probeErr)
 		}
 	}
 
