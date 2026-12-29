@@ -91,7 +91,7 @@ spec:
             - -control-token-file=/run/secrets/ao/control-token
             - -nono=nono.ao-dev.svc:7690
             - -nono-pass-file=/run/secrets/ao/nono-pass
-            - -forge-nono=/usr/bin/nono
+            - -forge-nono=/usr/local/bin/nono
             - -forge-ca-cert=/run/secrets/dev-ca/ca.crt
             - -forge-ca-key=/run/secrets/dev-ca/ca.key
             - -forge-dir=/tmp/forge-tokens
