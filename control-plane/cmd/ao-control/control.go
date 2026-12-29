@@ -326,6 +326,10 @@ func buildControlRuntime(
 		cleanupOnErr()
 		return nil, fmt.Errorf("hatchet lease client: %w", err)
 	}
+	var workerLister apihttp.WorkspaceWorkerLister
+	if wl, ok := hatchetLease.(apihttp.WorkspaceWorkerLister); ok {
+		workerLister = wl
+	}
 	liveInteractive := strings.TrimSpace(cfg.HatchetURL) != "" ||
 		strings.TrimSpace(cfg.SplitEgressURL) != "" ||
 		strings.TrimSpace(cfg.SplitACPURL) != "" ||
@@ -441,6 +445,7 @@ func buildControlRuntime(
 		remoteTasks:          remoteTasks,
 		sessMgr:              sessMgr,
 		snapshotStore:        snapshotStore,
+		workerLister:         workerLister,
 		bundlesHandler:       bundlesHandler,
 		ciPoller:             ciPoller,
 		dispHandler:          dispHandler,
