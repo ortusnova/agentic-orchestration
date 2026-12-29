@@ -96,6 +96,27 @@ func DeriveACPWSURL(rawURL string) (string, error) {
 	return cleaned, nil
 }
 
+// DeriveSessionPTYWSURL builds the ws(s)://.../api/v1/sessions/{id}/pty URL.
+func DeriveSessionPTYWSURL(rawBaseURL, sessionID string, q url.Values) (string, error) {
+	cleaned := strings.TrimRight(strings.TrimSpace(rawBaseURL), "/")
+	switch {
+	case strings.HasPrefix(cleaned, "http://"):
+		cleaned = "ws://" + strings.TrimPrefix(cleaned, "http://")
+	case strings.HasPrefix(cleaned, "https://"):
+		cleaned = "wss://" + strings.TrimPrefix(cleaned, "https://")
+	}
+	if !strings.HasPrefix(cleaned, "ws://") && !strings.HasPrefix(cleaned, "wss://") {
+		return "", fmt.Errorf("invalid control-plane URL %q", rawBaseURL)
+	}
+	u, err := url.Parse(cleaned)
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("invalid control-plane URL %q", rawBaseURL)
+	}
+	u.Path = strings.TrimRight(u.Path, "/") + "/api/v1/sessions/" + url.PathEscape(sessionID) + "/pty"
+	u.RawQuery = q.Encode()
+	return u.String(), nil
+}
+
 // DialWS opens an RFC 6455 WebSocket client connection to rawURL.
 func DialWS(ctx context.Context, rawURL string, cfg WSConfig) (*WSConn, error) {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
@@ -260,6 +281,11 @@ func (c *WSConn) SendText(text string) error {
 	return c.writeFrame(wsOpText, []byte(text))
 }
 
+// SendBinary writes a single masked RFC 6455 binary frame.
+func (c *WSConn) SendBinary(data []byte) error {
+	return c.writeFrame(wsOpBinary, data)
+}
+
 func (c *WSConn) writeFrame(opcode byte, payload []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
@@ -314,16 +340,27 @@ func (c *WSConn) writeFrame(opcode byte, payload []byte) error {
 // RecvText reads the next complete text or binary WebSocket message,
 // transparently answering Ping frames with Pong and returning io.EOF on Close.
 func (c *WSConn) RecvText() (string, error) {
+	_, data, err := c.RecvFrame()
+	if err != nil {
+		return "", err
+	}
+	return string(data), nil
+}
+
+// RecvFrame reads the next complete text or binary WebSocket message, returning
+// its opcode (wsOpText or wsOpBinary) and payload bytes.
+func (c *WSConn) RecvFrame() (byte, []byte, error) {
 	c.readMu.Lock()
 	defer c.readMu.Unlock()
 
 	var fragments []byte
+	var msgOp byte
 	inMessage := false
 
 	for {
 		var head [2]byte
 		if _, err := io.ReadFull(c.br, head[:]); err != nil {
-			return "", err
+			return 0, nil, err
 		}
 		fin := (head[0] & 0x80) != 0
 		opcode := head[0] & 0x0F
@@ -334,35 +371,35 @@ func (c *WSConn) RecvText() (string, error) {
 		case 126:
 			var ext [2]byte
 			if _, err := io.ReadFull(c.br, ext[:]); err != nil {
-				return "", err
+				return 0, nil, err
 			}
 			payloadLen = uint64(binary.BigEndian.Uint16(ext[:]))
 		case 127:
 			var ext [8]byte
 			if _, err := io.ReadFull(c.br, ext[:]); err != nil {
-				return "", err
+				return 0, nil, err
 			}
 			payloadLen = binary.BigEndian.Uint64(ext[:])
 		}
 
 		if opcode >= 0x8 && payloadLen > wsMaxControlPayload {
-			return "", errors.New("websocket control frame exceeds 125 bytes")
+			return 0, nil, errors.New("websocket control frame exceeds 125 bytes")
 		}
 		if payloadLen > uint64(c.readLimit) || int64(len(fragments))+int64(payloadLen) > c.readLimit { // #nosec G115 -- bounded by positive c.readLimit
-			return "", errors.New("websocket message exceeds read limit")
+			return 0, nil, errors.New("websocket message exceeds read limit")
 		}
 
 		var maskKey [4]byte
 		if masked {
 			if _, err := io.ReadFull(c.br, maskKey[:]); err != nil {
-				return "", err
+				return 0, nil, err
 			}
 		}
 
 		data := make([]byte, payloadLen)
 		if payloadLen > 0 {
 			if _, err := io.ReadFull(c.br, data); err != nil {
-				return "", err
+				return 0, nil, err
 			}
 			if masked {
 				for i := range data {
@@ -374,33 +411,34 @@ func (c *WSConn) RecvText() (string, error) {
 		switch opcode {
 		case wsOpClose:
 			_ = c.Close()
-			return "", io.EOF
+			return 0, nil, io.EOF
 		case wsOpPing:
 			if err := c.writeFrame(wsOpPong, data); err != nil {
-				return "", err
+				return 0, nil, err
 			}
 			continue
 		case wsOpPong:
 			continue
 		case wsOpText, wsOpBinary:
 			if inMessage {
-				return "", errors.New("unexpected new data frame before continuation finished")
+				return 0, nil, errors.New("unexpected new data frame before continuation finished")
 			}
+			msgOp = opcode
 			fragments = append(fragments, data...)
 			if fin {
-				return string(fragments), nil
+				return msgOp, fragments, nil
 			}
 			inMessage = true
 		case wsOpContinuation:
 			if !inMessage {
-				return "", errors.New("unexpected continuation frame")
+				return 0, nil, errors.New("unexpected continuation frame")
 			}
 			fragments = append(fragments, data...)
 			if fin {
-				return string(fragments), nil
+				return msgOp, fragments, nil
 			}
 		default:
-			return "", fmt.Errorf("unsupported websocket opcode 0x%x", opcode)
+			return 0, nil, fmt.Errorf("unsupported websocket opcode 0x%x", opcode)
 		}
 	}
 }
