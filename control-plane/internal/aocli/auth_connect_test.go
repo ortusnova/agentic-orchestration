@@ -40,7 +40,7 @@ func TestAuthConnectResolvesFromConfigFileEnvAndPrompt(t *testing.T) {
 		t.Fatal(err)
 	}
 	cfgPath := filepath.Join(dir, "config.yml")
-	cfgYAML := "control_plane_url: " + srv.URL + "\nauth_providers:\n  github:\n    credential_file: " + tokPath + "\n    account: brian\n"
+	cfgYAML := "control_plane_url: " + srv.URL + "\nauth_providers:\n  github:\n    credential_file: " + tokPath + "\n    account: alice\n"
 	if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -54,7 +54,7 @@ func TestAuthConnectResolvesFromConfigFileEnvAndPrompt(t *testing.T) {
 	if rc != ExitOK {
 		t.Fatalf("auth connect via config.yml failed rc=%d stderr=%s", rc, stderr.String())
 	}
-	if len(gotBodies) != 1 || gotBodies[0]["credential"] != "ghp_from_config_file" || gotBodies[0]["account"] != "brian" {
+	if len(gotBodies) != 1 || gotBodies[0]["credential"] != "ghp_from_config_file" || gotBodies[0]["account"] != "alice" {
 		t.Fatalf("unexpected connect body from config.yml: %+v", gotBodies)
 	}
 
