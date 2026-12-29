@@ -482,11 +482,13 @@ func (c *ControlPlaneClient) StreamWorkstreamEvents(
 type CreateSessionRequest struct {
 	Profile            string           `json:"profile"`
 	WorkspaceURI       string           `json:"workspace_uri,omitempty"`
+	SeedCheckpointRef  string           `json:"seed_checkpoint_ref,omitempty"`
 	Bindings           []map[string]any `json:"bindings,omitempty"`
 	Model              string           `json:"model,omitempty"`
 	Nested             *bool            `json:"nested,omitempty"`
 	IdleTimeoutSeconds *int             `json:"idle_timeout_seconds,omitempty"`
 	RequestedScopes    []string         `json:"requested_scopes,omitempty"`
+	Metadata           map[string]any   `json:"metadata,omitempty"`
 }
 
 func (c *ControlPlaneClient) CreateSession(ctx context.Context, req CreateSessionRequest) (map[string]any, error) {

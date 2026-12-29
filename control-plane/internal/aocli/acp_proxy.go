@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -21,6 +22,12 @@ type ACPProxyOptions struct {
 	DrainTimeout time.Duration
 	Stdin        io.Reader
 	Stdout       io.Writer
+	// TransformClientFrame optionally rewrites an outgoing client JSON-RPC
+	// frame before it is sent over WebSocket (for example, auto-packing and
+	// uploading a local Host-RO workspace snapshot on session/new). Returning
+	// an error fails closed by sending a JSON-RPC error response for that frame
+	// ID back to Stdout instead of forwarding it upstream.
+	TransformClientFrame func(ctx context.Context, line string) (string, error)
 }
 
 // RunACPProxy runs the bidirectional stdio NDJSON <-> WebSocket /api/v1/acp
@@ -42,9 +49,16 @@ func RunACPProxy(ctx context.Context, opts ACPProxyOptions) error {
 
 	var (
 		mu         sync.Mutex
+		stdoutMu   sync.Mutex
 		pendingIDs = map[string]struct{}{}
 		stdinEOF   bool
 	)
+	writeStdoutLine := func(s string) error {
+		stdoutMu.Lock()
+		defer stdoutMu.Unlock()
+		_, werr := io.WriteString(opts.Stdout, s+"\n")
+		return werr
+	}
 	allDrained := make(chan struct{})
 	var drainOnce sync.Once
 	markDrained := func() {
@@ -67,7 +81,7 @@ func RunACPProxy(ctx context.Context, opts ACPProxyOptions) error {
 				return
 			}
 			cleaned := strings.TrimRight(msg, "\r\n")
-			if _, werr := io.WriteString(opts.Stdout, cleaned+"\n"); werr != nil {
+			if werr := writeStdoutLine(cleaned); werr != nil {
 				wsDone <- werr
 				return
 			}
@@ -102,7 +116,37 @@ func RunACPProxy(ctx context.Context, opts ACPProxyOptions) error {
 				text := strings.TrimSpace(line)
 				if text != "" {
 					var parsed map[string]any
-					if json.Unmarshal([]byte(text), &parsed) == nil {
+					parsedOK := json.Unmarshal([]byte(text), &parsed) == nil
+					if opts.TransformClientFrame != nil {
+						transformed, terr := opts.TransformClientFrame(ctx, text)
+						if terr != nil {
+							if parsedOK {
+								if idVal, hasID := parsed["id"]; hasID && idVal != nil {
+									errFrame, merr := json.Marshal(map[string]any{
+										"jsonrpc": "2.0",
+										"id":      idVal,
+										"error": map[string]any{
+											"code":    -32000,
+											"message": Redact(terr.Error(), opts.Secrets...),
+										},
+									})
+									if merr == nil {
+										if werr := writeStdoutLine(string(errFrame)); werr != nil {
+											stdinDone <- werr
+											return
+										}
+									}
+								}
+							}
+							goto checkReadErr
+						}
+						if transformed != "" {
+							text = transformed
+							parsed = nil
+							parsedOK = json.Unmarshal([]byte(text), &parsed) == nil
+						}
+					}
+					if parsedOK {
 						idVal, hasID := parsed["id"]
 						_, hasMethod := parsed["method"]
 						if hasID && idVal != nil && hasMethod {
@@ -119,6 +163,7 @@ func RunACPProxy(ctx context.Context, opts ACPProxyOptions) error {
 					}
 				}
 			}
+		checkReadErr:
 			if err != nil {
 				mu.Lock()
 				stdinEOF = true
@@ -173,4 +218,97 @@ func canonicalJSONKey(v any) string {
 		return ""
 	}
 	return string(b)
+}
+
+func deriveHTTPBaseURL(explicitBase, wsURL string) string {
+	b := strings.TrimRight(strings.TrimSpace(explicitBase), "/")
+	if strings.HasPrefix(b, "http://") || strings.HasPrefix(b, "https://") {
+		return b
+	}
+	u := strings.TrimSpace(wsURL)
+	switch {
+	case strings.HasPrefix(u, "ws://"):
+		u = "http://" + strings.TrimPrefix(u, "ws://")
+	case strings.HasPrefix(u, "wss://"):
+		u = "https://" + strings.TrimPrefix(u, "wss://")
+	default:
+		return ""
+	}
+	if idx := strings.Index(u, "/api/v1/acp"); idx > 0 {
+		u = u[:idx]
+	}
+	return strings.TrimRight(u, "/")
+}
+
+func isRemoteWorkspaceURI(raw string) bool {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	return strings.HasPrefix(s, "git://") || strings.HasPrefix(s, "scratch://") || strings.HasPrefix(s, "files://")
+}
+
+func parseJSONObject(line string) (map[string]any, bool) {
+	var out map[string]any
+	if err := json.Unmarshal([]byte(line), &out); err != nil || out == nil {
+		return nil, false
+	}
+	return out, true
+}
+
+// newACPProxyLocalWorkspaceTransformer returns a TransformClientFrame hook that
+// transparently packs and CAS-syncs a local Host-RO workspace snapshot whenever
+// any ACP harness sends `session/new` targeting a local directory (via `cwd` or
+// `local://<path>`), rewriting it to `scratch://<slug>` + `seedCheckpointRef`.
+func newACPProxyLocalWorkspaceTransformer(client *ControlPlaneClient) func(ctx context.Context, line string) (string, error) {
+	return func(ctx context.Context, line string) (string, error) {
+		frame, ok := parseJSONObject(line)
+		if !ok {
+			return line, nil
+		}
+		method, _ := frame["method"].(string)
+		if method != "session/new" {
+			return line, nil
+		}
+		params, _ := frame["params"].(map[string]any)
+		if params == nil {
+			return line, nil
+		}
+		wsURI := strings.TrimSpace(firstNonEmpty(
+			stringField(params, "workspaceUri", ""),
+			stringField(params, "workspace_uri", ""),
+			stringField(params, "workspace", ""),
+		))
+		if isRemoteWorkspaceURI(wsURI) {
+			return line, nil
+		}
+		var localDir string
+		if after, ok := strings.CutPrefix(wsURI, "local://"); ok {
+			localDir = strings.TrimSpace(after)
+		} else if cwd := strings.TrimSpace(stringField(params, "cwd", "")); cwd != "" && !isRemoteWorkspaceURI(cwd) {
+			localDir = cwd
+		}
+		if localDir == "" {
+			return line, nil
+		}
+		synced, err := client.SyncLocalWorkspaceSnapshot(ctx, localDir)
+		if err != nil {
+			return "", fmt.Errorf("local workspace snapshot sync failed: %w", err)
+		}
+		params["workspaceUri"] = synced.WorkspaceURI
+		params["seedCheckpointRef"] = synced.SnapshotRef
+		meta, _ := params["metadata"].(map[string]any)
+		if meta == nil {
+			meta = map[string]any{}
+		}
+		meta["local_workspace_path"] = synced.RootDir
+		meta["workspace_tier"] = "remote-snapshot"
+		meta["workspace_file_count"] = synced.FileCount
+		meta["workspace_compressed_bytes"] = synced.CompressedBytes
+		meta["workspace_snapshot_cached"] = synced.Cached
+		params["metadata"] = meta
+		frame["params"] = params
+		out, err := json.Marshal(frame)
+		if err != nil {
+			return "", err
+		}
+		return string(out), nil
+	}
 }

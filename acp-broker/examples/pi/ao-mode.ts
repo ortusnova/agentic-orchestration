@@ -466,12 +466,16 @@ class AOACPBridge {
       this.initialized = true;
     }
     if (!this.sessionId) {
-      const workspaceUri = await detectWorkspaceURI(cwd);
-      const res = await this.request("session/new", {
+      const overrideURI = (process.env.AO_WORKSPACE_URI || "").trim();
+      const params: Record<string, any> = {
         profile: "standard",
-        workspaceUri,
+        cwd,
         model: modelId,
-      });
+      };
+      if (overrideURI) {
+        params.workspaceUri = overrideURI;
+      }
+      const res = await this.request("session/new", params);
       const sid = String(res?.sessionId || "").trim();
       if (!sid) {
         throw new Error("AO session/new returned empty sessionId");
