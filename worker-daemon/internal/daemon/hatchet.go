@@ -1747,6 +1747,28 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 			EgressURL:       egressURL,
 			ACPURL:          acpURL,
 			SessionTokenFunc: func(ctx context.Context, spec interactive.BrokerSpec) (string, error) {
+				var forgeGrant *cp.ForgeGrant
+				if len(spec.ForgeRepos) > 0 {
+					repos := make([]cp.ForgeRepoGrant, 0, len(spec.ForgeRepos))
+					for _, fr := range spec.ForgeRepos {
+						repo := strings.TrimSpace(fr.Repository)
+						if repo == "" {
+							continue
+						}
+						write := strings.EqualFold(strings.TrimSpace(fr.Access), "write")
+						if fg := cp.NewForgeRepoGrant(repo, write); fg != nil && len(fg.Repositories) > 0 {
+							if write {
+								fg.Repositories[0].Permissions["issues"] = "write"
+							} else {
+								fg.Repositories[0].Permissions["issues"] = "read"
+							}
+							repos = append(repos, fg.Repositories[0])
+						}
+					}
+					if len(repos) > 0 {
+						forgeGrant = &cp.ForgeGrant{Repositories: repos}
+					}
+				}
 				resp, merr := tokenMinter.Mint(ctx, cp.TokenMintRequest{
 					TenantID:     cmp.Or(strings.TrimSpace(spec.TenantID), defaultTenantID),
 					Job:          "interactive-" + sanitizeMachineSegment(spec.SessionID),
@@ -1759,6 +1781,7 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 					SessionMode:  cmp.Or(strings.TrimSpace(spec.SessionMode), interactive.SessionModeInteractive),
 					AllowedMCP:   []string{"romcp"},
 					TTLSeconds:   900,
+					Forge:        forgeGrant,
 				})
 				if merr != nil {
 					return "", merr

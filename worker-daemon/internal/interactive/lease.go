@@ -81,6 +81,7 @@ type BrokerSpec struct {
 	Workspace    string
 	Model        string
 	ResumedFrom  string
+	ForgeRepos   []ForgeRepoGrant
 }
 
 // BrokerHandle represents a running human-first acp-broker instance.
@@ -488,6 +489,7 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 			Workspace:    primary.LocalDir,
 			Model:        req.Model,
 			ResumedFrom:  req.ResumeCheckpointRef,
+			ForgeRepos:   req.ForgeRepos,
 		})
 		if err != nil {
 			relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
