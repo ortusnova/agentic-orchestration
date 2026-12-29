@@ -188,14 +188,7 @@ spec:
             - -hatchet-url=http://hatchet-api.ao-dev.svc:8080
             - -hatchet-grpc-url=http://hatchet-engine.ao-dev.svc:7070
             - -hatchet-token-file=/run/secrets/hatchet/hatchet-api-token
-            - -forge-kind=github
-            - -forge-url=http://fake-git.ao-dev.svc:8091
-            - -forge-token-file=/run/secrets/ao/forge-token
-            - -forge-sync-interval=15s
             - -spec-store=/var/lib/ao-control/spec-store
-            - -spec-store-repo=http://fake-git.ao-dev.svc:8091/demo/sample-specs.git
-            - -spec-store-branch=main
-            - -plan-sync-interval=15s
             - -bundles-dir=/var/lib/ao-control/bundles
             - -event-intake-enable=true
             - -event-intake-token-file=/run/secrets/ao/event-intake-token
@@ -207,13 +200,6 @@ spec:
             - -k8s-ca-file=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt
             - -k8s-default-namespace=ao-dev
             - -reaper-interval=2s
-            - -ci-rehearsal-enable=true
-            - -ci-rehearsal-repos=demo/sample-app
-            - -ci-rehearsal-interval=60s
-            - -github-app-id=42
-            - -github-app-installation-id=42
-            - -github-app-key-file=/run/secrets/ao/github-app-key
-            - -github-app-base-url=http://fake-git.ao-dev.svc:8091
             - -openbao-addr=http://openbao.ao-dev.svc:8200
             - -openbao-token-file=/run/secrets/ao/openbao-token
             - -allow-http-openbao=true
@@ -241,14 +227,6 @@ spec:
                 secretKeyRef:
                   name: hatchet-client-secret
                   key: hatchet-tenant-id
-            - name: CP_FORGE_KIND
-              value: github
-            - name: CP_FORGE_URL
-              value: http://fake-git.ao-dev.svc:8091
-            - name: CP_FORGE_REPO
-              value: demo/sample-app
-            - name: CP_FORGE_TOKEN_FILE
-              value: /run/secrets/ao/forge-token
             - name: CP_HATCHET_URL
               value: http://hatchet-api.ao-dev.svc:8080
             - name: CP_HATCHET_TOKEN_FILE

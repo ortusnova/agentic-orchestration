@@ -1,6 +1,7 @@
 # Split-role ACP gateway (`ao-control --role=acp`, :7692).
-# Routes multiplexed `pi-http` primary, fault-injected, and fallback providers
-# strictly through `ao-egress` (`/v1/llm`) with zero DB credentials; isolated OpenBao custody vault access.
+# Serves tenant-configured provider routes and personal OpenBao credentials
+# strictly through `ao-egress` (`/v1/llm`) with zero DB credentials.
+# (Static E2E fixture providers live exclusively in deploy/kind/manifests/e2e/.)
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -12,76 +13,8 @@ metadata:
 data:
   acp-gateway.json: |
     {
-      "default_policy": "default",
-      "agents": {
-        "pi-primary": {
-          "provider": "pi-primary",
-          "driver": "pi-http",
-          "adapter": "pi-http",
-          "protocol": "openai-chat",
-          "scope": "org",
-          "billing_mode": "api",
-          "models": ["default", "build", "plan", "review", "local"],
-          "fallback_provider": "pi-fallback",
-          "fallback_model": "fallback"
-        },
-        "pi-fault": {
-          "provider": "pi-fault",
-          "driver": "pi-http",
-          "adapter": "pi-http",
-          "protocol": "openai-chat",
-          "scope": "org",
-          "billing_mode": "api",
-          "models": ["fault-primary"],
-          "fallback_provider": "pi-fallback",
-          "fallback_model": "fallback"
-        },
-        "pi-fallback": {
-          "provider": "pi-fallback",
-          "driver": "pi-http",
-          "adapter": "pi-http",
-          "protocol": "openai-chat",
-          "scope": "org",
-          "billing_mode": "api",
-          "models": ["fallback", "default", "build"]
-        }
-      },
-      "policies": {
-        "default": {
-          "agent": "pi-primary",
-          "model": "default",
-          "fallback_provider": "pi-fallback",
-          "fallback_model": "fallback"
-        },
-        "build": {
-          "agent": "pi-primary",
-          "model": "build",
-          "fallback_provider": "pi-fallback",
-          "fallback_model": "fallback"
-        },
-        "plan": {
-          "agent": "pi-primary",
-          "model": "plan",
-          "fallback_provider": "pi-fallback",
-          "fallback_model": "fallback"
-        },
-        "review": {
-          "agent": "pi-primary",
-          "model": "review",
-          "fallback_provider": "pi-fallback",
-          "fallback_model": "fallback"
-        },
-        "fault-primary": {
-          "agent": "pi-fault",
-          "model": "fault-primary",
-          "fallback_provider": "pi-fallback",
-          "fallback_model": "fallback"
-        },
-        "fallback": {
-          "agent": "pi-fallback",
-          "model": "fallback"
-        }
-      },
+      "agents": {},
+      "policies": {},
       "egress": {
         "llm_gateway_url": "http://ao-egress.ao-dev.svc:7691/v1/llm"
       },

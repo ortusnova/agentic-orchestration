@@ -7,7 +7,6 @@ resources:
   - openbao.yaml
   - dex.yaml
   - hatchet.yaml
-  - fixtures.yaml
   - nono.yaml
   - ao-egress.yaml
   - ao-acp.yaml

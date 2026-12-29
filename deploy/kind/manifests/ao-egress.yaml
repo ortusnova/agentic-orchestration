@@ -12,42 +12,8 @@ metadata:
 data:
   gateway-config.json: |
     {
-      "backends": {
-        "fake-llm": {
-          "base_url": "https://fake-llm.ao-dev.svc:8443/v1",
-          "protocol": "openai-chat",
-          "transport": "nono",
-          "billing_mode": "api",
-          "timeout": "60s"
-        }
-      },
-      "aliases": {
-        "build": [
-          {"backend": "fake-llm", "model": "dev-build"}
-        ],
-        "plan": [
-          {"backend": "fake-llm", "model": "dev-plan"}
-        ],
-        "review": [
-          {"backend": "fake-llm", "model": "dev-review"}
-        ],
-        "default": [
-          {"backend": "fake-llm", "model": "dev-default"}
-        ],
-        "local": [
-          {"backend": "fake-llm", "model": "dev-local"}
-        ],
-        "embed": [
-          {"backend": "fake-llm", "model": "dev-embed"}
-        ],
-        "fault-primary": [
-          {"backend": "fake-llm", "model": "fault-primary"},
-          {"backend": "fake-llm", "model": "dev-fallback"}
-        ],
-        "fallback": [
-          {"backend": "fake-llm", "model": "dev-fallback"}
-        ]
-      }
+      "backends": {},
+      "aliases": {}
     }
 ---
 apiVersion: apps/v1
