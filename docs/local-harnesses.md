@@ -146,8 +146,8 @@ ao launch --mode direct -- claude
   ```
 
 ### Pi (`pi`)
-- **Telemetry:** Install a lightweight Pi extension under `~/.pi/agent/extensions/` hooking turn/tool/session lifecycle events and posting OTLP/HTTP JSON spans/metrics (`agent.harness=pi`) to `${OTEL_EXPORTER_OTLP_ENDPOINT}/v1/{traces,metrics}`.
-- **Mode 3 Sandbox:** See `acp-broker/examples/pi/pi-ao` for running Pi inside AO sandboxes behind `pi-acp`.
+- **AO mode & MCP integration:** Install [acp-broker/examples/pi/ao-mode.ts](../acp-broker/examples/pi/ao-mode.ts) to `~/.pi/agent/extensions/ao-mode.ts` (done automatically by `make dev-up` / `make dev-setup`). It registers `ao mcp-serve`, reads `execution_mode` from `~/.config/ao/config.yml`, and adds `/ao [ao|direct|toggle|refresh|status]` to switch modes live — hiding non-AO providers, populating `/model` strictly from `GET /api/v1/models`, blocking local host tools/`!` bash, and routing turns through `ao acp-proxy` (`WS /api/v1/acp`) while in `ao` mode.
+- **In-sandbox Pi:** See `acp-broker/examples/pi/pi-ao` for running Pi inside AO sandboxes behind `pi-acp`.
 
 ### Antigravity (`agy`)
 - **Telemetry:** `agy` CLI sessions can export normalized turn/token/tool spans via local transcript sync / wrapper posting OTLP/HTTP JSON (`agent.harness=antigravity`) to `http://127.0.0.1:4318/v1/{traces,metrics}`.
