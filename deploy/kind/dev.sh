@@ -769,6 +769,7 @@ write_ao_config_file() {
   cat > "$cfg_path" <<EOF
 control_plane_url: http://ao.localhost:8793
 tenant: ${tenant}
+forge_access: write
 telemetry:
   listen: 127.0.0.1:4318
   execution_mode: ${mode}
