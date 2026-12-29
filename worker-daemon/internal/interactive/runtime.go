@@ -390,7 +390,10 @@ func (s *ACPBrokerStarter) Start(ctx context.Context, spec BrokerSpec) (BrokerHa
 		return BrokerHandle{}, errors.New("interactive: control_plane_url requires a scoped session token source (SessionTokenFunc or BearerToken); refusing to launch acp-broker without AO_SESSION_TOKEN")
 	}
 	if sessionTok != "" {
-		env = append(env, "AO_SESSION_TOKEN="+sessionTok)
+		env = append(env,
+			"AO_SESSION_TOKEN="+sessionTok,
+			"AO_EGRESS_TOKEN="+sessionTok,
+		)
 	}
 
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))

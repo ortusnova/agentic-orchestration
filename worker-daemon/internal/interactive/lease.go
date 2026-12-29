@@ -647,8 +647,14 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 		select {
 		case <-ctx.Done():
 			cctx, ccancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-			ref, syncRes, _ := checkpointAll(cctx)
+			ref, syncRes, cerr := checkpointAll(cctx)
 			ccancel()
+			if cerr != nil {
+				m.log.Warn("interactive lease shutdown checkpoint failed",
+					slog.String("session_id", req.SessionID),
+					slog.String("error", cerr.Error()),
+				)
+			}
 			res := teardown(LeaseStateHibernated, "context cancelled", ref, syncRes)
 			return res, nil
 
