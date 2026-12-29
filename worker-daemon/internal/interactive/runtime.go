@@ -193,6 +193,23 @@ func (l *BackendSandboxLeaser) Machine(id string) (machine.Machine, bool) {
 	return m, ok
 }
 
+// SyncFromGuest pulls modified workspace files from a guest sandbox back into
+// hostDir when the underlying machine backend copies mounts rather than sharing
+// them live (e.g., k8s-sandbox emptyDir mounts).
+func (l *BackendSandboxLeaser) SyncFromGuest(ctx context.Context, handle SandboxHandle, hostDir, guestPath string) error {
+	m, ok := l.Machine(handle.ID)
+	if !ok || m == nil {
+		return nil
+	}
+	syncer, ok := m.(interface {
+		SyncMountFromGuest(ctx context.Context, hostDir, guestPath string) error
+	})
+	if !ok {
+		return nil
+	}
+	return syncer.SyncMountFromGuest(ctx, hostDir, guestPath)
+}
+
 // ACPBrokerConfig configures an ACPBrokerStarter launching acp-broker inside a
 // leased interactive sandbox machine.
 type ACPBrokerConfig struct {
