@@ -645,10 +645,11 @@ wizard_configure_cli_and_providers() {
   printf '\n=== First-Run Local Dev Setup Wizard ===\n' >&2
   printf 'Configure ao CLI defaults and optional LLM providers (press Enter for defaults).\n\n' >&2
 
-  # Step 1: Select local harnesses to configure (0 to many checkboxes)
+  # Step 1: Detect installed local harnesses and offer checkboxes (only pi pre-checked)
   local -a harness_items=()
   local h_name h_label h_flag
   for h_name in pi claude opencode codex agy; do
+    command -v "$h_name" >/dev/null 2>&1 || continue
     case "$h_name" in
       pi)       h_label="Pi (~/.pi/agent/extensions/ao-mode.ts)" ;;
       claude)   h_label="Claude Code (~/.claude.json)" ;;
@@ -657,19 +658,22 @@ wizard_configure_cli_and_providers() {
       agy)      h_label="Antigravity (~/.gemini/config/mcp_config.json)" ;;
     esac
     h_flag="0"
-    if command -v "$h_name" >/dev/null 2>&1; then
-      h_label="${h_label} [installed]"
+    if [[ "$h_name" == "pi" ]]; then
       h_flag="1"
     fi
     harness_items+=("${h_name}|${h_label}|${h_flag}")
   done
-  local selected_harnesses=""
-  prompt_checkbox selected_harnesses "Select harnesses to configure (Space to toggle, Enter to confirm):" "${harness_items[@]}"
-  if [[ -n "$selected_harnesses" ]]; then
-    local h
-    for h in $selected_harnesses; do
-      configure_local_harness "$h"
-    done
+  if (("${#harness_items[@]}" == 0)); then
+    log "No supported local harnesses (pi, claude, opencode, codex, agy) detected on PATH; skipping harness configuration"
+  else
+    local selected_harnesses=""
+    prompt_checkbox selected_harnesses "Select detected harnesses to configure (Space to toggle, Enter to confirm):" "${harness_items[@]}"
+    if [[ -n "$selected_harnesses" ]]; then
+      local h
+      for h in $selected_harnesses; do
+        configure_local_harness "$h"
+      done
+    fi
   fi
 
   # Step 2: ~/.config/ao/config.yml (default tenant + default harness mode radio)
