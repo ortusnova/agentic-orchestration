@@ -88,6 +88,16 @@ func formatReadyCell(ready bool, color bool) string {
 	return "✓"
 }
 
+func providerIsReady(p supportedProviderDTO, getenv func(string) string) bool {
+	if p.Ready {
+		return true
+	}
+	if p.APIKeyEnvVar != "" && getenv != nil && strings.TrimSpace(getenv(p.APIKeyEnvVar)) != "" {
+		return true
+	}
+	return false
+}
+
 func runProviderCmd(ctx context.Context, args []string, g *globalFlags, opts Options) int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
 		_, _ = fmt.Fprintln(opts.Stderr, "Usage: ao provider <list|setup> [flags]")
@@ -128,11 +138,18 @@ func runProviderListCmd(ctx context.Context, args []string, g *globalFlags, opts
 	if err != nil {
 		return handleClientError(err, opts.Stderr)
 	}
+	providers := parseSupportedProviders(res)
 	if g.JSON {
+		if rawList, ok := res["providers"].([]any); ok {
+			for i, item := range rawList {
+				if m, ok := item.(map[string]any); ok && i < len(providers) && providerIsReady(providers[i], opts.Env) {
+					m["ready"] = true
+				}
+			}
+		}
 		_ = writeJSON(opts.Stdout, res)
 		return ExitOK
 	}
-	providers := parseSupportedProviders(res)
 	if len(providers) == 0 {
 		_, _ = fmt.Fprintln(opts.Stdout, "No implemented providers advertised by control plane.")
 		return ExitOK
@@ -146,7 +163,7 @@ func runProviderListCmd(ctx context.Context, args []string, g *globalFlags, opts
 		}
 		rows = append(rows, []string{
 			p.Name,
-			formatReadyCell(p.Ready, color),
+			formatReadyCell(providerIsReady(p, opts.Env), color),
 			p.Category,
 			p.AuthKind,
 			strings.Join(p.SupportedScopes, ","),
@@ -237,7 +254,7 @@ func runProviderSetupCmd(ctx context.Context, args []string, g *globalFlags, opt
 	_, _ = fmt.Fprintln(opts.Stderr, "Implemented providers advertised by control plane:")
 	for i, p := range supported {
 		var badges []string
-		if p.Ready {
+		if providerIsReady(p, opts.Env) {
 			badges = append(badges, "ready "+formatReadyCell(true, stderrColor))
 		}
 		if p.APIKeyEnvVar != "" && opts.Env != nil && strings.TrimSpace(opts.Env(p.APIKeyEnvVar)) != "" {

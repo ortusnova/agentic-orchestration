@@ -36,6 +36,20 @@ func TestSupportedProviders_CanonicalCatalogValid(t *testing.T) {
 	if di.DefaultModel != "deepseek-ai/DeepSeek-V4.1-Flash-1214" {
 		t.Fatalf("deepinfra DefaultModel = %q, want deepseek-ai/DeepSeek-V4.1-Flash-1214", di.DefaultModel)
 	}
+	co, ok := LookupSupportedProvider("custom-openai")
+	if !ok {
+		t.Fatal("expected custom-openai in supported providers")
+	}
+	if co.Name != "Custom (OpenAI API, Local or Remote)" || co.Category != "api" {
+		t.Fatalf("custom-openai Name=%q Category=%q, want Custom (OpenAI API, Local or Remote) / api", co.Name, co.Category)
+	}
+	ag, ok := LookupSupportedProvider("antigravity")
+	if !ok {
+		t.Fatal("expected antigravity in supported providers")
+	}
+	if ag.DefaultModel != "Neon" {
+		t.Fatalf("antigravity DefaultModel = %q, want Neon", ag.DefaultModel)
+	}
 	// Subscription-only / unimplemented providers must not be advertised as API-key providers.
 	for _, forbidden := range []string{"openai", "codex", "anthropic"} {
 		if _, ok := LookupSupportedProvider(forbidden); ok {

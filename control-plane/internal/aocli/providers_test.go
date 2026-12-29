@@ -27,12 +27,12 @@ const testSupportedProvidersJSON = `{
       "default_model": "deepseek-ai/DeepSeek-V4.1-Flash-1214",
       "supported_scopes": ["org", "personal"],
       "description": "Generic OpenAI-compatible metered inference via DeepInfra",
-      "ready": true
+      "ready": false
     },
     {
       "id": "custom-openai",
-      "name": "Custom OpenAI-Compatible (Local or Remote)",
-      "category": "openai-compatible",
+      "name": "Custom (OpenAI API, Local or Remote)",
+      "category": "api",
       "protocol": "openai-chat",
       "billing_mode": "local",
       "auth_kind": "api_key_optional",
@@ -48,7 +48,7 @@ const testSupportedProvidersJSON = `{
       "protocol": "acp-sub",
       "billing_mode": "subscription",
       "auth_kind": "oauth_files",
-      "default_model": "gemini-2.5-pro",
+      "default_model": "Neon",
       "supported_scopes": ["personal", "org"],
       "description": "Antigravity CLI subscription",
       "ready": false
@@ -84,7 +84,7 @@ func TestProviderListAndNonInteractiveSetup(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	// 1. ao provider list: omits internal ID column, shows READY checkmark and human Name.
+	// 1. ao provider list: omits internal ID column, shows READY checkmark when DEEPINFRA_API_KEY is set in env.
 	var out, errBuf bytes.Buffer
 	rc := Run(context.Background(), []string{"--url", srv.URL, "--token", "tok", "provider", "list"}, Options{
 		Env:        func(string) string { return "" },
@@ -103,8 +103,32 @@ func TestProviderListAndNonInteractiveSetup(t *testing.T) {
 	if !strings.Contains(headerLine, "NAME") || !strings.Contains(headerLine, "READY") {
 		t.Fatalf("provider list header missing NAME or READY: %q", headerLine)
 	}
-	if !strings.Contains(listOut, "DeepInfra") || !strings.Contains(listOut, "✓") || !strings.Contains(listOut, "deepseek-ai/DeepSeek-V4.1-Flash-1214") {
-		t.Fatalf("provider list output missing expected name/ready/default model:\n%s", listOut)
+	if strings.Contains(listOut, "✓") {
+		t.Fatalf("expected no ready checkmarks when unconfigured and env unset:\n%s", listOut)
+	}
+	if !strings.Contains(listOut, "Custom (OpenAI API, Local or Remote)") || !strings.Contains(listOut, "Neon") || !strings.Contains(listOut, "deepseek-ai/DeepSeek-V4.1-Flash-1214") {
+		t.Fatalf("provider list output missing expected name/models:\n%s", listOut)
+	}
+
+	// 1b. With DEEPINFRA_API_KEY set in env, DeepInfra row immediately shows ✓ in READY column.
+	out.Reset()
+	errBuf.Reset()
+	rc = Run(context.Background(), []string{"--url", srv.URL, "--token", "tok", "provider", "list"}, Options{
+		Env: func(k string) string {
+			if k == "DEEPINFRA_API_KEY" {
+				return "di-env-secret-key"
+			}
+			return ""
+		},
+		Stdout:     &out,
+		Stderr:     &errBuf,
+		HTTPClient: srv.Client(),
+	})
+	if rc != ExitOK {
+		t.Fatalf("provider list with env rc=%d stderr=%s", rc, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "DeepInfra") || !strings.Contains(out.String(), "✓") {
+		t.Fatalf("expected DeepInfra ready checkmark when DEEPINFRA_API_KEY is set:\n%s", out.String())
 	}
 
 	// 2. Non-interactive DeepInfra setup automatically reads DEEPINFRA_API_KEY from env.
