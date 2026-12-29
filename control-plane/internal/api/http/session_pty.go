@@ -19,13 +19,15 @@ import (
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
 )
 
 const (
-	ptyBrokerWaitTimeout  = 45 * time.Second
-	ptyBrokerPollInterval = 250 * time.Millisecond
-	ptyProxyMaxFrameBytes = 1 << 20
-	ptyUpstreamDialTimout = 10 * time.Second
+	ptyBrokerWaitTimeout   = 45 * time.Second
+	ptyBrokerPollInterval  = 250 * time.Millisecond
+	ptyProxyMaxFrameBytes  = 1 << 20
+	ptyUpstreamDialTimout  = 10 * time.Second
+	ptyActivityTouchMinGap = 60 * time.Second
 )
 
 // handleSessionPTY upgrades GET /api/v1/sessions/{id}/pty to an RFC 6455
@@ -56,8 +58,8 @@ func (rt *InteractiveSessionRouter) handleSessionPTY(w http.ResponseWriter, r *h
 		return
 	}
 
-	brokerTok := rt.manager.getBrokerToken(sess.ID.String())
-	upstream, err := dialUpstreamPTYWS(r.Context(), upstreamURL, brokerTok)
+	brokerTok := rt.manager.getBrokerToken(tenantID, sess.ID.String())
+	upstream, err := dialUpstreamPTYWSWithDialer(r.Context(), upstreamURL, brokerTok.Expose(), rt.manager.brokerDialFn)
 	if err != nil {
 		rt.log.Error("session PTY upstream dial failed",
 			slog.String("session_id", sess.ID.String()),
@@ -75,6 +77,7 @@ func (rt *InteractiveSessionRouter) handleSessionPTY(w http.ResponseWriter, r *h
 	defer func() { _ = clientWS.Close() }()
 
 	_, _ = rt.manager.svc.TouchActivity(r.Context(), tenantID, sess.ID.String())
+	lastTouch := time.Now()
 
 	proxyCtx, cancelProxy := context.WithCancel(r.Context())
 	defer cancelProxy()
@@ -102,6 +105,10 @@ func (rt *InteractiveSessionRouter) handleSessionPTY(w http.ResponseWriter, r *h
 			}
 			if werr := upstream.writeMaskedFrame(op, payload); werr != nil {
 				return
+			}
+			if time.Since(lastTouch) >= ptyActivityTouchMinGap {
+				lastTouch = time.Now()
+				_, _ = rt.manager.svc.TouchActivity(proxyCtx, tenantID, sess.ID.String())
 			}
 		}
 	})
@@ -273,9 +280,24 @@ type upstreamPTYWSConn struct {
 }
 
 func dialUpstreamPTYWS(ctx context.Context, rawURL, bearerToken string) (*upstreamPTYWSConn, error) {
+	return dialUpstreamPTYWSWithDialer(ctx, rawURL, bearerToken, nil)
+}
+
+func dialUpstreamPTYWSWithDialer(
+	ctx context.Context,
+	rawURL, bearerToken string,
+	dialFn func(ctx context.Context, network, addr string) (net.Conn, error),
+) (*upstreamPTYWSConn, error) {
 	u, err := url.Parse(rawURL)
-	if err != nil {
-		return nil, err
+	if err != nil || u.Host == "" || u.User != nil {
+		return nil, errors.New("invalid upstream PTY WebSocket URL")
+	}
+	if u.Scheme != "ws" && u.Scheme != "wss" {
+		return nil, fmt.Errorf("unsupported PTY WebSocket scheme %q", u.Scheme)
+	}
+	cleanToken := strings.TrimSpace(bearerToken)
+	if cleanToken != "" && !isSafeHeaderToken(cleanToken) {
+		return nil, errors.New("upstream PTY bearer token contains invalid control characters")
 	}
 	host := u.Hostname()
 	port := u.Port()
@@ -290,8 +312,15 @@ func dialUpstreamPTYWS(ctx context.Context, rawURL, bearerToken string) (*upstre
 	dialCtx, cancel := context.WithTimeout(ctx, ptyUpstreamDialTimout)
 	defer cancel()
 
-	d := &net.Dialer{Timeout: ptyUpstreamDialTimout}
-	rawConn, err := d.DialContext(dialCtx, "tcp", net.JoinHostPort(host, port))
+	if dialFn == nil {
+		dialFn = httpx.SafeDialContext(httpx.OutboundPolicy{
+			Timeout:              ptyUpstreamDialTimout,
+			AllowPrivateNetworks: true,
+			AllowLoopback:        false,
+			RedirectMode:         httpx.RedirectReject,
+		})
+	}
+	rawConn, err := dialFn(dialCtx, "tcp", net.JoinHostPort(host, port))
 	if err != nil {
 		return nil, err
 	}
@@ -324,15 +353,20 @@ func dialUpstreamPTYWS(ctx context.Context, rawURL, bearerToken string) (*upstre
 	if u.Port() != "" {
 		hostHeader = net.JoinHostPort(host, u.Port())
 	}
+	reqURI := u.RequestURI()
+	if strings.ContainsAny(reqURI, "\r\n") || strings.ContainsAny(hostHeader, "\r\n") {
+		_ = conn.Close()
+		return nil, errors.New("invalid characters in upstream PTY request target")
+	}
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "GET %s HTTP/1.1\r\n", u.RequestURI())
+	fmt.Fprintf(&sb, "GET %s HTTP/1.1\r\n", reqURI)
 	fmt.Fprintf(&sb, "Host: %s\r\n", hostHeader)
 	sb.WriteString("Upgrade: websocket\r\n")
 	sb.WriteString("Connection: Upgrade\r\n")
 	fmt.Fprintf(&sb, "Sec-WebSocket-Key: %s\r\n", secKey)
 	sb.WriteString("Sec-WebSocket-Version: 13\r\n")
-	if strings.TrimSpace(bearerToken) != "" {
-		fmt.Fprintf(&sb, "Authorization: Bearer %s\r\n", strings.TrimSpace(bearerToken))
+	if cleanToken != "" {
+		fmt.Fprintf(&sb, "Authorization: Bearer %s\r\n", cleanToken)
 	}
 	sb.WriteString("\r\n")
 

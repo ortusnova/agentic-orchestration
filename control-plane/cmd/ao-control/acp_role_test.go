@@ -10,6 +10,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 func TestHTTPACPProviderRouteLookup(t *testing.T) {
@@ -39,7 +40,7 @@ func TestHTTPACPProviderRouteLookup(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	lookup, err := newHTTPACPProviderRouteLookup(srv.URL, "ctrl-secret-tok")
+	lookup, err := newHTTPACPProviderRouteLookup(srv.URL, secret.New("ctrl-secret-tok"))
 	if err != nil {
 		t.Fatalf("newHTTPACPProviderRouteLookup: %v", err)
 	}

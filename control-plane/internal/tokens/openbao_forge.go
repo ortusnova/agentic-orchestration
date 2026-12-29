@@ -31,7 +31,24 @@ var (
 	openBaoTenantRe   = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}$`)
 	openBaoUIDRe      = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 	openBaoProviderRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{0,63}$`)
+	openBaoSegmentRe  = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 )
+
+func validateOpenBaoPathSegments(label, raw string) ([]string, error) {
+	trimmed := strings.Trim(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return nil, fmt.Errorf("tokens: openbao %s is required", label)
+	}
+	parts := strings.Split(trimmed, "/")
+	out := make([]string, 0, len(parts))
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." || strings.Contains(seg, "..") || !openBaoSegmentRe.MatchString(seg) {
+			return nil, fmt.Errorf("tokens: invalid openbao %s segment %q", label, seg)
+		}
+		out = append(out, seg)
+	}
+	return out, nil
+}
 
 // ForgeMintContext identifies the verified tenant and principal bound to the
 // active attempt/session token being hydrated.
@@ -70,16 +87,16 @@ type OpenBaoForgeConfig struct {
 // sandboxes can authenticate to GitHub via ao-egress -> nono without ever
 // holding a raw GitHub token.
 type OpenBaoForgeMinter struct {
-	addr       string
-	token      secret.Secret
-	tokenFile  string
-	mount      string
-	pathPrefix string
-	provider   string
-	namespace  string
-	cacheTTL   time.Duration
-	client     *http.Client
-	nowFn      func() time.Time
+	baseURL     *url.URL
+	token       secret.Secret
+	tokenFile   string
+	mountParts  []string
+	prefixParts []string
+	provider    string
+	namespace   string
+	cacheTTL    time.Duration
+	client      *http.Client
+	nowFn       func() time.Time
 }
 
 // NewOpenBaoForgeMinter validates cfg and constructs an OpenBaoForgeMinter.
@@ -109,9 +126,17 @@ func NewOpenBaoForgeMinter(cfg OpenBaoForgeConfig) (*OpenBaoForgeMinter, error) 
 	if mount == "" {
 		mount = defaultOpenBaoMount
 	}
+	mountParts, err := validateOpenBaoPathSegments("mount", mount)
+	if err != nil {
+		return nil, err
+	}
 	prefix := strings.Trim(strings.TrimSpace(cfg.PathPrefix), "/")
 	if prefix == "" {
 		prefix = defaultOpenBaoPathPrefix
+	}
+	prefixParts, err := validateOpenBaoPathSegments("path_prefix", prefix)
+	if err != nil {
+		return nil, err
 	}
 	provider := strings.ToLower(strings.TrimSpace(cfg.Provider))
 	if provider == "" {
@@ -160,16 +185,16 @@ func NewOpenBaoForgeMinter(cfg OpenBaoForgeConfig) (*OpenBaoForgeMinter, error) 
 	}
 
 	return &OpenBaoForgeMinter{
-		addr:       rawAddr,
-		token:      cfg.Token,
-		tokenFile:  strings.TrimSpace(cfg.TokenFile),
-		mount:      mount,
-		pathPrefix: prefix,
-		provider:   provider,
-		namespace:  strings.TrimSpace(cfg.Namespace),
-		cacheTTL:   cacheTTL,
-		client:     client,
-		nowFn:      nowFn,
+		baseURL:     u,
+		token:       cfg.Token,
+		tokenFile:   strings.TrimSpace(cfg.TokenFile),
+		mountParts:  mountParts,
+		prefixParts: prefixParts,
+		provider:    provider,
+		namespace:   strings.TrimSpace(cfg.Namespace),
+		cacheTTL:    cacheTTL,
+		client:      client,
+		nowFn:       nowFn,
 	}, nil
 }
 
@@ -199,13 +224,18 @@ func (m *OpenBaoForgeMinter) MintRepositoryTokenForContext(ctx context.Context, 
 		return MintedForgeToken{}, err
 	}
 
-	endpoint := fmt.Sprintf("%s/v1/%s/data/tenants/%s/%s/%s/%s",
-		m.addr, m.mount, tenantID, m.pathPrefix, uid, m.provider)
+	pathElems := make([]string, 0, 4+len(m.mountParts)+len(m.prefixParts))
+	pathElems = append(pathElems, "v1")
+	pathElems = append(pathElems, m.mountParts...)
+	pathElems = append(pathElems, "data", "tenants", url.PathEscape(tenantID))
+	pathElems = append(pathElems, m.prefixParts...)
+	pathElems = append(pathElems, url.PathEscape(uid), url.PathEscape(m.provider))
+	endpoint := m.baseURL.JoinPath(pathElems...).String()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, http.NoBody) // #nosec G704 -- operator-configured OpenBao address with validated segments
 	if err != nil {
 		return MintedForgeToken{}, fmt.Errorf("tokens: build openbao request: %w", err)
 	}
-	req.Header.Set("X-Vault-Token", vaultTok)
+	req.Header.Set("X-Vault-Token", vaultTok.Expose())
 	req.Header.Set("Accept", "application/json")
 	if m.namespace != "" {
 		req.Header.Set("X-Vault-Namespace", m.namespace)
@@ -250,19 +280,19 @@ func (m *OpenBaoForgeMinter) MintRepositoryTokenForContext(ctx context.Context, 
 	}, nil
 }
 
-func (m *OpenBaoForgeMinter) readVaultToken() (string, error) {
+func (m *OpenBaoForgeMinter) readVaultToken() (secret.Secret, error) {
 	if tok := strings.TrimSpace(m.token.Expose()); tok != "" {
-		return tok, nil
+		return secret.New(tok), nil
 	}
 	b, err := os.ReadFile(m.tokenFile) // #nosec G304,G703 -- operator-configured OpenBao token file
 	if err != nil {
-		return "", fmt.Errorf("tokens: read openbao token file: %w", err)
+		return secret.Secret{}, fmt.Errorf("tokens: read openbao token file: %w", err)
 	}
 	tok := strings.TrimSpace(string(b))
 	if tok == "" {
-		return "", errors.New("tokens: openbao token file is empty")
+		return secret.Secret{}, errors.New("tokens: openbao token file is empty")
 	}
-	return tok, nil
+	return secret.New(tok), nil
 }
 
 func extractOpenBaoUserUID(principal string) (string, bool) {
@@ -288,10 +318,12 @@ func firstStringField(m map[string]any, keys ...string) string {
 	return ""
 }
 
-// CompositeForgeMinter tries each configured ForgeMinter in priority order
-// (for example, per-user OpenBao custody first, falling back to an org-wide
-// GitHub App installation minter).
-type CompositeForgeMinter struct {
+// compositeForgeMinter tries each configured ForgeMinter in priority order.
+// When a verified user Principal is present (interactive session custody), it
+// strictly restricts resolution to ContextualForgeMinter implementations and
+// NEVER falls back to an unscoped global minter (preventing cross-tenant
+// credential escalation).
+type compositeForgeMinter struct {
 	minters []ForgeMinter
 }
 
@@ -309,17 +341,20 @@ func NewCompositeForgeMinter(minters ...ForgeMinter) ForgeMinter {
 	if len(filtered) == 1 {
 		return filtered[0]
 	}
-	return &CompositeForgeMinter{minters: filtered}
+	return &compositeForgeMinter{minters: filtered}
 }
 
-// MintRepositoryToken tries each minter without principal context.
-func (c *CompositeForgeMinter) MintRepositoryToken(ctx context.Context, grant ForgeRepoGrant) (MintedForgeToken, error) {
+// MintRepositoryToken tries each non-contextual minter without principal context.
+func (c *compositeForgeMinter) MintRepositoryToken(ctx context.Context, grant ForgeRepoGrant) (MintedForgeToken, error) {
 	return c.MintRepositoryTokenForContext(ctx, ForgeMintContext{}, grant)
 }
 
-// MintRepositoryTokenForContext tries each minter in order, returning the first
-// minted token. If all fail, returns the joined error.
-func (c *CompositeForgeMinter) MintRepositoryTokenForContext(ctx context.Context, mc ForgeMintContext, grant ForgeRepoGrant) (MintedForgeToken, error) {
+// MintRepositoryTokenForContext tries each eligible minter in order, returning
+// the first minted token. When mc.Principal is set (interactive user session),
+// unscoped global minters are skipped fail-closed so one tenant's user can
+// never inherit a global GitHub App installation token.
+func (c *compositeForgeMinter) MintRepositoryTokenForContext(ctx context.Context, mc ForgeMintContext, grant ForgeRepoGrant) (MintedForgeToken, error) {
+	requireContextual := strings.TrimSpace(mc.Principal) != ""
 	var errs []error
 	for _, m := range c.minters {
 		var (
@@ -329,6 +364,9 @@ func (c *CompositeForgeMinter) MintRepositoryTokenForContext(ctx context.Context
 		if cm, ok := m.(ContextualForgeMinter); ok {
 			tok, err = cm.MintRepositoryTokenForContext(ctx, mc, grant)
 		} else {
+			if requireContextual {
+				continue
+			}
 			tok, err = m.MintRepositoryToken(ctx, grant)
 		}
 		if err == nil && strings.TrimSpace(tok.Token) != "" {
@@ -339,7 +377,7 @@ func (c *CompositeForgeMinter) MintRepositoryTokenForContext(ctx context.Context
 		}
 	}
 	if len(errs) == 0 {
-		return MintedForgeToken{}, errors.New("tokens: no forge minter produced a token")
+		return MintedForgeToken{}, errors.New("tokens: no eligible forge minter produced a token")
 	}
 	return MintedForgeToken{}, errors.Join(errs...)
 }

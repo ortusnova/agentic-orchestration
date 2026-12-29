@@ -60,13 +60,13 @@ func TestPackWorkspaceSnapshotRespectsGitignoreAndDeterministicCAS(t *testing.T)
 	// Symlink should be skipped cleanly without failing.
 	_ = os.Symlink("/etc/hosts", filepath.Join(dir, "external-link"))
 
-	snap1, err := PackWorkspaceSnapshot(t.Context(), dir, DefaultMaxSnapshotUncompressedBytes, DefaultMaxSnapshotCompressedBytes)
+	snap1, err := PackWorkspaceSnapshotWithOrigin(t.Context(), dir, DefaultMaxSnapshotUncompressedBytes, DefaultMaxSnapshotCompressedBytes, "")
 	if err != nil {
-		t.Fatalf("PackWorkspaceSnapshot #1: %v", err)
+		t.Fatalf("PackWorkspaceSnapshotWithOrigin #1: %v", err)
 	}
-	snap2, err := PackWorkspaceSnapshot(t.Context(), dir, DefaultMaxSnapshotUncompressedBytes, DefaultMaxSnapshotCompressedBytes)
+	snap2, err := PackWorkspaceSnapshotWithOrigin(t.Context(), dir, DefaultMaxSnapshotUncompressedBytes, DefaultMaxSnapshotCompressedBytes, "")
 	if err != nil {
-		t.Fatalf("PackWorkspaceSnapshot #2: %v", err)
+		t.Fatalf("PackWorkspaceSnapshotWithOrigin #2: %v", err)
 	}
 	if snap1.SHA256 != snap2.SHA256 || snap1.SnapshotRef != snap2.SnapshotRef {
 		t.Fatalf("expected deterministic CAS hash: %s vs %s", snap1.SHA256, snap2.SHA256)
@@ -115,7 +115,7 @@ func TestPackWorkspaceSnapshotRespectsGitignoreAndDeterministicCAS(t *testing.T)
 	}
 
 	// Size threshold must fail closed with Tier 2 guidance.
-	if _, err := PackWorkspaceSnapshot(t.Context(), dir, 10, DefaultMaxSnapshotCompressedBytes); err == nil || !strings.Contains(err.Error(), "Tier 2") {
+	if _, err := PackWorkspaceSnapshotWithOrigin(t.Context(), dir, 10, DefaultMaxSnapshotCompressedBytes, ""); err == nil || !strings.Contains(err.Error(), "Tier 2") {
 		t.Fatalf("expected fail-closed Tier 2 threshold error, got %v", err)
 	}
 }
@@ -202,7 +202,7 @@ func TestACPProxyLocalWorkspaceTransformAndCASDedupAndDiffApply(t *testing.T) {
 		t.Fatalf("NewControlPlaneClient: %v", err)
 	}
 
-	transform := newACPProxyLocalWorkspaceTransformer(client)
+	transform := newACPProxyLocalWorkspaceTransformerWithForge(client, "off", nil)
 	rawFrame, _ := json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      1,
@@ -261,7 +261,7 @@ func TestACPProxyLocalWorkspaceTransformAndCASDedupAndDiffApply(t *testing.T) {
 		t.Fatal(err)
 	}
 	// keep.txt deleted inside sandbox.
-	sbSnap, err := PackWorkspaceSnapshot(t.Context(), sandboxDir, DefaultMaxSnapshotUncompressedBytes, DefaultMaxSnapshotCompressedBytes)
+	sbSnap, err := PackWorkspaceSnapshotWithOrigin(t.Context(), sandboxDir, DefaultMaxSnapshotUncompressedBytes, DefaultMaxSnapshotCompressedBytes, "")
 	if err != nil {
 		t.Fatalf("pack sandbox dir: %v", err)
 	}
@@ -295,7 +295,63 @@ func TestACPProxyLocalWorkspaceTransformAndCASDedupAndDiffApply(t *testing.T) {
 	}
 
 	// Ensure non-git directories also work cleanly.
-	if _, err := PackWorkspaceSnapshot(context.Background(), dir, DefaultMaxSnapshotUncompressedBytes, DefaultMaxSnapshotCompressedBytes); err != nil {
-		t.Fatalf("PackWorkspaceSnapshot non-git: %v", err)
+	if _, err := PackWorkspaceSnapshotWithOrigin(context.Background(), dir, DefaultMaxSnapshotUncompressedBytes, DefaultMaxSnapshotCompressedBytes, ""); err != nil {
+		t.Fatalf("PackWorkspaceSnapshotWithOrigin non-git: %v", err)
+	}
+}
+
+func TestApplyWorkspaceDiffBlocksSymlinkEscapeAndCaseInsensitiveGitHooks(t *testing.T) {
+	t.Parallel()
+
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "secret.txt")
+	if err := os.WriteFile(outsideFile, []byte("untouched"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	hostDir := t.TempDir()
+	if err := os.Symlink(outsideFile, filepath.Join(hostDir, "escape.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(hostDir, "linked_dir")); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Direct leaf symlink overwrite MUST fail closed.
+	if _, _, _, err := ApplyWorkspaceDiff(&WorkspaceDiff{
+		HostDir: hostDir,
+		Entries: []WorkspaceDiffEntry{{Path: "escape.txt", Status: "added", NewBytes: []byte("pwned"), NewMode: 0o644}},
+	}); err == nil {
+		t.Fatal("expected symlink leaf overwrite to fail closed")
+	}
+
+	// 2. Intermediate symlink directory write MUST fail closed.
+	if _, _, _, err := ApplyWorkspaceDiff(&WorkspaceDiff{
+		HostDir: hostDir,
+		Entries: []WorkspaceDiffEntry{{Path: "linked_dir/pwn.txt", Status: "added", NewBytes: []byte("pwned"), NewMode: 0o644}},
+	}); err == nil {
+		t.Fatal("expected intermediate symlink directory write to fail closed")
+	}
+
+	// 3. Case-insensitive .GIT hook injection MUST fail closed.
+	if _, _, _, err := ApplyWorkspaceDiff(&WorkspaceDiff{
+		HostDir: hostDir,
+		Entries: []WorkspaceDiffEntry{{Path: ".GIT/hooks/post-checkout", Status: "added", NewBytes: []byte("#!/bin/sh\necho pwn\n"), NewMode: 0o755}},
+	}); err == nil {
+		t.Fatal("expected case-insensitive .GIT/hooks write to fail closed")
+	}
+
+	// Verify outside file remained untouched.
+	got, err := os.ReadFile(outsideFile)
+	if err != nil || string(got) != "untouched" {
+		t.Fatalf("outside file modified: %q err=%v", string(got), err)
+	}
+
+	// 4. Git config injection via newline in origin URL / forge repo MUST fail closed.
+	if got := ParseGitHubRepoURL("git@github.com:org/repo\n[core]\n\tfsmonitor=pwn"); got != "" {
+		t.Fatalf("expected newline-injected GitHub URL to be rejected, got %q", got)
+	}
+	if _, err := ParseForgeRepoFlags([]string{"org/repo\n[core]:read"}, "read"); err == nil {
+		t.Fatal("expected newline-injected --forge-repo to fail closed")
 	}
 }

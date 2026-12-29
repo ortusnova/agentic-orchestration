@@ -82,6 +82,7 @@ type HTTP struct {
 	log      *slog.Logger
 	sessions *cookieSessions
 	mux      *http.ServeMux
+	ptySem   chan struct{}
 }
 
 // NewHTTP returns the HTTP transport for b. It refuses a configuration
@@ -112,11 +113,12 @@ func NewHTTP(b *broker.Broker, cfg HTTPConfig) (*HTTP, error) {
 		log:      log,
 		sessions: newCookieSessions(),
 		mux:      http.NewServeMux(),
+		ptySem:   make(chan struct{}, maxConcurrentPTYs),
 	}
 	h.mux.HandleFunc("GET /events", h.authed(h.events))
 	h.mux.HandleFunc("POST /commands", h.authed(h.commands))
 	h.mux.HandleFunc("GET /state", h.authed(h.state))
-	h.mux.HandleFunc("GET /pty", h.authed(h.pty))
+	h.mux.HandleFunc("GET /pty", h.authedWS(h.pty))
 	h.mux.HandleFunc("POST /login", h.login)
 	h.mux.HandleFunc("POST /logout", h.logout)
 	h.mux.HandleFunc("GET /source", h.source)
@@ -153,6 +155,27 @@ func bearer(r *http.Request) string {
 func (h *HTTP) authed(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if h.tokenMatches(bearer(r)) || h.sessions.valid(r) {
+			next(w, r)
+			return
+		}
+		writeJSON(w, http.StatusUnauthorized, broker.Event{Type: "error", Message: "unauthorized"})
+	}
+}
+
+// authedWS protects WebSocket endpoints (GET /pty): bearer token auth is always
+// admitted, while cookie-authenticated browser upgrades MUST pass a strict
+// same-origin check (defending against cross-port / same-site WS hijacking).
+func (h *HTTP) authedWS(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if h.tokenMatches(bearer(r)) {
+			next(w, r)
+			return
+		}
+		if h.sessions.valid(r) {
+			if !isSameOriginWSRequest(r, h.cfg.SourceURL) {
+				writeJSON(w, http.StatusForbidden, broker.Event{Type: "error", Message: "cross-origin websocket rejected"})
+				return
+			}
 			next(w, r)
 			return
 		}

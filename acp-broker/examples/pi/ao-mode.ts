@@ -527,13 +527,14 @@ export default function (pi: ExtensionAPI) {
   const defaults = readConfigDefaults();
   const bridge = new AOACPBridge(aoBin);
 
-  let activeMode: AOMode = "direct";
+  let activeMode: AOMode = defaults.mode;
   let lastCwd = process.cwd();
   let aoModels: PiModelDef[] = [];
   let hiddenProviders: string[] = [];
   let savedDirectTools: string[] | null = null;
   let savedDirectModel: any = undefined;
   let activeAOModel: any = undefined;
+  const nonAOMcpServerPrefixes = new Set<string>();
 
   // Always register AO remote MCP (`ao mcp-serve`) so subagents delegated
   // from sessions also run inside isolated AO sandboxes.
@@ -547,16 +548,34 @@ export default function (pi: ExtensionAPI) {
     // Respect existing mcp.json registration if already declared.
   }
 
-  // Also load any workspace-scoped .ao/mcp.json servers when present.
+  // Only load user-trusted MCP server config from explicit AO_MCP_CONFIG or
+  // ~/.ao/mcp.json (never auto-execute untrusted <cwd>/.ao/mcp.json from
+  // arbitrary cloned repositories).
   try {
-    const mcpPath = process.env.AO_MCP_CONFIG ?? join(process.cwd(), ".ao", "mcp.json");
+    const mcpPath = process.env.AO_MCP_CONFIG ?? join(homedir(), ".ao", "mcp.json");
     const servers = JSON.parse(readFileSync(mcpPath, "utf8")).mcpServers ?? {};
     for (const [name, config] of Object.entries(servers)) {
       if (name === "ao") continue;
+      nonAOMcpServerPrefixes.add(name);
       pi.registerMcpServer(name, { exposure: "direct", ...(config as any) });
     }
   } catch {
-    // No workspace .ao/mcp.json present.
+    // No user-level ~/.ao/mcp.json present.
+  }
+
+  function isBuiltinAOTool(name: string): boolean {
+    if (name === "ao") return true;
+    for (const other of nonAOMcpServerPrefixes) {
+      if (
+        name === other ||
+        name.startsWith(`${other}_`) ||
+        name.startsWith(`${other}:`) ||
+        name.startsWith(`${other}/`)
+      ) {
+        return false;
+      }
+    }
+    return name.startsWith("ao_") || name.startsWith("ao:") || name.startsWith("ao/");
   }
 
   function buildAOStreamSimple() {
@@ -764,11 +783,11 @@ export default function (pi: ExtensionAPI) {
       }
     }
 
-    // Restrict active tools to AO MCP tools only (disabling local bash/read/write/edit).
+    // Restrict active tools to built-in AO MCP tools only (disabling local bash/read/write/edit).
     const aoTools = pi
       .getAllTools()
       .map((t) => t.name)
-      .filter((name) => name === "ao" || name.startsWith("ao_") || name.startsWith("ao:") || name.startsWith("ao/"));
+      .filter((name) => isBuiltinAOTool(name));
     pi.setActiveTools(aoTools);
 
     activeMode = "ao";
@@ -819,7 +838,18 @@ export default function (pi: ExtensionAPI) {
   pi.on("session_start", async (_event, ctx) => {
     lastCwd = ctx.cwd || process.cwd();
     if (defaults.mode === "ao") {
-      await enterAOMode(ctx);
+      // Fail closed: remain in "ao" mode blocking local host tools even if
+      // ao-control is temporarily unreachable at startup.
+      activeMode = "ao";
+      const ok = await enterAOMode(ctx);
+      if (!ok) {
+        const aoTools = pi
+          .getAllTools()
+          .map((t) => t.name)
+          .filter((name) => isBuiltinAOTool(name));
+        pi.setActiveTools(aoTools);
+        updateStatus(ctx);
+      }
     } else {
       updateStatus(ctx);
     }
@@ -830,11 +860,11 @@ export default function (pi: ExtensionAPI) {
   });
 
   // Fail-closed isolation while in `ao` mode:
-  // 1. Block any local host tool call outside AO MCP tools.
+  // 1. Block any local host tool call outside built-in AO MCP tools.
   pi.on("tool_call", (event) => {
     if (activeMode !== "ao") return;
     const name = String((event as any).toolName || "");
-    if (name === "ao" || name.startsWith("ao_") || name.startsWith("ao:") || name.startsWith("ao/")) {
+    if (isBuiltinAOTool(name)) {
       return;
     }
     return {

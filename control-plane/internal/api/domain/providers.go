@@ -3,7 +3,6 @@ package domain
 import (
 	"fmt"
 	"regexp"
-	"slices"
 	"strings"
 )
 
@@ -118,16 +117,4 @@ func SupportedProviders() []SupportedProvider {
 			Description:     "Antigravity CLI subscription (per-user personal or tenant-shared custody via OpenBao)",
 		},
 	}
-}
-
-// LookupSupportedProvider finds an implemented provider by canonical ID.
-func LookupSupportedProvider(id string) (SupportedProvider, bool) {
-	needle := strings.ToLower(strings.TrimSpace(id))
-	for _, p := range SupportedProviders() {
-		if p.ID == needle {
-			p.SupportedScopes = slices.Clone(p.SupportedScopes)
-			return p, true
-		}
-	}
-	return SupportedProvider{}, false
 }

@@ -76,6 +76,24 @@ func TestOpenBaoForgeMinterTenantAndPrincipalIsolation(t *testing.T) {
 	}, ForgeRepoGrant{Repository: "ortusnova/agentic-orchestration", Access: ForgeAccessRead}); err == nil {
 		t.Fatal("expected traversal principal to fail closed")
 	}
+
+	// Unsafe mount or path_prefix segments MUST fail closed on construction.
+	if _, err := NewOpenBaoForgeMinter(OpenBaoForgeConfig{
+		Addr:      srv.URL,
+		Token:     secret.New("vault-root-test"),
+		Mount:     "secret/../other",
+		AllowHTTP: true,
+	}); err == nil {
+		t.Fatal("expected traversal mount to fail closed")
+	}
+	if _, err := NewOpenBaoForgeMinter(OpenBaoForgeConfig{
+		Addr:       srv.URL,
+		Token:      secret.New("vault-root-test"),
+		PathPrefix: "users?foo=bar",
+		AllowHTTP:  true,
+	}); err == nil {
+		t.Fatal("expected query-injected path_prefix to fail closed")
+	}
 }
 
 type stubStaticForgeMinter struct {
@@ -143,9 +161,10 @@ func TestCompositeForgeMinterPrefersOpenBaoThenFallsBackToGitHubApp(t *testing.T
 		t.Fatalf("alice token = %+v, want ghp_personal_alice", aliceForge.Repositories)
 	}
 
-	// Bob (no OpenBao github token) falls back cleanly to GitHubAppMinter.
+	// Bob (no OpenBao github token) in an interactive session MUST fail closed
+	// and NEVER fall back to the unscoped global GitHubAppMinter.
 	bobMint, err := svc.Mint(t.Context(), MintRequest{
-		TenantID:  "tenant-a",
+		TenantID:  "tenant-b",
 		Job:       "interactive-s2",
 		Attempt:   1,
 		Flow:      "session",
@@ -159,11 +178,43 @@ func TestCompositeForgeMinterPrefersOpenBaoThenFallsBackToGitHubApp(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	bobForge, err := svc.ForgeTokens(t.Context(), bobMint.Token)
+	if _, err := svc.ForgeTokens(t.Context(), bobMint.Token); err == nil {
+		t.Fatal("expected session without personal OpenBao credential to fail closed rather than falling back to global GitHubAppMinter")
+	}
+
+	// Autonomous egress job tokens (no user Principal) still use the configured
+	// GitHubAppMinter cleanly.
+	jobMint, err := svc.Mint(t.Context(), MintRequest{
+		TenantID: "tenant-a",
+		Job:      "job-ci-1",
+		Attempt:  1,
+		Flow:     "egress",
+		Forge: &ForgeGrant{Repositories: []ForgeRepoGrant{{
+			Repository: "ortusnova/agentic-orchestration",
+			Access:     ForgeAccessRead,
+		}}},
+	})
 	if err != nil {
-		t.Fatalf("bob ForgeTokens: %v", err)
+		t.Fatal(err)
 	}
-	if len(bobForge.Repositories) != 1 || bobForge.Repositories[0].Token != "ghs_app_fallback" {
-		t.Fatalf("bob token = %+v, want ghs_app_fallback", bobForge.Repositories)
+	jobForge, err := svc.ForgeTokens(t.Context(), jobMint.Token)
+	if err != nil {
+		t.Fatalf("job ForgeTokens: %v", err)
 	}
+	if len(jobForge.Repositories) != 1 || jobForge.Repositories[0].Token != "ghs_app_fallback" {
+		t.Fatalf("job token = %+v, want ghs_app_fallback", jobForge.Repositories)
+	}
+
+	// Revoking by session_id must immediately evict cached forge tokens.
+	if _, err := svc.Revoke(t.Context(), RevokeRequest{TenantID: "tenant-a", SessionID: "s1"}); err != nil {
+		t.Fatalf("Revoke by session_id: %v", err)
+	}
+	svc.forgeMu.Lock()
+	for _, cached := range svc.forgeCache {
+		if cached.sessionID == "s1" {
+			svc.forgeMu.Unlock()
+			t.Fatal("expected forgeCache entry for session s1 to be evicted on Revoke")
+		}
+	}
+	svc.forgeMu.Unlock()
 }

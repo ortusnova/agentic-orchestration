@@ -88,7 +88,8 @@ spec:
               BAO_PID=$!
               trap 'kill -TERM "$BAO_PID" 2>/dev/null || true; wait "$BAO_PID"' TERM INT
 
-              # Wait for OpenBao HTTP listener to accept status checks.
+              # Wait for OpenBao HTTP listener to accept status checks (fail closed on timeout).
+              ready=0
               i=0
               while [ "$i" -lt 60 ]; do
                 if ! kill -0 "$BAO_PID" 2>/dev/null; then
@@ -99,11 +100,18 @@ spec:
                 bao status >/dev/null 2>&1 || rc=$?
                 # Exit codes: 0=unsealed, 2=sealed (or uninitialized)
                 if [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ]; then
+                  ready=1
                   break
                 fi
                 i=$((i + 1))
                 sleep 0.5
               done
+              if [ "$ready" -ne 1 ]; then
+                echo "openbao: timed out waiting for HTTP listener to become ready" >&2
+                kill -TERM "$BAO_PID" 2>/dev/null || true
+                wait "$BAO_PID" || true
+                exit 1
+              fi
 
               STATUS_OUT="$(bao status 2>&1 || true)"
               if printf '%s\n' "$STATUS_OUT" | grep -q 'Initialized.*false'; then
@@ -115,8 +123,18 @@ spec:
                 bao operator unseal "$UNSEAL_KEY" >/dev/null
                 export BAO_TOKEN="$INIT_ROOT"
                 bao secrets enable -path=secret kv-v2 >/dev/null 2>&1 || true
+                bao policy write ao-tenant-custody - <<'EOF' >/dev/null
+              path "secret/data/tenants/*" {
+                capabilities = ["create", "read", "update", "delete"]
+              }
+              path "secret/metadata/tenants/*" {
+                capabilities = ["list", "read", "delete"]
+              }
+              EOF
                 if [ -n "${BAO_DEV_ROOT_TOKEN_ID:-}" ]; then
-                  bao token create -orphan -id="$BAO_DEV_ROOT_TOKEN_ID" -policy=root -no-default-policy=false >/dev/null
+                  bao write auth/token/create-orphan - >/dev/null <<EOF
+              {"id":"${BAO_DEV_ROOT_TOKEN_ID}","policies":["ao-tenant-custody"],"no_default_policy":false,"renewable":false}
+              EOF
                   bao token revoke -self >/dev/null 2>&1 || true
                 fi
                 unset BAO_TOKEN INIT_ROOT INIT_OUT UNSEAL_KEY
@@ -130,12 +148,6 @@ spec:
                 UNSEAL_KEY="$(tr -d '\r\n' < "$KEY_FILE")"
                 bao operator unseal "$UNSEAL_KEY" >/dev/null
                 unset UNSEAL_KEY
-              fi
-
-              # Ensure kv-v2 mount at secret/ exists when unsealed.
-              if [ -n "${BAO_DEV_ROOT_TOKEN_ID:-}" ]; then
-                BAO_TOKEN="$BAO_DEV_ROOT_TOKEN_ID" bao secrets list 2>/dev/null | grep -q '^secret/' \
-                  || BAO_TOKEN="$BAO_DEV_ROOT_TOKEN_ID" bao secrets enable -path=secret kv-v2 >/dev/null 2>&1 || true
               fi
 
               wait "$BAO_PID"

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -244,8 +245,10 @@ func runSandboxPTYCmd(ctx context.Context, cmdLabel, defaultCmd string, args []s
 	if err != nil {
 		_, _ = fmt.Fprintf(opts.Stderr, "ao: failed to attach sandbox PTY for session %s: %v\n", sessionID, err)
 		if createdSession && !keep {
-			stopCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			_, _ = client.StopSession(stopCtx, sessionID, "pty dial failed")
+			stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			if _, serr := client.StopSession(stopCtx, sessionID, "pty dial failed"); serr != nil {
+				_, _ = fmt.Fprintf(opts.Stderr, "ao: warning: failed to stop session %s after dial error: %v\n", sessionID, serr)
+			}
 			cancel()
 		}
 		return ExitError
@@ -259,33 +262,40 @@ func runSandboxPTYCmd(ctx context.Context, cmdLabel, defaultCmd string, args []s
 	}
 	defer restoreTerm()
 
+	var bgWG sync.WaitGroup
 	// Forward SIGWINCH resize notifications when attached to a TTY.
 	resizeDone := make(chan struct{})
 	if isTTY && stdinFile != nil {
 		winchCh := make(chan os.Signal, 4)
 		notifyWindowResize(winchCh)
-		go func() {
+		bgWG.Go(func() {
 			defer signal.Stop(winchCh)
+			defer func() { _ = recover() }()
 			for {
 				select {
 				case <-resizeDone:
 					return
 				case <-winchCh:
 					if c, r, ok := getTermSize(stdinFile.Fd()); ok {
-						msg, _ := json.Marshal(map[string]any{
+						msg, merr := json.Marshal(map[string]any{
 							"type": "resize",
 							"cols": c,
 							"rows": r,
 						})
-						_ = ws.SendText(string(msg))
+						if merr == nil {
+							_ = ws.SendText(string(msg))
+						}
 					}
 				}
 			}
-		}()
+		})
 	}
 
 	// Pump stdin -> WebSocket binary frames.
+	stdinDone := make(chan struct{})
 	go func() {
+		defer close(stdinDone)
+		defer func() { _ = recover() }()
 		buf := make([]byte, 16<<10)
 		for {
 			n, rerr := opts.Stdin.Read(buf)
@@ -344,12 +354,17 @@ func runSandboxPTYCmd(ctx context.Context, cmdLabel, defaultCmd string, args []s
 
 	close(resizeDone)
 	_ = ws.Close()
+	bgWG.Wait()
 	restoreTerm()
 
 	if createdSession && !keep {
-		stopCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		// Always use a bounded detached shutdown context so Ctrl-C / SIGINT
+		// canceling ctx still tears down the remote sandbox cleanly.
+		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
 		defer cancel()
-		_, _ = client.StopSession(stopCtx, sessionID, "ao run completed")
+		if _, serr := client.StopSession(stopCtx, sessionID, "ao run completed"); serr != nil {
+			_, _ = fmt.Fprintf(opts.Stderr, "ao: warning: failed to stop session %s: %v\n", sessionID, serr)
+		}
 		if !noSync && localDir != "" {
 			reportPostRunWorkspaceDiff(stopCtx, client, sessionID, initialSeedRef, localDir, opts.Stderr)
 		}

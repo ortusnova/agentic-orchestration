@@ -19,6 +19,8 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/filespolicy"
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
 // RecordCommand handles human-first acp-broker commands (state, prompt, steer,
@@ -81,7 +83,7 @@ func (m *InteractiveSessionManager) RecordCommand(ctx context.Context, principal
 				slog.String("error", evErr.Error()),
 			)
 		} else if steerEv.Seq > 0 {
-			m.broadcastEvent(sess.ID.String(), steerEv)
+			m.broadcastEvent(tenantID, sess.ID.String(), steerEv)
 		}
 		return map[string]any{
 			"type":        "state",
@@ -207,10 +209,10 @@ func (m *InteractiveSessionManager) ExecutePrompt(
 	startTime := m.clock().UTC()
 	turnCtx, turnCancel := context.WithCancel(withPermissionHandler(ctx, req.OnPermission))
 	turn := &activePromptTurn{cancel: turnCancel}
-	m.setActiveTurn(sess.ID.String(), turn)
+	m.setActiveTurn(tenantID, sess.ID.String(), turn)
 	defer func() {
 		turnCancel()
-		m.clearActiveTurn(sess.ID.String(), turn)
+		m.clearActiveTurn(tenantID, sess.ID.String(), turn)
 	}()
 
 	emitUpdate := func(updateObj map[string]any) {
@@ -356,7 +358,7 @@ func (m *InteractiveSessionManager) ExecutePrompt(
 			slog.String("error", evErr.Error()),
 		)
 	} else if resultEv.Seq > 0 {
-		m.broadcastEvent(sess.ID.String(), resultEv)
+		m.broadcastEvent(tenantID, sess.ID.String(), resultEv)
 	}
 	m.emitSpan(ctx, OTLPSpan{
 		Name:      "interactive.turn",
@@ -386,11 +388,12 @@ func (m *InteractiveSessionManager) CancelPrompt(ctx context.Context, principal 
 	if err != nil {
 		return nil, err
 	}
-	m.cancelActiveTurn(sess.ID.String())
+	m.cancelActiveTurn(tenantID, sess.ID.String())
+	m.clearPendingPermissions(tenantID, sess.ID.String())
 	if strings.TrimSpace(sess.BrokerURL) != "" && sess.Status == domain.SessionStatusRunning {
 		bctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		_ = m.postBrokerCommand(bctx, sess.ID.String(), sess.BrokerURL, map[string]any{"op": "interrupt"})
+		_ = m.postBrokerCommand(bctx, tenantID, sess.ID.String(), sess.BrokerURL, map[string]any{"op": "interrupt"})
 	}
 	m.emitEvent(ctx, tenantID, sess.ID.String(), "cancelled", map[string]any{
 		"type":      "cancelled",
@@ -419,6 +422,9 @@ func (m *InteractiveSessionManager) HandleBrokerCallback(ctx context.Context, se
 
 	state := strings.ToLower(strings.TrimSpace(cb.State))
 	setTok := strings.TrimSpace(cb.ViewerToken)
+	if setTok != "" && !isSafeHeaderToken(setTok) {
+		return BrokerCallbackResponse{}, newSessionError(http.StatusBadRequest, "invalid_viewer_token", "viewer_token contains invalid control characters")
+	}
 	outcome, err := m.svc.RecordBrokerCallback(ctx, tenantID, sid, service.BrokerCallbackInput{
 		BrokerURL:      brokerURL,
 		WorkerID:       cb.WorkerID,
@@ -435,13 +441,14 @@ func (m *InteractiveSessionManager) HandleBrokerCallback(ctx context.Context, se
 	}
 	updated := outcome.Session
 	if setTok != "" {
-		m.setBrokerToken(updated.ID.String(), setTok)
+		m.setBrokerToken(tenantID, updated.ID.String(), secret.New(setTok))
 	}
 	if outcome.ClearViewerToken {
-		m.deleteBrokerToken(updated.ID.String())
+		m.deleteBrokerToken(tenantID, updated.ID.String())
+		m.clearPendingPermissions(tenantID, updated.ID.String())
 	}
 	if outcome.Event.Seq > 0 {
-		m.broadcastEvent(updated.ID.String(), outcome.Event)
+		m.broadcastEvent(tenantID, updated.ID.String(), outcome.Event)
 	}
 	m.log.Info("interactive session broker callback recorded",
 		slog.String("session_id", updated.ID.String()),
@@ -475,6 +482,11 @@ func (m *InteractiveSessionManager) ResolvePermission(
 	outcome := strings.ToLower(strings.TrimSpace(req.Outcome))
 	optID := strings.TrimSpace(req.OptionID)
 	optKind := strings.ToLower(strings.TrimSpace(req.OptionKind))
+	toolTitle := strings.TrimSpace(req.ToolTitle)
+	toolKind := strings.TrimSpace(req.ToolKind)
+	toolPaths := req.ToolPaths
+	toolScopes := req.ToolScopes
+	source := firstNonEmpty(strings.TrimSpace(req.Source), "acp_ws")
 	switch outcome {
 	case "selected":
 		if optID == "" {
@@ -486,25 +498,86 @@ func (m *InteractiveSessionManager) ResolvePermission(
 		return ResolvePermissionResult{}, newSessionError(http.StatusBadRequest, "invalid_permission_outcome", fmt.Sprintf("invalid permission outcome %q (want selected or cancelled)", req.Outcome))
 	}
 
-	isAllow := outcome == "selected" &&
-		!strings.HasPrefix(optKind, "reject") &&
-		!strings.HasPrefix(optKind, "deny") &&
-		!strings.HasPrefix(strings.ToLower(optID), "reject") &&
-		!strings.HasPrefix(strings.ToLower(optID), "deny")
+	// Authoritative pending-permission enforcement:
+	// For session_commands (POST /api/v1/sessions/{id}/commands op:"permit"),
+	// look up the pending broker permission so non-approvers cannot bypass
+	// protected-path/external-scope guards or replay already-resolved reqIDs.
+	pending, hadPending := m.popPendingPermission(tenantID, sess.ID.String(), reqID)
+	if !hadPending && source == "session_commands" {
+		if histParams, found := m.findUnresolvedPermissionInHistory(ctx, tenantID, sess.ID.String(), reqID); found {
+			pending = pendingBrokerPermission{requestID: reqID, params: histParams}
+			hadPending = true
+		}
+	}
+	if hadPending && pending.params != nil {
+		if outcome == "selected" {
+			matchedOptID, matchedKind, okOpt := matchAdvertisedPermissionOption(optID, pending.params)
+			if !okOpt {
+				m.restorePendingPermission(tenantID, sess.ID.String(), pending)
+				return ResolvePermissionResult{}, newSessionError(
+					http.StatusBadRequest,
+					"invalid_permission_option",
+					fmt.Sprintf("permission optionId %q was not advertised in request options", optID),
+				)
+			}
+			optID = matchedOptID
+			if matchedKind != "" {
+				optKind = strings.ToLower(matchedKind)
+			}
+		}
+		pTitle, pKind, pPaths, pScopes := extractACPPermissionToolInfo(pending.params)
+		if toolTitle == "" {
+			toolTitle = pTitle
+		}
+		if toolKind == "" {
+			toolKind = pKind
+		}
+		if len(toolPaths) == 0 {
+			toolPaths = pPaths
+		}
+		if len(toolScopes) == 0 {
+			toolScopes = pScopes
+		}
+	} else if source == "session_commands" && m.hasRecordedPermissionEvents(ctx, tenantID, sess.ID.String()) {
+		// Fail closed when permission prompts were recorded for this session
+		// and reqID is unknown or already resolved.
+		return ResolvePermissionResult{}, newSessionError(
+			http.StatusConflict,
+			"permission_not_pending",
+			fmt.Sprintf("permission request %q is unknown or already resolved", reqID),
+		)
+	}
+
+	// Authoritative allow classification: when optKind is present, only
+	// reject*/deny* kinds bypass the approver guard (ignoring optionId names
+	// so an upstream option {optionId: "deny_override", kind: "allow_once"}
+	// cannot spoof a rejection).
+	isAllow := false
+	if outcome == "selected" {
+		if optKind != "" {
+			isAllow = !strings.HasPrefix(optKind, "reject") && !strings.HasPrefix(optKind, "deny")
+		} else {
+			lowerOpt := strings.ToLower(optID)
+			isAllow = !strings.HasPrefix(lowerOpt, "reject") && !strings.HasPrefix(lowerOpt, "deny")
+		}
+	}
 
 	// Fail-closed governance guard: if an allow decision targets a protected
 	// path or disallowed external scope outside the session's active capability
 	// grant, require the approver RBAC role.
 	if isAllow && !principal.CanApprove() {
 		capCtx := ContextWithTenantID(ctx, tenantID)
-		toolName := firstNonEmpty(strings.TrimSpace(req.ToolKind), strings.TrimSpace(req.ToolTitle), "workspace_tool")
-		for _, p := range req.ToolPaths {
+		toolName := firstNonEmpty(toolKind, toolTitle, "workspace_tool")
+		for _, p := range toolPaths {
 			cleanPath := strings.TrimSpace(p)
 			if cleanPath == "" {
 				continue
 			}
 			checkPath := normalizeACPPermissionPath(cleanPath)
 			if ok, reason := m.CheckCapability(capCtx, sess, toolName, checkPath, ""); !ok {
+				if hadPending {
+					m.restorePendingPermission(tenantID, sess.ID.String(), pending)
+				}
 				return ResolvePermissionResult{}, newSessionError(
 					http.StatusForbidden,
 					"approver_required",
@@ -512,12 +585,15 @@ func (m *InteractiveSessionManager) ResolvePermission(
 				)
 			}
 		}
-		for _, sc := range req.ToolScopes {
+		for _, sc := range toolScopes {
 			cleanScope := strings.TrimSpace(sc)
 			if cleanScope == "" {
 				continue
 			}
 			if ok, reason := m.CheckCapability(capCtx, sess, toolName, "", cleanScope); !ok {
+				if hadPending {
+					m.restorePendingPermission(tenantID, sess.ID.String(), pending)
+				}
 				return ResolvePermissionResult{}, newSessionError(
 					http.StatusForbidden,
 					"approver_required",
@@ -533,17 +609,20 @@ func (m *InteractiveSessionManager) ResolvePermission(
 		Outcome:    outcome,
 		OptionID:   optID,
 		OptionKind: optKind,
-		ToolTitle:  req.ToolTitle,
-		ToolKind:   req.ToolKind,
-		Source:     firstNonEmpty(strings.TrimSpace(req.Source), "acp_ws"),
+		ToolTitle:  toolTitle,
+		ToolKind:   toolKind,
+		Source:     source,
 		Principal:  principal,
 		Now:        m.clock().UTC(),
 	})
 	if err != nil {
+		if hadPending {
+			m.restorePendingPermission(tenantID, sess.ID.String(), pending)
+		}
 		return ResolvePermissionResult{}, mapPolicyOrStoreErr(err)
 	}
 	if committed.Event.Seq > 0 {
-		m.broadcastEvent(sess.ID.String(), committed.Event)
+		m.broadcastEvent(tenantID, sess.ID.String(), committed.Event)
 	}
 
 	forwarded := false
@@ -554,7 +633,7 @@ func (m *InteractiveSessionManager) ResolvePermission(
 		}
 		bctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		defer cancel()
-		if perr := m.postBrokerCommandStrict(bctx, sess.ID.String(), sess.BrokerURL, map[string]any{
+		if perr := m.postBrokerCommandStrict(bctx, tenantID, sess.ID.String(), sess.BrokerURL, map[string]any{
 			"op":     "permit",
 			"id":     reqID,
 			"option": brokerOpt,
@@ -604,8 +683,8 @@ func (m *InteractiveSessionManager) forwardPromptToBroker(
 	onPermission func(reqID string, params map[string]any),
 ) (map[string]any, error) {
 	base := strings.TrimRight(strings.TrimSpace(sess.BrokerURL), "/")
-	tok := m.getBrokerToken(sess.ID.String())
-	lastSeq := m.getBrokerLastSeq(sess.ID.String())
+	tok := m.getBrokerToken(tenantID, sess.ID.String())
+	lastSeq := m.getBrokerLastSeq(tenantID, sess.ID.String())
 
 	// Best-effort attach to GET /events SSE before posting /commands so fast
 	// updates and prompt results from a real acp-broker are never missed.
@@ -617,13 +696,20 @@ func (m *InteractiveSessionManager) forwardPromptToBroker(
 	defer sseCancel()
 	if evReq, evErr := http.NewRequestWithContext(sseCtx, http.MethodGet, base+"/events", nil); evErr == nil { // #nosec G704 -- broker URL validated on registration
 		evReq.Header.Set("Accept", "text/event-stream")
-		if tok != "" {
-			evReq.Header.Set("Authorization", "Bearer "+tok)
+		if rawTok := tok.Expose(); rawTok != "" {
+			evReq.Header.Set("Authorization", "Bearer "+rawTok)
 		}
 		if lastSeq > 0 {
 			evReq.Header.Set("Last-Event-ID", strconv.FormatInt(lastSeq, 10))
 		}
-		streamClient := &http.Client{Transport: m.brokerClient.Transport}
+		checkRedirect := m.brokerClient.CheckRedirect
+		if checkRedirect == nil {
+			checkRedirect = httpx.RejectRedirect
+		}
+		streamClient := &http.Client{
+			Transport:     m.brokerClient.Transport,
+			CheckRedirect: checkRedirect,
+		}
 		if r, rerr := streamClient.Do(evReq); rerr == nil { // #nosec G704 -- broker URL validated on registration
 			if r.StatusCode == http.StatusOK && strings.Contains(strings.ToLower(r.Header.Get("Content-Type")), "text/event-stream") {
 				sseResp = r
@@ -650,8 +736,8 @@ func (m *InteractiveSessionManager) forwardPromptToBroker(
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if tok != "" {
-		req.Header.Set("Authorization", "Bearer "+tok)
+	if rawTok := tok.Expose(); rawTok != "" {
+		req.Header.Set("Authorization", "Bearer "+rawTok)
 	}
 	resp, err := m.brokerClient.Do(req) // #nosec G704 -- broker URL validated on registration
 	if err != nil {
@@ -724,7 +810,7 @@ func (m *InteractiveSessionManager) forwardPromptToBroker(
 		}
 		if evSeq > highSeq {
 			highSeq = evSeq
-			m.setBrokerLastSeq(sess.ID.String(), highSeq)
+			m.setBrokerLastSeq(tenantID, sess.ID.String(), highSeq)
 		}
 		// Defense-in-depth: skip any replayed frame from an earlier turn even
 		// if an upstream broker did not honor Last-Event-ID.
@@ -762,6 +848,7 @@ func (m *InteractiveSessionManager) forwardPromptToBroker(
 				reqParams["sessionId"] = firstNonEmpty(sess.ACPSessionID, sess.ID.String())
 			}
 			if !tenantID.IsEmpty() {
+				m.recordPendingPermission(tenantID, sess.ID.String(), reqID, reqParams)
 				m.emitEvent(ctx, tenantID, sess.ID.String(), "permission", map[string]any{
 					"type":      "permission",
 					"sessionId": firstNonEmpty(sess.ACPSessionID, sess.ID.String()),
@@ -805,7 +892,7 @@ func (m *InteractiveSessionManager) forwardPromptToBroker(
 	}, nil
 }
 
-func (m *InteractiveSessionManager) postBrokerCommand(ctx context.Context, sessionID, brokerURL string, payload map[string]any) error {
+func (m *InteractiveSessionManager) postBrokerCommand(ctx context.Context, tenantID domain.TenantID, sessionID, brokerURL string, payload map[string]any) error {
 	endpoint := strings.TrimRight(strings.TrimSpace(brokerURL), "/") + "/commands"
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -816,8 +903,8 @@ func (m *InteractiveSessionManager) postBrokerCommand(ctx context.Context, sessi
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if tok := m.getBrokerToken(sessionID); tok != "" {
-		req.Header.Set("Authorization", "Bearer "+tok)
+	if rawTok := m.getBrokerToken(tenantID, sessionID).Expose(); rawTok != "" {
+		req.Header.Set("Authorization", "Bearer "+rawTok)
 	}
 	resp, err := m.brokerClient.Do(req) // #nosec G704 -- validated broker URL
 	if err != nil {
@@ -828,7 +915,7 @@ func (m *InteractiveSessionManager) postBrokerCommand(ctx context.Context, sessi
 	return nil
 }
 
-func (m *InteractiveSessionManager) postBrokerCommandStrict(ctx context.Context, sessionID, brokerURL string, payload map[string]any) error {
+func (m *InteractiveSessionManager) postBrokerCommandStrict(ctx context.Context, tenantID domain.TenantID, sessionID, brokerURL string, payload map[string]any) error {
 	endpoint := strings.TrimRight(strings.TrimSpace(brokerURL), "/") + "/commands"
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -839,8 +926,8 @@ func (m *InteractiveSessionManager) postBrokerCommandStrict(ctx context.Context,
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	if tok := m.getBrokerToken(sessionID); tok != "" {
-		req.Header.Set("Authorization", "Bearer "+tok)
+	if rawTok := m.getBrokerToken(tenantID, sessionID).Expose(); rawTok != "" {
+		req.Header.Set("Authorization", "Bearer "+rawTok)
 	}
 	resp, err := m.brokerClient.Do(req) // #nosec G704 -- validated broker URL
 	if err != nil {
@@ -852,6 +939,132 @@ func (m *InteractiveSessionManager) postBrokerCommandStrict(ctx context.Context,
 		return fmt.Errorf("acp-broker returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 	}
 	return nil
+}
+
+func isSafeHeaderToken(tok string) bool {
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		if c < 0x21 || c > 0x7e {
+			return false
+		}
+	}
+	return tok != ""
+}
+
+func matchAdvertisedPermissionOption(optionID string, reqParams map[string]any) (matchedID, matchedKind string, ok bool) {
+	opts, hasOpts := reqParams["options"].([]any)
+	if !hasOpts || len(opts) == 0 {
+		return optionID, "", true
+	}
+	for _, item := range opts {
+		om, isMap := item.(map[string]any)
+		if !isMap {
+			continue
+		}
+		candID := strings.TrimSpace(asString(om["optionId"]))
+		candKind := strings.TrimSpace(asString(om["kind"]))
+		if optionID == candID || (candKind != "" && optionID == candKind) {
+			if candID != "" {
+				return candID, candKind, true
+			}
+			return optionID, candKind, true
+		}
+	}
+	return "", "", false
+}
+
+func (m *InteractiveSessionManager) recordPendingPermission(tenantID domain.TenantID, sessionID, reqID string, params map[string]any) {
+	if tenantID.IsEmpty() || strings.TrimSpace(sessionID) == "" || strings.TrimSpace(reqID) == "" {
+		return
+	}
+	key := makeTenantSessionKey(tenantID, sessionID)
+	m.pendingPermsMu.Lock()
+	defer m.pendingPermsMu.Unlock()
+	if m.pendingPerms[key] == nil {
+		m.pendingPerms[key] = make(map[string]pendingBrokerPermission)
+	}
+	if len(m.pendingPerms[key]) >= maxPendingSessionPermissions {
+		return
+	}
+	m.pendingPerms[key][reqID] = pendingBrokerPermission{
+		requestID: reqID,
+		params:    maps.Clone(params),
+	}
+}
+
+func (m *InteractiveSessionManager) popPendingPermission(tenantID domain.TenantID, sessionID, reqID string) (pendingBrokerPermission, bool) {
+	key := makeTenantSessionKey(tenantID, sessionID)
+	m.pendingPermsMu.Lock()
+	defer m.pendingPermsMu.Unlock()
+	byID := m.pendingPerms[key]
+	if byID == nil {
+		return pendingBrokerPermission{}, false
+	}
+	p, ok := byID[reqID]
+	if ok {
+		delete(byID, reqID)
+		if len(byID) == 0 {
+			delete(m.pendingPerms, key)
+		}
+	}
+	return p, ok
+}
+
+func (m *InteractiveSessionManager) restorePendingPermission(tenantID domain.TenantID, sessionID string, p pendingBrokerPermission) {
+	if strings.TrimSpace(p.requestID) == "" {
+		return
+	}
+	m.recordPendingPermission(tenantID, sessionID, p.requestID, p.params)
+}
+
+func (m *InteractiveSessionManager) clearPendingPermissions(tenantID domain.TenantID, sessionID string) {
+	key := makeTenantSessionKey(tenantID, sessionID)
+	m.pendingPermsMu.Lock()
+	delete(m.pendingPerms, key)
+	m.pendingPermsMu.Unlock()
+}
+
+func (m *InteractiveSessionManager) hasRecordedPermissionEvents(ctx context.Context, tenantID domain.TenantID, sessionID string) bool {
+	events, err := m.svc.ListSessionEvents(ctx, tenantID, sessionID, 0, 2000)
+	if err != nil {
+		return false
+	}
+	for _, ev := range events {
+		if ev.EventType == "permission" || ev.EventType == "permission_resolved" {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *InteractiveSessionManager) findUnresolvedPermissionInHistory(ctx context.Context, tenantID domain.TenantID, sessionID, reqID string) (map[string]any, bool) {
+	events, err := m.svc.ListSessionEvents(ctx, tenantID, sessionID, 0, 2000)
+	if err != nil {
+		return nil, false
+	}
+	var foundParams map[string]any
+	resolved := false
+	for _, ev := range events {
+		evID := strings.TrimSpace(asString(ev.Payload["id"]))
+		if evID != reqID {
+			continue
+		}
+		switch ev.EventType {
+		case "permission":
+			if rp, ok := ev.Payload["request"].(map[string]any); ok {
+				foundParams = maps.Clone(rp)
+			} else {
+				foundParams = map[string]any{}
+			}
+			resolved = false
+		case "permission_resolved":
+			resolved = true
+		}
+	}
+	if foundParams == nil || resolved {
+		return nil, false
+	}
+	return foundParams, true
 }
 
 func normalizeACPPermissionPath(raw string) string {
@@ -884,65 +1097,73 @@ func deriveSessionTitleFromPrompt(prompt string) string {
 	return strings.TrimSpace(string(runes[:maxRunes-1])) + "…"
 }
 
-func (m *InteractiveSessionManager) setBrokerToken(sessionID, token string) {
+func (m *InteractiveSessionManager) setBrokerToken(tenantID domain.TenantID, sessionID string, token secret.Secret) {
+	key := makeTenantSessionKey(tenantID, sessionID)
 	m.brokerTokensMu.Lock()
-	m.brokerTokens[sessionID] = token
+	m.brokerTokens[key] = token
 	m.brokerTokensMu.Unlock()
 }
 
-func (m *InteractiveSessionManager) getBrokerToken(sessionID string) string {
+func (m *InteractiveSessionManager) getBrokerToken(tenantID domain.TenantID, sessionID string) secret.Secret {
+	key := makeTenantSessionKey(tenantID, sessionID)
 	m.brokerTokensMu.RLock()
-	tok := m.brokerTokens[sessionID]
+	tok := m.brokerTokens[key]
 	m.brokerTokensMu.RUnlock()
 	return tok
 }
 
-func (m *InteractiveSessionManager) deleteBrokerToken(sessionID string) {
+func (m *InteractiveSessionManager) deleteBrokerToken(tenantID domain.TenantID, sessionID string) {
+	key := makeTenantSessionKey(tenantID, sessionID)
 	m.brokerTokensMu.Lock()
-	delete(m.brokerTokens, sessionID)
-	delete(m.brokerLastSeq, sessionID)
+	delete(m.brokerTokens, key)
+	delete(m.brokerLastSeq, key)
 	m.brokerTokensMu.Unlock()
 }
 
-func (m *InteractiveSessionManager) getBrokerLastSeq(sessionID string) int64 {
+func (m *InteractiveSessionManager) getBrokerLastSeq(tenantID domain.TenantID, sessionID string) int64 {
+	key := makeTenantSessionKey(tenantID, sessionID)
 	m.brokerTokensMu.RLock()
-	seq := m.brokerLastSeq[sessionID]
+	seq := m.brokerLastSeq[key]
 	m.brokerTokensMu.RUnlock()
 	return seq
 }
 
-func (m *InteractiveSessionManager) setBrokerLastSeq(sessionID string, seq int64) {
+func (m *InteractiveSessionManager) setBrokerLastSeq(tenantID domain.TenantID, sessionID string, seq int64) {
 	if seq <= 0 {
 		return
 	}
+	key := makeTenantSessionKey(tenantID, sessionID)
 	m.brokerTokensMu.Lock()
-	if seq > m.brokerLastSeq[sessionID] {
-		m.brokerLastSeq[sessionID] = seq
+	if seq > m.brokerLastSeq[key] {
+		m.brokerLastSeq[key] = seq
 	}
 	m.brokerTokensMu.Unlock()
 }
 
-func (m *InteractiveSessionManager) setActiveTurn(sessionID string, turn *activePromptTurn) {
+func (m *InteractiveSessionManager) setActiveTurn(tenantID domain.TenantID, sessionID string, turn *activePromptTurn) {
+	key := makeTenantSessionKey(tenantID, sessionID)
 	m.turnMu.Lock()
 	defer m.turnMu.Unlock()
-	if prev, ok := m.activeTurns[sessionID]; ok && prev != nil {
+	if prev, ok := m.activeTurns[key]; ok && prev != nil {
 		prev.cancel()
 	}
-	m.activeTurns[sessionID] = turn
+	m.activeTurns[key] = turn
 }
 
-func (m *InteractiveSessionManager) clearActiveTurn(sessionID string, turn *activePromptTurn) {
+func (m *InteractiveSessionManager) clearActiveTurn(tenantID domain.TenantID, sessionID string, turn *activePromptTurn) {
+	key := makeTenantSessionKey(tenantID, sessionID)
 	m.turnMu.Lock()
 	defer m.turnMu.Unlock()
-	if cur, ok := m.activeTurns[sessionID]; ok && cur == turn {
-		delete(m.activeTurns, sessionID)
+	if cur, ok := m.activeTurns[key]; ok && cur == turn {
+		delete(m.activeTurns, key)
 	}
 }
 
-func (m *InteractiveSessionManager) cancelActiveTurn(sessionID string) {
+func (m *InteractiveSessionManager) cancelActiveTurn(tenantID domain.TenantID, sessionID string) {
+	key := makeTenantSessionKey(tenantID, sessionID)
 	m.turnMu.Lock()
-	turn := m.activeTurns[sessionID]
-	delete(m.activeTurns, sessionID)
+	turn := m.activeTurns[key]
+	delete(m.activeTurns, key)
 	m.turnMu.Unlock()
 	if turn != nil {
 		turn.cancel()

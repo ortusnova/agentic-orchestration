@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
@@ -130,6 +131,9 @@ type InteractiveSessionRouter struct {
 	maxSnapshotBytesLimit int64
 	heartbeat             time.Duration
 	log                   *slog.Logger
+
+	snapshotSemMu sync.Mutex
+	snapshotSems  map[domain.TenantID]chan struct{}
 }
 
 // RegisterInteractiveSessionRoutes mounts all interactive session REST, SSE,
@@ -175,6 +179,7 @@ func NewInteractiveSessionRouter(auth *Authenticator, deps InteractiveSessionRou
 		maxSnapshotBytesLimit: deps.MaxSnapshotBytes,
 		heartbeat:             hb,
 		log:                   log,
+		snapshotSems:          make(map[domain.TenantID]chan struct{}),
 	}
 }
 
@@ -448,6 +453,13 @@ func (rt *InteractiveSessionRouter) handleSessionBroker(w http.ResponseWriter, r
 	}
 	var body BrokerCallbackRequest
 	if !decodeJSONBody(w, r, &body, false) {
+		return
+	}
+	// Fail closed against SSRF/CRLF injection: human operators may never
+	// register or overwrite broker_url/http_url or viewer_token; only verified
+	// worker/acp-broker session callback tokens are authorized to bind them.
+	if !isCallback && (strings.TrimSpace(body.BrokerURL) != "" || strings.TrimSpace(body.HTTPURL) != "" || strings.TrimSpace(body.ViewerToken) != "") {
+		writeError(w, http.StatusForbidden, "broker_callback_token_required", "only verified worker or sandbox broker callbacks may register broker_url or viewer_token")
 		return
 	}
 	if body.WorkerID == "" && cbID.WorkerID != "" {

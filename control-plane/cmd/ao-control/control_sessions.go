@@ -177,7 +177,7 @@ func buildInteractivePromptRunner(
 				if p, _, ok := strings.Cut(model, "/"); ok && p != "" {
 					prov = p
 				}
-				_ = st.WithTx(ctx, tenantID, func(repos store.Repos) error {
+				if txErr := st.WithTx(ctx, tenantID, func(repos store.Repos) error {
 					_, recErr := repos.Metering.RecordUsage(ctx, domain.UsageRecord{
 						WorkstreamID: sess.WorkstreamID,
 						SessionID:    sess.ID,
@@ -192,21 +192,31 @@ func buildInteractivePromptRunner(
 						return recErr
 					}
 					now := time.Now().UTC()
-					if windows, wErr := repos.Metering.ListQuotaWindows(ctx, store.QuotaWindowFilter{}); wErr == nil {
-						for _, qw := range windows {
-							if !qw.WindowEnd.IsZero() && now.After(qw.WindowEnd) {
-								continue
-							}
-							if (qw.Scope == "tenant" && (qw.ScopeID == "" || qw.ScopeID == tenantIDStr)) ||
-								(qw.Scope == "workstream" && sess.WorkstreamID != "" && qw.ScopeID == sess.WorkstreamID.String()) ||
-								(qw.Scope == "session" && qw.ScopeID == sess.ID.String()) {
-								qw.SpentTokens += totalTok
-								_, _ = repos.Metering.UpsertQuotaWindow(ctx, qw)
+					windows, wErr := repos.Metering.ListQuotaWindows(ctx, store.QuotaWindowFilter{})
+					if wErr != nil {
+						return wErr
+					}
+					for _, qw := range windows {
+						if !qw.WindowEnd.IsZero() && now.After(qw.WindowEnd) {
+							continue
+						}
+						if (qw.Scope == "tenant" && (qw.ScopeID == "" || qw.ScopeID == tenantIDStr)) ||
+							(qw.Scope == "workstream" && sess.WorkstreamID != "" && qw.ScopeID == sess.WorkstreamID.String()) ||
+							(qw.Scope == "session" && qw.ScopeID == sess.ID.String()) {
+							qw.SpentTokens += totalTok
+							if _, uErr := repos.Metering.UpsertQuotaWindow(ctx, qw); uErr != nil {
+								return uErr
 							}
 						}
 					}
 					return nil
-				})
+				}); txErr != nil {
+					slog.Error("interactive session metering/quota persistence failed",
+						slog.String("tenant_id", tenantIDStr),
+						slog.String("session_id", sess.ID.String()),
+						slog.String("error", txErr.Error()),
+					)
+				}
 			}
 		}
 

@@ -3,6 +3,7 @@ package aocli
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
 	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
 
@@ -106,17 +108,28 @@ func NewControlPlaneClient(cfg ClientConfig) (*ControlPlaneClient, error) {
 	}
 	hc := cfg.HTTPClient
 	if hc == nil {
-		hc = &http.Client{Timeout: timeout}
+		hc = &http.Client{
+			Timeout: timeout,
+			Transport: &http.Transport{
+				TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+				ResponseHeaderTimeout: timeout,
+			},
+			CheckRedirect: httpx.RejectRedirect,
+		}
 	}
 	sc := cfg.StreamClient
 	if sc == nil {
 		tr := hc.Transport
 		if tr == nil {
 			tr = &http.Transport{
+				TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
 				ResponseHeaderTimeout: timeout,
 			}
 		}
-		sc = &http.Client{Transport: tr}
+		sc = &http.Client{
+			Transport:     tr,
+			CheckRedirect: httpx.RejectRedirect,
+		}
 	}
 	tok := strings.TrimSpace(cfg.Token.Expose())
 	ck := strings.TrimSpace(cfg.Cookie)
@@ -631,7 +644,26 @@ func (c *ControlPlaneClient) ConnectAuthProviderWithFiles(
 	if len(env) > 0 {
 		payload["env"] = env
 	}
-	return c.doJSON(ctx, http.MethodPost, "/api/v1/auth/connect", nil, payload)
+	// Ensure uploaded raw provider credentials/files/env values are scrubbed
+	// from any client error output if an upstream proxy or gateway echoes them.
+	redactedClient := *c
+	extraSecrets := make([]string, 0, len(c.secrets)+1+len(files)+len(env))
+	extraSecrets = append(extraSecrets, c.secrets...)
+	if s := strings.TrimSpace(credential); s != "" {
+		extraSecrets = append(extraSecrets, s)
+	}
+	for _, v := range files {
+		if s := strings.TrimSpace(v); s != "" {
+			extraSecrets = append(extraSecrets, s)
+		}
+	}
+	for _, v := range env {
+		if s := strings.TrimSpace(v); s != "" {
+			extraSecrets = append(extraSecrets, s)
+		}
+	}
+	redactedClient.secrets = extraSecrets
+	return redactedClient.doJSON(ctx, http.MethodPost, "/api/v1/auth/connect", nil, payload)
 }
 
 func (c *ControlPlaneClient) RevokeAuthProvider(ctx context.Context, provider string) (map[string]any, error) {

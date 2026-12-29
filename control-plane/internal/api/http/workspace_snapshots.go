@@ -16,6 +16,7 @@ import (
 	"strings"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 )
 
 const (
@@ -29,6 +30,9 @@ const (
 	WorkspaceSnapshotPrefix = "local-ws-"
 
 	headerWorkspaceSnapshotSHA256 = "X-Content-SHA256"
+	headerWorkspaceSnapshotRef    = "X-Snapshot-Ref"
+
+	maxConcurrentSnapshotUploadsPerTenant = 4
 )
 
 var (
@@ -43,8 +47,9 @@ var (
 	// ErrSnapshotInvalidKey indicates an invalid or unsafe snapshot ref key.
 	ErrSnapshotInvalidKey = errors.New("invalid workspace snapshot reference")
 
-	snapshotRefRe    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
-	snapshotSHA256Re = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	snapshotRefRe      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
+	snapshotSHA256Re   = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	scopedLocalWSRefRe = regexp.MustCompile(`^local-ws-([0-9a-f]{12})-([0-9a-f]{8,64})$`)
 )
 
 // WorkspaceSnapshotMeta describes a stored tenant-scoped workspace snapshot or
@@ -87,11 +92,82 @@ func normalizeOptionalSHA256(raw string) (string, error) {
 	return s, nil
 }
 
-func contentAddressedSnapshotRef(shaHex string) string {
-	if len(shaHex) < 24 {
-		return WorkspaceSnapshotPrefix + shaHex
+func principalSnapshotOwnerTag(tenantID domain.TenantID, principal domain.Principal) string {
+	sum := sha256.Sum256([]byte(string(tenantID.Normalized()) + "\x00" + principal.CanonicalID()))
+	return hex.EncodeToString(sum[:6])
+}
+
+func contentAddressedSnapshotRefForPrincipal(tenantID domain.TenantID, principal domain.Principal, shaHex string) string {
+	short := shaHex
+	if len(short) > 24 {
+		short = short[:24]
 	}
-	return WorkspaceSnapshotPrefix + shaHex[:24]
+	return WorkspaceSnapshotPrefix + principalSnapshotOwnerTag(tenantID, principal) + "-" + short
+}
+
+// authorizeSnapshotRef enforces intra-tenant principal ownership on both
+// local-ws-* uploads and session checkpoint refs, returning the concrete
+// storage key to look up. Approvers may access any ref in their tenant.
+func (m *InteractiveSessionManager) authorizeSnapshotRef(
+	ctx context.Context,
+	tenantID domain.TenantID,
+	principal domain.Principal,
+	ref string,
+) (string, error) {
+	if strings.HasPrefix(ref, WorkspaceSnapshotPrefix) {
+		ownerTag := principalSnapshotOwnerTag(tenantID, principal)
+		if match := scopedLocalWSRefRe.FindStringSubmatch(ref); len(match) == 3 {
+			if match[1] == ownerTag || principal.CanApprove() {
+				return ref, nil
+			}
+			return "", newSessionError(http.StatusForbidden, "snapshot_forbidden", "workspace snapshot belongs to another principal")
+		}
+		// Translate bare client-computed local-ws-<sha24> CAS probes strictly
+		// into the calling principal's own scoped key.
+		digestPart := strings.TrimPrefix(ref, WorkspaceSnapshotPrefix)
+		return WorkspaceSnapshotPrefix + ownerTag + "-" + digestPart, nil
+	}
+	// Session checkpoint reference: require approver role or ownership of a
+	// session in this tenant whose CheckpointRef matches ref.
+	if principal.CanApprove() {
+		return ref, nil
+	}
+	if m == nil || m.svc == nil {
+		return "", newSessionError(http.StatusForbidden, "snapshot_forbidden", "session checkpoint access requires verified session ownership")
+	}
+	sessions, err := m.svc.ListSessions(ctx, tenantID, store.InteractiveSessionFilter{
+		OwnerPrincipal: principal.CanonicalID(),
+		Limit:          1000,
+	})
+	if err != nil {
+		return "", mapPolicyOrStoreErr(err)
+	}
+	for _, s := range sessions {
+		if strings.TrimSpace(s.CheckpointRef) == ref {
+			return ref, nil
+		}
+	}
+	return "", newSessionError(http.StatusForbidden, "snapshot_forbidden", "checkpoint reference belongs to another principal or does not match an owned session")
+}
+
+func (rt *InteractiveSessionRouter) acquireSnapshotUploadSlot(tenantID domain.TenantID) (func(), bool) {
+	tid := tenantID.Normalized()
+	rt.snapshotSemMu.Lock()
+	if rt.snapshotSems == nil {
+		rt.snapshotSems = make(map[domain.TenantID]chan struct{})
+	}
+	sem := rt.snapshotSems[tid]
+	if sem == nil {
+		sem = make(chan struct{}, maxConcurrentSnapshotUploadsPerTenant)
+		rt.snapshotSems[tid] = sem
+	}
+	rt.snapshotSemMu.Unlock()
+	select {
+	case sem <- struct{}{}:
+		return func() { <-sem }, true
+	default:
+		return nil, false
+	}
 }
 
 func (rt *InteractiveSessionRouter) ensureSnapshotStore(w http.ResponseWriter) bool {
@@ -113,7 +189,7 @@ func (rt *InteractiveSessionRouter) handleHeadWorkspaceSnapshot(w http.ResponseW
 	if !rt.ensureSnapshotStore(w) {
 		return
 	}
-	_, tenantID, ok := requirePrincipalTenant(w, r)
+	p, tenantID, ok := requirePrincipalTenant(w, r)
 	if !ok {
 		return
 	}
@@ -122,7 +198,12 @@ func (rt *InteractiveSessionRouter) handleHeadWorkspaceSnapshot(w http.ResponseW
 		writeError(w, http.StatusBadRequest, "invalid_snapshot_ref", "invalid workspace snapshot reference")
 		return
 	}
-	meta, err := rt.snapshots.HeadSnapshot(r.Context(), tenantID, ref)
+	resolvedRef, authErr := rt.manager.authorizeSnapshotRef(r.Context(), tenantID, p, ref)
+	if authErr != nil {
+		writeSessionErr(w, authErr)
+		return
+	}
+	meta, err := rt.snapshots.HeadSnapshot(r.Context(), tenantID, resolvedRef)
 	if err != nil {
 		writeSnapshotStoreError(w, err)
 		return
@@ -135,7 +216,7 @@ func (rt *InteractiveSessionRouter) handleGetWorkspaceSnapshot(w http.ResponseWr
 	if !rt.ensureSnapshotStore(w) {
 		return
 	}
-	_, tenantID, ok := requirePrincipalTenant(w, r)
+	p, tenantID, ok := requirePrincipalTenant(w, r)
 	if !ok {
 		return
 	}
@@ -144,7 +225,12 @@ func (rt *InteractiveSessionRouter) handleGetWorkspaceSnapshot(w http.ResponseWr
 		writeError(w, http.StatusBadRequest, "invalid_snapshot_ref", "invalid workspace snapshot reference")
 		return
 	}
-	rc, meta, err := rt.snapshots.GetSnapshot(r.Context(), tenantID, ref)
+	resolvedRef, authErr := rt.manager.authorizeSnapshotRef(r.Context(), tenantID, p, ref)
+	if authErr != nil {
+		writeSessionErr(w, authErr)
+		return
+	}
+	rc, meta, err := rt.snapshots.GetSnapshot(r.Context(), tenantID, resolvedRef)
 	if err != nil {
 		writeSnapshotStoreError(w, err)
 		return
@@ -155,7 +241,7 @@ func (rt *InteractiveSessionRouter) handleGetWorkspaceSnapshot(w http.ResponseWr
 	w.WriteHeader(http.StatusOK)
 	if _, copyErr := io.Copy(w, rc); copyErr != nil {
 		rt.log.Warn("workspace snapshot stream write interrupted",
-			slog.String("snapshot_ref", ref),
+			slog.String("snapshot_ref", resolvedRef),
 			slog.String("error", copyErr.Error()),
 		)
 	}
@@ -165,7 +251,7 @@ func (rt *InteractiveSessionRouter) handlePostWorkspaceSnapshot(w http.ResponseW
 	if !rt.ensureSnapshotStore(w) {
 		return
 	}
-	_, tenantID, ok := requirePrincipalTenant(w, r)
+	p, tenantID, ok := requirePrincipalTenant(w, r)
 	if !ok {
 		return
 	}
@@ -179,7 +265,7 @@ func (rt *InteractiveSessionRouter) handlePostWorkspaceSnapshot(w http.ResponseW
 
 	// Fast CAS deduplication path when the caller pre-computed X-Content-SHA256.
 	if expectedSHA != "" {
-		ref := contentAddressedSnapshotRef(expectedSHA)
+		ref := contentAddressedSnapshotRefForPrincipal(tenantID, p, expectedSHA)
 		if existing, err := rt.snapshots.HeadSnapshot(r.Context(), tenantID, ref); err == nil && existing.SHA256 == expectedSHA {
 			setSnapshotDigestHeaders(w, existing)
 			writeJSON(w, http.StatusOK, map[string]any{
@@ -191,6 +277,13 @@ func (rt *InteractiveSessionRouter) handlePostWorkspaceSnapshot(w http.ResponseW
 			return
 		}
 	}
+
+	releaseSlot, acquired := rt.acquireSnapshotUploadSlot(tenantID)
+	if !acquired {
+		writeError(w, http.StatusTooManyRequests, "snapshot_upload_busy", "too many concurrent workspace snapshot uploads for this tenant")
+		return
+	}
+	defer releaseSlot()
 
 	// Enforce hard request body ceiling fail-closed (returns 413 on overflow).
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
@@ -219,7 +312,7 @@ func (rt *InteractiveSessionRouter) handlePostWorkspaceSnapshot(w http.ResponseW
 		digest string
 	)
 	if expectedSHA != "" {
-		ref = contentAddressedSnapshotRef(expectedSHA)
+		ref = contentAddressedSnapshotRefForPrincipal(tenantID, p, expectedSHA)
 		digest = expectedSHA
 		reader = combined
 	} else {
@@ -250,7 +343,7 @@ func (rt *InteractiveSessionRouter) handlePostWorkspaceSnapshot(w http.ResponseW
 			return
 		}
 		digest = hex.EncodeToString(hasher.Sum(nil))
-		ref = contentAddressedSnapshotRef(digest)
+		ref = contentAddressedSnapshotRefForPrincipal(tenantID, p, digest)
 		reader = tmp
 	}
 
@@ -275,6 +368,9 @@ func (rt *InteractiveSessionRouter) handlePostWorkspaceSnapshot(w http.ResponseW
 
 func setSnapshotDigestHeaders(w http.ResponseWriter, meta WorkspaceSnapshotMeta) {
 	w.Header().Set("Cache-Control", "no-store")
+	if meta.Key != "" {
+		w.Header().Set(headerWorkspaceSnapshotRef, meta.Key)
+	}
 	if meta.SHA256 != "" {
 		w.Header().Set(headerWorkspaceSnapshotSHA256, meta.SHA256)
 		w.Header().Set("ETag", `"`+meta.SHA256+`"`)

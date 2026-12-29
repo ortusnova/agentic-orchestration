@@ -98,7 +98,7 @@ func (m *InteractiveSessionManager) Grant(ctx context.Context, principal domain.
 	grantDTO := grantToDTO(outcome.Grant)
 	activeDTOs := grantsToDTOs(outcome.ActiveGrants)
 	if outcome.Event.Seq > 0 {
-		m.broadcastEvent(sess.ID.String(), outcome.Event)
+		m.broadcastEvent(tenantID, sess.ID.String(), outcome.Event)
 	}
 	return GrantSessionResponse{
 		Grant:           grantDTO,

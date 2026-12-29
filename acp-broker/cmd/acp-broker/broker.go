@@ -237,17 +237,31 @@ func runBroker(args []string) int {
 	}
 
 	var forgeProxyURL string
-	if !passThrough && strings.TrimSpace(os.Getenv("AO_FORGE_ENABLED")) == "1" {
+	if !passThrough {
 		egURL := strings.TrimSpace(os.Getenv("AO_EGRESS_URL"))
 		egTok := strings.TrimSpace(os.Getenv("AO_EGRESS_TOKEN"))
+		forgeEnabled := strings.TrimSpace(os.Getenv("AO_FORGE_ENABLED")) == "1"
 		if egURL != "" && egTok != "" {
-			fp, fpErr := transport.StartForgeProxy(ctx, egURL, secret.New(egTok), logger)
+			var allowedHosts []string
+			if rawHosts := strings.TrimSpace(os.Getenv("AO_FORGE_HOSTS")); rawHosts != "" {
+				for part := range strings.SplitSeq(rawHosts, ",") {
+					if h := strings.TrimSpace(part); h != "" {
+						allowedHosts = append(allowedHosts, h)
+					}
+				}
+			} else if forgeEnabled {
+				allowedHosts = []string{"github.com:443", "api.github.com:443"}
+			}
+			fp, fpErr := transport.StartLoopbackEgressProxy(ctx, egURL, secret.New(egTok), forgeEnabled, allowedHosts, logger)
 			if fpErr != nil {
-				logger.Warn("failed starting sandbox loopback forge proxy", slog.String("error", fpErr.Error()))
+				logger.Warn("failed starting sandbox loopback egress proxy", slog.String("error", fpErr.Error()))
 			} else {
 				forgeProxyURL = fp.ProxyURL()
 				defer func() { _ = fp.Close() }()
-				logger.Info("sandbox loopback forge proxy started", slog.String("proxy_url", forgeProxyURL))
+				logger.Info("sandbox loopback egress proxy started",
+					slog.String("proxy_url", forgeProxyURL),
+					slog.Bool("forge_connect", forgeEnabled),
+				)
 			}
 		}
 	}
@@ -495,7 +509,12 @@ func serveHTTP(ctx context.Context, b *broker.Broker, addr string, cfg transport
 	if err != nil {
 		return nil, err
 	}
-	srv := &http.Server{Addr: ln.Addr().String(), Handler: h.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{
+		Addr:              ln.Addr().String(),
+		Handler:           h.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
 	go func() { _ = srv.Serve(ln) }()
 	return srv, nil
 }

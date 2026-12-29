@@ -304,9 +304,12 @@ func packTarGzConfined(rootDir string, maxBytes int64) ([]byte, []string, int64,
 		if err != nil {
 			return nil, nil, 0, err
 		}
-		info, statErr := os.Stat(localPath)
+		info, statErr := os.Lstat(localPath)
 		if statErr != nil {
 			return nil, nil, 0, statErr
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			continue
 		}
 		fileMode := int64(0o600)
 		if info.Mode().Perm()&0o111 != 0 {

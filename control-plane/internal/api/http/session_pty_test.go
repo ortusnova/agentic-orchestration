@@ -2,6 +2,7 @@ package apihttp
 
 import (
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -69,11 +70,12 @@ func TestSessionPTYProxyRoundTripAndAuth(t *testing.T) {
 		t.Fatalf("filespolicy.NewEngine: %v", err)
 	}
 	mgr, err := NewInteractiveSessionManager(InteractiveSessionConfig{
-		Store:       st,
-		FilesPolicy: fpEng,
-		Catalog:     cat,
-		Hatchet:     NewLocalHatchetLeaseClient(),
-		DeployEnv:   "dev",
+		Store:        st,
+		FilesPolicy:  fpEng,
+		Catalog:      cat,
+		Hatchet:      NewLocalHatchetLeaseClient(),
+		BrokerClient: brokerSrv.Client(),
+		DeployEnv:    "dev",
 	})
 	if err != nil {
 		t.Fatalf("NewInteractiveSessionManager: %v", err)
@@ -170,7 +172,8 @@ func TestSessionPTYProxyRoundTripAndAuth(t *testing.T) {
 
 	// Authenticated owner connects via WebSocket through ao-control to fake broker.
 	wsURL := strings.Replace(ts.URL, "http://", "ws://", 1) + "/api/v1/sessions/" + sid + "/pty?cmd=bash&arg=-lc&arg=pwd&cols=90&rows=30"
-	client, err := dialUpstreamPTYWS(t.Context(), wsURL, "tok-alice")
+	testDial := (&net.Dialer{Timeout: 5 * time.Second}).DialContext
+	client, err := dialUpstreamPTYWSWithDialer(t.Context(), wsURL, "tok-alice", testDial)
 	if err != nil {
 		t.Fatalf("dialUpstreamPTYWS: %v", err)
 	}
@@ -206,5 +209,36 @@ func TestSessionPTYProxyRoundTripAndAuth(t *testing.T) {
 	}
 	if gotUpstreamCmd != "bash" || len(gotUpstreamArgs) != 2 || gotUpstreamArgs[0] != "-lc" || gotUpstreamArgs[1] != "pwd" {
 		t.Fatalf("upstream query cmd=%q args=%v, want bash [-lc pwd]", gotUpstreamCmd, gotUpstreamArgs)
+	}
+
+	// Security regression checks:
+	// 1. Human operator must be forbidden from injecting broker_url or viewer_token via POST /broker.
+	smuggleReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, ts.URL+"/api/v1/sessions/"+sid+"/broker",
+		strings.NewReader(`{"broker_url":"http://169.254.169.254/latest/meta-data/","viewer_token":"ok"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	smuggleReq.Header.Set("Authorization", "Bearer tok-alice")
+	smuggleReq.Header.Set("Content-Type", "application/json")
+	smuggleResp, err := ts.Client().Do(smuggleReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = smuggleResp.Body.Close()
+	if smuggleResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("human operator POST /broker with broker_url status = %d, want 403", smuggleResp.StatusCode)
+	}
+
+	// 2. CRLF viewer_token must fail closed in both HandleBrokerCallback and dialUpstreamPTYWS.
+	if _, err := mgr.HandleBrokerCallback(aliceCtx, sid, BrokerCallbackRequest{
+		ViewerToken: "bad\r\nX-Injected: yes",
+	}); err == nil {
+		t.Fatal("expected CRLF viewer_token to fail closed in HandleBrokerCallback")
+	}
+	if _, err := dialUpstreamPTYWS(t.Context(), "ws://169.254.169.254:80/pty", "tok"); err == nil {
+		t.Fatal("expected metadata IP 169.254.169.254 to be blocked by default SSRF dialer")
+	}
+	if _, err := dialUpstreamPTYWSWithDialer(t.Context(), wsURL, "bad\r\nInjected: 1", testDial); err == nil {
+		t.Fatal("expected CRLF bearer token to fail closed in dialUpstreamPTYWS")
 	}
 }

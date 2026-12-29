@@ -27,7 +27,7 @@ project: core
 timeout_seconds: 22
 telemetry:
   listen: 127.0.0.1:4399
-  execution_mode: ao
+  execution_mode: delegated
   host_name: dev-laptop
 `
 	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
@@ -60,11 +60,8 @@ telemetry:
 	if cfg.EffectiveTelemetryProxyURL() != "http://127.0.0.1:4399" {
 		t.Fatalf("proxy_url = %q, want http://127.0.0.1:4399", cfg.EffectiveTelemetryProxyURL())
 	}
-	if cfg.EffectiveExecutionMode() != "ao" || cfg.Telemetry.HostName != "dev-laptop" {
+	if cfg.EffectiveExecutionMode() != "delegated" || cfg.Telemetry.HostName != "dev-laptop" {
 		t.Fatalf("unexpected telemetry config: %+v", cfg.Telemetry)
-	}
-	if got := NormalizeExecutionMode("sandbox"); got != "ao" {
-		t.Fatalf("NormalizeExecutionMode(sandbox) = %q, want ao", got)
 	}
 
 	// Verify strict precedence: flag > env > config.yml.
@@ -79,6 +76,20 @@ telemetry:
 	g.URL = "https://flag.example.com"
 	if got := resolveBaseURLWithConfig(g, getenv, cfg); got != "https://flag.example.com" {
 		t.Fatalf("from flag = %q, want https://flag.example.com", got)
+	}
+}
+
+func TestNormalizeExecutionMode(t *testing.T) {
+	t.Parallel()
+
+	if got := NormalizeExecutionMode("sandbox"); got != "ao" {
+		t.Fatalf("NormalizeExecutionMode(sandbox) = %q, want ao", got)
+	}
+	if got := NormalizeExecutionMode("ao"); got != "ao" {
+		t.Fatalf("NormalizeExecutionMode(ao) = %q, want ao", got)
+	}
+	if got := NormalizeExecutionMode("direct"); got != "direct" {
+		t.Fatalf("NormalizeExecutionMode(direct) = %q, want direct", got)
 	}
 }
 

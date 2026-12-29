@@ -567,6 +567,7 @@ func TestDisableEchoFallbackAndAuthenticatedBrokerSSEForwarding(t *testing.T) {
 		}
 	}))
 	defer brokerSrv.Close()
+	mgr.brokerClient = brokerSrv.Client()
 
 	if _, err := mgr.HandleBrokerCallback(authtest.ContextWithTenantID(ctx, testTenantID), sid, BrokerCallbackRequest{
 		State:       "running",

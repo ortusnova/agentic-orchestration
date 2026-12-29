@@ -769,7 +769,7 @@ write_ao_config_file() {
   cat > "$cfg_path" <<EOF
 control_plane_url: http://ao.localhost:8793
 tenant: ${tenant}
-forge_access: write
+forge_access: off
 telemetry:
   listen: 127.0.0.1:4318
   execution_mode: ${mode}
@@ -1283,6 +1283,11 @@ ensure_ao_secrets() {
       org_pw_b64="$(openssl rand -hex 24 | tr -d '\n' | base64 -w0)"
       patch_args+=("\"orgctx-app-password\":\"${org_pw_b64}\"")
     fi
+    if ! kube -n ao-dev get secret ao-dev-secrets -o jsonpath='{.data.dex-app-password}' 2>/dev/null | grep -q .; then
+      local dex_pw_b64
+      dex_pw_b64="$(openssl rand -hex 24 | tr -d '\n' | base64 -w0)"
+      patch_args+=("\"dex-app-password\":\"${dex_pw_b64}\"")
+    fi
     if ! kube -n ao-dev get secret ao-dev-secrets -o jsonpath='{.data.worker-token}' 2>/dev/null | grep -q .; then
       local wtok_b64
       wtok_b64="$(openssl rand -hex 32 | tr -d '\n' | base64 -w0)"
@@ -1306,10 +1311,11 @@ ensure_ao_secrets() {
 
   log "Generating disposable dev secrets (ao-dev-secrets)"
 
-  local pg_pass ao_app_pass orgctx_app_pass control_tok worker_tok worker_op_tok session_sec nono_pass intake_tok openbao_tok github_app_pem
+  local pg_pass ao_app_pass orgctx_app_pass dex_app_pass control_tok worker_tok worker_op_tok session_sec nono_pass intake_tok openbao_tok github_app_pem
   pg_pass="$(openssl rand -hex 24)"
   ao_app_pass="$(openssl rand -hex 24)"
   orgctx_app_pass="$(openssl rand -hex 24)"
+  dex_app_pass="$(openssl rand -hex 24)"
   control_tok="$(openssl rand -hex 32)"
   worker_tok="$(openssl rand -hex 32)"
   worker_op_tok="$(openssl rand -hex 32)"
@@ -1323,6 +1329,7 @@ ensure_ao_secrets() {
     --from-literal=postgres-password="$pg_pass" \
     --from-literal=ao-app-password="$ao_app_pass" \
     --from-literal=orgctx-app-password="$orgctx_app_pass" \
+    --from-literal=dex-app-password="$dex_app_pass" \
     --from-literal=database-url="postgres://ao_app:${ao_app_pass}@postgres.ao-dev.svc:5432/ao_control?sslmode=disable" \
     --from-literal=org-context-database-url="postgresql://orgctx_app:${orgctx_app_pass}@postgres.ao-dev.svc:5432/org_context?sslmode=disable" \
     --from-literal=control-token="$control_tok" \
@@ -1613,7 +1620,7 @@ lines = [
     "    host: postgres.ao-dev.svc",
     "    port: 5432",
     "    database: dex",
-    "    user: ao",
+    "    user: dex_app",
     "    password: $DEX_POSTGRES_PASSWORD",
     "    ssl:",
     "      mode: disable",
@@ -1757,9 +1764,9 @@ ON CONFLICT (issuer, subject, tenant_id) DO UPDATE
   SET roles_json = EXCLUDED.roles_json, updated_at = EXTRACT(EPOCH FROM NOW());
 """)
 
-has_deepinfra = bool(os.environ.get("DEEPINFRA_API_KEY", "").strip())
+has_deepinfra = False
 env_local = pathlib.Path(os.environ.get("ENV_LOCAL_PATH", ""))
-if not has_deepinfra and env_local.is_file():
+if env_local.is_file():
     for raw_line in env_local.read_text(encoding="utf-8").splitlines():
         line = raw_line.strip()
         if line.startswith("export "):
@@ -1976,9 +1983,8 @@ if env_path.is_file():
             v = v[1:-1]
         vals[k] = v
 
-for env_key in ("DEEPINFRA_API_KEY", "DEEPINFRA_BASE_URL", "DEEPINFRA_MODEL"):
-    if not vals.get(env_key) and os.environ.get(env_key, "").strip():
-        vals[env_key] = os.environ[env_key].strip()
+# Only opt-in provider keys placed explicitly in deploy/kind/.env.local are
+# wired automatically (never silently scrape ambient shell environment variables).
 
 allow_domains = [
     "fake-llm.ao-dev.svc",

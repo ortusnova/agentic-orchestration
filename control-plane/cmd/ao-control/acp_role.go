@@ -26,9 +26,9 @@ const (
 // GET /api/v1/internal/provider-routes endpoint for split --role=acp pods so
 // tenant-scoped DB provider_routes surface in GET /v1/providers without giving
 // --role=acp any database credentials (PRODUCT.md Invariant #11).
-func newHTTPACPProviderRouteLookup(controlURL, controlToken string) (func(context.Context, string) ([]acpgateway.TenantProviderRoute, error), error) {
+func newHTTPACPProviderRouteLookup(controlURL string, controlToken secret.Secret) (func(context.Context, string) ([]acpgateway.TenantProviderRoute, error), error) {
 	base, err := url.Parse(strings.TrimSpace(controlURL))
-	if err != nil || base.Scheme == "" || base.Host == "" {
+	if err != nil || base.Host == "" || base.User != nil || (base.Scheme != "http" && base.Scheme != "https") {
 		return nil, fmt.Errorf("invalid control plane URL %q", controlURL)
 	}
 	client := httpx.NewOutboundClient(httpx.OutboundPolicy{
@@ -39,7 +39,7 @@ func newHTTPACPProviderRouteLookup(controlURL, controlToken string) (func(contex
 		RequireAllowedHosts:  true,
 		RedirectMode:         httpx.RedirectReject,
 	})
-	tok := strings.TrimSpace(controlToken)
+	tok := secret.New(strings.TrimSpace(controlToken.Expose()))
 	return func(ctx context.Context, tenantID string) ([]acpgateway.TenantProviderRoute, error) {
 		tid := strings.TrimSpace(tenantID)
 		if tid == "" {
@@ -54,8 +54,8 @@ func newHTTPACPProviderRouteLookup(controlURL, controlToken string) (func(contex
 		if reqErr != nil {
 			return nil, reqErr
 		}
-		if tok != "" {
-			req.Header.Set("Authorization", "Bearer "+tok)
+		if rawTok := tok.Expose(); rawTok != "" {
+			req.Header.Set("Authorization", "Bearer "+rawTok)
 		}
 		req.Header.Set("Accept", "application/json")
 		resp, doErr := client.Do(req) // #nosec G704 -- operator-configured control-plane URL
@@ -105,7 +105,7 @@ func buildACPGateway(ctx context.Context, cfg Config, controlURL, resolvedContro
 		acpCfg.ControlPlaneURL = controlURL
 	}
 	if acpCfg.ProviderRouteLookupFunc == nil && strings.TrimSpace(acpCfg.ControlPlaneURL) != "" {
-		lookupFn, lookupErr := newHTTPACPProviderRouteLookup(acpCfg.ControlPlaneURL, acpCfg.ControlToken.Expose())
+		lookupFn, lookupErr := newHTTPACPProviderRouteLookup(acpCfg.ControlPlaneURL, acpCfg.ControlToken)
 		if lookupErr != nil {
 			return nil, nil, fmt.Errorf("acp gateway provider routes lookup: %w", lookupErr)
 		}

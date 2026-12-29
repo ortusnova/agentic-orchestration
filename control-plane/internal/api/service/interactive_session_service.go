@@ -1013,8 +1013,11 @@ func classifyPermissionDecision(outcome, optID, optKind string) domain.ApprovalD
 	if outcome == "cancelled" {
 		return domain.DecisionCancel
 	}
-	if strings.HasPrefix(optKind, "reject") || strings.HasPrefix(optKind, "deny") {
-		return domain.DecisionReject
+	if optKind != "" {
+		if strings.HasPrefix(optKind, "reject") || strings.HasPrefix(optKind, "deny") {
+			return domain.DecisionReject
+		}
+		return domain.DecisionApprove
 	}
 	lowerOpt := strings.ToLower(optID)
 	if strings.HasPrefix(lowerOpt, "reject") || strings.HasPrefix(lowerOpt, "deny") {
@@ -1067,7 +1070,7 @@ func (s *InteractiveSessionService) GetSessionUsage(
 }
 
 // AggregateUsageBySessions returns cumulative token and USD metering per
-// session ID within a single tenant-scoped read transaction.
+// session ID within a single tenant-scoped batched query.
 func (s *InteractiveSessionService) AggregateUsageBySessions(
 	ctx context.Context,
 	tenantID domain.TenantID,
@@ -1077,30 +1080,14 @@ func (s *InteractiveSessionService) AggregateUsageBySessions(
 	if err != nil {
 		return nil, err
 	}
-	out := make(map[string]store.UsageAggregate, len(sessionIDs))
 	if len(sessionIDs) == 0 {
-		return out, nil
+		return make(map[string]store.UsageAggregate), nil
 	}
+	var out map[string]store.UsageAggregate
 	if err := s.store.Read(ctx, cleanTID, func(repos store.Repos) error {
-		seen := make(map[string]struct{}, len(sessionIDs))
-		for _, rawID := range sessionIDs {
-			sid := strings.TrimSpace(rawID)
-			if sid == "" {
-				continue
-			}
-			if _, dup := seen[sid]; dup {
-				continue
-			}
-			seen[sid] = struct{}{}
-			agg, aerr := repos.Metering.AggregateUsage(ctx, store.UsageFilter{SessionID: sid})
-			if aerr != nil {
-				return aerr
-			}
-			if agg.RecordCount > 0 {
-				out[sid] = agg
-			}
-		}
-		return nil
+		var aerr error
+		out, aerr = repos.Metering.AggregateUsageBySessions(ctx, sessionIDs)
+		return aerr
 	}); err != nil {
 		return nil, err
 	}

@@ -92,6 +92,6 @@ func TestAuthConnectResolvesFromConfigFileEnvAndPrompt(t *testing.T) {
 		t.Fatalf("auth connect via prompt failed rc=%d stderr=%s", rc, stderr.String())
 	}
 	if len(gotBodies) != 3 || gotBodies[2]["credential"] != "ghp_from_prompt" {
-		t.Fatalf("unexpected connect body from prompt: %+v", gotBodies)
+		t.Fatalf("unexpected connect body count=%d provider=%v from prompt (credential redacted)", len(gotBodies), gotBodies[len(gotBodies)-1]["provider"])
 	}
 }

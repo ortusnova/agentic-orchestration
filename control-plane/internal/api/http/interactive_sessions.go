@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -15,6 +16,8 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/filespolicy"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/ports"
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
@@ -23,6 +26,7 @@ const (
 	defaultGrantTTLSeconds        = 900
 	maxBrokerResponseBytes        = 256 << 10
 	subscriberChannelBuffer       = 256
+	maxPendingSessionPermissions  = 64
 )
 
 // InteractiveSessionStore abstracts tenant-scoped CNPG/SQLite persistence for
@@ -420,6 +424,23 @@ type BrokerCallbackResponse struct {
 	Session  SessionDTO `json:"session"`
 }
 
+type tenantSessionKey struct {
+	tenantID  domain.TenantID
+	sessionID string
+}
+
+func makeTenantSessionKey(tenantID domain.TenantID, sessionID string) tenantSessionKey {
+	return tenantSessionKey{
+		tenantID:  tenantID.Normalized(),
+		sessionID: strings.TrimSpace(sessionID),
+	}
+}
+
+type pendingBrokerPermission struct {
+	requestID string
+	params    map[string]any
+}
+
 // InteractiveSessionManager coordinates durable interactive sandbox sessions,
 // capability grants, Hatchet v1 leases, event fanout, and telemetry.
 type InteractiveSessionManager struct {
@@ -431,6 +452,7 @@ type InteractiveSessionManager struct {
 	promptRunner        PromptRunner
 	disableEchoFallback bool
 	brokerClient        *http.Client
+	brokerDialFn        func(ctx context.Context, network, addr string) (net.Conn, error)
 	deployEnv           string
 	defaultModel        string
 	log                 *slog.Logger
@@ -439,14 +461,17 @@ type InteractiveSessionManager struct {
 	snapshots           WorkspaceSnapshotStore
 
 	subMu       sync.RWMutex
-	subscribers map[string]map[chan domain.SessionEvent]struct{}
+	subscribers map[tenantSessionKey]map[chan domain.SessionEvent]struct{}
 
 	turnMu      sync.Mutex
-	activeTurns map[string]*activePromptTurn
+	activeTurns map[tenantSessionKey]*activePromptTurn
 
 	brokerTokensMu sync.RWMutex
-	brokerTokens   map[string]string
-	brokerLastSeq  map[string]int64
+	brokerTokens   map[tenantSessionKey]secret.Secret
+	brokerLastSeq  map[tenantSessionKey]int64
+
+	pendingPermsMu sync.Mutex
+	pendingPerms   map[tenantSessionKey]map[string]pendingBrokerPermission
 }
 
 type activePromptTurn struct {
@@ -495,8 +520,27 @@ func NewInteractiveSessionManager(cfg InteractiveSessionConfig) (*InteractiveSes
 	}
 	defModel := strings.TrimSpace(cfg.DefaultModel)
 	brokerClient := cfg.BrokerClient
+	var brokerDialFn func(ctx context.Context, network, addr string) (net.Conn, error)
 	if brokerClient == nil {
-		brokerClient = &http.Client{Timeout: 30 * time.Second}
+		policy := httpx.OutboundPolicy{
+			Timeout:              30 * time.Second,
+			AllowPrivateNetworks: true,
+			AllowLoopback:        false,
+			RedirectMode:         httpx.RedirectReject,
+		}
+		brokerClient = httpx.NewOutboundClient(policy)
+		brokerDialFn = httpx.SafeDialContext(policy)
+	} else {
+		cloned := *brokerClient
+		if cloned.CheckRedirect == nil {
+			cloned.CheckRedirect = httpx.RejectRedirect
+		}
+		brokerClient = &cloned
+		if tr, ok := brokerClient.Transport.(*http.Transport); ok && tr != nil && tr.DialContext != nil {
+			brokerDialFn = tr.DialContext
+		} else {
+			brokerDialFn = (&net.Dialer{Timeout: 10 * time.Second}).DialContext
+		}
 	}
 	return &InteractiveSessionManager{
 		svc:                 svc,
@@ -507,16 +551,18 @@ func NewInteractiveSessionManager(cfg InteractiveSessionConfig) (*InteractiveSes
 		promptRunner:        cfg.PromptRunner,
 		disableEchoFallback: cfg.DisableEchoFallback,
 		brokerClient:        brokerClient,
+		brokerDialFn:        brokerDialFn,
 		deployEnv:           strings.TrimSpace(cfg.DeployEnv),
 		defaultModel:        defModel,
 		log:                 log,
 		clock:               clk,
 		allowedModelsFn:     cfg.AllowedModelsFn,
 		snapshots:           cfg.SnapshotStore,
-		subscribers:         make(map[string]map[chan domain.SessionEvent]struct{}),
-		activeTurns:         make(map[string]*activePromptTurn),
-		brokerTokens:        make(map[string]string),
-		brokerLastSeq:       make(map[string]int64),
+		subscribers:         make(map[tenantSessionKey]map[chan domain.SessionEvent]struct{}),
+		activeTurns:         make(map[tenantSessionKey]*activePromptTurn),
+		brokerTokens:        make(map[tenantSessionKey]secret.Secret),
+		brokerLastSeq:       make(map[tenantSessionKey]int64),
+		pendingPerms:        make(map[tenantSessionKey]map[string]pendingBrokerPermission),
 	}, nil
 }
 

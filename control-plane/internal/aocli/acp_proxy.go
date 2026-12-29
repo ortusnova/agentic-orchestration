@@ -253,14 +253,11 @@ func parseJSONObject(line string) (map[string]any, bool) {
 	return out, true
 }
 
-// newACPProxyLocalWorkspaceTransformer returns a TransformClientFrame hook that
-// transparently packs and CAS-syncs a local Host-RO workspace snapshot whenever
-// any ACP harness sends `session/new` targeting a local directory (via `cwd` or
-// `local://<path>`), rewriting it to `scratch://<slug>` + `seedCheckpointRef`.
-func newACPProxyLocalWorkspaceTransformer(client *ControlPlaneClient) func(ctx context.Context, line string) (string, error) {
-	return newACPProxyLocalWorkspaceTransformerWithForge(client, "off", nil)
-}
-
+// newACPProxyLocalWorkspaceTransformerWithForge returns a TransformClientFrame
+// hook that transparently packs and CAS-syncs a local Host-RO workspace
+// snapshot whenever any ACP harness sends `session/new` targeting a local
+// directory (via `cwd` or `local://<path>`), rewriting it to `scratch://<slug>`
+// + `seedCheckpointRef` and attaching any opted-in forge_repos.
 func newACPProxyLocalWorkspaceTransformerWithForge(client *ControlPlaneClient, forgeAccess string, explicitRepos []ForgeRepoSpec) func(ctx context.Context, line string) (string, error) {
 	return func(ctx context.Context, line string) (string, error) {
 		frame, ok := parseJSONObject(line)

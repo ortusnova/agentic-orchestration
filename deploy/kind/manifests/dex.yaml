@@ -17,7 +17,7 @@ data:
         host: postgres.ao-dev.svc
         port: 5432
         database: dex
-        user: ao
+        user: dex_app
         password: $DEX_POSTGRES_PASSWORD
         ssl:
           mode: disable
@@ -125,7 +125,7 @@ spec:
               valueFrom:
                 secretKeyRef:
                   name: ao-dev-secrets
-                  key: postgres-password
+                  key: dex-app-password
           ports:
             - name: http
               containerPort: 5556

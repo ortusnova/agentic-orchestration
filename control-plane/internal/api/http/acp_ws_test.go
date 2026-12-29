@@ -1334,3 +1334,96 @@ func TestACPWebSocketUpstreamDialerPermissionAuditAndForward(t *testing.T) {
 		t.Fatalf("expected 1 approve audit row for upstream dialer permission, got %+v", audits)
 	}
 }
+
+func TestSessionCommandsPermitBlocksProtectedPathBypassAndReplay(t *testing.T) {
+	t.Parallel()
+
+	clk := newTestSessionClock(time.Date(2026, 4, 15, 16, 0, 0, 0, time.UTC))
+	mgr, st, _ := openTestInteractiveManager(t, clk, NewLocalHatchetLeaseClient())
+	alice := testOperatorAlice()
+	carol := authtest.NewApprover(testTenantID, "carol")
+
+	created, err := mgr.Create(t.Context(), alice, CreateSessionRequest{
+		SessionID:    "isess-cmd-perm",
+		Profile:      "standard",
+		WorkspaceURI: "scratch://alice",
+	})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	// Simulate an active broker permission prompt targeting a protected path
+	// with an optionId whose name starts with "deny_" but kind is "allow_once".
+	mgr.recordPendingPermission(testTenantID, created.Session.ID, "perm-prot-1", map[string]any{
+		"toolCall": map[string]any{
+			"title":     "Edit CODEOWNERS",
+			"kind":      "edit",
+			"locations": []any{map[string]any{"path": ".github/CODEOWNERS"}},
+		},
+		"options": []any{
+			map[string]any{"optionId": "deny_check_override", "kind": "allow_once"},
+			map[string]any{"optionId": "reject-once", "kind": "reject_once"},
+		},
+	})
+
+	// 1. Non-approver operator MUST be blocked (403) when calling POST /commands op:"permit",
+	//    even when optionId starts with "deny_" (kind "allow_once" is authoritative).
+	if _, err := mgr.RecordCommand(t.Context(), alice, created.Session.ID, BrokerCommandRequest{
+		Op:     "permit",
+		ID:     "perm-prot-1",
+		Option: "deny_check_override",
+	}); err == nil {
+		t.Fatal("expected non-approver operator permit on protected path via /commands to fail closed")
+	} else if se, ok := errors.AsType[*InteractiveSessionError](err); !ok || se.Status != http.StatusForbidden {
+		t.Fatalf("err = %v, want 403 approver_required", err)
+	}
+
+	// 2. Unadvertised optionId fails closed (400).
+	if _, err := mgr.RecordCommand(t.Context(), carol, created.Session.ID, BrokerCommandRequest{
+		Op:     "permit",
+		ID:     "perm-prot-1",
+		Option: "forged-option",
+	}); err == nil {
+		t.Fatal("expected unadvertised optionId to fail closed")
+	} else if se, ok := errors.AsType[*InteractiveSessionError](err); !ok || se.Status != http.StatusBadRequest {
+		t.Fatalf("err = %v, want 400 invalid_permission_option", err)
+	}
+
+	// 3. Approver succeeds once and records DecisionApprove (not reject!).
+	res, err := mgr.RecordCommand(t.Context(), carol, created.Session.ID, BrokerCommandRequest{
+		Op:     "permit",
+		ID:     "perm-prot-1",
+		Option: "deny_check_override",
+	})
+	if err != nil {
+		t.Fatalf("approver permit failed: %v", err)
+	}
+	if res["decision"] != string(domain.DecisionApprove) {
+		t.Fatalf("decision = %v, want approve", res["decision"])
+	}
+
+	// 4. Replaying the already-resolved reqID fails closed (409) instead of duplicating audit rows.
+	if _, err := mgr.RecordCommand(t.Context(), carol, created.Session.ID, BrokerCommandRequest{
+		Op:     "permit",
+		ID:     "perm-prot-1",
+		Option: "deny_check_override",
+	}); err == nil {
+		t.Fatal("expected replay of resolved permission id to fail closed")
+	} else if se, ok := errors.AsType[*InteractiveSessionError](err); !ok || se.Status != http.StatusConflict {
+		t.Fatalf("replay err = %v, want 409 permission_not_pending", err)
+	}
+
+	var audits []domain.ApprovalRecord
+	if err := st.Read(t.Context(), testTenantID, func(repos store.Repos) error {
+		var rerr error
+		audits, rerr = repos.Approvals.ListApprovalAudit(t.Context(), store.ApprovalAuditFilter{
+			GateID: "acp-perm:isess-cmd-perm:perm-prot-1",
+		})
+		return rerr
+	}); err != nil {
+		t.Fatalf("ListApprovalAudit: %v", err)
+	}
+	if len(audits) != 1 || audits[0].Decision != domain.DecisionApprove {
+		t.Fatalf("expected exactly 1 approve audit row, got %+v", audits)
+	}
+}

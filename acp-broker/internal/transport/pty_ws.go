@@ -40,6 +40,8 @@ const (
 	ptyDefaultRows         = 24
 	ptyMaxCols             = 500
 	ptyMaxRows             = 200
+	ptyWriteTimeout        = 30 * time.Second
+	maxConcurrentPTYs      = 16
 )
 
 type ptyWSConn struct {
@@ -245,6 +247,9 @@ func (c *ptyWSConn) writeFrame(opcode byte, payload []byte) error {
 		binary.BigEndian.PutUint64(header[2:10], uint64(n))
 		hdrLen = 10
 	}
+	if err := c.conn.SetWriteDeadline(time.Now().Add(ptyWriteTimeout)); err != nil {
+		return err
+	}
 	if _, err := c.conn.Write(header[:hdrLen]); err != nil {
 		return err
 	}
@@ -254,6 +259,22 @@ func (c *ptyWSConn) writeFrame(opcode byte, payload []byte) error {
 		}
 	}
 	return nil
+}
+
+func isSameOriginWSRequest(r *http.Request, _ string) bool {
+	origin := strings.TrimSpace(r.Header.Get("Origin"))
+	if origin == "" {
+		return false
+	}
+	host := strings.TrimSpace(r.Host)
+	if host == "" {
+		return false
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	return strings.EqualFold(origin, scheme+"://"+host)
 }
 
 func (c *ptyWSConn) sendClose(code uint16) {
@@ -290,9 +311,12 @@ func clampPTYDim(raw string, def, maxVal uint16) uint16 {
 // (which still enforces session-scoped auth and zero-credential secret injection).
 func ptyChildEnv(forgeProxyURL string) []string {
 	stripped := map[string]struct{}{
-		"AO_SESSION_TOKEN":     {},
-		"AO_CONTROL_TOKEN":     {},
-		"AO_OTLP_BEARER_TOKEN": {},
+		"AO_SESSION_TOKEN":          {},
+		"SESSION_TOKEN":             {},
+		"AO_CONTROL_TOKEN":          {},
+		"AO_OTLP_BEARER_TOKEN":      {},
+		"AO_OTLP_BEARER_TOKEN_FILE": {},
+		"AO_EGRESS_TOKEN":           {},
 	}
 	if strings.TrimSpace(forgeProxyURL) != "" {
 		stripped["HTTP_PROXY"] = struct{}{}
@@ -305,33 +329,41 @@ func ptyChildEnv(forgeProxyURL string) []string {
 	env := os.Environ()
 	out := make([]string, 0, len(env)+12)
 	hasTerm := false
-	var egressURL, egressToken string
+	var egressURL, egressToken, sessionToken string
 
 	for _, kv := range env {
 		k, v, ok := strings.Cut(kv, "=")
 		if !ok {
 			continue
 		}
-		if _, drop := stripped[k]; drop {
-			continue
-		}
 		switch k {
-		case "TERM":
-			hasTerm = strings.TrimSpace(v) != ""
+		case "AO_SESSION_TOKEN", "SESSION_TOKEN":
+			if sessionToken == "" {
+				sessionToken = strings.TrimSpace(v)
+			}
 		case "AO_EGRESS_URL":
 			egressURL = strings.TrimSpace(v)
 		case "AO_EGRESS_TOKEN":
 			egressToken = strings.TrimSpace(v)
+		}
+		if _, drop := stripped[k]; drop {
+			continue
+		}
+		if k == "TERM" {
+			hasTerm = strings.TrimSpace(v) != ""
 		}
 		out = append(out, kv)
 	}
 	if !hasTerm {
 		out = append(out, "TERM=xterm-256color")
 	}
-	if fp := strings.TrimSpace(forgeProxyURL); fp != "" {
+	fp := strings.TrimSpace(forgeProxyURL)
+	if fp != "" {
 		// Placeholder GH_TOKEN lets `gh` CLI issue HTTPS requests without
 		// complaining about missing local auth; unmodified nono replaces the
-		// Authorization header with the real GitHub token outside the sandbox.
+		// Authorization header with the real forge token outside the sandbox.
+		// LLM calls also route through the loopback proxy so neither
+		// AO_SESSION_TOKEN nor AO_EGRESS_TOKEN ever enters child environments.
 		out = append(out,
 			"HTTP_PROXY="+fp,
 			"HTTPS_PROXY="+fp,
@@ -341,7 +373,15 @@ func ptyChildEnv(forgeProxyURL string) []string {
 			"GIT_TERMINAL_PROMPT=0",
 		)
 	}
-	if egressURL != "" {
+	if fp != "" && egressURL != "" {
+		llmBase := strings.TrimRight(fp, "/") + "/v1/llm"
+		out = append(out,
+			"OPENAI_BASE_URL="+llmBase,
+			"ANTHROPIC_BASE_URL="+llmBase,
+			"OPENAI_API_KEY=ao-egress-injected",
+			"ANTHROPIC_API_KEY=ao-egress-injected",
+		)
+	} else if egressURL != "" {
 		llmBase := strings.TrimRight(egressURL, "/")
 		if !strings.HasSuffix(llmBase, "/v1/llm") {
 			llmBase += "/v1/llm"
@@ -350,7 +390,9 @@ func ptyChildEnv(forgeProxyURL string) []string {
 			"OPENAI_BASE_URL="+llmBase,
 			"ANTHROPIC_BASE_URL="+llmBase,
 		)
-		if egressToken != "" {
+		// Never copy AO_EGRESS_TOKEN into child env when it matches the
+		// supervisor AO_SESSION_TOKEN (prevents supervisor callback impersonation).
+		if egressToken != "" && egressToken != sessionToken {
 			out = append(out,
 				"OPENAI_API_KEY="+egressToken,
 				"ANTHROPIC_API_KEY="+egressToken,
@@ -380,6 +422,15 @@ func resolvePTYCommand(rawCmd string) string {
 //     client -> server: {"type":"resize","cols":N,"rows":M}
 //     server -> client: {"type":"exit","code":N}
 func (h *HTTP) pty(w http.ResponseWriter, r *http.Request) {
+	if h.ptySem != nil {
+		select {
+		case h.ptySem <- struct{}{}:
+			defer func() { <-h.ptySem }()
+		default:
+			writeJSON(w, http.StatusTooManyRequests, broker.Event{Type: "error", Message: "too many concurrent PTY sessions"})
+			return
+		}
+	}
 	q := r.URL.Query()
 	cmdName := resolvePTYCommand(q.Get("cmd"))
 	cmdArgs := q["arg"]
@@ -404,7 +455,7 @@ func (h *HTTP) pty(w http.ResponseWriter, r *http.Request) {
 		h.log.Error("pty open failed", slog.String("error", err.Error()))
 		_ = ws.writeFrame(ptyWSOpText, mustJSONBytes(map[string]any{
 			"type":  "error",
-			"error": "failed to allocate PTY: " + err.Error(),
+			"error": "failed to allocate PTY",
 		}))
 		ws.sendClose(ptyWSCloseNormal)
 		return
@@ -422,7 +473,7 @@ func (h *HTTP) pty(w http.ResponseWriter, r *http.Request) {
 		h.log.Error("pty spawn failed", slog.String("cmd", cmdName), slog.String("error", err.Error()))
 		_ = ws.writeFrame(ptyWSOpText, mustJSONBytes(map[string]any{
 			"type":  "error",
-			"error": fmt.Sprintf("failed to start %q: %v", cmdName, err),
+			"error": "failed to start interactive PTY command",
 		}))
 		ws.sendClose(ptyWSCloseNormal)
 		return

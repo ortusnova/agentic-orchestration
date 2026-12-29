@@ -62,7 +62,8 @@ func resolveAuthConnectCredential(
 	}
 
 	// Built-in standard local discovery so bare `ao auth connect github` works
-	// out of the box without flags.
+	// out of the box without flags. Never hijack explicit piped stdin with
+	// ambient host `gh auth token`.
 	switch provider {
 	case "github":
 		if opts.Env != nil {
@@ -76,14 +77,6 @@ func resolveAuthConnectCredential(
 		if val, rerr := readTrimmedFile(defaultTokPath, opts.Env); rerr == nil && val != "" {
 			return val, defaultTokPath, nil
 		}
-		if ghBin, lerr := exec.LookPath("gh"); lerr == nil {
-			out, cerr := exec.CommandContext(ctx, ghBin, "auth", "token").Output() // #nosec G204 -- fixed gh binary reading authenticated CLI token
-			if cerr == nil {
-				if val := strings.TrimSpace(string(out)); val != "" {
-					return val, "gh auth token", nil
-				}
-			}
-		}
 	case "deepinfra":
 		if opts.Env != nil {
 			if val := strings.TrimSpace(opts.Env("DEEPINFRA_API_KEY")); val != "" {
@@ -92,22 +85,51 @@ func resolveAuthConnectCredential(
 		}
 	}
 
-	// Interactive masked prompt fallback when running on a terminal (or explicit stdin).
-	if provCfg.CredentialDir == "" && opts.Stdin != nil {
-		isTTY := false
-		if f, ok := opts.Stdin.(*os.File); ok {
-			isTTY = isTerminalFD(f.Fd())
+	// Explicit stdin pipe takes precedence over ambient host CLI helpers.
+	if provCfg.CredentialDir == "" && opts.Stdin != nil && opts.ExplicitStdin {
+		val, rerr := readNoEchoLine(opts.Stdin)
+		if rerr != nil {
+			return "", "", fmt.Errorf("read %s credential: %w", provider, rerr)
 		}
-		if isTTY || opts.ExplicitStdin {
+		if val != "" {
+			return val, "prompt", nil
+		}
+	}
+
+	// Interactive masked prompt fallback when running on a terminal.
+	if provCfg.CredentialDir == "" && opts.Stdin != nil {
+		if f, ok := opts.Stdin.(*os.File); ok && isTerminalFD(f.Fd()) {
 			_, _ = fmt.Fprintf(opts.Stderr, "Enter %s token/credential: ", provider)
 			val, rerr := readNoEchoLine(opts.Stdin)
-			if isTTY {
-				_, _ = fmt.Fprintln(opts.Stderr)
-			}
+			_, _ = fmt.Fprintln(opts.Stderr)
 			if rerr != nil {
 				return "", "", fmt.Errorf("read %s credential: %w", provider, rerr)
 			}
 			return val, "prompt", nil
+		}
+	}
+
+	// Last-resort fallback for bare `ao auth connect github` when not piped and
+	// PATH is explicitly present in opts.Env (preventing tests with empty Env
+	// from invoking live host `gh auth token`).
+	if provider == "github" && (opts.Env == nil || strings.TrimSpace(opts.Env("PATH")) != "") {
+		if ghBin, lerr := exec.LookPath("gh"); lerr == nil {
+			cmd := exec.CommandContext(ctx, ghBin, "auth", "token") // #nosec G204 -- fixed gh binary reading authenticated CLI token
+			if opts.Env != nil {
+				var envSlice []string
+				for _, k := range []string{"PATH", "HOME", "XDG_CONFIG_HOME", "GH_CONFIG_DIR", "GH_HOST"} {
+					if v := opts.Env(k); v != "" {
+						envSlice = append(envSlice, k+"="+v)
+					}
+				}
+				cmd.Env = envSlice
+			}
+			out, cerr := cmd.Output()
+			if cerr == nil {
+				if val := strings.TrimSpace(string(out)); val != "" {
+					return val, "gh auth token", nil
+				}
+			}
 		}
 	}
 	return "", "", nil

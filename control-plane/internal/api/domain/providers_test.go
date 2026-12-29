@@ -10,26 +10,23 @@ func TestSupportedProviders_CanonicalCatalogValid(t *testing.T) {
 		t.Fatalf("expected at least 3 supported providers, got %d", len(providers))
 	}
 
-	seen := make(map[string]bool, len(providers))
+	byID := make(map[string]SupportedProvider, len(providers))
 	for _, p := range providers {
 		if err := p.Validate(); err != nil {
 			t.Fatalf("SupportedProvider %q failed Validate(): %v", p.ID, err)
 		}
-		if seen[p.ID] {
+		if _, dup := byID[p.ID]; dup {
 			t.Fatalf("duplicate supported provider ID %q", p.ID)
 		}
-		seen[p.ID] = true
+		byID[p.ID] = p
 	}
 
 	for _, want := range []string{"deepinfra", "custom-openai", "antigravity"} {
-		if _, ok := LookupSupportedProvider(want); !ok {
+		if _, ok := byID[want]; !ok {
 			t.Fatalf("expected supported provider %q in canonical catalog", want)
 		}
 	}
-	di, ok := LookupSupportedProvider("deepinfra")
-	if !ok {
-		t.Fatal("expected deepinfra in supported providers")
-	}
+	di := byID["deepinfra"]
 	if di.Category != "api" {
 		t.Fatalf("deepinfra Category = %q, want api", di.Category)
 	}
@@ -39,23 +36,17 @@ func TestSupportedProviders_CanonicalCatalogValid(t *testing.T) {
 	if di.DefaultModel != "deepseek-ai/DeepSeek-V4.1-Flash-1214" {
 		t.Fatalf("deepinfra DefaultModel = %q, want deepseek-ai/DeepSeek-V4.1-Flash-1214", di.DefaultModel)
 	}
-	co, ok := LookupSupportedProvider("custom-openai")
-	if !ok {
-		t.Fatal("expected custom-openai in supported providers")
-	}
+	co := byID["custom-openai"]
 	if co.Name != "Custom (OpenAI API, Local or Remote)" || co.Category != "api" {
 		t.Fatalf("custom-openai Name=%q Category=%q, want Custom (OpenAI API, Local or Remote) / api", co.Name, co.Category)
 	}
-	ag, ok := LookupSupportedProvider("antigravity")
-	if !ok {
-		t.Fatal("expected antigravity in supported providers")
-	}
+	ag := byID["antigravity"]
 	if ag.DefaultModel != "Neon" {
 		t.Fatalf("antigravity DefaultModel = %q, want Neon", ag.DefaultModel)
 	}
 	// Subscription-only / unimplemented providers must not be advertised as API-key providers.
 	for _, forbidden := range []string{"openai", "codex", "anthropic"} {
-		if _, ok := LookupSupportedProvider(forbidden); ok {
+		if _, ok := byID[forbidden]; ok {
 			t.Fatalf("unsupported provider %q must not be advertised", forbidden)
 		}
 	}

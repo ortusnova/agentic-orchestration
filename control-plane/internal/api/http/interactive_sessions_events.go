@@ -56,7 +56,7 @@ func (m *InteractiveSessionManager) Escalate(ctx context.Context, sessionID stri
 	if err != nil {
 		return SessionEscalationResponse{}, mapPolicyOrStoreErr(err)
 	}
-	m.broadcastEvent(outcome.Session.ID.String(), outcome.Event)
+	m.broadcastEvent(tenantID, outcome.Session.ID.String(), outcome.Event)
 	return SessionEscalationResponse{
 		Escalated:       true,
 		SessionID:       outcome.Session.ID.String(),
@@ -83,13 +83,13 @@ func (m *InteractiveSessionManager) SubscribeEvents(
 	var liveCh chan domain.SessionEvent
 	if follow {
 		liveCh = make(chan domain.SessionEvent, subscriberChannelBuffer)
-		m.addSubscriber(sess.ID.String(), liveCh)
+		m.addSubscriber(tenantID, sess.ID.String(), liveCh)
 	}
 
 	history, err := m.svc.ListSessionEvents(ctx, tenantID, sess.ID.String(), afterSeq, 2000)
 	if err != nil {
 		if liveCh != nil {
-			m.removeSubscriber(sess.ID.String(), liveCh)
+			m.removeSubscriber(tenantID, sess.ID.String(), liveCh)
 		}
 		return nil, mapPolicyOrStoreErr(err)
 	}
@@ -98,7 +98,7 @@ func (m *InteractiveSessionManager) SubscribeEvents(
 	go func() {
 		defer close(out)
 		if liveCh != nil {
-			defer m.removeSubscriber(sess.ID.String(), liveCh)
+			defer m.removeSubscriber(tenantID, sess.ID.String(), liveCh)
 		}
 
 		seenSeq := afterSeq
@@ -161,12 +161,13 @@ func (m *InteractiveSessionManager) emitEvent(ctx context.Context, tenantID doma
 		)
 		return
 	}
-	m.broadcastEvent(sessionID, ev)
+	m.broadcastEvent(tenantID, sessionID, ev)
 }
 
-func (m *InteractiveSessionManager) broadcastEvent(sessionID string, ev domain.SessionEvent) {
+func (m *InteractiveSessionManager) broadcastEvent(tenantID domain.TenantID, sessionID string, ev domain.SessionEvent) {
+	key := makeTenantSessionKey(tenantID, sessionID)
 	m.subMu.RLock()
-	subs := m.subscribers[sessionID]
+	subs := m.subscribers[key]
 	targets := make([]chan domain.SessionEvent, 0, len(subs))
 	for ch := range subs {
 		targets = append(targets, ch)
@@ -181,30 +182,33 @@ func (m *InteractiveSessionManager) broadcastEvent(sessionID string, ev domain.S
 	}
 }
 
-func (m *InteractiveSessionManager) addSubscriber(sessionID string, ch chan domain.SessionEvent) {
+func (m *InteractiveSessionManager) addSubscriber(tenantID domain.TenantID, sessionID string, ch chan domain.SessionEvent) {
+	key := makeTenantSessionKey(tenantID, sessionID)
 	m.subMu.Lock()
 	defer m.subMu.Unlock()
-	if m.subscribers[sessionID] == nil {
-		m.subscribers[sessionID] = make(map[chan domain.SessionEvent]struct{})
+	if m.subscribers[key] == nil {
+		m.subscribers[key] = make(map[chan domain.SessionEvent]struct{})
 	}
-	m.subscribers[sessionID][ch] = struct{}{}
+	m.subscribers[key][ch] = struct{}{}
 }
 
-func (m *InteractiveSessionManager) removeSubscriber(sessionID string, ch chan domain.SessionEvent) {
+func (m *InteractiveSessionManager) removeSubscriber(tenantID domain.TenantID, sessionID string, ch chan domain.SessionEvent) {
+	key := makeTenantSessionKey(tenantID, sessionID)
 	m.subMu.Lock()
 	defer m.subMu.Unlock()
-	if subs, ok := m.subscribers[sessionID]; ok {
+	if subs, ok := m.subscribers[key]; ok {
 		delete(subs, ch)
 		if len(subs) == 0 {
-			delete(m.subscribers, sessionID)
+			delete(m.subscribers, key)
 		}
 	}
 }
 
-func (m *InteractiveSessionManager) dropSubscribers(sessionID string) {
+func (m *InteractiveSessionManager) dropSubscribers(tenantID domain.TenantID, sessionID string) {
+	key := makeTenantSessionKey(tenantID, sessionID)
 	m.subMu.Lock()
-	subs := m.subscribers[sessionID]
-	delete(m.subscribers, sessionID)
+	subs := m.subscribers[key]
+	delete(m.subscribers, key)
 	m.subMu.Unlock()
 	for ch := range subs {
 		close(ch)

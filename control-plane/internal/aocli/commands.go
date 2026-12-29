@@ -1564,13 +1564,9 @@ func runSessionCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 		if sessMap == nil {
 			sessMap = sessResp
 		}
-		if strings.TrimSpace(dir) == "" {
-			if meta, ok := sessMap["metadata"].(map[string]any); ok {
-				if p, ok := meta["local_workspace_path"].(string); ok && strings.TrimSpace(p) != "" {
-					dir = strings.TrimSpace(p)
-				}
-			}
-		}
+		// Fail closed: never trust server-returned metadata.local_workspace_path
+		// as a host write/delete target when --dir is omitted; default strictly
+		// to the current working directory.
 		if strings.TrimSpace(dir) == "" {
 			dir = "."
 		}
@@ -1606,12 +1602,15 @@ func runSessionCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 						"status": e.Status,
 					})
 				}
-				_ = writeJSON(opts.Stdout, map[string]any{
+				if werr := writeJSON(opts.Stdout, map[string]any{
 					"session_id":     sid,
 					"checkpoint_ref": ckptRef,
 					"host_dir":       diff.HostDir,
 					"changes":        entries,
-				})
+				}); werr != nil {
+					_, _ = fmt.Fprintf(opts.Stderr, "ao: write diff output: %v\n", werr)
+					return ExitError
+				}
 			} else {
 				_, _ = io.WriteString(opts.Stdout, FormatWorkspaceDiff(diff, statOnly))
 			}
@@ -1619,7 +1618,10 @@ func runSessionCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 		}
 		if len(diff.Entries) == 0 {
 			if g.JSON {
-				_ = writeJSON(opts.Stdout, map[string]any{"session_id": sid, "checkpoint_ref": ckptRef, "applied": 0})
+				if werr := writeJSON(opts.Stdout, map[string]any{"session_id": sid, "checkpoint_ref": ckptRef, "applied": 0}); werr != nil {
+					_, _ = fmt.Fprintf(opts.Stderr, "ao: write apply output: %v\n", werr)
+					return ExitError
+				}
 			} else {
 				_, _ = fmt.Fprintln(opts.Stdout, "No changes to apply.")
 			}
@@ -1628,9 +1630,12 @@ func runSessionCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 		if !yes {
 			_, _ = io.WriteString(opts.Stderr, FormatWorkspaceDiff(diff, true))
 			_, _ = fmt.Fprintf(opts.Stderr, "Apply %d change(s) to %s? [y/N]: ", len(diff.Entries), diff.HostDir)
-			var ans string
 			br := bufio.NewReader(opts.Stdin)
-			ans, _ = br.ReadString('\n')
+			ans, rerr := br.ReadString('\n')
+			if rerr != nil && !errors.Is(rerr, io.EOF) {
+				_, _ = fmt.Fprintf(opts.Stderr, "ao: read confirmation: %v\n", rerr)
+				return ExitError
+			}
 			ans = strings.ToLower(strings.TrimSpace(ans))
 			if ans != "y" && ans != "yes" {
 				_, _ = fmt.Fprintln(opts.Stderr, "Aborted.")
@@ -1643,14 +1648,17 @@ func runSessionCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 			return ExitError
 		}
 		if g.JSON {
-			_ = writeJSON(opts.Stdout, map[string]any{
+			if werr := writeJSON(opts.Stdout, map[string]any{
 				"session_id":     sid,
 				"checkpoint_ref": ckptRef,
 				"host_dir":       diff.HostDir,
 				"added":          added,
 				"modified":       modified,
 				"deleted":        deleted,
-			})
+			}); werr != nil {
+				_, _ = fmt.Fprintf(opts.Stderr, "ao: write apply summary: %v\n", werr)
+				return ExitError
+			}
 		} else {
 			_, _ = fmt.Fprintf(opts.Stdout, "Applied changes to %s (added=%d, modified=%d, deleted=%d).\n", diff.HostDir, added, modified, deleted)
 		}

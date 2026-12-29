@@ -202,17 +202,41 @@ func TestWorkspaceSnapshotsTwoTenantIsolationAndCASDedup(t *testing.T) {
 	})
 
 	payload, digest := makeTestGzipPayload(t, "hello sandbox workspace")
-	wantRef := contentAddressedSnapshotRef(digest)
+	aliceA := authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
+		Issuer:     ProxyIssuer,
+		Subject:    "alice",
+		Username:   "alice",
+		TenantID:   "tenant-a",
+		Roles:      []domain.Role{domain.RoleOperator},
+		AuthMethod: domain.AuthMethodAuthentikProxy,
+	})
+	wantRef := contentAddressedSnapshotRefForPrincipal("tenant-a", aliceA, digest)
+	bareRef := WorkspaceSnapshotPrefix + digest[:24]
 
-	asTenant := func(method, path string, body io.Reader, tenant string) *http.Request {
+	asUserTenant := func(method, path string, body io.Reader, user, tenant string) *http.Request {
 		req := httptest.NewRequest(method, "http://ao.example.test"+path, body)
 		req.RemoteAddr = "127.0.0.1:42424"
 		req.Header.Set("Origin", "http://ao.example.test")
-		req.Header.Set("X-authentik-username", "alice")
-		req.Header.Set("X-authentik-uid", "alice")
+		req.Header.Set("X-authentik-username", user)
+		req.Header.Set("X-authentik-uid", user)
 		req.Header.Set("X-authentik-groups", "ao-operators")
 		req.Header.Set("X-Tenant-ID", tenant)
 		return req
+	}
+	asTenant := func(method, path string, body io.Reader, tenant string) *http.Request {
+		return asUserTenant(method, path, body, "alice", tenant)
+	}
+	// Seed same-tenant peer charlie in tenant-a to verify intra-tenant owner ACL isolation.
+	if err := st.System(context.Background(), func(sys store.SystemRepos) error {
+		_, uerr := sys.Tenants.UpsertMembership(context.Background(), domain.TenantMembership{
+			TenantID: "tenant-a",
+			Issuer:   ProxyIssuer,
+			Subject:  "charlie",
+			Roles:    []domain.Role{domain.RoleOperator},
+		})
+		return uerr
+	}); err != nil {
+		t.Fatalf("seed charlie membership: %v", err)
 	}
 
 	// 1. HEAD before upload -> 404.
@@ -273,11 +297,16 @@ func TestWorkspaceSnapshotsTwoTenantIsolationAndCASDedup(t *testing.T) {
 		t.Fatalf("expected cached=true, got %#v", postResp)
 	}
 
-	// 6. tenant-a can HEAD and GET the snapshot.
+	// 6. tenant-a owner can HEAD (by scoped ref or bare CAS ref) and GET the snapshot.
 	rr = httptest.NewRecorder()
 	mux.ServeHTTP(rr, asTenant(http.MethodHead, "/api/v1/workspaces/snapshots/"+wantRef, nil, "tenant-a"))
-	if rr.Code != http.StatusOK || rr.Header().Get(headerWorkspaceSnapshotSHA256) != digest {
-		t.Fatalf("tenant-a HEAD = %d sha=%q, want 200 %q", rr.Code, rr.Header().Get(headerWorkspaceSnapshotSHA256), digest)
+	if rr.Code != http.StatusOK || rr.Header().Get(headerWorkspaceSnapshotSHA256) != digest || rr.Header().Get(headerWorkspaceSnapshotRef) != wantRef {
+		t.Fatalf("tenant-a HEAD = %d sha=%q ref=%q, want 200 %q %q", rr.Code, rr.Header().Get(headerWorkspaceSnapshotSHA256), rr.Header().Get(headerWorkspaceSnapshotRef), digest, wantRef)
+	}
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, asTenant(http.MethodHead, "/api/v1/workspaces/snapshots/"+bareRef, nil, "tenant-a"))
+	if rr.Code != http.StatusOK || rr.Header().Get(headerWorkspaceSnapshotRef) != wantRef {
+		t.Fatalf("tenant-a bare HEAD = %d ref=%q, want 200 %q", rr.Code, rr.Header().Get(headerWorkspaceSnapshotRef), wantRef)
 	}
 	rr = httptest.NewRecorder()
 	mux.ServeHTTP(rr, asTenant(http.MethodGet, "/api/v1/workspaces/snapshots/"+wantRef, nil, "tenant-a"))
@@ -285,16 +314,44 @@ func TestWorkspaceSnapshotsTwoTenantIsolationAndCASDedup(t *testing.T) {
 		t.Fatalf("tenant-a GET = %d len=%d, want 200 len=%d", rr.Code, rr.Body.Len(), len(payload))
 	}
 
-	// 7. Two-tenant isolation: tenant-b MUST get 404 on HEAD, GET, and session creation.
+	// 6b. Intra-tenant owner ACL isolation: same-tenant non-approver charlie MUST be denied (403)
+	//     when accessing alice's scoped snapshot ref via HEAD, GET, or session SeedCheckpointRef.
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, asUserTenant(http.MethodHead, "/api/v1/workspaces/snapshots/"+wantRef, nil, "charlie", "tenant-a"))
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("same-tenant peer charlie HEAD = %d, want 403", rr.Code)
+	}
+	rr = httptest.NewRecorder()
+	mux.ServeHTTP(rr, asUserTenant(http.MethodGet, "/api/v1/workspaces/snapshots/"+wantRef, nil, "charlie", "tenant-a"))
+	if rr.Code != http.StatusForbidden {
+		t.Fatalf("same-tenant peer charlie GET = %d, want 403", rr.Code)
+	}
+	charlieA := authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
+		Issuer:     ProxyIssuer,
+		Subject:    "charlie",
+		Username:   "charlie",
+		TenantID:   "tenant-a",
+		Roles:      []domain.Role{domain.RoleOperator},
+		AuthMethod: domain.AuthMethodAuthentikProxy,
+	})
+	if _, err := mgr.Create(context.Background(), charlieA, CreateSessionRequest{
+		Profile:           "standard",
+		WorkspaceURI:      "scratch://local-repo",
+		SeedCheckpointRef: wantRef,
+	}); err == nil {
+		t.Fatal("expected same-tenant peer charlie Create with alice's seed_checkpoint_ref to fail closed")
+	}
+
+	// 7. Two-tenant isolation: tenant-b MUST be rejected (403/404) on HEAD, GET, and session creation.
 	rr = httptest.NewRecorder()
 	mux.ServeHTTP(rr, asTenant(http.MethodHead, "/api/v1/workspaces/snapshots/"+wantRef, nil, "tenant-b"))
-	if rr.Code != http.StatusNotFound {
-		t.Fatalf("tenant-b HEAD = %d, want 404", rr.Code)
+	if rr.Code != http.StatusNotFound && rr.Code != http.StatusForbidden {
+		t.Fatalf("tenant-b HEAD = %d, want 404 or 403", rr.Code)
 	}
 	rr = httptest.NewRecorder()
 	mux.ServeHTTP(rr, asTenant(http.MethodGet, "/api/v1/workspaces/snapshots/"+wantRef, nil, "tenant-b"))
-	if rr.Code != http.StatusNotFound {
-		t.Fatalf("tenant-b GET = %d, want 404", rr.Code)
+	if rr.Code != http.StatusNotFound && rr.Code != http.StatusForbidden {
+		t.Fatalf("tenant-b GET = %d, want 404 or 403", rr.Code)
 	}
 
 	aliceB := authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
@@ -314,14 +371,6 @@ func TestWorkspaceSnapshotsTwoTenantIsolationAndCASDedup(t *testing.T) {
 	}
 
 	// 8. tenant-a session Create succeeds and passes ResumeCheckpointRef into LeaseSpec.
-	aliceA := authtest.NewPrincipal(domain.VerifiedPrincipalClaims{
-		Issuer:     ProxyIssuer,
-		Subject:    "alice-a",
-		Username:   "alice",
-		TenantID:   "tenant-a",
-		Roles:      []domain.Role{domain.RoleOperator},
-		AuthMethod: domain.AuthMethodAuthentikProxy,
-	})
 	created, err := mgr.Create(context.Background(), aliceA, CreateSessionRequest{
 		Profile:           "standard",
 		WorkspaceURI:      "scratch://local-repo",

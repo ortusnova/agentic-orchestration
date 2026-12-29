@@ -5,11 +5,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
@@ -18,6 +20,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -97,8 +100,14 @@ type sandboxToolCall struct {
 func serveSandboxAgentWithConfig(ctx context.Context, r io.Reader, w io.Writer, cfg sandboxAgentConfig) error {
 	lines := make(chan []byte, 4)
 	readErrCh := make(chan error, 1)
-	go func() {
+	var readWG sync.WaitGroup
+	readWG.Go(func() {
 		defer close(lines)
+		defer func() {
+			if rec := recover(); rec != nil {
+				readErrCh <- fmt.Errorf("sandbox-agent stdin reader panic: %v", rec)
+			}
+		}()
 		br := bufio.NewReader(r)
 		for {
 			line, err := readBoundedLine(br, maxSandboxAgentLineBytes)
@@ -119,7 +128,7 @@ func serveSandboxAgentWithConfig(ctx context.Context, r io.Reader, w io.Writer, 
 				return
 			}
 		}
-	}()
+	})
 
 	sessionID := strings.TrimSpace(cfg.SessionID)
 	if sessionID == "" {
@@ -131,15 +140,31 @@ func serveSandboxAgentWithConfig(ctx context.Context, r io.Reader, w io.Writer, 
 	if model == "" {
 		model = "default"
 	}
-	workdir := strings.TrimSpace(cfg.Workdir)
-	if workdir == "" {
+	baseWorkdir := strings.TrimSpace(cfg.Workdir)
+	if baseWorkdir == "" {
 		if wd, err := os.Getwd(); err == nil {
-			workdir = wd
+			baseWorkdir = wd
 		}
 	}
+	if absBase, err := filepath.Abs(baseWorkdir); err == nil {
+		if realBase, rerr := filepath.EvalSymlinks(absBase); rerr == nil {
+			baseWorkdir = realBase
+		} else {
+			baseWorkdir = absBase
+		}
+	}
+	workdir := baseWorkdir
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 2 * time.Minute}
+		client = &http.Client{
+			Timeout: 2 * time.Minute,
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{MinVersion: tls.VersionTLS12},
+			},
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 
 	var history []sandboxChatMessage
@@ -198,8 +223,14 @@ func serveSandboxAgentWithConfig(ctx context.Context, r io.Reader, w io.Writer, 
 					Cwd string `json:"cwd"`
 				}
 				if json.Unmarshal(req.Params, &p) == nil && strings.TrimSpace(p.Cwd) != "" {
-					if info, err := os.Stat(strings.TrimSpace(p.Cwd)); err == nil && info.IsDir() {
-						workdir = strings.TrimSpace(p.Cwd)
+					if absCwd, cerr := filepath.Abs(strings.TrimSpace(p.Cwd)); cerr == nil {
+						if realCwd, rerr := filepath.EvalSymlinks(absCwd); rerr == nil {
+							if info, serr := os.Stat(realCwd); serr == nil && info.IsDir() {
+								if baseWorkdir == "" || realCwd == baseWorkdir || strings.HasPrefix(realCwd, baseWorkdir+string(filepath.Separator)) {
+									workdir = realCwd
+								}
+							}
+						}
 					}
 				}
 				if hasID {
@@ -543,7 +574,11 @@ func runSandboxLLMTurn(
 			return nil, history, fmt.Errorf("read egress response: %w", rerr)
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, history, fmt.Errorf("egress HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(rawResp)))
+			snippet := strings.TrimSpace(string(rawResp))
+			if len(snippet) > 512 {
+				snippet = snippet[:512] + "...(truncated)"
+			}
+			return nil, history, fmt.Errorf("egress HTTP %d: %s", resp.StatusCode, snippet)
 		}
 
 		var parsed struct {
@@ -711,11 +746,16 @@ func executeSandboxWorkspaceTool(ctx context.Context, workdir, name, rawArgs str
 
 	switch name {
 	case "read_file":
-		target, err := confineSandboxPath(workdir, relPath)
+		cleanRel, err := cleanSandboxRelPath(relPath)
 		if err != nil {
 			return "", err
 		}
-		f, err := os.Open(target) // #nosec G304 -- confined to workspace root
+		root, err := os.OpenRoot(workdir)
+		if err != nil {
+			return "", err
+		}
+		defer func() { _ = root.Close() }()
+		f, err := root.Open(cleanRel)
 		if err != nil {
 			return "", err
 		}
@@ -727,21 +767,37 @@ func executeSandboxWorkspaceTool(ctx context.Context, workdir, name, rawArgs str
 		return string(b), nil
 
 	case "write_file":
-		target, err := confineSandboxPath(workdir, relPath)
+		cleanRel, err := cleanSandboxRelPath(relPath)
 		if err != nil {
 			return "", err
 		}
-		content, _ := args["content"].(string)
-		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
+		root, err := os.OpenRoot(workdir)
+		if err != nil {
 			return "", err
 		}
-		if err := os.WriteFile(target, []byte(content), 0o600); err != nil {
+		defer func() { _ = root.Close() }()
+		if dir := filepath.Dir(cleanRel); dir != "." && dir != "" {
+			if err := mkdirAllInRoot(root, dir, 0o750); err != nil {
+				return "", err
+			}
+		}
+		content, _ := args["content"].(string)
+		f, err := root.OpenFile(cleanRel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
 			return "", err
+		}
+		_, werr := f.Write([]byte(content))
+		cerr := f.Close()
+		if werr != nil {
+			return "", werr
+		}
+		if cerr != nil {
+			return "", cerr
 		}
 		return fmt.Sprintf("wrote %d bytes to %s", len(content), relPath), nil
 
 	case "edit_file":
-		targetPath, err := confineSandboxPath(workdir, relPath)
+		cleanRel, err := cleanSandboxRelPath(relPath)
 		if err != nil {
 			return "", err
 		}
@@ -750,9 +806,22 @@ func executeSandboxWorkspaceTool(ctx context.Context, workdir, name, rawArgs str
 		if targetText == "" {
 			return "", errors.New("edit_file requires non-empty target")
 		}
-		raw, err := os.ReadFile(targetPath) // #nosec G304 -- confined to workspace root
+		root, err := os.OpenRoot(workdir)
 		if err != nil {
 			return "", err
+		}
+		defer func() { _ = root.Close() }()
+		rf, err := root.Open(cleanRel)
+		if err != nil {
+			return "", err
+		}
+		raw, rerr := io.ReadAll(io.LimitReader(rf, maxSandboxFileReadBytes+1))
+		_ = rf.Close()
+		if rerr != nil {
+			return "", rerr
+		}
+		if len(raw) > maxSandboxFileReadBytes {
+			return "", fmt.Errorf("file %s exceeds maximum editable size (%d bytes)", relPath, maxSandboxFileReadBytes)
 		}
 		orig := string(raw)
 		count := strings.Count(orig, targetText)
@@ -760,8 +829,17 @@ func executeSandboxWorkspaceTool(ctx context.Context, workdir, name, rawArgs str
 			return "", fmt.Errorf("target text not found in %s", relPath)
 		}
 		updated := strings.ReplaceAll(orig, targetText, replacement)
-		if err := os.WriteFile(targetPath, []byte(updated), 0o600); err != nil { // #nosec G703 -- targetPath confined to workspace root by confineSandboxPath
+		wf, err := root.OpenFile(cleanRel, os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
 			return "", err
+		}
+		_, werr := wf.Write([]byte(updated))
+		cerr := wf.Close()
+		if werr != nil {
+			return "", werr
+		}
+		if cerr != nil {
+			return "", cerr
 		}
 		return fmt.Sprintf("replaced %d occurrence(s) in %s", count, relPath), nil
 
@@ -1031,6 +1109,7 @@ func executeSandboxBash(ctx context.Context, workdir, command string, timeout ti
 	cmd := exec.CommandContext(bashCtx, shellBin, "-lc", command) // #nosec G204 -- intentional sandboxed bash tool execution inside isolated ao-sandbox container
 	cmd.Dir = workdir
 	cmd.Env = sandboxToolChildEnv()
+	configureBashProcessGroup(cmd)
 	outBuf := &boundedBuffer{limit: maxSandboxToolOutputBytes}
 	cmd.Stdout = outBuf
 	cmd.Stderr = outBuf
@@ -1056,6 +1135,44 @@ func executeSandboxBash(ctx context.Context, workdir, command string, timeout ti
 		return "exit_code=0", nil
 	}
 	return fmt.Sprintf("exit_code=0\n%s", output), nil
+}
+
+func cleanSandboxRelPath(rel string) (string, error) {
+	cleanRel := strings.TrimSpace(rel)
+	if cleanRel == "" {
+		return "", errors.New("path is required")
+	}
+	if filepath.IsAbs(cleanRel) || strings.ContainsRune(cleanRel, 0) {
+		return "", fmt.Errorf("path %q must be relative to workspace", rel)
+	}
+	cleaned := filepath.Clean(cleanRel)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("path %q escapes workspace root", rel)
+	}
+	return cleaned, nil
+}
+
+func mkdirAllInRoot(root *os.Root, relDir string, perm os.FileMode) error {
+	cleaned := filepath.Clean(relDir)
+	if cleaned == "." || cleaned == "" {
+		return nil
+	}
+	parts := strings.Split(filepath.ToSlash(cleaned), "/")
+	cur := ""
+	for _, p := range parts {
+		if p == "" || p == "." {
+			continue
+		}
+		if cur == "" {
+			cur = p
+		} else {
+			cur = cur + "/" + p
+		}
+		if err := root.Mkdir(cur, perm); err != nil && !errors.Is(err, fs.ErrExist) {
+			return err
+		}
+	}
+	return nil
 }
 
 func confineSandboxPath(workdir, rel string) (string, error) {

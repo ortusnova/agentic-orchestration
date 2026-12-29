@@ -44,6 +44,11 @@ func (m *InteractiveSessionManager) Create(ctx context.Context, principal domain
 		if !isSafeSnapshotRef(seedCheckpointRef) {
 			return CreateSessionResponse{}, newSessionError(http.StatusBadRequest, "invalid_seed_checkpoint_ref", "seed_checkpoint_ref contains invalid characters")
 		}
+		resolvedRef, authErr := m.authorizeSnapshotRef(ctx, tenantID, principal, seedCheckpointRef)
+		if authErr != nil {
+			return CreateSessionResponse{}, authErr
+		}
+		seedCheckpointRef = resolvedRef
 		if m.snapshots != nil {
 			if _, headErr := m.snapshots.HeadSnapshot(ctx, tenantID, seedCheckpointRef); headErr != nil {
 				if errors.Is(headErr, ErrSnapshotNotFound) {
@@ -248,7 +253,7 @@ func (m *InteractiveSessionManager) Create(ctx context.Context, principal domain
 		return CreateSessionResponse{}, mapPolicyOrStoreErr(err)
 	}
 	if stateEv.Seq > 0 {
-		m.broadcastEvent(sid, stateEv)
+		m.broadcastEvent(tenantID, sid, stateEv)
 	}
 	m.emitSpan(ctx, OTLPSpan{
 		Name:      "interactive.session.create",
@@ -368,9 +373,10 @@ func (m *InteractiveSessionManager) Delete(ctx context.Context, principal domain
 	if _, err := m.svc.DeleteSession(ctx, tenantID, sess.ID.String()); err != nil {
 		return DeleteSessionResponse{}, mapPolicyOrStoreErr(err)
 	}
-	m.cancelActiveTurn(sess.ID.String())
-	m.deleteBrokerToken(sess.ID.String())
-	m.dropSubscribers(sess.ID.String())
+	m.cancelActiveTurn(tenantID, sess.ID.String())
+	m.deleteBrokerToken(tenantID, sess.ID.String())
+	m.clearPendingPermissions(tenantID, sess.ID.String())
+	m.dropSubscribers(tenantID, sess.ID.String())
 	m.log.Info("interactive session deleted", slog.String("session_id", sess.ID.String()), slog.String("principal", principal.CanonicalID()))
 	return DeleteSessionResponse{Deleted: true, ID: sess.ID.String()}, nil
 }
@@ -394,7 +400,8 @@ func (m *InteractiveSessionManager) Checkpoint(ctx context.Context, principal do
 		nextStatus = domain.SessionStatusHibernated
 	}
 	if nextStatus == domain.SessionStatusHibernated {
-		m.deleteBrokerToken(sess.ID.String())
+		m.deleteBrokerToken(tenantID, sess.ID.String())
+		m.clearPendingPermissions(tenantID, sess.ID.String())
 	}
 	updated, ckptEv, err := m.svc.RecordCheckpoint(ctx, tenantID, sess.ID.String(), service.SessionCheckpointInput{
 		NextStatus:    nextStatus,
@@ -405,7 +412,7 @@ func (m *InteractiveSessionManager) Checkpoint(ctx context.Context, principal do
 		return CheckpointSessionResponse{}, mapPolicyOrStoreErr(err)
 	}
 	if ckptEv.Seq > 0 {
-		m.broadcastEvent(sess.ID.String(), ckptEv)
+		m.broadcastEvent(tenantID, sess.ID.String(), ckptEv)
 	}
 	m.emitSpan(ctx, OTLPSpan{
 		Name:      "interactive.session.checkpoint",
@@ -438,11 +445,12 @@ func (m *InteractiveSessionManager) Hibernate(ctx context.Context, principal dom
 // running sessions so they remain reloadable via session/load) and succeeds
 // idempotently when the session is already hibernated or stopped.
 func (m *InteractiveSessionManager) CloseSession(ctx context.Context, principal domain.Principal, sessionID string) (SessionDTO, error) {
-	sess, _, err := m.requireAccess(ctx, principal, sessionID)
+	sess, tenantID, err := m.requireAccess(ctx, principal, sessionID)
 	if err != nil {
 		return SessionDTO{}, err
 	}
-	m.cancelActiveTurn(sess.ID.String())
+	m.cancelActiveTurn(tenantID, sess.ID.String())
+	m.clearPendingPermissions(tenantID, sess.ID.String())
 	if sess.Status == domain.SessionStatusHibernated || sess.Status == domain.SessionStatusStopped || sess.Status == domain.SessionStatusFailed {
 		return sessionToDTO(sess, nil), nil
 	}
@@ -484,6 +492,7 @@ func (m *InteractiveSessionManager) Resume(ctx context.Context, principal domain
 		WarmBaselines:     extractStringSlice(sess.Metadata, "warm_baselines"),
 		PreferredWorkerID: sess.WorkerID,
 	}
+	resumeForgeRepos, _ := normalizeForgeRepoSpecs(parseRPCForgeRepos(sess.Metadata["forge_repos"], nil))
 	resumeSpec := LeaseSpec{
 		SessionID:           sess.ID.String(),
 		Principal:           sess.OwnerPrincipal,
@@ -493,6 +502,7 @@ func (m *InteractiveSessionManager) Resume(ctx context.Context, principal domain
 		Nested:              sess.Nested,
 		WorkspaceURI:        sess.WorkspaceURI,
 		Bindings:            mapsToValidatedBindings(sess.WorkspaceBindings),
+		ForgeRepos:          resumeForgeRepos,
 		Model:               sess.Model,
 		IdleTimeoutSeconds:  sess.IdleTimeoutSeconds,
 		ResumeCheckpointRef: sess.CheckpointRef,
@@ -526,7 +536,7 @@ func (m *InteractiveSessionManager) Resume(ctx context.Context, principal domain
 		return domain.Session{}, false, mapPolicyOrStoreErr(err)
 	}
 	if resumeEv.Seq > 0 {
-		m.broadcastEvent(sess.ID.String(), resumeEv)
+		m.broadcastEvent(tenantID, sess.ID.String(), resumeEv)
 	}
 	m.emitSpan(ctx, OTLPSpan{
 		Name:      "interactive.session.resume",
@@ -564,14 +574,15 @@ func (m *InteractiveSessionManager) Stop(ctx context.Context, principal domain.P
 			ckptRef = res.CheckpointRef
 		}
 	}
-	m.cancelActiveTurn(sess.ID.String())
-	m.deleteBrokerToken(sess.ID.String())
+	m.cancelActiveTurn(tenantID, sess.ID.String())
+	m.deleteBrokerToken(tenantID, sess.ID.String())
+	m.clearPendingPermissions(tenantID, sess.ID.String())
 	updated, endedEv, err := m.svc.RecordSessionStopped(ctx, tenantID, sess.ID.String(), ckptRef, cleanReason)
 	if err != nil {
 		return StopSessionResponse{}, mapPolicyOrStoreErr(err)
 	}
 	if endedEv.Seq > 0 {
-		m.broadcastEvent(sess.ID.String(), endedEv)
+		m.broadcastEvent(tenantID, sess.ID.String(), endedEv)
 	}
 	m.log.Info("interactive session stopped", slog.String("session_id", sess.ID.String()), slog.String("reason", cleanReason))
 	return StopSessionResponse{

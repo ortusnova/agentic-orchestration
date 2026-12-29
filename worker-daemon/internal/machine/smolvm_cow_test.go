@@ -24,7 +24,7 @@ func TestSmolvmCreateArgsCopyOnWriteMount(t *testing.T) {
 	if !strings.Contains(joined, "-v /home/dev/monorepo:/mnt/ao-cow-lower-0:ro") {
 		t.Fatalf("expected RO virtiofs lowerdir mount for CoW workspace, got: %s", joined)
 	}
-	if !strings.Contains(joined, "mount -t overlay overlay -o lowerdir=/mnt/ao-cow-lower-0,upperdir=/tmp/ao-cow-upper-0,workdir=/tmp/ao-cow-work-0 /workspace && chown builder /workspace") {
+	if !strings.Contains(joined, "mount -t overlay overlay -o lowerdir=/mnt/ao-cow-lower-0,upperdir=/var/lib/ao-cow/upper-0,workdir=/var/lib/ao-cow/work-0 /workspace && chown builder /workspace") {
 		t.Fatalf("expected guest overlayfs --init command, got: %s", joined)
 	}
 	// ReadOnly=true ignores CopyOnWrite and keeps direct :ro bind mount.
@@ -32,8 +32,8 @@ func TestSmolvmCreateArgsCopyOnWriteMount(t *testing.T) {
 		t.Fatalf("expected ReadOnly mount to stay direct :ro, got: %s", joined)
 	}
 
-	// Unsafe guest path with shell metacharacters or traversal MUST fail closed.
-	for _, bad := range []string{"/", "/workspace;rm -rf /", "/workspace/../etc", "relative/path"} {
+	// Unsafe guest path with shell metacharacters, traversal, or reserved system path MUST fail closed.
+	for _, bad := range []string{"/", "/workspace;rm -rf /", "/workspace/../etc", "relative/path", "/etc", GuestShare} {
 		if _, err := CreateArgs(Spec{
 			Name:   "wd-cow-bad",
 			Pack:   "/packs/agent.smolmachine",
@@ -41,5 +41,15 @@ func TestSmolvmCreateArgsCopyOnWriteMount(t *testing.T) {
 		}); err == nil {
 			t.Errorf("expected CreateArgs to reject unsafe CoW guest path %q", bad)
 		}
+	}
+
+	// Unsafe spec.User with shell metacharacters MUST fail closed.
+	if _, err := CreateArgs(Spec{
+		Name:   "wd-cow-bad-user",
+		Pack:   "/packs/agent.smolmachine",
+		User:   "builder;id",
+		Mounts: []Mount{{Host: "/tmp/src", Guest: "/workspace", CopyOnWrite: true}},
+	}); err == nil {
+		t.Error("expected CreateArgs to reject unsafe spec.User")
 	}
 }

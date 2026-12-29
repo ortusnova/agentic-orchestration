@@ -139,6 +139,17 @@ func (r LeaseRequest) Validate() error {
 	if len(r.EffectiveBindings()) == 0 {
 		return errors.New("interactive: at least one workspace binding or workspace_uri is required")
 	}
+	for _, fr := range r.ForgeRepos {
+		repo := strings.TrimSpace(fr.Repository)
+		owner, name, ok := strings.Cut(repo, "/")
+		if !ok || owner == "" || name == "" || strings.Contains(name, "/") || strings.Contains(repo, "..") {
+			return fmt.Errorf("interactive: invalid forge repository %q (want owner/repo)", fr.Repository)
+		}
+		access := strings.ToLower(strings.TrimSpace(fr.Access))
+		if access != "read" && access != "write" {
+			return fmt.Errorf("interactive: invalid forge access %q for %s (want read or write)", fr.Access, repo)
+		}
+	}
 	return nil
 }
 

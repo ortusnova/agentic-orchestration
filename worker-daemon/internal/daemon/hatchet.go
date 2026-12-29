@@ -1755,7 +1755,16 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 						if repo == "" {
 							continue
 						}
-						write := strings.EqualFold(strings.TrimSpace(fr.Access), "write")
+						access := strings.ToLower(strings.TrimSpace(fr.Access))
+						var write bool
+						switch access {
+						case "read":
+							write = false
+						case "write":
+							write = true
+						default:
+							return "", fmt.Errorf("daemon: invalid forge_repos access %q for %s (want read or write)", fr.Access, repo)
+						}
 						if fg := cp.NewForgeRepoGrant(repo, write); fg != nil && len(fg.Repositories) > 0 {
 							if write {
 								fg.Repositories[0].Permissions["issues"] = "write"

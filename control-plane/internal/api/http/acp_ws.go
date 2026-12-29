@@ -48,6 +48,7 @@ const (
 	acpSupportedProtocolVersion = 1
 	defaultACPSessionListLimit  = 50
 	maxACPSessionListLimit      = 200
+	maxPendingACPServerReqs     = 128
 )
 
 // ACPStream represents a bidirectional JSON-RPC 2.0 frame stream to an
@@ -383,6 +384,12 @@ func (c *acpWSClient) handleSessionNew(reqID any, hasID bool, params map[string]
 		req.Metadata = meta
 	}
 
+	if rawMCP, ok := params["mcpServers"].([]any); ok && len(rawMCP) > 0 {
+		c.handler.log.Debug("acp session/new ignored client-supplied mcpServers to preserve zero-credential sandbox isolation",
+			slog.String("principal", c.principal.CanonicalID()),
+			slog.Int("count", len(rawMCP)),
+		)
+	}
 	created, err := c.handler.manager.Create(c.ctx, c.principal, req)
 	if err != nil {
 		sendErr(err)
@@ -417,6 +424,7 @@ func (c *acpWSClient) handleSessionList(reqID any, hasID bool, params map[string
 	sessions, err := c.handler.manager.List(c.ctx, c.principal, SessionListOptions{
 		Status:  asString(params["status"]),
 		Profile: asString(params["profile"]),
+		Limit:   1000,
 	})
 	if err != nil {
 		sendErr(err)
@@ -654,6 +662,15 @@ func (c *acpWSClient) handleSessionPrompt(raw []byte, reqID any, hasID bool, par
 	toolReqs := parseRPCToolRequests(params)
 
 	c.wg.Go(func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				c.handler.log.Error("acp_ws prompt goroutine panic",
+					slog.String("session_id", sid),
+					slog.Any("panic", rec),
+				)
+				sendErr(newSessionError(http.StatusInternalServerError, "internal_error", "internal server error"))
+			}
+		}()
 		onUpdate := func(updateObj map[string]any) {
 			_ = c.ws.sendJSON(map[string]any{
 				"jsonrpc": "2.0",
@@ -832,6 +849,14 @@ func (c *acpWSClient) registerPendingServerReq(req pendingACPServerReq) {
 		return
 	}
 	c.pendingMu.Lock()
+	if len(c.pendingReqs) >= maxPendingACPServerReqs {
+		c.pendingMu.Unlock()
+		c.handler.log.Warn("acp_ws dropped server request exceeding max pending cap",
+			slog.String("session_id", req.sessionID),
+			slog.String("method", req.method),
+		)
+		return
+	}
 	c.pendingReqs[key] = req
 	c.pendingMu.Unlock()
 }
@@ -929,6 +954,12 @@ func (c *acpWSClient) attachUpstreamStream(sess domain.Session) (ACPStream, erro
 func (c *acpWSClient) pumpUpstream(sessionID string, stream ACPStream) {
 	defer c.wg.Done()
 	defer func() {
+		if rec := recover(); rec != nil {
+			c.handler.log.Error("acp_ws upstream pump panic",
+				slog.String("session_id", sessionID),
+				slog.Any("panic", rec),
+			)
+		}
 		c.attachMu.Lock()
 		if cur, ok := c.attached[sessionID]; ok && cur == stream {
 			delete(c.attached, sessionID)

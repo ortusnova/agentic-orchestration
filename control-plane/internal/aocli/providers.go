@@ -10,7 +10,6 @@ import (
 	"io"
 	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -614,9 +613,19 @@ func loadCredentialFilesDir(rawDir string, getenv func(string) string) (map[stri
 		if len(files) >= maxCredBundleFiles {
 			return fmt.Errorf("credential directory exceeds maximum of %d files", maxCredBundleFiles)
 		}
-		raw, err := rootFS.ReadFile(rel)
-		if err != nil {
-			return err
+		if fi, serr := rootFS.Stat(rel); serr != nil {
+			return serr
+		} else if fi.Size() > maxCredBundleFileBytes {
+			return fmt.Errorf("credential file %s exceeds %d bytes", rel, maxCredBundleFileBytes)
+		}
+		f, oerr := rootFS.Open(rel)
+		if oerr != nil {
+			return oerr
+		}
+		raw, rerr := io.ReadAll(io.LimitReader(f, maxCredBundleFileBytes+1))
+		_ = f.Close()
+		if rerr != nil {
+			return rerr
 		}
 		if len(raw) > maxCredBundleFileBytes {
 			return fmt.Errorf("credential file %s exceeds %d bytes", rel, maxCredBundleFileBytes)
@@ -654,25 +663,12 @@ func readPromptLine(br *bufio.Reader, stderr io.Writer, label, def string) (stri
 	return val, nil
 }
 
-func readSecretPromptLine(ctx context.Context, br *bufio.Reader, stdin io.Reader, stderr io.Writer, label string) (string, error) {
+func readSecretPromptLine(_ context.Context, br *bufio.Reader, stdin io.Reader, stderr io.Writer, label string) (string, error) {
 	_, _ = fmt.Fprintf(stderr, "%s: ", label)
-	ttyFile, isTTY := stdin.(*os.File)
-	if isTTY {
-		if st, err := ttyFile.Stat(); err == nil && (st.Mode()&os.ModeCharDevice) != 0 {
-			// Disable echo via stty when attached to a real terminal, always restoring.
-			// #nosec G204 -- fixed stty binary toggling echo on stdin TTY
-			off := exec.CommandContext(ctx, "stty", "-echo")
-			off.Stdin = ttyFile
-			if off.Run() == nil {
-				defer func() {
-					// #nosec G204 -- fixed stty binary restoring echo on stdin TTY
-					on := exec.CommandContext(ctx, "stty", "echo")
-					on.Stdin = ttyFile
-					_ = on.Run()
-					_, _ = fmt.Fprintln(stderr)
-				}()
-			}
-		}
+	if ttyFile, isTTY := stdin.(*os.File); isTTY && isTerminalFD(ttyFile.Fd()) {
+		val, err := readNoEchoLine(ttyFile)
+		_, _ = fmt.Fprintln(stderr)
+		return val, err
 	}
 	line, err := br.ReadString('\n')
 	if err != nil && !errors.Is(err, io.EOF) {

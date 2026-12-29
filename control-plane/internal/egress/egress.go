@@ -716,6 +716,11 @@ func (g *Gate) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.serveForgeProxy(w, r, worker, rawToken, grant, host, nono, profile)
 		return
 	}
+	if grant.Flow == SessionFlow {
+		g.log.Warn("egress refused", append(attrs, slog.String("reason", "session token requires enforced per-repository forge policy"), tenantAttr)...)
+		http.Error(w, "session forge egress requires enforced per-repository policy", http.StatusForbidden)
+		return
+	}
 	if profile != "" {
 		attrs = append(attrs, slog.String("profile", profile))
 	}

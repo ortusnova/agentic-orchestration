@@ -409,6 +409,18 @@ func (s *ACPBrokerStarter) Start(ctx context.Context, spec BrokerSpec) (BrokerHa
 	)
 	go func() {
 		defer close(done)
+		defer func() {
+			if rec := recover(); rec != nil {
+				exitMu.Lock()
+				exitCode = 1
+				exitErr = fmt.Errorf("interactive acp-broker exec panic: %v", rec)
+				exitMu.Unlock()
+				s.cfg.Log.Error("interactive acp-broker exec panicked",
+					slog.String("session_id", spec.SessionID),
+					slog.Any("panic", rec),
+				)
+			}
+		}()
 		stderr := &boundedBuffer{limit: 4096}
 		code, err := m.Exec(runCtx, machine.Exec{
 			Argv:    execArgv,
@@ -443,7 +455,11 @@ func (s *ACPBrokerStarter) Start(ctx context.Context, spec BrokerSpec) (BrokerHa
 		targetAddr := net.JoinHostPort(podIP, listenPort)
 		if probeErr := waitForBrokerReady(ctx, targetAddr, 5*time.Second, done, s.cfg.ReadyProbe); probeErr != nil {
 			cancel()
-			<-done
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				s.cfg.Log.Warn("interactive acp-broker teardown drain timed out", slog.String("session_id", spec.SessionID))
+			}
 			exitMu.Lock()
 			code, errVal, msg := exitCode, exitErr, exitStderr
 			exitMu.Unlock()

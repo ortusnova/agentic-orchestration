@@ -61,11 +61,11 @@ type SandboxLeaser interface {
 	Release(ctx context.Context, handle SandboxHandle) error
 }
 
-// SandboxMountSyncer is optionally implemented by SandboxLeaser backends
+// sandboxMountSyncer is optionally implemented by SandboxLeaser backends
 // (such as k8s-sandbox) whose workspace mounts are copied into the guest
 // filesystem rather than shared live, so edits inside the sandbox are synced
 // back to the worker host directory before checkpointing.
-type SandboxMountSyncer interface {
+type sandboxMountSyncer interface {
 	SyncFromGuest(ctx context.Context, handle SandboxHandle, hostDir, guestPath string) error
 }
 
@@ -556,9 +556,9 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 			primaryRef string
 			results    []workspace.SyncResult
 		)
-		syncer, hasSyncer := m.leaser.(SandboxMountSyncer)
+		syncer, hasSyncer := m.leaser.(sandboxMountSyncer)
 		for i, ws := range materialized {
-			if ws.ReadOnly {
+			if ws.ReadOnly || ws.CopyOnWrite {
 				continue
 			}
 			if hasSyncer {

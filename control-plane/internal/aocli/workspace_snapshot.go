@@ -18,11 +18,43 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
 	"unicode/utf8"
 )
+
+var githubSlugSegmentRe = regexp.MustCompile(`^[A-Za-z0-9_.-]+$`)
+
+func isValidGitHubSlugSegment(seg string) bool {
+	if seg == "" || seg == "." || seg == ".." || strings.Contains(seg, "..") {
+		return false
+	}
+	return githubSlugSegmentRe.MatchString(seg)
+}
+
+func hasParentPathSegment(slashPath string) bool {
+	for seg := range strings.SplitSeq(slashPath, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+// containsGitPathSegment rejects any ".git" path segment case-insensitively
+// (defending case-insensitive filesystems like macOS APFS and Windows NTFS
+// against ".GIT/hooks/..." injection).
+func containsGitPathSegment(slashPath string) bool {
+	for seg := range strings.SplitSeq(slashPath, "/") {
+		trimmed := strings.TrimRight(seg, ". ")
+		if strings.EqualFold(seg, ".git") || strings.EqualFold(trimmed, ".git") {
+			return true
+		}
+	}
+	return false
+}
 
 const (
 	// DefaultMaxSnapshotUncompressedBytes is the empirical Tier 1 remote K8s
@@ -114,7 +146,7 @@ func collectWorkspaceFiles(ctx context.Context, absDir string) ([]string, int, e
 					continue
 				}
 				rel := filepath.ToSlash(string(raw))
-				if strings.HasPrefix(rel, "/") || strings.Contains(rel, "..") {
+				if strings.HasPrefix(rel, "/") || hasParentPathSegment(rel) {
 					continue
 				}
 				full := filepath.Join(absDir, filepath.FromSlash(rel))
@@ -209,9 +241,9 @@ func collectSanitizedGitFiles(absDir string) ([]string, bool) {
 		if fi, serr := os.Lstat(subDir); serr != nil || !fi.IsDir() || fi.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
-		_ = filepath.WalkDir(subDir, func(p string, d fs.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				return walkErr
+		if walkErr := filepath.WalkDir(subDir, func(p string, d fs.DirEntry, wErr error) error {
+			if wErr != nil {
+				return wErr
 			}
 			if d.Type()&os.ModeSymlink != 0 || d.IsDir() {
 				return nil
@@ -229,7 +261,9 @@ func collectSanitizedGitFiles(absDir string) ([]string, bool) {
 			}
 			out = append(out, filepath.ToSlash(rel))
 			return nil
-		})
+		}); walkErr != nil {
+			continue
+		}
 	}
 	slices.Sort(out)
 	return out, true
@@ -263,7 +297,7 @@ func ParseGitHubRepoURL(raw string) string {
 	}
 	pathPart = strings.TrimSuffix(strings.Trim(pathPart, "/"), ".git")
 	owner, repo, ok := strings.Cut(pathPart, "/")
-	if !ok || owner == "" || repo == "" || strings.Contains(repo, "/") || strings.Contains(pathPart, "..") {
+	if !ok || strings.Contains(repo, "/") || !isValidGitHubSlugSegment(owner) || !isValidGitHubSlugSegment(repo) {
 		return ""
 	}
 	return owner + "/" + repo
@@ -324,9 +358,11 @@ func collectSanitizedBranchTracking(ctx context.Context, absDir string) []saniti
 
 func buildSanitizedGitConfig(originGitHubRepo string, tracks []sanitizedBranchTrack) string {
 	repo := strings.TrimSpace(originGitHubRepo)
-	if repo == "" {
+	owner, name, ok := strings.Cut(repo, "/")
+	if !ok || strings.Contains(name, "/") || !isValidGitHubSlugSegment(owner) || !isValidGitHubSlugSegment(name) {
 		return sanitizedGitConfig
 	}
+	repo = owner + "/" + name
 	var b strings.Builder
 	b.WriteString(sanitizedGitConfig)
 	fmt.Fprintf(&b, "[remote \"origin\"]\n\turl = https://github.com/%s.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n", repo)
@@ -363,7 +399,7 @@ func ParseForgeRepoFlags(rawFlags []string, defaultAccess string) ([]ForgeRepoSp
 		}
 		repoPart = strings.TrimSuffix(strings.TrimSpace(repoPart), ".git")
 		owner, name, ok := strings.Cut(repoPart, "/")
-		if !ok || owner == "" || name == "" || strings.Contains(name, "/") || strings.Contains(repoPart, "..") {
+		if !ok || strings.Contains(name, "/") || !isValidGitHubSlugSegment(owner) || !isValidGitHubSlugSegment(name) {
 			return nil, fmt.Errorf("invalid forge repository %q (want owner/repo[:read|write])", item)
 		}
 		out = append(out, ForgeRepoSpec{
@@ -374,19 +410,13 @@ func ParseForgeRepoFlags(rawFlags []string, defaultAccess string) ([]ForgeRepoSp
 	return out, nil
 }
 
-// PackWorkspaceSnapshot creates a deterministic, content-addressed .tar.gz
-// snapshot of dir (strictly read-only on the host), enforcing remote size
-// thresholds fail-closed. For Git repositories, a sanitized .git directory
-// (without raw .git/config credentials or hooks) is included so git status,
-// branch, log, and diff work natively inside the sandbox.
-func PackWorkspaceSnapshot(ctx context.Context, dir string, maxUncompressedBytes, maxCompressedBytes int64) (*PackedWorkspaceSnapshot, error) {
-	return PackWorkspaceSnapshotWithOrigin(ctx, dir, maxUncompressedBytes, maxCompressedBytes, "")
-}
-
-// PackWorkspaceSnapshotWithOrigin behaves like PackWorkspaceSnapshot and, when
-// originGitHubRepo is a non-empty "owner/repo", adds a clean credential-free
-// HTTPS `remote "origin"` entry to the sanitized .git/config so sandboxed git
-// commands can fetch/push through ao-egress -> nono.
+// PackWorkspaceSnapshotWithOrigin creates a deterministic, content-addressed
+// .tar.gz snapshot of dir (strictly read-only on the host), enforcing remote
+// size thresholds fail-closed. For Git repositories, a sanitized .git directory
+// (without raw .git/config credentials or hooks) is included; when
+// originGitHubRepo is a non-empty "owner/repo", a clean credential-free HTTPS
+// `remote "origin"` entry is added so sandboxed git commands can fetch/push
+// through ao-egress -> nono.
 func PackWorkspaceSnapshotWithOrigin(ctx context.Context, dir string, maxUncompressedBytes, maxCompressedBytes int64, originGitHubRepo string) (*PackedWorkspaceSnapshot, error) {
 	if maxUncompressedBytes <= 0 {
 		maxUncompressedBytes = DefaultMaxSnapshotUncompressedBytes
@@ -524,27 +554,32 @@ func PackWorkspaceSnapshotWithOrigin(ctx context.Context, dir string, maxUncompr
 }
 
 // HeadWorkspaceSnapshot checks whether a content-addressed snapshot already
-// exists in the caller's tenant store (CAS deduplication).
-func (c *ControlPlaneClient) HeadWorkspaceSnapshot(ctx context.Context, ref string) (bool, string, error) {
+// exists in the caller's tenant store (CAS deduplication), returning existence,
+// remote SHA-256 digest, and the server's canonical snapshot reference.
+func (c *ControlPlaneClient) HeadWorkspaceSnapshot(ctx context.Context, ref string) (bool, string, string, error) {
 	u := c.baseURL + "/api/v1/workspaces/snapshots/" + url.PathEscape(ref)
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, u, http.NoBody)
 	if err != nil {
-		return false, "", err
+		return false, "", "", err
 	}
 	c.applyHeaders(req, "application/json")
 	resp, err := c.httpClient.Do(req) // #nosec G704 -- operator-configured control plane URL
 	if err != nil {
-		return false, "", err
+		return false, "", "", err
 	}
 	_, _ = io.Copy(io.Discard, resp.Body)
 	_ = resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
-		return false, "", nil
+		return false, "", "", nil
 	}
 	if resp.StatusCode >= 400 {
-		return false, "", c.checkResponseError(resp.StatusCode, []byte(resp.Status))
+		return false, "", "", c.checkResponseError(resp.StatusCode, []byte(resp.Status))
 	}
-	return true, strings.ToLower(strings.TrimSpace(resp.Header.Get("X-Content-SHA256"))), nil
+	resolvedRef := strings.TrimSpace(resp.Header.Get("X-Snapshot-Ref"))
+	if resolvedRef == "" {
+		resolvedRef = ref
+	}
+	return true, strings.ToLower(strings.TrimSpace(resp.Header.Get("X-Content-SHA256"))), resolvedRef, nil
 }
 
 // UploadWorkspaceSnapshot uploads a .tar.gz snapshot archive to
@@ -636,12 +671,12 @@ func (c *ControlPlaneClient) SyncLocalWorkspaceSnapshotWithOrigin(ctx context.Co
 	if err != nil {
 		return nil, err
 	}
-	exists, remoteSHA, headErr := c.HeadWorkspaceSnapshot(ctx, packed.SnapshotRef)
+	exists, remoteSHA, resolvedRef, headErr := c.HeadWorkspaceSnapshot(ctx, packed.SnapshotRef)
 	if headErr == nil && exists && (remoteSHA == "" || remoteSHA == packed.SHA256) {
 		return &SyncedWorkspaceSnapshot{
 			RootDir:           packed.RootDir,
 			WorkspaceURI:      "scratch://" + packed.WorkspaceSlug,
-			SnapshotRef:       packed.SnapshotRef,
+			SnapshotRef:       resolvedRef,
 			SHA256:            packed.SHA256,
 			FileCount:         packed.FileCount,
 			SkippedSymlinks:   packed.SkippedSymlinks,
@@ -778,10 +813,16 @@ func DiffWorkspaceSnapshot(ctx context.Context, hostDir string, snapshotTarGz []
 	}
 	slices.Sort(allPaths)
 
+	hostRoot, err := os.OpenRoot(absDir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = hostRoot.Close() }()
+
 	diff := &WorkspaceDiff{HostDir: absDir}
 	for _, rel := range allPaths {
-		// Never diff or overwrite host .git internals when applying sandbox edits.
-		if rel == ".git" || strings.HasPrefix(rel, ".git/") {
+		// Never diff or overwrite host .git internals (case-insensitively) when applying sandbox edits.
+		if containsGitPathSegment(rel) {
 			continue
 		}
 		sbEntry, inSandbox := sandboxFiles[rel]
@@ -795,14 +836,17 @@ func DiffWorkspaceSnapshot(ctx context.Context, hostDir string, snapshotTarGz []
 				NewMode:  sbEntry.mode,
 			})
 		case !inSandbox && inHost:
-			hostData, _ := os.ReadFile(filepath.Join(absDir, filepath.FromSlash(rel))) // #nosec G304 -- rel confined beneath absDir
+			hostData, rerr := hostRoot.ReadFile(rel)
+			if rerr != nil {
+				return nil, fmt.Errorf("read host file %q: %w", rel, rerr)
+			}
 			diff.Entries = append(diff.Entries, WorkspaceDiffEntry{
 				Path:      rel,
 				Status:    "deleted",
 				HostBytes: hostData,
 			})
 		case inSandbox && inHost:
-			hostData, rerr := os.ReadFile(filepath.Join(absDir, filepath.FromSlash(rel))) // #nosec G304 -- rel confined beneath absDir
+			hostData, rerr := hostRoot.ReadFile(rel)
 			if rerr != nil {
 				return nil, rerr
 			}
@@ -871,7 +915,9 @@ func isLikelyText(data []byte) bool {
 }
 
 // ApplyWorkspaceDiff writes added/modified files and removes deleted files from
-// diff into d.HostDir, strictly confined beneath d.HostDir.
+// diff into d.HostDir, strictly confined beneath d.HostDir via os.OpenRoot
+// (kernel-enforced symlink & traversal confinement) with fail-closed .git
+// case-insensitive blocking.
 func ApplyWorkspaceDiff(d *WorkspaceDiff) (added, modified, deleted int, err error) {
 	if d == nil || len(d.Entries) == 0 {
 		return 0, 0, 0, nil
@@ -880,23 +926,48 @@ func ApplyWorkspaceDiff(d *WorkspaceDiff) (added, modified, deleted int, err err
 	if err != nil {
 		realRoot = filepath.Clean(d.HostDir)
 	}
+	root, err := os.OpenRoot(realRoot)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("open workspace root %q: %w", realRoot, err)
+	}
+	defer func() { _ = root.Close() }()
+
 	for _, e := range d.Entries {
-		target := filepath.Join(realRoot, filepath.FromSlash(e.Path))
-		within, rerr := filepath.Rel(realRoot, target)
-		if rerr != nil || within == "." || within == ".." || strings.HasPrefix(within, ".."+string(filepath.Separator)) {
+		cleanRel := path.Clean(strings.TrimSpace(e.Path))
+		if cleanRel == "" || cleanRel == "." || cleanRel == ".." ||
+			strings.HasPrefix(cleanRel, "/") || strings.HasPrefix(cleanRel, "../") ||
+			strings.Contains(cleanRel, `\`) || strings.ContainsRune(cleanRel, 0) {
 			return added, modified, deleted, fmt.Errorf("refusing path outside workspace root: %q", e.Path)
+		}
+		if containsGitPathSegment(cleanRel) {
+			return added, modified, deleted, fmt.Errorf("refusing to modify .git path: %q", e.Path)
+		}
+		// Reject any existing symlink at the target leaf fail-closed.
+		if info, lerr := root.Lstat(cleanRel); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+			return added, modified, deleted, fmt.Errorf("refusing to follow symlink at %q", e.Path)
 		}
 		switch e.Status {
 		case "added", "modified":
-			if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
-				return added, modified, deleted, err
+			if dir := path.Dir(cleanRel); dir != "." && dir != "" {
+				if err := mkdirAllInWorkspaceRoot(root, dir, 0o750); err != nil {
+					return added, modified, deleted, err
+				}
 			}
 			perm := e.NewMode
 			if perm == 0 {
 				perm = 0o644
 			}
-			if err := os.WriteFile(target, e.NewBytes, perm); err != nil {
+			f, err := root.OpenFile(cleanRel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+			if err != nil {
 				return added, modified, deleted, err
+			}
+			_, werr := f.Write(e.NewBytes)
+			cerr := f.Close()
+			if werr != nil {
+				return added, modified, deleted, werr
+			}
+			if cerr != nil {
+				return added, modified, deleted, cerr
 			}
 			if e.Status == "added" {
 				added++
@@ -904,11 +975,42 @@ func ApplyWorkspaceDiff(d *WorkspaceDiff) (added, modified, deleted int, err err
 				modified++
 			}
 		case "deleted":
-			if err := os.Remove(target); err != nil && !os.IsNotExist(err) {
+			if err := root.Remove(cleanRel); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return added, modified, deleted, err
 			}
 			deleted++
 		}
 	}
 	return added, modified, deleted, nil
+}
+
+func mkdirAllInWorkspaceRoot(root *os.Root, relDir string, perm os.FileMode) error {
+	cleaned := path.Clean(relDir)
+	if cleaned == "." || cleaned == "" {
+		return nil
+	}
+	cur := ""
+	for part := range strings.SplitSeq(cleaned, "/") {
+		if part == "" || part == "." {
+			continue
+		}
+		if cur == "" {
+			cur = part
+		} else {
+			cur = cur + "/" + part
+		}
+		if info, lerr := root.Lstat(cur); lerr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				return fmt.Errorf("refusing to traverse symlink directory %q", cur)
+			}
+			if !info.IsDir() {
+				return fmt.Errorf("path component %q is not a directory", cur)
+			}
+			continue
+		}
+		if err := root.Mkdir(cur, perm); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+	}
+	return nil
 }
