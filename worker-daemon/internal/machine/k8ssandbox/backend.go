@@ -908,6 +908,11 @@ func (m *Machine) SyncMountFromGuest(ctx context.Context, hostDir, guestPath str
 	extractErrCh := make(chan error, 1)
 	go func() {
 		err := extractGuestTarConfined(stageDir, pr, maxSyncFromGuestBytes)
+		if err == nil {
+			// Drain GNU tar's trailing zero-padding blocks after the tar EOF marker
+			// so the pod exec writer never hits a closed-pipe write error.
+			_, _ = io.Copy(io.Discard, pr)
+		}
 		_ = pr.CloseWithError(err)
 		extractErrCh <- err
 	}()
