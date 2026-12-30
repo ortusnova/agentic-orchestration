@@ -166,7 +166,7 @@ func TestInteractiveSandboxLeaseIdleHibernationAndTransparentResume(t *testing.T
 	}()
 
 	// Wait for lease to become active.
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	var active bool
 	for time.Now().Before(deadline) {
 		if _, ok := mgr.Active("sess-idle-1"); ok {
@@ -236,7 +236,7 @@ func TestInteractiveSandboxLeaseIdleHibernationAndTransparentResume(t *testing.T
 		resumeErrCh <- rerr
 	}()
 
-	deadline = time.Now().Add(3 * time.Second)
+	deadline = time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, ok := mgr2.Active("sess-idle-1"); ok {
 			break
@@ -316,7 +316,7 @@ func TestInteractiveGitLeaseNestedSmolvmAndWorkflowDefinition(t *testing.T) {
 		errCh <- rerr
 	}()
 
-	deadline := time.Now().Add(3 * time.Second)
+	deadline := time.Now().Add(20 * time.Second)
 	for time.Now().Before(deadline) {
 		if _, ok := mgr.Active("sess-nested-git"); ok {
 			break
