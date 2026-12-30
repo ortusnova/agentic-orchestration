@@ -5,28 +5,73 @@ GO_LIBS := pkg/httpx pkg/secret pkg/workclass pkg/openspec
 GO_MODULES := acp-broker smol-builder worker-daemon
 ARCHLINT_MODULES := $(GO_LIBS) control-plane $(GO_MODULES) org-context deploy/envfile deploy/workflow tools/archlint
 COMPONENTS := $(GO_LIBS) workbench org-context control-plane $(GO_MODULES) tools/archlint
+MAKE_JOBS ?= $(shell nproc 2>/dev/null || echo 4)
 
-.PHONY: help test lint ael-check ael-check-arch ael-hooks check-latest licenses no-placeholder no-personal-hostnames no-retired-names golangci-parity arch-lint arch-test features review-metrics specs dist dev-up dev-setup dev-down dev-destroy dev-reload dev-reset dev-status dev-logs e2e
+.PHONY: help test lint ael-check ael-check-arch ael-hooks check-latest deps-check deps-sync licenses no-placeholder no-personal-hostnames no-retired-names golangci-parity arch-lint arch-test features review-metrics specs dist dev-up dev-setup dev-down dev-destroy dev-reload dev-reset dev-status dev-logs e2e
 
 help: ## Show the targets
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk -F':.*## ' '{printf "  %-15s %s\n", $$1, $$2}'
 
-test: ## Run every component's tests and the deploy kit's
-	@set -e; for c in $(COMPONENTS); do echo "== $$c: test"; $(MAKE) -s -C $$c test; done
-	@echo "== deploy: test"; $(MAKE) -s -C deploy test
-	@echo "== ci-scripts: test"; python3 .github/scripts/test_ci_changes.py
-	@echo "== golangci-parity: test"; python3 .github/scripts/test_golangci_parity.py
-	@echo "== no-retired-names: test"; python3 .github/scripts/test_no_retired_names.py
-	@echo "== ael-gates: test"; python3 .github/scripts/test_ael_gates.py
-	@echo "== ratchet-guard: test"; python3 .github/scripts/test_ratchet_guard.py
-	@echo "== review-metrics: test"; python3 .github/scripts/test_review_metrics.py
+test: ## Run every component's tests, deploy kit tests, and CI script tests in parallel (MAKE_JOBS=N)
+	@bash -euo pipefail -c '\
+	  tmp=$$(mktemp -d); trap "rm -rf \"$$tmp\"" EXIT; \
+	  run_one() { \
+	    local name="$$1"; shift; local log="$$tmp/$${name//\//_}.log"; \
+	    if "$$@" >"$$log" 2>&1; then \
+	      echo "== $$name: ok"; \
+	    else \
+	      echo "== $$name: FAIL" >&2; cat "$$log" >&2; return 1; \
+	    fi; \
+	  }; \
+	  export -f run_one; export tmp; \
+	  printf "%s\n" $(COMPONENTS) deploy | xargs -P "$(MAKE_JOBS)" -I{} bash -c "run_one \"{}: test\" $(MAKE) -s -C \"{}\" test"; \
+	  printf "%s\n" \
+	    .github/scripts/test_deps.py \
+	    .github/scripts/test_ci_changes.py \
+	    .github/scripts/test_golangci_parity.py \
+	    .github/scripts/test_no_retired_names.py \
+	    .github/scripts/test_ael_gates.py \
+	    .github/scripts/test_ratchet_guard.py \
+	    .github/scripts/test_review_metrics.py \
+	    | xargs -P "$(MAKE_JOBS)" -I{} bash -c "run_one \"{}\" python3 \"{}\"" \
+	'
 
-lint: licenses no-placeholder no-personal-hostnames no-retired-names golangci-parity arch-lint arch-test specs ael-check ## Lint every component, check licenses, placeholders, hostnames, retired names, golangci parity, cross-module go/analysis archlint rules, typed Go AST architecture rules, specs, and AEL architecture gates
-	@set -e; for c in $(COMPONENTS); do echo "== $$c: lint"; $(MAKE) -s -C $$c lint; done
-	@echo "== deploy: lint"; $(MAKE) -s -C deploy lint
+lint: deps-check licenses no-placeholder no-personal-hostnames no-retired-names golangci-parity arch-lint arch-test specs ael-check ## Lint every component in parallel, check deps/licenses/placeholders/hostnames/retired names, golangci parity, arch-lint, arch-test, specs, and AEL gates
+	@bash -euo pipefail -c '\
+	  tmp=$$(mktemp -d); trap "rm -rf \"$$tmp\"" EXIT; \
+	  run_one() { \
+	    local name="$$1"; shift; local log="$$tmp/$${name//\//_}.log"; \
+	    if "$$@" >"$$log" 2>&1; then \
+	      echo "== $$name: ok"; \
+	    else \
+	      echo "== $$name: FAIL" >&2; cat "$$log" >&2; return 1; \
+	    fi; \
+	  }; \
+	  export -f run_one; export tmp; \
+	  printf "%s\n" $(COMPONENTS) deploy | xargs -P "$(MAKE_JOBS)" -I{} bash -c "run_one \"{}: lint\" $(MAKE) -s -C \"{}\" lint" \
+	'
 
-check-latest: ## Fail when a Go component's dependency or nono is behind its latest stable release (network)
-	@set -e; for m in $(GO_MODULES) control-plane deploy; do echo "== $$m: check-latest"; $(MAKE) -s -C $$m check-latest; done
+deps-check: ## Fail closed on any drift from /versions.yaml, any unpinned external image, or any legacy *-version.sh script
+	@python3 .github/scripts/deps.py check
+
+deps-sync: ## Deterministically propagate all pinned versions/digests/checksums from /versions.yaml to every consumer
+	@python3 .github/scripts/deps.py sync
+
+check-latest: ## Concurrently check /versions.yaml and Go module dependencies against latest stable releases (network)
+	@python3 .github/scripts/deps.py check-latest
+	@bash -euo pipefail -c '\
+	  tmp=$$(mktemp -d); trap "rm -rf \"$$tmp\"" EXIT; \
+	  run_one() { \
+	    local name="$$1"; shift; local log="$$tmp/$${name//\//_}.log"; \
+	    if "$$@" >"$$log" 2>&1; then \
+	      echo "== $$name: ok"; \
+	    else \
+	      echo "== $$name: FAIL" >&2; cat "$$log" >&2; return 1; \
+	    fi; \
+	  }; \
+	  export -f run_one; export tmp; \
+	  printf "%s\n" $(GO_MODULES) deploy | xargs -P "$(MAKE_JOBS)" -I{} bash -c "run_one \"{}: check-latest\" $(MAKE) -s -C \"{}\" check-latest" \
+	'
 
 # smolvm rejects every request that carries its credential-placeholder prefix,
 # so an agent that reads it in this repository breaks its own session. The
@@ -45,15 +90,23 @@ no-retired-names: ## Fail if any tracked path or content references retired orch
 golangci-parity: ## Fail if any Go module lacks .golangci.yml or drifts from the canonical strict linter baseline
 	@python3 .github/scripts/check-golangci-parity.py
 
-arch-lint: ## Run cross-module go/analysis architectural analyzers (pass ARCHLINT_FLAGS=-fix to apply SuggestedFixes)
-	@set -eu; \
-	$(MAKE) -s -C tools/archlint build; \
-	bin="$$(pwd)/tools/archlint/bin/archlint"; \
-	for m in $(ARCHLINT_MODULES); do \
-	  echo "== $$m: arch-lint"; \
-	  (cd "$$m" && "$$bin" $(ARCHLINT_FLAGS) ./...); \
-	done; \
-	echo "arch-lint: ok"
+arch-lint: ## Run cross-module go/analysis architectural analyzers in parallel (pass ARCHLINT_FLAGS=-fix to apply SuggestedFixes)
+	@bash -euo pipefail -c '\
+	  $(MAKE) -s -C tools/archlint build; \
+	  bin="$$(pwd)/tools/archlint/bin/archlint"; \
+	  tmp=$$(mktemp -d); trap "rm -rf \"$$tmp\"" EXIT; \
+	  run_mod() { \
+	    local m="$$1"; local log="$$tmp/$${m//\//_}.log"; \
+	    if (cd "$$m" && "$$bin" $(ARCHLINT_FLAGS) ./...) >"$$log" 2>&1; then \
+	      echo "== $$m: arch-lint ok"; \
+	    else \
+	      echo "== $$m: arch-lint FAIL" >&2; cat "$$log" >&2; return 1; \
+	    fi; \
+	  }; \
+	  export -f run_mod; export bin tmp; \
+	  printf "%s\n" $(ARCHLINT_MODULES) | xargs -P "$(MAKE_JOBS)" -I{} bash -c "run_mod \"{}\"" ; \
+	  echo "arch-lint: ok" \
+	'
 
 arch-test: ## Run typed Go AST architecture tests (dead-end resource detector, layer/transport boundaries, HTTP auth coverage)
 	@cd control-plane && go test -race -count=1 ./internal/archtest/...

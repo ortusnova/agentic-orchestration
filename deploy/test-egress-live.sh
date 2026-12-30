@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Live credential-proxy egress proof harness against unmodified upstream nono
-# (pinned in deploy/nono-version.sh) chained behind `ao-control --role=egress`.
+# (pinned in /versions.yaml) chained behind `ao-control --role=egress`.
 #
 # Verifies four fail-closed security invariants against real processes:
 #   1. Real final-hop secret injection via unmodified nono (zero raw secrets in caller)
@@ -14,8 +14,9 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
-# shellcheck source=nono-version.sh
-. "$SCRIPT_DIR/nono-version.sh"
+DEPS_PY="$REPO_ROOT/.github/scripts/deps.py"
+NONO_VERSION="$(python3 "$DEPS_PY" get binaries.nono.version)"
+NONO_OCI_IMAGE="$(python3 "$DEPS_PY" get oci_images.nono)"
 
 log() {
   printf '==> %s\n' "$*" >&2
@@ -68,7 +69,7 @@ resolve_nono_binary() {
   fi
 
   log "Downloading and SHA256-verifying pinned nono v${NONO_VERSION}"
-  nono_install "$out_dir" || return 1
+  python3 "$DEPS_PY" install nono "$out_dir" || return 1
   [[ -x "${out_dir}/nono" ]] || return 1
   printf '%s' "${out_dir}/nono"
 }

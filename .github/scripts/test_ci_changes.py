@@ -341,7 +341,7 @@ class TestCIChanges(unittest.TestCase):
         self.assertFalse(plan["repo"]["run"])
 
     def test_egress_live_harness_edit_triggers_control_plane_live_and_deploy(self) -> None:
-        for rel in ("deploy/test-egress-live.sh", "deploy/nono-version.sh"):
+        for rel in ("deploy/test-egress-live.sh", "versions.yaml"):
             with self.subTest(path=rel):
                 branch = "pr/" + pathlib.Path(rel).stem
                 git(str(self.repo), "checkout", "-b", branch, self.main_sha)
@@ -369,7 +369,7 @@ class TestCIChanges(unittest.TestCase):
             (
                 "deploy/envfile/validate.go",
                 "deploy/workflow/check.go",
-                "deploy/nono-version.sh",
+                "versions.yaml",
                 "deploy/test-egress-live.sh",
                 "acp-broker/cmd/acp-broker/main.go",
                 "deploy/kind/dev.sh",

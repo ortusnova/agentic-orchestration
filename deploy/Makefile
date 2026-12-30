@@ -33,10 +33,6 @@ lint: ## Lint the Go packages and shellcheck all deploy/pack/kind/ci scripts
 	cd kind/fixtures/fake-llm && GOWORK=off $(LINTER) run ./...
 	shellcheck -x *.sh ci/*.sh kind/*.sh pack/*.sh live-proof-pack/*.sh
 
-check-latest: ## Fail when a module envfile requires, or nono, is behind its latest stable release (network)
+check-latest: ## Fail when a Go module envfile requires is behind its latest stable release (network; third-party binaries/images are checked centrally via root make check-latest)
 	@cd envfile && out=$$(go list -m -u -f '{{if .Update}}{{.Path}} {{.Version}} -> {{.Update.Version}}{{end}}' $$(go mod edit -json | jq -r '.Require[].Path') | grep . || true); \
 	if [ -n "$$out" ]; then echo "$$out" >&2; exit 1; fi; echo "envfile: every dependency is the latest"
-	@. ./nono-version.sh; latest=$$(nono_latest); \
-	if [ -z "$$latest" ]; then echo "could not read nono's latest release" >&2; exit 1; fi; \
-	if [ "$$latest" != "$$NONO_VERSION" ]; then echo "nono $$latest is out; the kit pins $$NONO_VERSION (nono-version.sh)" >&2; exit 1; fi; \
-	echo "nono: $$NONO_VERSION is the latest release"

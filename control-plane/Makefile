@@ -51,13 +51,8 @@ pins: ## Verify every Dockerfile base image is pinned by digest
 	./pin-images.sh --check
 	GOWORK=off go test -count=1 -run '^TestBaseImagesPinned$$' ./cmd/ao-control
 
-check-latest: ## Fail when nono (in ao-control.Dockerfile) has a newer stable release (network)
-	@set -e; \
-	latest_nono=$$(curl -fsSL "https://api.github.com/repos/nolabs-ai/nono/releases/latest" | sed -n 's/^ *"tag_name": *"v\{0,1\}\([^"]*\)".*/\1/p'); \
-	[[ -n $$latest_nono ]] || { echo "could not read nolabs-ai/nono's latest release" >&2; exit 1; }; \
-	pinned_nono=$$(sed -n 's#^FROM[[:space:]]\{1,\}ghcr\.io/nolabs-ai/nono:v\{0,1\}\([^@[:space:]]*\).*#\1#p' images/ao-control.Dockerfile); \
-	if [[ $$latest_nono != "$$pinned_nono" ]]; then echo "nolabs-ai/nono $$latest_nono is out; images/ao-control.Dockerfile runs $$pinned_nono" >&2; exit 1; fi; \
-	echo "nolabs-ai/nono: $$pinned_nono is the latest release"
+check-latest: ## Check /versions.yaml pins (including nono) against latest stable releases (network)
+	@python3 ../.github/scripts/deps.py check-latest
 
 stage-bins: ## Compile static Linux binaries needed by IMAGES once into bin/linux-<arch>/
 	@set -euo pipefail; \

@@ -26,13 +26,11 @@ smolvm_pin=$(pin SMOLVM_VERSION) smolvm_sha=$(pin SMOLVM_SHA256) smolvm_sha_arm6
 passt_pin=$(pin PASST_VERSION) dnsmasq_pin=$(pin DNSMASQ_VERSION)
 [[ $smolvm_sha =~ ^[0-9a-f]{64}$ && $smolvm_sha_arm64 =~ ^[0-9a-f]{64}$ ]] && grep -q 'sha256sum -c' "$dockerfile" \
   && ok "smolvm $smolvm_pin is pinned by amd64+arm64 SHA-256, checked before use" || fail "smolvm's checksum: amd64=$smolvm_sha arm64=$smolvm_sha_arm64"
-mkdir -p "$tmp/fake"
-printf '#!/bin/sh\necho "smolvm %s"\n' "$smolvm_pin" > "$tmp/fake/smolvm"
-chmod +x "$tmp/fake/smolvm"
-# shellcheck source=smolvm-version.sh
-. "$KIT/smolvm-version.sh"
-PATH=$tmp/fake:$PATH smolvm_version_ok > /dev/null && ok "the pack's smolvm $smolvm_pin is at or above the kit's minimum $SMOLVM_MIN" \
-  || fail "the pack's smolvm $smolvm_pin is below $SMOLVM_MIN"
+deps_py="$ROOT/.github/scripts/deps.py"
+want_smolvm="$(python3 "$deps_py" get binaries.smolvm.version)"
+[[ -n $smolvm_pin && $smolvm_pin == "$want_smolvm" ]] \
+  && ok "the pack's smolvm $smolvm_pin matches canonical versions.yaml ($want_smolvm)" \
+  || fail "the pack's smolvm $smolvm_pin drifted from versions.yaml ($want_smolvm)"
 layer_go=$(sed -n 's/^ARG GO_VERSION=//p' "$ROOT/smol-builder/layers/go/Dockerfile")
 [[ -n $go_pin && $go_pin == "$layer_go" ]] && grep -q '^layers = \["go", "node"\]' "$KIT/live-proof-pack/smol-builder.toml" \
   && ok "Go $go_pin is the go layer's pin, checked in the build" || fail "Go: the pack checks $go_pin, the go layer pins $layer_go"
@@ -70,21 +68,21 @@ check_tools > "$tmp/out" 2>&1 && fail "check-tools passed without pasta" || ok "
 
 # nested-probe.sh, the measurement, against a fake smolvm whose machine boots
 # and whose policy lets only the declared host through.
-cat > "$tools/smolvm" <<'SH'
+cat > "$tools/smolvm" <<SH
 #!/bin/sh
-[ "$1" = --version ] && { echo "smolvm 1.33.0"; exit 0; }
-[ "$1 $2" = "machine run" ] || exit 2
-allowed=; prev=; for a; do case $prev in --allow-host-pattern) allowed=$a ;; esac; prev=$a; done
+[ "\$1" = --version ] && { echo "smolvm $smolvm_pin"; exit 0; }
+[ "\$1 \$2" = "machine run" ] || exit 2
+allowed=; prev=; for a; do case \$prev in --allow-host-pattern) allowed=\$a ;; esac; prev=\$a; done
 echo "nested-vm booted"
-echo "nested-vm api.github.com: $( [ "$allowed" = api.github.com ] && echo reached || echo refused)"
-echo "nested-vm example.com: $( [ "$allowed" = example.com ] && echo reached || echo refused)"
+echo "nested-vm api.github.com: \$( [ "\$allowed" = api.github.com ] && echo reached || echo refused)"
+echo "nested-vm example.com: \$( [ "\$allowed" = example.com ] && echo reached || echo refused)"
 SH
 chmod +x "$tools/smolvm"
 PATH="$tools:$PATH" "$KIT/live-proof-pack/nested-probe.sh" api.github.com example.com > "$tmp/out" 2>&1
 grep -qx 'nested boot: booted' "$tmp/out" && grep -qx 'nested allowed: reached' "$tmp/out" && grep -qx 'nested denied: refused' "$tmp/out" \
-  && grep -q '^\$ smolvm machine run .*--allow-host-pattern api.github.com' "$tmp/out" && grep -qx 'smolvm 1.33.0' "$tmp/out" \
+  && grep -q '^\$ smolvm machine run .*--allow-host-pattern api.github.com' "$tmp/out" && grep -qx "smolvm $smolvm_pin" "$tmp/out" \
   && ok "nested-probe.sh records the version, the commands, their output and the verdicts" || fail "nested-probe: $(cat "$tmp/out")"
-printf '#!/bin/sh\n[ "$1" = --version ] && echo "smolvm 1.33.0"; echo "no kvm" >&2; exit 1\n' > "$tools/smolvm"
+printf '#!/bin/sh\n[ "$1" = --version ] && echo "smolvm %s"; echo "no kvm" >&2; exit 1\n' "$smolvm_pin" > "$tools/smolvm"
 PATH="$tools:$PATH" "$KIT/live-proof-pack/nested-probe.sh" api.github.com example.com > "$tmp/out" 2>&1
 grep -qx 'nested boot: failed' "$tmp/out" && grep -q 'no kvm' "$tmp/out" \
   && ok "nested-probe.sh records a machine that does not boot" || fail "nested-probe, no boot: $(cat "$tmp/out")"
