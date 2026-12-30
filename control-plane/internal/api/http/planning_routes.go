@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -21,11 +22,14 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/ports"
 	"github.com/ortusnova/agentic-orchestration/pkg/openspec"
+	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
 const (
 	maxSnapshotFileBytes    = 1 << 20 // 1 MiB per file in planning-store snapshot
+	maxHygienePRBodyBytes   = 4 << 20 // 4 MiB max payload for planning-store hygiene PR mutations
 	maxClientErrorBodyBytes = 8 << 10 // 8 KiB
 	maxInboxCreateBodyBytes = 32 << 10
 	clientErrorWindow       = 60 * time.Second
@@ -33,8 +37,16 @@ const (
 )
 
 var (
-	reSnapshotArchivePrefix = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}-(.+)$`)
-	reSnapshotSupersededBy  = regexp.MustCompile(`(?im)^(?:\*\*|)?superseded[\s_-]*by(?:\*\*|)?\s*:\s*` + "`?" + `([A-Za-z0-9][A-Za-z0-9._-]*)` + "`?")
+	reSnapshotArchivePrefix     = regexp.MustCompile(`^\d{4}-\d{2}-\d{2}-(.+)$`)
+	reSnapshotSupersededBy      = regexp.MustCompile(`(?im)^(?:\*\*|)?superseded[\s_-]*by(?:\*\*|)?\s*:\s*` + "`?" + `([A-Za-z0-9][A-Za-z0-9._-]*)` + "`?")
+	planningStoreImmutableGlobs = append(
+		workclass.MandatoryProtectedPaths(),
+		".git/**",
+		"**/.git/**",
+		"decisions/**",
+		"openspec/decisions/**",
+		"**/decision.json",
+	)
 )
 
 // WorkLedgerStore is the tenant-scoped Unit-of-Work persistence contract
@@ -55,8 +67,9 @@ type WorkLedgerConfig struct {
 	Projects              *ProjectRegistry
 	ForgeSync             *ForgeSyncService
 	SpecPRClient          SpecPRClient
+	HygienePRClient       ports.HygienePRClient
 	Escalations           *EscalationEmitter
-	InternalToken         string // optional internal bearer token for /api/v1/planning-store/snapshot
+	InternalToken         string // optional internal bearer token for /api/v1/planning-store/*
 	RequireMFA            bool
 	RequireReasonOnReject bool
 	Logger                *slog.Logger
@@ -66,18 +79,19 @@ type WorkLedgerConfig struct {
 // WorkLedgerRouter mounts all Step C2a work ledger, forge sync, backlog,
 // planning snapshot, operator read, telemetry, and declarative project routes.
 type WorkLedgerRouter struct {
-	auth          *Authenticator
-	planning      *service.PlanningService
-	governance    *service.GovernanceService
-	projects      *ProjectRegistry
-	stories       *StoriesHandler
-	forgeSync     *ForgeSyncService
-	specPRClient  SpecPRClient
-	escalations   *EscalationEmitter
-	internalToken string
-	requireMFA    bool
-	log           *slog.Logger
-	nowFn         func() time.Time
+	auth            *Authenticator
+	planning        *service.PlanningService
+	governance      *service.GovernanceService
+	projects        *ProjectRegistry
+	stories         *StoriesHandler
+	forgeSync       *ForgeSyncService
+	specPRClient    SpecPRClient
+	hygienePRClient ports.HygienePRClient
+	escalations     *EscalationEmitter
+	internalToken   string
+	requireMFA      bool
+	log             *slog.Logger
+	nowFn           func() time.Time
 
 	errMu      sync.Mutex
 	errWindows map[string][]time.Time
@@ -133,20 +147,26 @@ func NewWorkLedgerRouter(cfg WorkLedgerConfig) (*WorkLedgerRouter, error) {
 		return nil, err
 	}
 
+	hygieneClient := cfg.HygienePRClient
+	if hygieneClient == nil && cfg.SpecPRClient != nil {
+		hygieneClient, _ = cfg.SpecPRClient.(ports.HygienePRClient)
+	}
+
 	return &WorkLedgerRouter{
-		auth:          cfg.Auth,
-		planning:      planningSvc,
-		governance:    governanceSvc,
-		projects:      projects,
-		stories:       storiesHandler,
-		forgeSync:     cfg.ForgeSync,
-		specPRClient:  cfg.SpecPRClient,
-		escalations:   cfg.Escalations,
-		internalToken: strings.TrimSpace(cfg.InternalToken),
-		requireMFA:    cfg.RequireMFA,
-		log:           log,
-		nowFn:         nowFn,
-		errWindows:    make(map[string][]time.Time),
+		auth:            cfg.Auth,
+		planning:        planningSvc,
+		governance:      governanceSvc,
+		projects:        projects,
+		stories:         storiesHandler,
+		forgeSync:       cfg.ForgeSync,
+		specPRClient:    cfg.SpecPRClient,
+		hygienePRClient: hygieneClient,
+		escalations:     cfg.Escalations,
+		internalToken:   strings.TrimSpace(cfg.InternalToken),
+		requireMFA:      cfg.RequireMFA,
+		log:             log,
+		nowFn:           nowFn,
+		errWindows:      make(map[string][]time.Time),
 	}, nil
 }
 
@@ -181,9 +201,10 @@ func (rt *WorkLedgerRouter) RegisterRoutes(mux *http.ServeMux) {
 	// 4. Declarative read-only projects, Go MergedGraph & SSE
 	rt.projects.RegisterProjectRoutes(mux, rt.auth)
 
-	// 5. Planning snapshot, goals, plan status, operator read routes & telemetry
+	// 5. Planning snapshot, hygiene PR writer, goals, plan status, operator read routes & telemetry
 	tr := NewTypedRouter(mux, rt.auth)
 	tr.HandlePublicFunc("GET /api/v1/planning-store/snapshot", "worker or operator auth verified inside handlePlanningStoreSnapshot", rt.handlePlanningStoreSnapshot)
+	tr.HandlePublicFunc("POST /api/v1/planning-store/hygiene-pr", "non-browser internal steward bearer token and tenant planning-store repo ownership verified inside handlePlanningStoreHygienePR", rt.handlePlanningStoreHygienePR)
 	tr.HandleTenantFunc("GET /api/v1/goals", RouteSecurity{Role: domain.RoleOperator, AuditAction: "planning.goal.list"}, rt.handleGoals)
 	tr.HandleTenantFunc("GET /api/v1/plan/status", RouteSecurity{Role: domain.RoleOperator, AuditAction: "planning.status"}, rt.handlePlanStatus)
 	tr.HandleTenantFunc("GET /api/v1/inbox", RouteSecurity{Role: domain.RoleOperator, AuditAction: "inbox.list"}, rt.handleListInbox)
@@ -458,6 +479,136 @@ func (rt *WorkLedgerRouter) handlePlanningStoreSnapshot(w http.ResponseWriter, r
 		return
 	}
 	writeJSON(w, http.StatusOK, snap)
+}
+
+// PlanningHygienePRRequest matches worker-daemon/internal/steward/sources.go PRRequest.
+type PlanningHygienePRRequest struct {
+	Repository    string               `json:"repository"`
+	BaseBranch    string               `json:"base_branch"`
+	Branch        string               `json:"branch"`
+	CommitMessage string               `json:"commit_message"`
+	Title         string               `json:"title"`
+	Body          string               `json:"body"`
+	Mutations     []ports.FileMutation `json:"mutations"`
+}
+
+func validateMutablePlanningPath(relPath string) error {
+	raw := strings.TrimSpace(relPath)
+	if raw == "" {
+		return errors.New("empty mutation path")
+	}
+	pat, _, matched, err := workclass.MatchAnyProtectedPath(planningStoreImmutableGlobs, raw)
+	if err != nil {
+		return err
+	}
+	if matched {
+		return fmt.Errorf("path %q matches protected planning_store pattern %q", relPath, pat)
+	}
+	return nil
+}
+
+func (rt *WorkLedgerRouter) handlePlanningStoreHygienePR(w http.ResponseWriter, r *http.Request) {
+	if !rt.matchesInternalBearer(r.Header.Get("Authorization")) {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "internal steward bearer token required")
+		return
+	}
+	rawTid := strings.TrimSpace(firstNonEmpty(r.Header.Get("X-Tenant-ID"), r.Header.Get("X-Ortus-Tenant-ID")))
+	if rawTid == "" {
+		writeError(w, http.StatusForbidden, "tenant_required", "internal planning hygiene PR requires verified tenant header")
+		return
+	}
+	tenantID := domain.TenantID(rawTid).Normalized()
+	if err := tenantID.Validate(); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_tenant", "invalid tenant header")
+		return
+	}
+
+	var req PlanningHygienePRRequest
+	if !decodeRequestJSON(w, r, maxHygienePRBodyBytes, &req, false) {
+		return
+	}
+
+	if rt.hygienePRClient == nil {
+		writeError(w, http.StatusServiceUnavailable, "planning_store_writer_unavailable", "planning store PR writer is not configured")
+		return
+	}
+
+	ctx := ContextWithTenantID(r.Context(), tenantID)
+	project := strings.TrimSpace(r.URL.Query().Get("project"))
+	pc, ok := rt.projects.ResolveForTenant(ctx, tenantID, project)
+	if !ok {
+		writeError(w, http.StatusNotFound, "no_planning_store", "no planning store configured")
+		return
+	}
+	owner, repo, detected := DetectSpecStoreRepo(ctx, pc.StorePath, pc.Repository)
+	if !detected {
+		writeError(w, http.StatusNotFound, "no_planning_store", "planning store repository is not configured for tenant")
+		return
+	}
+	tenantRepo := owner + "/" + repo
+	if requestedRepo := strings.TrimSpace(req.Repository); requestedRepo != "" {
+		reqOwner, reqRepo, parsed := ParseRepoSlug(requestedRepo)
+		if !parsed || !strings.EqualFold(reqOwner+"/"+reqRepo, tenantRepo) {
+			writeError(w, http.StatusForbidden, "forbidden", "requested repository does not match tenant planning store")
+			return
+		}
+	}
+
+	baseBranch := strings.TrimSpace(req.BaseBranch)
+	if baseBranch == "" {
+		baseBranch = "main"
+	}
+	branch := strings.TrimSpace(req.Branch)
+	if branch == "" || branch == baseBranch {
+		writeError(w, http.StatusBadRequest, "validation_error", "non-empty hygiene PR branch distinct from base_branch is required")
+		return
+	}
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		writeError(w, http.StatusBadRequest, "validation_error", "PR title is required")
+		return
+	}
+	if len(req.Mutations) == 0 {
+		writeError(w, http.StatusBadRequest, "validation_error", "at least one file mutation is required")
+		return
+	}
+	for _, m := range req.Mutations {
+		kind := strings.ToLower(strings.TrimSpace(m.Kind))
+		if kind != "write" && kind != "delete" {
+			writeError(w, http.StatusBadRequest, "validation_error", fmt.Sprintf("unsupported mutation kind %q", m.Kind))
+			return
+		}
+		if err := validateMutablePlanningPath(m.Path); err != nil {
+			writeError(w, http.StatusForbidden, "protected_path_mutation", err.Error())
+			return
+		}
+	}
+
+	res, err := rt.hygienePRClient.OpenHygienePR(ctx, ports.HygienePRRequest{
+		Owner:         owner,
+		Repo:          repo,
+		BaseBranch:    baseBranch,
+		Branch:        branch,
+		CommitMessage: strings.TrimSpace(req.CommitMessage),
+		Title:         title,
+		Body:          req.Body,
+		Mutations:     req.Mutations,
+	})
+	if err != nil {
+		if _, isForge := errors.AsType[*ForgeError](err); isForge {
+			rt.log.Error("planning-store hygiene PR forge call failed",
+				slog.String("tenant_id", string(tenantID)),
+				slog.String("repository", tenantRepo),
+				slog.String("branch", branch),
+				slog.String("error", defaultErrorRedactor.Scrub(err.Error())),
+			)
+			writeError(w, http.StatusBadGateway, "forge_error", "upstream forge hygiene PR creation failed")
+			return
+		}
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, res)
 }
 
 // ---------------------------------------------------------------------------

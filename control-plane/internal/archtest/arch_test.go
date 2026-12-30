@@ -55,6 +55,7 @@ var explicitPublicOrCustomAuthRoutes = map[string]string{
 	"POST /api/v1/webhooks/forge":            "fail-closed HMAC webhook signature verification in ForgeSyncService",
 	"POST /api/v1/webhooks/{forge}":          "fail-closed HMAC webhook signature verification in ForgeSyncService",
 	"GET /api/v1/planning-store/snapshot":    "worker/operator auth verified inside handlePlanningStoreSnapshot",
+	"POST /api/v1/planning-store/hygiene-pr": "non-browser internal steward bearer token and tenant repo ownership verified inside handlePlanningStoreHygienePR",
 	"POST /api/v1/sessions/{id}/commands":    "dual human CSRF+RBAC and worker session-token verification in handler",
 	"POST /api/v1/sessions/{id}/escalate":    "dual human CSRF+RBAC and worker session-token verification in handler",
 	"POST /api/v1/sessions/{id}/broker":      "dual human CSRF+RBAC and acp-broker session-token verification in handler",
@@ -78,8 +79,9 @@ var explicitSkipTenantContextRoutes = map[string]string{
 // explicitNonCookieCSRFRoutes lists mutating routes in api/http that never
 // accept browser session cookies (e.g. inbound forge HMAC webhooks).
 var explicitNonCookieCSRFRoutes = map[string]string{
-	"POST /api/v1/webhooks/forge":   "non-browser inbound forge HMAC webhook",
-	"POST /api/v1/webhooks/{forge}": "non-browser inbound forge HMAC webhook",
+	"POST /api/v1/webhooks/forge":            "non-browser inbound forge HMAC webhook",
+	"POST /api/v1/webhooks/{forge}":          "non-browser inbound forge HMAC webhook",
+	"POST /api/v1/planning-store/hygiene-pr": "non-browser internal steward bearer token only (cookies never accepted)",
 }
 
 // explicitInternalCSRFRoutes lists mutating routes in api/http that intentionally

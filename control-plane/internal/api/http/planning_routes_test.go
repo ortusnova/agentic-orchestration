@@ -16,6 +16,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/ports"
 )
 
 // stewardChangeSnapshot mirrors worker-daemon/internal/steward/sources.go ChangeSnapshot
@@ -347,4 +348,151 @@ func TestPlanningStoreSnapshot_NilAuthAndRoleRequiredStatus(t *testing.T) {
 			t.Fatalf("expected role_required code, got body=%s", rec.Body.String())
 		}
 	})
+}
+
+type fakeHygienePRClient struct {
+	gotReqs []ports.HygienePRRequest
+	res     ports.HygienePRResult
+	err     error
+}
+
+func (f *fakeHygienePRClient) OpenHygienePR(_ context.Context, req ports.HygienePRRequest) (ports.HygienePRResult, error) {
+	f.gotReqs = append(f.gotReqs, req)
+	if f.err != nil {
+		return ports.HygienePRResult{}, f.err
+	}
+	return f.res, nil
+}
+
+func TestPlanningStoreHygienePR_AuthTenantIsolationProtectedPathsAndSuccess(t *testing.T) {
+	ctx := authtest.ContextWithTenantID(context.Background(), testTenantID)
+	st, err := store.Open(ctx, store.Config{SQLitePath: filepath.Join(t.TempDir(), "hygiene.db")})
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	seedTenants(t, st, testTenantID)
+
+	auth, err := NewAuthenticator(AuthConfig{
+		BearerTokens: []BearerTokenConfig{
+			{Token: "human-op-tok", Subject: "op", Username: "op", TenantID: testTenantID, Roles: []domain.Role{domain.RoleOperator}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewAuthenticator: %v", err)
+	}
+
+	projects, err := NewProjectRegistry(ProjectRegistryConfig{
+		Projects: []ProjectConfig{
+			{Slug: "specs", Name: "Specs", StorePath: t.TempDir(), Repository: "acme/acme-specs"},
+		},
+		Store:         st,
+		PlanSyncStore: st,
+	})
+	if err != nil {
+		t.Fatalf("NewProjectRegistry: %v", err)
+	}
+
+	fakeClient := &fakeHygienePRClient{
+		res: ports.HygienePRResult{
+			Number:    91,
+			URL:       "https://github.com/acme/acme-specs/pull/91",
+			Branch:    "steward/spec-hygiene-0123456789ab",
+			CommitSHA: "deadbeef12345678",
+		},
+	}
+
+	mux := http.NewServeMux()
+	if _, err := RegisterWorkLedgerRoutes(mux, WorkLedgerConfig{
+		Auth:            auth,
+		Store:           st,
+		Projects:        projects,
+		HygienePRClient: fakeClient,
+		InternalToken:   "steward-internal-secret",
+		Logger:          slog.Default(),
+	}); err != nil {
+		t.Fatalf("RegisterWorkLedgerRoutes: %v", err)
+	}
+
+	validPayload := PlanningHygienePRRequest{
+		Repository:    "acme/acme-specs",
+		BaseBranch:    "main",
+		Branch:        "steward/spec-hygiene-0123456789ab",
+		CommitMessage: "chore(spec): hygiene",
+		Title:         "chore(spec): hygiene",
+		Body:          "automated triage report",
+		Mutations: []ports.FileMutation{
+			{Kind: "write", Path: "openspec/triage/spec-steward-report.md", Content: []byte("# triage\n")},
+		},
+	}
+	post := func(authHdr, tenantHdr string, payload any) *httptest.ResponseRecorder {
+		raw, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/planning-store/hygiene-pr", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		if authHdr != "" {
+			req.Header.Set("Authorization", authHdr)
+		}
+		if tenantHdr != "" {
+			req.Header.Set("X-Tenant-ID", tenantHdr)
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. Unauthenticated & human-operator bearer both fail closed (401).
+	if rec := post("", string(testTenantID), validPayload); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth status = %d, want 401; body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := post("Bearer human-op-tok", string(testTenantID), validPayload); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("human bearer status = %d, want 401; body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 2. Missing X-Tenant-ID fails closed (403 tenant_required).
+	if rec := post("Bearer steward-internal-secret", "", validPayload); rec.Code != http.StatusForbidden {
+		t.Fatalf("missing tenant status = %d, want 403; body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 3. Cross-tenant / foreign repository target fails closed (403 forbidden).
+	foreign := validPayload
+	foreign.Repository = "other-org/other-specs"
+	if rec := post("Bearer steward-internal-secret", string(testTenantID), foreign); rec.Code != http.StatusForbidden {
+		t.Fatalf("foreign repo status = %d, want 403; body=%s", rec.Code, rec.Body.String())
+	}
+
+	// 4. Protected paths fail closed (403 protected_path_mutation).
+	for _, badPath := range []string{"openspec/decisions/d1.md", "keys.yaml", "allowed_signers", ".git/config", "../escape.md"} {
+		bad := validPayload
+		bad.Mutations = []ports.FileMutation{{Kind: "write", Path: badPath, Content: []byte("x")}}
+		rec := post("Bearer steward-internal-secret", string(testTenantID), bad)
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "protected_path_mutation") {
+			t.Fatalf("protected path %q status=%d body=%s, want 403 protected_path_mutation", badPath, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 5. Valid request succeeds with 201 Created and exact PRResult payload.
+	rec := post("Bearer steward-internal-secret", string(testTenantID), validPayload)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("valid hygiene-pr status = %d, want 201; body=%s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", rec.Header().Get("Cache-Control"))
+	}
+	var got ports.HygienePRResult
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode HygienePRResult: %v", err)
+	}
+	if got.Number != 91 || got.CommitSHA != "deadbeef12345678" || got.URL != "https://github.com/acme/acme-specs/pull/91" {
+		t.Fatalf("unexpected HygienePRResult: %+v", got)
+	}
+	if len(fakeClient.gotReqs) != 1 || fakeClient.gotReqs[0].Owner != "acme" || fakeClient.gotReqs[0].Repo != "acme-specs" {
+		t.Fatalf("unexpected HygienePRClient calls: %+v", fakeClient.gotReqs)
+	}
+
+	// 6. Upstream ForgeError returns 502 forge_error without leaking upstream secret details.
+	fakeClient.err = &ForgeError{Forge: domain.ForgeKindGitHub, StatusCode: 500, Message: "upstream boom"}
+	recErr := post("Bearer steward-internal-secret", string(testTenantID), validPayload)
+	if recErr.Code != http.StatusBadGateway || !strings.Contains(recErr.Body.String(), "forge_error") {
+		t.Fatalf("forge error status=%d body=%s, want 502 forge_error", recErr.Code, recErr.Body.String())
+	}
 }

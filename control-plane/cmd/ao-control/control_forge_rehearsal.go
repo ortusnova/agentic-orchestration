@@ -19,6 +19,8 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/bundles"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/cirehearsal"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/forge"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/ports"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/tokens"
 	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
@@ -63,6 +65,82 @@ func buildForgeServices(cfg Config, st *store.Store, forgeHTTPClient *http.Clien
 		return nil, nil, err
 	}
 	return svc, specPRClient, nil
+}
+
+// mintedGitHubHygienePRClient mints a short-lived repository-scoped GitHub App
+// installation token (contents:write, pull_requests:write) per hygiene PR call,
+// falling back to fallback when GitHub App minting is unavailable.
+type mintedGitHubHygienePRClient struct {
+	baseURL    string
+	minter     tokens.ForgeMinter
+	httpClient *http.Client
+	fallback   ports.HygienePRClient
+}
+
+func (c *mintedGitHubHygienePRClient) OpenHygienePR(ctx context.Context, req ports.HygienePRRequest) (ports.HygienePRResult, error) {
+	if c.minter != nil {
+		minted, err := c.minter.MintRepositoryToken(ctx, tokens.ForgeRepoGrant{
+			Repository: req.Owner + "/" + req.Repo,
+			Access:     "write",
+			Permissions: map[string]string{
+				"contents":      "write",
+				"pull_requests": "write",
+			},
+		})
+		if err == nil && strings.TrimSpace(minted.Token) != "" {
+			prov, pErr := forge.NewGitHubProvider(c.baseURL, minted.Token, c.httpClient)
+			if pErr != nil {
+				return ports.HygienePRResult{}, pErr
+			}
+			return prov.OpenHygienePR(ctx, req)
+		}
+		if c.fallback == nil {
+			if err != nil {
+				return ports.HygienePRResult{}, &ports.ForgeError{
+					Forge:   domain.ForgeKindGitHub,
+					Message: "mint repository token for hygiene PR failed",
+					Cause:   err,
+				}
+			}
+			return ports.HygienePRResult{}, &ports.ForgeError{
+				Forge:   domain.ForgeKindGitHub,
+				Message: "minted repository token for hygiene PR was empty",
+			}
+		}
+	}
+	if c.fallback == nil {
+		return ports.HygienePRResult{}, &ports.ForgeError{
+			Forge:   domain.ForgeKindGitHub,
+			Message: "planning store PR writer is not configured",
+		}
+	}
+	return c.fallback.OpenHygienePR(ctx, req)
+}
+
+func buildHygienePRClient(
+	cfg Config,
+	specPRClient apihttp.SpecPRClient,
+	forgeMinter tokens.ForgeMinter,
+	forgeHTTPClient *http.Client,
+) ports.HygienePRClient {
+	var fallback ports.HygienePRClient
+	if hc, ok := specPRClient.(ports.HygienePRClient); ok {
+		fallback = hc
+	}
+	fk := domain.ForgeKind(strings.ToLower(strings.TrimSpace(cfg.ForgeKind)))
+	if forgeMinter != nil && (fk == "" || fk == domain.ForgeKindGitHub) {
+		baseURL := strings.TrimSpace(cfg.ForgeURL)
+		if baseURL == "" {
+			baseURL = strings.TrimSpace(cfg.GitHubAppBaseURL)
+		}
+		return &mintedGitHubHygienePRClient{
+			baseURL:    baseURL,
+			minter:     forgeMinter,
+			httpClient: forgeHTTPClient,
+			fallback:   fallback,
+		}
+	}
+	return fallback
 }
 
 func resolveForgeToken(cfg Config) (string, error) {

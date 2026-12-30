@@ -284,11 +284,12 @@ func RegisterTenantSpecPRRoutes(
 	})
 }
 
-// HTTPSpecPRClient implements SpecPRClient by delegating directly to the
-// canonical control-plane/internal/forge ports.OpenPRClient adapter.
+// HTTPSpecPRClient implements SpecPRClient (and ports.HygienePRClient) by
+// delegating directly to the canonical control-plane/internal/forge adapter.
 type HTTPSpecPRClient struct {
-	kind   domain.ForgeKind
-	client ports.OpenPRClient
+	kind    domain.ForgeKind
+	client  ports.OpenPRClient
+	hygiene ports.HygienePRClient
 }
 
 // NewHTTPSpecPRClient builds an HTTPSpecPRClient for github or forgejo backed
@@ -302,10 +303,21 @@ func NewHTTPSpecPRClient(kind domain.ForgeKind, baseURL, token string, client *h
 	if !ok {
 		return nil, domain.NewError(domain.ErrCodeValidation, fmt.Sprintf("forge provider %q does not support open PR inspection", kind))
 	}
+	hygieneClient, _ := prov.(ports.HygienePRClient)
 	return &HTTPSpecPRClient{
-		kind:   kind,
-		client: prClient,
+		kind:    kind,
+		client:  prClient,
+		hygiene: hygieneClient,
 	}, nil
+}
+
+// OpenHygienePR commits validated planning_store mutations and opens a PR via
+// the underlying forge provider.
+func (c *HTTPSpecPRClient) OpenHygienePR(ctx context.Context, req ports.HygienePRRequest) (ports.HygienePRResult, error) {
+	if c == nil || c.hygiene == nil {
+		return ports.HygienePRResult{}, &ForgeError{Forge: c.kind, Message: "planning store PR writer is not configured"}
+	}
+	return c.hygiene.OpenHygienePR(ctx, req)
 }
 
 // ListOpenPulls returns open pull requests for owner/repo.

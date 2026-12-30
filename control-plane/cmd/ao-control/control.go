@@ -144,6 +144,7 @@ func buildControlRuntime(
 	// 6. Attempt tokens service (/api/v1/tokens/*) & optional forge minters
 	// (per-user OpenBao GitHub custody + org-wide GitHub App installation minter).
 	var tokenSvc *tokens.Service
+	var ghAppMinter tokens.ForgeMinter
 	if resolvedControlToken != "" {
 		var minters []tokens.ForgeMinter
 		if strings.TrimSpace(cfg.ACP.OpenBao.Addr) != "" {
@@ -173,6 +174,7 @@ func buildControlRuntime(
 				cleanupOnErr()
 				return nil, fmt.Errorf("github app minter: %w", mErr)
 			}
+			ghAppMinter = minter
 			minters = append(minters, minter)
 		}
 		forgeMinter := tokens.NewCompositeForgeMinter(minters...)
@@ -258,7 +260,8 @@ func buildControlRuntime(
 		})
 	}
 
-	// 10. WorkLedgerRouter (stories, forge sync, spec-prs, planning snapshot, goals, inbox, projects graph + SSE).
+	// 10. WorkLedgerRouter (stories, forge sync, spec-prs, planning snapshot & hygiene PR writer, goals, inbox, projects graph + SSE).
+	hygienePRClient := buildHygienePRClient(cfg, specPRClient, ghAppMinter, forgeHTTPClient)
 	workLedger, err := apihttp.NewWorkLedgerRouter(apihttp.WorkLedgerConfig{
 		Auth:                  auth,
 		Store:                 st,
@@ -266,6 +269,7 @@ func buildControlRuntime(
 		Projects:              projReg,
 		ForgeSync:             forgeSyncSvc,
 		SpecPRClient:          specPRClient,
+		HygienePRClient:       hygienePRClient,
 		Escalations:           escalations,
 		InternalToken:         resolvedControlToken,
 		RequireMFA:            cfg.RequireMFA,
