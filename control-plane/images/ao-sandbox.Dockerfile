@@ -4,7 +4,7 @@
 # shellcheck in a PodSecurity: restricted (UID/GID 1000:1000),
 # readOnlyRootFilesystem-ready container with zero host credentials or SSH.
 # Build from the repository root: make -C control-plane images IMAGES=ao-sandbox.
-FROM docker.io/library/golang:1.27.4-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28 AS go
+FROM docker.io/library/golang:1.27.5-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50 AS go
 ENV CGO_ENABLED=0 GOWORK=off GOFLAGS=-trimpath
 WORKDIR /src
 COPY pkg/secret/ pkg/secret/
@@ -17,13 +17,13 @@ RUN --mount=type=cache,target=/go/pkg/mod \
       cd acp-broker && CGO_ENABLED=0 GOWORK=off go build -trimpath -ldflags="-s -w" -o /out/acp-broker ./cmd/acp-broker; \
     fi
 
-FROM docker.io/library/node:26.15.0-trixie@sha256:dbb2466ce9312874d6fb2e7424c0b85a11ba3da17d1c322d0760c78c47d031ff AS node
+FROM docker.io/library/node:26.15.1-trixie@sha256:92161bd46fb90ae229ff170d73c37f231bb152f52d2264b72b8ac5d00c760f21 AS node
 
-FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 ARG TARGETARCH
-ARG UV_VERSION=0.13.6
-ARG UV_SHA256_AMD64=f29c3e94ffabd7e6f3ba521dba169a9b7ec12100bf3257087f0f24f6123f3645
-ARG UV_SHA256_ARM64=229e194255c7958d86d56e8790d969a6f74736592133f0dfd0076f754c642c1d
+ARG UV_VERSION=0.14.0
+ARG UV_SHA256_AMD64=5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9
+ARG UV_SHA256_ARM64=8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       bash \

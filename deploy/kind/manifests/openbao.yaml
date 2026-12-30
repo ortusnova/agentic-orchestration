@@ -74,7 +74,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: openbao
-          image: ghcr.io/openbao/openbao:2.2.0@sha256:19612d67a4a95d05a7b77c6ebc6c2ac5dac67a8712d8df2e4c31ad28bee7edaa
+          image: ghcr.io/openbao/openbao:2.7.4@sha256:6e7c059d654591ae0bc342e9d86d7f8e8c63ecc3353d1b7ea9087da302969908
           imagePullPolicy: IfNotPresent
           command:
             - /bin/sh

@@ -1,4 +1,4 @@
-# Local PostgreSQL 17 with pgvector for ao_control, hatchet, dex, and org_context.
+# Local PostgreSQL 18 with pgvector for ao_control, hatchet, dex, and org_context.
 # Dedicated non-superuser NOBYPASSRLS runtime roles (ao_app, orgctx_app) ensure
 # PostgreSQL FORCE ROW LEVEL SECURITY is genuinely enforced on every query.
 # Backed by an RWO PersistentVolumeClaim so databases persist across pod restarts and reboots.
@@ -111,7 +111,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: postgres
-          image: docker.io/pgvector/pgvector:0.8.0-pg17@sha256:40b404964359299eefdd5f8518facf1886c562848cf4de13b6eaf91cb70c2b87
+          image: docker.io/pgvector/pgvector:1.0.0-pg18@sha256:63e9cea029fb69c2afb405eadc3e39e40d0619028d7745d203c04fd3352d3f2d
           imagePullPolicy: IfNotPresent
           env:
             - name: POSTGRES_USER
@@ -139,7 +139,7 @@ spec:
             - name: POSTGRES_DB
               value: postgres
             - name: PGDATA
-              value: /var/lib/postgresql/data/pgdata
+              value: /var/lib/postgresql/18/pgdata
           ports:
             - name: postgres
               containerPort: 5432
@@ -180,7 +180,7 @@ spec:
                 - ALL
           volumeMounts:
             - name: pgdata
-              mountPath: /var/lib/postgresql/data
+              mountPath: /var/lib/postgresql
             - name: pgrun
               mountPath: /var/run/postgresql
             - name: tmp

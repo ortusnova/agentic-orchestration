@@ -30,7 +30,7 @@ RUN set -eu; \
     tar --no-same-owner -xzf /tmp/smolvm.tgz -C /opt/smolvm --strip-components=1; \
     ln -s /opt/smolvm/smolvm /usr/local/bin/smolvm; \
     rm -f /tmp/smolvm.tgz
-ARG GO_VERSION=1.27.4
+ARG GO_VERSION=1.27.5
 COPY check-tools.sh nested-probe.sh /opt/live-proof/
 RUN /opt/live-proof/check-tools.sh "${GO_VERSION}" "${SMOLVM_VERSION}" "${PASST_VERSION}" "${DNSMASQ_VERSION}"
 # The agent harness, for root, as in the stage-0 pack (install-harness.sh).
