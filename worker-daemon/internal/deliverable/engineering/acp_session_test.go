@@ -31,6 +31,7 @@ type fakeEngGateway struct {
 	token          string
 	mu             sync.Mutex
 	tunnels        map[string]*flows.TunnelMux
+	pendingTunnels map[string]chan struct{}
 	httpReg        map[string]struct{ url, tok string }
 	deregisters    int
 	sessionHeaders []http.Header
@@ -41,10 +42,11 @@ type fakeEngGateway struct {
 func startFakeEngGateway(t *testing.T, controlToken string) *fakeEngGateway {
 	t.Helper()
 	g := &fakeEngGateway{
-		t:       t,
-		token:   controlToken,
-		tunnels: map[string]*flows.TunnelMux{},
-		httpReg: map[string]struct{ url, tok string }{},
+		t:              t,
+		token:          controlToken,
+		tunnels:        map[string]*flows.TunnelMux{},
+		pendingTunnels: map[string]chan struct{}{},
+		httpReg:        map[string]struct{ url, tok string }{},
 	}
 	g.srv = httptest.NewServer(http.HandlerFunc(g.serve))
 	t.Cleanup(func() {
@@ -68,18 +70,37 @@ func (g *fakeEngGateway) serve(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		k := q.Get("dispatch_id") + ":" + q.Get("job_id") + ":" + q.Get("attempt")
 		sbTok := r.Header.Get(protocol.OrtusSandboxTokenHeader)
+		// Publish the pending marker before AcceptSandboxTunnel flushes HTTP 101
+		// so an immediate session/prompt on the client cannot race ahead of the
+		// server's post-upgrade map registration.
+		ready := make(chan struct{})
+		g.mu.Lock()
+		g.pendingTunnels[k] = ready
+		g.mu.Unlock()
 		mux, err := flows.AcceptSandboxTunnel(w, r, nil)
 		if err != nil {
+			g.mu.Lock()
+			if g.pendingTunnels[k] == ready {
+				delete(g.pendingTunnels, k)
+			}
+			g.mu.Unlock()
+			close(ready)
 			return
 		}
 		g.mu.Lock()
 		g.tunnels[k] = mux
 		g.httpReg[k] = struct{ url, tok string }{url: "http://tunnel.local/mcp", tok: sbTok}
+		if g.pendingTunnels[k] == ready {
+			delete(g.pendingTunnels, k)
+		}
 		g.mu.Unlock()
+		close(ready)
 		<-mux.Done()
 		g.mu.Lock()
-		delete(g.tunnels, k)
-		delete(g.httpReg, k)
+		if g.tunnels[k] == mux {
+			delete(g.tunnels, k)
+			delete(g.httpReg, k)
+		}
 		g.mu.Unlock()
 	case protocol.SandboxRegisterPath:
 		switch r.Method {
@@ -153,6 +174,12 @@ func (g *fakeEngGateway) serve(w http.ResponseWriter, r *http.Request) {
 			case "session/new":
 				send(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"sessionId": "gw-sess-1"}})
 			case "session/prompt":
+				g.mu.Lock()
+				pending := g.pendingTunnels[k]
+				g.mu.Unlock()
+				if pending != nil {
+					<-pending
+				}
 				g.mu.Lock()
 				mux := g.tunnels[k]
 				reg := g.httpReg[k]
