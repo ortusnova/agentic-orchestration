@@ -42,6 +42,12 @@ Subsequent `make dev-up` runs skip the wizard and bring up the `kind` stack
 directly. Re-run setup anytime with `make dev-setup` (or pass
 `DEV_NON_INTERACTIVE=1` for headless/CI runs).
 
+**Dual config (keep an existing remote `~/.config/ao/config.yml`):** `make dev-up` / `make dev-setup` defaults to writing `~/.config/ao/config.dev.yml` (with its own `credentials.dev.json`) when `~/.config/ao/config.yml` points elsewhere. Target local dev in your shell with:
+
+```sh
+export AO_CONFIG=~/.config/ao/config.dev.yml
+```
+
 ### 2. Configure LLM / ACP providers
 
 Provider onboarding lives in the `ao` CLI and reads the live list of

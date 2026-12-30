@@ -12,7 +12,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"unicode/utf8"
 )
@@ -248,8 +247,8 @@ func runProviderSetupCmd(ctx context.Context, args []string, g *globalFlags, opt
 	br := bufio.NewReader(opts.Stdin)
 	stderrColor := useANSIColor(opts.Stderr, opts.Env)
 	_, _ = fmt.Fprintln(opts.Stderr, "\n=== AO Provider Setup ===")
-	_, _ = fmt.Fprintln(opts.Stderr, "Implemented providers advertised by control plane:")
-	for i, p := range supported {
+	providerChoices := make([]promptChoice, 0, len(supported))
+	for _, p := range supported {
 		var badges []string
 		if providerIsReady(p, opts.Env) {
 			badges = append(badges, "ready "+formatReadyCell(true, stderrColor))
@@ -257,18 +256,33 @@ func runProviderSetupCmd(ctx context.Context, args []string, g *globalFlags, opt
 		if p.APIKeyEnvVar != "" && opts.Env != nil && strings.TrimSpace(opts.Env(p.APIKeyEnvVar)) != "" {
 			badges = append(badges, "$"+p.APIKeyEnvVar+" detected")
 		}
-		suffix := ""
-		if len(badges) > 0 {
-			suffix = " [" + strings.Join(badges, ", ") + "]"
+		desc := p.Name
+		if p.Description != "" {
+			desc += " — " + p.Description
 		}
-		_, _ = fmt.Fprintf(opts.Stderr, "  %d) %s — %s%s\n", i+1, p.Name, p.Description, suffix)
+		if len(badges) > 0 {
+			desc += " [" + strings.Join(badges, ", ") + "]"
+		}
+		providerChoices = append(providerChoices, promptChoice{
+			Value:   p.ID,
+			Desc:    desc,
+			Aliases: []string{p.Name},
+		})
 	}
-	selection, err := readPromptLine(br, opts.Stderr, "Select providers to configure (comma/space-separated numbers or names; Enter to skip)", "")
+	selectedIDs, err := promptCheckbox(br, opts.Stdin, opts.Stderr, "Select providers to configure (Space to toggle, Enter to confirm):", providerChoices)
 	if err != nil {
+		if errors.Is(err, errPromptInterrupted) {
+			return ExitError
+		}
 		_, _ = fmt.Fprintf(opts.Stderr, "ao: failed reading selection: %v\n", err)
 		return ExitError
 	}
-	chosen := resolveSelectedProviders(supported, selection)
+	chosen := make([]supportedProviderDTO, 0, len(selectedIDs))
+	for _, id := range selectedIDs {
+		if spec, ok := findSupportedProvider(supported, id); ok {
+			chosen = append(chosen, spec)
+		}
+	}
 	if len(chosen) == 0 {
 		_, _ = fmt.Fprintln(opts.Stdout, "No providers selected; keeping current configuration.")
 		return ExitOK
@@ -317,8 +331,14 @@ func promptProviderInputs(ctx context.Context, br *bufio.Reader, spec supportedP
 		defaultScope = spec.SupportedScopes[0]
 	}
 	if len(spec.SupportedScopes) > 1 {
-		scopeHint := strings.Join(spec.SupportedScopes, "|")
-		sc, err := readPromptLine(br, opts.Stderr, fmt.Sprintf("Scope (%s — personal=per-user, org=shared across tenant)", scopeHint), defaultScope)
+		scopeChoices := make([]promptChoice, 0, len(spec.SupportedScopes))
+		for _, sc := range spec.SupportedScopes {
+			scopeChoices = append(scopeChoices, promptChoice{
+				Value: sc,
+				Desc:  providerScopeDescription(sc),
+			})
+		}
+		sc, err := promptRadio(br, opts.Stdin, opts.Stderr, "Select credential scope:", 0, scopeChoices)
 		if err != nil {
 			return in, ExitError
 		}
@@ -369,7 +389,15 @@ func promptProviderInputs(ctx context.Context, br *bufio.Reader, spec supportedP
 			return in, ExitError
 		}
 		in.APIKey = strings.TrimSpace(key)
-		bm, err := readPromptLine(br, opts.Stderr, "Billing mode (local|api)", spec.BillingMode)
+		billingChoices := []promptChoice{
+			{Value: "local", Desc: "local/unmetered endpoint"},
+			{Value: "api", Desc: "remote metered API endpoint"},
+		}
+		defaultIdx := 0
+		if strings.EqualFold(strings.TrimSpace(spec.BillingMode), "api") {
+			defaultIdx = 1
+		}
+		bm, err := promptRadio(br, opts.Stdin, opts.Stderr, "Select billing mode:", defaultIdx, billingChoices)
 		if err != nil {
 			return in, ExitError
 		}
@@ -556,28 +584,15 @@ func findSupportedProvider(list []supportedProviderDTO, id string) (supportedPro
 	return supportedProviderDTO{}, false
 }
 
-func resolveSelectedProviders(list []supportedProviderDTO, raw string) []supportedProviderDTO {
-	cleaned := strings.TrimSpace(raw)
-	if cleaned == "" {
-		return nil
+func providerScopeDescription(scope string) string {
+	switch strings.ToLower(strings.TrimSpace(scope)) {
+	case "org":
+		return "shared across tenant"
+	case "personal":
+		return "per-user personal custody"
+	default:
+		return ""
 	}
-	seen := make(map[string]bool)
-	var out []supportedProviderDTO
-	for tok := range strings.FieldsSeq(strings.ReplaceAll(cleaned, ",", " ")) {
-		if n, err := strconv.Atoi(tok); err == nil && n >= 1 && n <= len(list) {
-			p := list[n-1]
-			if !seen[p.ID] {
-				seen[p.ID] = true
-				out = append(out, p)
-			}
-			continue
-		}
-		if p, ok := findSupportedProvider(list, tok); ok && !seen[p.ID] {
-			seen[p.ID] = true
-			out = append(out, p)
-		}
-	}
-	return out
 }
 
 func detectLocalOAuthDir(providerID string, getenv func(string) string) string {
