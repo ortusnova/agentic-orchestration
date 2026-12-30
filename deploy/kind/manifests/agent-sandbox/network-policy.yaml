@@ -5,6 +5,9 @@
 # etc.) and applied as the declarative isolation contract on stock kind
 # (`kindnet`, which does not enforce NetworkPolicy rules at L3/L4).
 #
+# Sandboxes may ONLY receive ingress on:
+#   - TCP :7700 (acp-broker) from ao-control (namespace ao-dev) and worker-daemon (namespace agent-sandboxes)
+#
 # Sandboxes may ONLY egress to:
 #   1. kube-dns (UDP/TCP :53) for service resolution
 #   2. ao-egress in namespace ao-dev (TCP :7691) for attempt-token-gated egress & LLM metering
@@ -29,7 +32,20 @@ spec:
   policyTypes:
     - Ingress
     - Egress
-  ingress: []
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ao-dev
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: ao-control
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: worker-daemon
+      ports:
+        - protocol: TCP
+          port: 7700
   egress:
     - to:
         - namespaceSelector:

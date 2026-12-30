@@ -86,9 +86,11 @@ func (m *InteractiveSessionManager) hibernateOneIdleSession(ctx context.Context,
 	if err != nil {
 		return fmt.Errorf("update hibernated session: %w", err)
 	}
-	m.cancelActiveTurn(sid)
+	m.cancelActiveTurn(tenantID, sid)
+	m.deleteBrokerToken(tenantID, sid)
+	m.clearPendingPermissions(tenantID, sid)
 	if hibEv.Seq > 0 {
-		m.broadcastEvent(sid, hibEv)
+		m.broadcastEvent(tenantID, sid, hibEv)
 	}
 	m.emitSpan(ctx, OTLPSpan{
 		Name:      "interactive.session.hibernate",

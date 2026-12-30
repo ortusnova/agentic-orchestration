@@ -7,6 +7,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -233,5 +234,120 @@ func TestDialWSRejectsUnauthorizedWithStatusError(t *testing.T) {
 	}
 	if statusErr.StatusCode != http.StatusUnauthorized {
 		t.Fatalf("expected 401, got %d", statusErr.StatusCode)
+	}
+}
+
+func TestRunACPProxyBidirectionalPermissionRequestAndResponse(t *testing.T) {
+	permOutcomeCh := make(chan string, 1)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := r.Header.Get("Sec-WebSocket-Key")
+		rc := http.NewResponseController(w)
+		conn, rw, err := rc.Hijack()
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+
+		accept := computeWSAccept(key)
+		_, _ = io.WriteString(rw, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "+accept+"\r\n\r\n")
+		_ = rw.Flush()
+
+		for {
+			op, data, err := readClientWSFrame(rw.Reader)
+			if err != nil {
+				return
+			}
+			if op == wsOpClose {
+				_ = writeServerWSFrame(conn, true, wsOpClose, nil)
+				return
+			}
+			if op != wsOpText {
+				continue
+			}
+			var msg map[string]any
+			if json.Unmarshal(data, &msg) != nil {
+				continue
+			}
+			switch msg["method"] {
+			case "session/prompt":
+				// Server sends a server->client JSON-RPC request before completing prompt.
+				permReq := `{"jsonrpc":"2.0","id":"perm-1","method":"session/request_permission","params":{"sessionId":"s1"}}`
+				_ = writeServerWSFrame(conn, true, wsOpText, []byte(permReq))
+			case nil:
+				if msg["id"] == "perm-1" {
+					res := msg["result"].(map[string]any)
+					out := res["outcome"].(map[string]any)
+					permOutcomeCh <- fmt.Sprint(out["optionId"])
+					promptRes := `{"jsonrpc":"2.0","id":1,"result":{"stopReason":"end_turn"}}`
+					_ = writeServerWSFrame(conn, true, wsOpText, []byte(promptRes))
+				}
+			}
+		}
+	}))
+	defer srv.Close()
+
+	wsURL, err := DeriveACPWSURL(srv.URL)
+	if err != nil {
+		t.Fatalf("DeriveACPWSURL: %v", err)
+	}
+
+	stdinR, stdinW := io.Pipe()
+	stdoutR, stdoutW := io.Pipe()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	proxyErrCh := make(chan error, 1)
+	go func() {
+		proxyErrCh <- RunACPProxy(ctx, ACPProxyOptions{
+			WSURL:        wsURL,
+			Stdin:        stdinR,
+			Stdout:       stdoutW,
+			DrainTimeout: 2 * time.Second,
+		})
+		_ = stdoutW.Close()
+	}()
+
+	// Send session/prompt, read server->client session/request_permission, send response, read prompt result.
+	if _, err := io.WriteString(stdinW, `{"jsonrpc":"2.0","id":1,"method":"session/prompt","params":{"sessionId":"s1","prompt":"hi"}}`+"\n"); err != nil {
+		t.Fatalf("write prompt: %v", err)
+	}
+	br := bufio.NewReader(stdoutR)
+	line1, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read perm request: %v", err)
+	}
+	var permMsg map[string]any
+	if err := json.Unmarshal([]byte(line1), &permMsg); err != nil {
+		t.Fatalf("decode perm request: %v", err)
+	}
+	if permMsg["method"] != "session/request_permission" || permMsg["id"] != "perm-1" {
+		t.Fatalf("unexpected server request: %+v", permMsg)
+	}
+
+	if _, err := io.WriteString(stdinW, `{"jsonrpc":"2.0","id":"perm-1","result":{"outcome":{"outcome":"selected","optionId":"allow-once"}}}`+"\n"); err != nil {
+		t.Fatalf("write perm response: %v", err)
+	}
+	_ = stdinW.Close()
+
+	line2, err := br.ReadString('\n')
+	if err != nil {
+		t.Fatalf("read prompt result: %v", err)
+	}
+	var resMsg map[string]any
+	if err := json.Unmarshal([]byte(line2), &resMsg); err != nil {
+		t.Fatalf("decode prompt result: %v", err)
+	}
+	if resMsg["id"] != float64(1) || resMsg["result"].(map[string]any)["stopReason"] != "end_turn" {
+		t.Fatalf("unexpected prompt result: %+v", resMsg)
+	}
+
+	if gotOpt := <-permOutcomeCh; gotOpt != "allow-once" {
+		t.Fatalf("server received optionId = %q, want allow-once", gotOpt)
+	}
+	if err := <-proxyErrCh; err != nil {
+		t.Fatalf("RunACPProxy returned error: %v", err)
 	}
 }

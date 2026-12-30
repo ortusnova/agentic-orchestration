@@ -12,6 +12,7 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store/system"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/authtest"
 )
 
 type serviceTestClock struct {
@@ -502,6 +503,19 @@ func TestInteractiveSessionService_InvalidTenantIDFailsClosedBeforeTx(t *testing
 		check("UpdateSessionModel", err)
 		_, err = svc.UpdateSessionIdleTimeout(ctx, badTID, "isess-1", 60)
 		check("UpdateSessionIdleTimeout", err)
+		_, err = svc.UpdateSessionMetadata(ctx, badTID, "isess-1", map[string]any{"title": "x"})
+		check("UpdateSessionMetadata", err)
+		_, err = svc.RecordPermissionDecision(ctx, badTID, service.PermissionDecisionInput{
+			SessionID: "isess-1",
+			RequestID: "p1",
+			Outcome:   "cancelled",
+			Principal: authtest.NewOperator("acme", "alice"),
+		})
+		check("RecordPermissionDecision", err)
+		_, err = svc.GetSessionUsage(ctx, badTID, "isess-1")
+		check("GetSessionUsage", err)
+		_, err = svc.AggregateUsageBySessions(ctx, badTID, []string{"isess-1"})
+		check("AggregateUsageBySessions", err)
 		_, err = svc.AppendSessionEvent(ctx, badTID, "isess-1", "update", nil)
 		check("AppendSessionEvent", err)
 		_, err = svc.ListSessionEvents(ctx, badTID, "isess-1", 0, 10)
@@ -519,5 +533,185 @@ func TestInteractiveSessionService_InvalidTenantIDFailsClosedBeforeTx(t *testing
 	}
 	if got := escRunner.count(); got != 0 {
 		t.Fatalf("naive Escalations TenantTxRunner was called %d times on invalid TenantID, want 0", got)
+	}
+}
+
+func TestInteractiveSessionService_RecordPermissionDecisionUsageAndMetadata(t *testing.T) {
+	ctx := context.Background()
+	clk := &serviceTestClock{now: time.Date(2026, 6, 2, 10, 0, 0, 0, time.UTC)}
+	st := openServiceStoreWithClock(t, clk.Now)
+	seedInteractiveSessionTenants(t, st, domain.Tenant{ID: "acme"}, domain.Tenant{ID: "beta"})
+
+	svc := service.NewInteractiveSessionService(service.InteractiveSessionServiceConfig{Store: st})
+	if _, err := svc.CreateSession(ctx, "acme", domain.Session{
+		ID:             "isess-perm-1",
+		OwnerPrincipal: "user:alice",
+		OwnerKey:       "proxy:alice",
+		Profile:        "standard",
+		Status:         domain.SessionStatusRunning,
+		WorkspaceURI:   "scratch://alice",
+		ACPSessionID:   "isess-perm-1",
+	}); err != nil {
+		t.Fatalf("CreateSession: %v", err)
+	}
+
+	// UpdateSessionMetadata merges without clobbering existing keys.
+	updated, err := svc.UpdateSessionMetadata(ctx, "acme", "isess-perm-1", map[string]any{"title": "Fix ACP framing"})
+	if err != nil {
+		t.Fatalf("UpdateSessionMetadata: %v", err)
+	}
+	if updated.Metadata["title"] != "Fix ACP framing" {
+		t.Fatalf("metadata title = %v, want Fix ACP framing", updated.Metadata["title"])
+	}
+
+	alice := authtest.NewOperator("acme", "alice")
+	carol := authtest.NewApprover("acme", "carol")
+
+	// Unauthenticated principal fails closed.
+	if _, err := svc.RecordPermissionDecision(ctx, "acme", service.PermissionDecisionInput{
+		SessionID: "isess-perm-1",
+		RequestID: "p0",
+		Outcome:   "cancelled",
+		Principal: domain.Principal{},
+	}); !domain.IsCode(err, domain.ErrCodeUnauthorized) {
+		t.Fatalf("unauthenticated RecordPermissionDecision err = %v, want ErrCodeUnauthorized", err)
+	}
+
+	// 1. Selected allow_once records DecisionApprove in approval_audit + permission_resolved event.
+	allowOut, err := svc.RecordPermissionDecision(ctx, "acme", service.PermissionDecisionInput{
+		SessionID:  "isess-perm-1",
+		RequestID:  "p1",
+		Outcome:    "selected",
+		OptionID:   "allow-once",
+		OptionKind: "allow_once",
+		ToolTitle:  "Run go test",
+		ToolKind:   "execute",
+		Source:     "acp_ws",
+		Principal:  alice,
+		Now:        clk.Now(),
+	})
+	if err != nil {
+		t.Fatalf("RecordPermissionDecision allow: %v", err)
+	}
+	if allowOut.Approval.ID <= 0 || allowOut.Approval.Decision != domain.DecisionApprove || allowOut.Approval.GateID != "acp-perm:isess-perm-1:p1" {
+		t.Fatalf("unexpected approval audit record: %+v", allowOut.Approval)
+	}
+	if allowOut.Event.EventType != "permission_resolved" || allowOut.Event.Payload["approvalAuditId"] != float64(allowOut.Approval.ID) {
+		t.Fatalf("unexpected permission_resolved event: %+v", allowOut.Event)
+	}
+
+	// 2. Selected reject_once records DecisionReject.
+	rejectOut, err := svc.RecordPermissionDecision(ctx, "acme", service.PermissionDecisionInput{
+		SessionID:  "isess-perm-1",
+		RequestID:  "p2",
+		Outcome:    "selected",
+		OptionID:   "reject-once",
+		OptionKind: "reject_once",
+		ToolTitle:  "Delete files",
+		Source:     "acp_ws",
+		Principal:  carol,
+		Now:        clk.Now(),
+	})
+	if err != nil {
+		t.Fatalf("RecordPermissionDecision reject: %v", err)
+	}
+	if rejectOut.Approval.Decision != domain.DecisionReject {
+		t.Fatalf("reject decision = %q, want reject", rejectOut.Approval.Decision)
+	}
+
+	// 3. Cancelled outcome records DecisionCancel.
+	cancelOut, err := svc.RecordPermissionDecision(ctx, "acme", service.PermissionDecisionInput{
+		SessionID: "isess-perm-1",
+		RequestID: "p3",
+		Outcome:   "cancelled",
+		Source:    "acp_ws",
+		Principal: alice,
+		Now:       clk.Now(),
+	})
+	if err != nil {
+		t.Fatalf("RecordPermissionDecision cancel: %v", err)
+	}
+	if cancelOut.Approval.Decision != domain.DecisionCancel {
+		t.Fatalf("cancel decision = %q, want cancel", cancelOut.Approval.Decision)
+	}
+
+	// 4. Cross-tenant isolation: beta cannot record a decision against acme's session,
+	//    and beta sees zero audit rows in approval_audit.
+	if _, err := svc.RecordPermissionDecision(ctx, "beta", service.PermissionDecisionInput{
+		SessionID: "isess-perm-1",
+		RequestID: "p4",
+		Outcome:   "cancelled",
+		Principal: authtest.NewOperator("beta", "bob"),
+	}); !domain.IsCode(err, domain.ErrCodeNotFound) {
+		t.Fatalf("cross-tenant RecordPermissionDecision err = %v, want ErrCodeNotFound", err)
+	}
+	var acmeAudits, betaAudits []domain.ApprovalRecord
+	if err := st.Read(ctx, "acme", func(repos store.Repos) error {
+		var rerr error
+		acmeAudits, rerr = repos.Approvals.ListApprovalAudit(ctx, store.ApprovalAuditFilter{})
+		return rerr
+	}); err != nil {
+		t.Fatalf("list acme audits: %v", err)
+	}
+	if err := st.Read(ctx, "beta", func(repos store.Repos) error {
+		var rerr error
+		betaAudits, rerr = repos.Approvals.ListApprovalAudit(ctx, store.ApprovalAuditFilter{})
+		return rerr
+	}); err != nil {
+		t.Fatalf("list beta audits: %v", err)
+	}
+	if len(acmeAudits) != 3 || len(betaAudits) != 0 {
+		t.Fatalf("audit counts acme=%d beta=%d, want 3 and 0", len(acmeAudits), len(betaAudits))
+	}
+
+	// 5. Usage aggregation is tenant-scoped and per-session.
+	if err := st.WithTx(ctx, "acme", func(repos store.Repos) error {
+		if _, err := repos.Metering.RecordUsage(ctx, domain.UsageRecord{
+			SessionID:    "isess-perm-1",
+			Provider:     "openai",
+			Model:        "openai/gpt-5",
+			BillingMode:  "api",
+			InputTokens:  120,
+			OutputTokens: 80,
+			CostUSD:      0.015,
+			RecordedAt:   clk.Now(),
+		}); err != nil {
+			return err
+		}
+		_, err := repos.Metering.RecordUsage(ctx, domain.UsageRecord{
+			SessionID:    "isess-perm-1",
+			Provider:     "openai",
+			Model:        "openai/gpt-5",
+			BillingMode:  "api",
+			InputTokens:  30,
+			OutputTokens: 20,
+			CostUSD:      0.005,
+			RecordedAt:   clk.Now(),
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("RecordUsage: %v", err)
+	}
+
+	singleAgg, err := svc.GetSessionUsage(ctx, "acme", "isess-perm-1")
+	if err != nil {
+		t.Fatalf("GetSessionUsage: %v", err)
+	}
+	if singleAgg.RecordCount != 2 || singleAgg.InputTokens != 150 || singleAgg.OutputTokens != 100 || singleAgg.TotalTokens != 250 {
+		t.Fatalf("unexpected GetSessionUsage: %+v", singleAgg)
+	}
+	byMap, err := svc.AggregateUsageBySessions(ctx, "acme", []string{"isess-perm-1", "isess-empty"})
+	if err != nil {
+		t.Fatalf("AggregateUsageBySessions: %v", err)
+	}
+	if len(byMap) != 1 || byMap["isess-perm-1"].TotalTokens != 250 {
+		t.Fatalf("unexpected AggregateUsageBySessions: %+v", byMap)
+	}
+	betaMap, err := svc.AggregateUsageBySessions(ctx, "beta", []string{"isess-perm-1"})
+	if err != nil {
+		t.Fatalf("beta AggregateUsageBySessions: %v", err)
+	}
+	if len(betaMap) != 0 {
+		t.Fatalf("expected beta usage map to be empty, got %+v", betaMap)
 	}
 }

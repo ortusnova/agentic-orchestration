@@ -236,7 +236,41 @@ func runBroker(args []string) int {
 		recorder = tel.recorder
 	}
 
-	agent, err := startAgent(ctx, agentArgv, sessionclient.AgentEnv(os.Environ()))
+	var forgeProxyURL string
+	if !passThrough {
+		egURL := strings.TrimSpace(os.Getenv("AO_EGRESS_URL"))
+		egTok := strings.TrimSpace(os.Getenv("AO_EGRESS_TOKEN"))
+		forgeEnabled := strings.TrimSpace(os.Getenv("AO_FORGE_ENABLED")) == "1"
+		if egURL != "" && egTok != "" {
+			var allowedHosts []string
+			if rawHosts := strings.TrimSpace(os.Getenv("AO_FORGE_HOSTS")); rawHosts != "" {
+				for part := range strings.SplitSeq(rawHosts, ",") {
+					if h := strings.TrimSpace(part); h != "" {
+						allowedHosts = append(allowedHosts, h)
+					}
+				}
+			} else if forgeEnabled {
+				allowedHosts = []string{"github.com:443", "api.github.com:443"}
+			}
+			fp, fpErr := transport.StartLoopbackEgressProxy(ctx, egURL, secret.New(egTok), forgeEnabled, allowedHosts, logger)
+			if fpErr != nil {
+				logger.Warn("failed starting sandbox loopback egress proxy", slog.String("error", fpErr.Error()))
+			} else {
+				forgeProxyURL = fp.ProxyURL()
+				defer func() { _ = fp.Close() }()
+				logger.Info("sandbox loopback egress proxy started",
+					slog.String("proxy_url", forgeProxyURL),
+					slog.Bool("forge_connect", forgeEnabled),
+				)
+			}
+		}
+	}
+
+	agentEnv := sessionclient.AgentEnv(os.Environ())
+	if forgeProxyURL != "" {
+		agentEnv = append(agentEnv, "AO_FORGE_PROXY_URL="+forgeProxyURL)
+	}
+	agent, err := startAgent(ctx, agentArgv, agentEnv)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "acp-broker:", err)
 		return 1
@@ -302,7 +336,7 @@ func runBroker(args []string) int {
 		go func() { _ = transport.ServeUnix(ln, b) }()
 		if f.httpAddr != "" {
 			srv, err := serveHTTP(ctx, b, f.httpAddr, transport.HTTPConfig{
-				Token: viewerToken, PublicURL: f.publicURL, CookieTTL: f.cookieTTL, SourceURL: f.sourceURL, Logger: logger,
+				Token: viewerToken, PublicURL: f.publicURL, CookieTTL: f.cookieTTL, SourceURL: f.sourceURL, Workdir: workspaceDir(), ForgeProxyURL: forgeProxyURL, Logger: logger,
 			})
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "acp-broker:", err)
@@ -475,7 +509,12 @@ func serveHTTP(ctx context.Context, b *broker.Broker, addr string, cfg transport
 	if err != nil {
 		return nil, err
 	}
-	srv := &http.Server{Addr: ln.Addr().String(), Handler: h.Handler(), ReadHeaderTimeout: 10 * time.Second}
+	srv := &http.Server{
+		Addr:              ln.Addr().String(),
+		Handler:           h.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
+	}
 	go func() { _ = srv.Serve(ln) }()
 	return srv, nil
 }

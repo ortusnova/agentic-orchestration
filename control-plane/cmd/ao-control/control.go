@@ -141,10 +141,27 @@ func buildControlRuntime(
 		return nil, fmt.Errorf("files policy: %w", err)
 	}
 
-	// 6. Attempt tokens service (/api/v1/tokens/*) & optional GitHub App forge minter.
+	// 6. Attempt tokens service (/api/v1/tokens/*) & optional forge minters
+	// (per-user OpenBao GitHub custody + org-wide GitHub App installation minter).
 	var tokenSvc *tokens.Service
 	if resolvedControlToken != "" {
-		var forgeMinter tokens.ForgeMinter
+		var minters []tokens.ForgeMinter
+		if strings.TrimSpace(cfg.ACP.OpenBao.Addr) != "" {
+			baoMinter, bErr := tokens.NewOpenBaoForgeMinter(tokens.OpenBaoForgeConfig{
+				Addr:       cfg.ACP.OpenBao.Addr,
+				TokenFile:  cfg.ACP.OpenBao.TokenFile,
+				Mount:      cfg.ACP.OpenBao.Mount,
+				PathPrefix: cfg.ACP.OpenBao.PathPrefix,
+				Namespace:  cfg.ACP.OpenBao.Namespace,
+				CAFile:     cfg.ACP.OpenBao.CAFile,
+				AllowHTTP:  cfg.ACP.OpenBao.AllowHTTP,
+			})
+			if bErr != nil {
+				cleanupOnErr()
+				return nil, fmt.Errorf("openbao forge minter: %w", bErr)
+			}
+			minters = append(minters, baoMinter)
+		}
 		if strings.TrimSpace(cfg.GitHubAppID) != "" && cfg.GitHubAppInstallationID > 0 && strings.TrimSpace(cfg.GitHubAppPrivateKeyFile) != "" {
 			minter, mErr := tokens.NewGitHubAppMinter(tokens.GitHubAppConfig{
 				AppID:          cfg.GitHubAppID,
@@ -156,8 +173,9 @@ func buildControlRuntime(
 				cleanupOnErr()
 				return nil, fmt.Errorf("github app minter: %w", mErr)
 			}
-			forgeMinter = minter
+			minters = append(minters, minter)
 		}
+		forgeMinter := tokens.NewCompositeForgeMinter(minters...)
 		var workerTokens []secret.Secret
 		if resolvedWorkerToken != "" {
 			workerTokens = []secret.Secret{secret.New(resolvedWorkerToken)}
@@ -287,7 +305,18 @@ func buildControlRuntime(
 		Logger:            log,
 	})
 
-	// 13. Hatchet lease client, InteractiveSessionManager & IdleSessionReaper.
+	// 13. Bundles & Checkpoints storage (/api/v1/bundles/*, /api/v1/checkpoints/*, /api/v1/workspaces/snapshots*, /v1/workstreams/*/sessions*, /v1/snapshots*).
+	bundlesStore, bundlesHandler, err := buildBundlesHandler(cfg, st, tokenSvc, resolvedControlToken, log)
+	if err != nil {
+		cleanupOnErr()
+		return nil, fmt.Errorf("bundles handler: %w", err)
+	}
+	var snapshotStore apihttp.WorkspaceSnapshotStore
+	if bundlesStore != nil {
+		snapshotStore = &bundlesSnapshotStoreAdapter{store: bundlesStore}
+	}
+
+	// 14. Hatchet lease client, InteractiveSessionManager & IdleSessionReaper.
 	hatchetLease, err := buildHatchetLeaseClient(cfg)
 	if err != nil {
 		cleanupOnErr()
@@ -308,16 +337,14 @@ func buildControlRuntime(
 		DisableEchoFallback: liveInteractive,
 		DeployEnv:           cfg.DeployEnv,
 		DefaultModel:        cfg.DefaultInteractiveModel,
+		SnapshotStore:       snapshotStore,
 		Logger:              log,
 	})
 	if err != nil {
 		cleanupOnErr()
 		return nil, fmt.Errorf("interactive session manager: %w", err)
 	}
-	if promptRunner, prErr := buildInteractivePromptRunner(cfg, st, resolvedControlToken, egressGate, sessMgr); prErr != nil {
-		cleanupOnErr()
-		return nil, fmt.Errorf("interactive prompt runner: %w", prErr)
-	} else if promptRunner != nil {
+	if promptRunner := buildInteractivePromptRunner(st, sessMgr); promptRunner != nil {
 		sessMgr.SetPromptRunner(promptRunner)
 	}
 	reaper, err := apihttp.NewIdleSessionReaper(apihttp.IdleSessionReaperConfig{
@@ -332,13 +359,6 @@ func buildControlRuntime(
 	rt.bgTasks = append(rt.bgTasks, func(bgCtx context.Context) {
 		_ = reaper.Run(bgCtx)
 	})
-
-	// 14. Bundles & Checkpoints storage (/api/v1/bundles/*, /api/v1/checkpoints/*, /v1/workstreams/*/sessions*, /v1/snapshots*).
-	bundlesHandler, err := buildBundlesHandler(cfg, st, tokenSvc, resolvedControlToken, log)
-	if err != nil {
-		cleanupOnErr()
-		return nil, fmt.Errorf("bundles handler: %w", err)
-	}
 
 	// 15. Optional CI Rehearsal poller & POST /api/v1/ci/rehearse.
 	ciPoller, err := buildCIRehearsalPoller(cfg, st, resolvedControlToken, log)
@@ -416,6 +436,7 @@ func buildControlRuntime(
 		acpGatewayClient:     acpGatewayClient,
 		remoteTasks:          remoteTasks,
 		sessMgr:              sessMgr,
+		snapshotStore:        snapshotStore,
 		bundlesHandler:       bundlesHandler,
 		ciPoller:             ciPoller,
 		dispHandler:          dispHandler,

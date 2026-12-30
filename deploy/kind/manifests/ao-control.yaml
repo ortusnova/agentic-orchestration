@@ -98,6 +98,21 @@ subjects:
     name: ao-cluster-ro
     namespace: ao-dev
 ---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ao-control-data
+  namespace: ao-dev
+  labels:
+    app.kubernetes.io/name: ao-control
+    app.kubernetes.io/part-of: agentic-orchestration
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -108,6 +123,8 @@ metadata:
     app.kubernetes.io/part-of: agentic-orchestration
 spec:
   replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app.kubernetes.io/name: ao-control
@@ -197,6 +214,9 @@ spec:
             - -github-app-installation-id=42
             - -github-app-key-file=/run/secrets/ao/github-app-key
             - -github-app-base-url=http://fake-git.ao-dev.svc:8091
+            - -openbao-addr=http://openbao.ao-dev.svc:8200
+            - -openbao-token-file=/run/secrets/ao/openbao-token
+            - -allow-http-openbao=true
           env:
             - name: HOME
               value: /var/lib/ao-control
@@ -296,8 +316,8 @@ spec:
               mountPath: /tmp
       volumes:
         - name: data
-          emptyDir:
-            sizeLimit: 512Mi
+          persistentVolumeClaim:
+            claimName: ao-control-data
         - name: romcp-config
           configMap:
             name: ao-control-romcp
@@ -319,6 +339,8 @@ spec:
                 path: event-intake-token
               - key: github-app-key
                 path: github-app-key
+              - key: openbao-token
+                path: openbao-token
         - name: hatchet-secrets
           secret:
             secretName: hatchet-client-secret

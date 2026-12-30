@@ -15,12 +15,15 @@ WARM_POOL_REPLICAS="${WARM_POOL_REPLICAS:-1}"
 HATCHET_UI_REPLICAS="${HATCHET_UI_REPLICAS:-1}"
 WAIT_TIMEOUT="${WAIT_TIMEOUT:-300s}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
+FORCE_LOAD="${FORCE_LOAD:-0}"
+IMAGE_JOBS="${IMAGE_JOBS:-4}"
+AUTO_RECREATE_CLUSTER="${AUTO_RECREATE_CLUSTER:-1}"
 
 HATCHET_TENANT_ID="707d0855-80ab-4e1f-a156-f1c4546cbf52"
 HATCHET_ADMIN_IMAGE="ghcr.io/hatchet-dev/hatchet/hatchet-admin:v0.124.6@sha256:fb2bde4817a811f9be3968b5c58a24e72262cb0d715e0d3d0f3891796ac36c90"
 HATCHET_MIGRATE_IMAGE="ghcr.io/hatchet-dev/hatchet/hatchet-migrate:v0.124.6@sha256:617de6f2939c2346426d6a17a114c1e8205e8fc59dacdfbb2c5baaedcafade6b"
 
-CORE_IMAGES=(ao-control ao-acp worker-daemon ao-sandbox org-context)
+CORE_IMAGES=(ao-control worker-daemon ao-sandbox org-context ao-acp)
 FIXTURE_IMAGES=(fake-llm fake-git)
 
 log() {
@@ -74,6 +77,17 @@ kube() {
   kubectl --context "$KUBE_CONTEXT" "$@"
 }
 
+wait_rollout() {
+  local ns="$1"
+  local res="$2"
+  local out=""
+  if ! out="$(kube -n "$ns" rollout status "$res" --timeout="$WAIT_TIMEOUT" 2>&1)"; then
+    printf '%s\n' "$out" >&2
+    return 1
+  fi
+  log "Ready (1 of 1): ${ns}/${res}"
+}
+
 cluster_exists() {
   if kind get clusters 2>/dev/null | grep -Fxq "$CLUSTER_NAME"; then
     return 0
@@ -81,13 +95,76 @@ cluster_exists() {
   "$CONTAINER_ENGINE" ps -a --filter "label=io.x-k8s.kind.cluster=${CLUSTER_NAME}" --format '{{.Names}}' 2>/dev/null | grep -q .
 }
 
+containerd_store_healthy() {
+  local node="${CLUSTER_NAME}-control-plane"
+  if ! "$CONTAINER_ENGINE" exec "$node" ctr --namespace=k8s.io version >/dev/null 2>&1; then
+    return 1
+  fi
+  "$CONTAINER_ENGINE" exec -i "$node" sh -s <<'EOF'
+dir=/var/lib/containerd/io.containerd.content.v1.content/blobs/sha256
+[ -d "$dir" ] || exit 0
+for f in "$dir"/*; do
+  [ -f "$f" ] || continue
+  if ! { true <"$f"; } 2>/dev/null; then
+    printf 'unreadable containerd blob: %s\n' "$f" >&2
+    exit 1
+  fi
+done
+EOF
+}
+
 ensure_cluster() {
   if cluster_exists; then
     log "Using existing kind cluster '$CLUSTER_NAME' (engine: $CONTAINER_ENGINE)"
-  else
-    log "Creating kind cluster '$CLUSTER_NAME' (engine: $CONTAINER_ENGINE)"
-    kind create cluster --name "$CLUSTER_NAME" --config "$KIND_CONFIG"
+    local all_nodes running_nodes node
+    local -a stopped_nodes=()
+    local recreate_reason=""
+    all_nodes="$("$CONTAINER_ENGINE" ps -a --filter "label=io.x-k8s.kind.cluster=${CLUSTER_NAME}" --format '{{.Names}}' 2>/dev/null || true)"
+    running_nodes="$("$CONTAINER_ENGINE" ps --filter "label=io.x-k8s.kind.cluster=${CLUSTER_NAME}" --format '{{.Names}}' 2>/dev/null || true)"
+    while IFS= read -r node; do
+      [[ -n "$node" ]] || continue
+      if ! printf '%s\n' "$running_nodes" | grep -Fxq "$node"; then
+        stopped_nodes+=("$node")
+      fi
+    done <<< "$all_nodes"
+    if (("${#stopped_nodes[@]}" > 0)); then
+      log "Starting stopped kind node container(s): ${stopped_nodes[*]}"
+      if ! "$CONTAINER_ENGINE" start "${stopped_nodes[@]}" >/dev/null; then
+        recreate_reason="failed to start stopped kind node container(s)"
+      fi
+    fi
+
+    if [[ -z "$recreate_reason" ]]; then
+      kind export kubeconfig --name "$CLUSTER_NAME" >/dev/null 2>&1 || true
+      local attempt api_ok=0
+      for ((attempt = 1; attempt <= 30; attempt++)); do
+        if kube cluster-info >/dev/null 2>&1; then
+          api_ok=1
+          break
+        fi
+        sleep 2
+      done
+      if ((api_ok == 0)); then
+        recreate_reason="API server did not become reachable within 60s"
+      elif ! containerd_store_healthy; then
+        recreate_reason="containerd content store has unreadable blobs or is unresponsive (e.g. kernel/fs-verity change across reboot)"
+      fi
+    fi
+
+    if [[ -z "$recreate_reason" ]]; then
+      return 0
+    fi
+
+    if [[ "$AUTO_RECREATE_CLUSTER" != "1" ]]; then
+      die "existing kind cluster '$CLUSTER_NAME' is unhealthy ($recreate_reason); run 'make dev-destroy && make dev-up' or unset AUTO_RECREATE_CLUSTER=0"
+    fi
+
+    warn "Existing kind cluster '$CLUSTER_NAME' is unhealthy ($recreate_reason); recreating disposable dev cluster"
+    kind delete cluster --name "$CLUSTER_NAME" >/dev/null 2>&1 || true
   fi
+
+  log "Creating kind cluster '$CLUSTER_NAME' (engine: $CONTAINER_ENGINE)"
+  kind create cluster --name "$CLUSTER_NAME" --config "$KIND_CONFIG"
   kube cluster-info >/dev/null
 }
 
@@ -140,10 +217,49 @@ PY
     printf '%s' "$updated" > "$tmp_cm"
     kube -n kube-system create configmap coredns \
       --from-file=Corefile="$tmp_cm" \
-      --dry-run=client -o yaml | kube apply -f - >/dev/null
+      --dry-run=client -o yaml | kube apply --server-side --force-conflicts -f - >/dev/null
     rm -f "$tmp_cm"
     kube -n kube-system rollout restart deployment/coredns >/dev/null
     kube -n kube-system rollout status deployment/coredns --timeout=120s >/dev/null
+  fi
+}
+
+install_ao_cli() {
+  local src="$REPO_ROOT/control-plane/bin/ao"
+  local bin_dir="${AO_BIN_DIR:-}"
+  if [[ -z "$bin_dir" ]]; then
+    if [[ ":$PATH:" == *":${HOME}/.local/bin:"* ]]; then
+      bin_dir="${HOME}/.local/bin"
+    else
+      local d
+      local -a path_dirs=()
+      IFS=':' read -r -a path_dirs <<< "$PATH"
+      for d in "${path_dirs[@]}"; do
+        [[ -n "$d" && "$d" == "${HOME}"/* && -d "$d" && -w "$d" ]] || continue
+        bin_dir="$d"
+        break
+      done
+      bin_dir="${bin_dir:-${HOME}/.local/bin}"
+    fi
+  fi
+
+  if ! mkdir -p "$bin_dir" 2>/dev/null || [[ ! -w "$bin_dir" ]]; then
+    warn "Cannot write to '$bin_dir'; add '$REPO_ROOT/control-plane/bin' to PATH to use 'ao'"
+    return 0
+  fi
+
+  local dst="${bin_dir}/ao"
+  if [[ -e "$dst" && ! -L "$dst" ]]; then
+    if ! "$dst" help 2>&1 | grep -q 'ao - thin operator CLI'; then
+      warn "Refusing to overwrite unrelated binary at $dst; add '$REPO_ROOT/control-plane/bin' to PATH instead"
+      return 0
+    fi
+  fi
+
+  ln -sfn "$src" "$dst"
+  log "Linked ao CLI at $dst -> $src"
+  if [[ ":$PATH:" != *":${bin_dir}:"* ]]; then
+    warn "'$bin_dir' is not in PATH; add 'export PATH=\"${bin_dir}:\$PATH\"' to your shell profile"
   fi
 }
 
@@ -153,6 +269,679 @@ build_ao_cli() {
     cd "$REPO_ROOT/control-plane"
     CGO_ENABLED=0 GOWORK=off go build -trimpath -o bin/ao ./cmd/ao
   )
+  install_ao_cli
+}
+
+is_interactive() {
+  [[ "${DEV_NON_INTERACTIVE:-0}" != "1" && -z "${CI:-}" && -t 0 && -t 1 ]]
+}
+
+ao_config_path() {
+  if [[ -n "${AO_CONFIG:-}" ]]; then
+    printf '%s' "$AO_CONFIG"
+    return 0
+  fi
+  local dir="${XDG_CONFIG_HOME:-${HOME}/.config}/ao"
+  if [[ -f "${dir}/config.yml" ]]; then
+    printf '%s' "${dir}/config.yml"
+  elif [[ -f "${dir}/config.yaml" ]]; then
+    printf '%s' "${dir}/config.yaml"
+  else
+    printf '%s' "${dir}/config.yml"
+  fi
+}
+
+dev_onboard_marker() {
+  printf '%s' "${XDG_STATE_HOME:-${HOME}/.local/state}/ao/kind-dev-onboarded"
+}
+
+dev_user_state_file() {
+  printf '%s' "${XDG_STATE_HOME:-${HOME}/.local/state}/ao/kind-dev-user.json"
+}
+
+read_dev_user_field() {
+  local field="$1"
+  local f
+  f="$(dev_user_state_file)"
+  [[ -f "$f" ]] || return 0
+  USER_FILE="$f" USER_FIELD="$field" python3 - <<'PY'
+import json, os, pathlib
+try:
+    doc = json.loads(pathlib.Path(os.environ["USER_FILE"]).read_text(encoding="utf-8"))
+except Exception:
+    raise SystemExit(0)
+val = doc.get(os.environ["USER_FIELD"], "")
+if isinstance(val, str):
+    print(val)
+PY
+}
+
+prompt_password_hidden() {
+  local __var="$1"
+  local __prompt="$2"
+  local __reply=""
+  printf '%s: ' "$__prompt" >&2
+  if [[ -t 0 ]]; then
+    IFS= read -r -s __reply || true
+    printf '\n' >&2
+  else
+    IFS= read -r __reply || true
+  fi
+  printf -v "$__var" '%s' "$__reply"
+}
+
+hash_dex_password() {
+  local tmp_dir
+  tmp_dir="$(mktemp -d)"
+  trap 'rm -rf "$tmp_dir"' RETURN
+  cat > "$tmp_dir/main.go" <<'GO'
+package main
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"strings"
+
+	"golang.org/x/crypto/bcrypt"
+)
+
+func main() {
+	raw, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	pw := strings.TrimRight(string(raw), "\r\n")
+	if pw == "" {
+		fmt.Fprintln(os.Stderr, "empty password")
+		os.Exit(1)
+	}
+	h, err := bcrypt.GenerateFromPassword([]byte(pw), bcrypt.DefaultCost)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	fmt.Println(string(h))
+}
+GO
+  (cd "$REPO_ROOT/control-plane" && GOWORK=off go run "$tmp_dir/main.go")
+  rm -rf "$tmp_dir"
+  trap - RETURN
+}
+
+default_user_email() {
+  local org_slug="$1"
+  local git_email
+  git_email="$(git config --get user.email 2>/dev/null || true)"
+  if [[ -n "$git_email" && "$git_email" == *@* ]]; then
+    printf '%s' "$git_email"
+    return 0
+  fi
+  local u="${USER:-admin}"
+  printf '%s@%s.local' "$u" "$org_slug"
+}
+
+default_user_name() {
+  local email="$1"
+  local u="${USER:-}"
+  if [[ -n "$u" ]]; then
+    printf '%s' "$u"
+    return 0
+  fi
+  printf '%s' "${email%@*}"
+}
+
+needs_first_run_wizard() {
+  local marker cfg
+  marker="$(dev_onboard_marker)"
+  cfg="$(ao_config_path)"
+  [[ ! -f "$marker" || ! -f "$cfg" ]]
+}
+
+prompt_default() {
+  local __var="$1"
+  local __prompt="$2"
+  local __default="$3"
+  local __reply=""
+  printf '%s [%s]: ' "$__prompt" "$__default" >&2
+  IFS= read -r __reply || true
+  if [[ -z "$__reply" ]]; then
+    __reply="$__default"
+  fi
+  printf -v "$__var" '%s' "$__reply"
+}
+
+default_org_name() {
+  local raw
+  raw="$(hostname -s 2>/dev/null || hostname 2>/dev/null || printf 'local')"
+  raw="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g; s/^-*//; s/-*$//; s/--*/-/g' | cut -c1-63)"
+  if [[ -z "$raw" ]]; then
+    raw="local"
+  fi
+  printf '%s' "$raw"
+}
+
+sanitize_tenant_slug() {
+  local raw="$1"
+  raw="$(printf '%s' "$raw" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]/-/g; s/^-*//; s/-*$//; s/--*/-/g' | cut -c1-63)"
+  if [[ -z "$raw" ]]; then
+    raw="local"
+  fi
+  printf '%s' "$raw"
+}
+
+configured_ao_tenant() {
+  local cfg_path
+  cfg_path="$(ao_config_path)"
+  if [[ ! -f "$cfg_path" ]]; then
+    return 0
+  fi
+  CFG_PATH="$cfg_path" python3 - <<'PY'
+import os, pathlib, re
+raw = pathlib.Path(os.environ["CFG_PATH"]).read_text(encoding="utf-8", errors="ignore")
+m = re.search(r'^\s*tenant\s*:\s*["\']?([A-Za-z0-9_-]+)["\']?', raw, re.M)
+if m:
+    print(m.group(1).strip().lower())
+PY
+}
+
+prompt_radio() {
+  local __var="$1"
+  local __title="$2"
+  local __default_idx="$3"
+  shift 3
+  local __py_script __selected
+  IFS= read -r -d '' __py_script <<'PY' || true
+import os, select, sys, termios, tty
+
+title = sys.argv[1]
+default_idx = int(sys.argv[2])
+items = []
+for raw in sys.argv[3:]:
+    val, desc = raw.split("|", 1)
+    items.append((val, desc))
+
+idx = max(0, min(default_idx, len(items) - 1))
+err = sys.stderr
+
+def render(first=False):
+    if not first:
+        err.write(f"\x1b[{len(items)}A")
+    for i, (val, desc) in enumerate(items):
+        mark = "*" if i == idx else " "
+        line = f"({mark}) {val}: {desc}"
+        if err.isatty() and i == idx:
+            err.write(f"\r\x1b[K\x1b[1m{line}\x1b[0m\n")
+        else:
+            err.write(f"\r\x1b[K{line}\n")
+    err.flush()
+
+err.write(f"{title}\n")
+render(first=True)
+
+if not (sys.stdin.isatty() and err.isatty()):
+    fd0 = sys.stdin.fileno()
+    raw_line = bytearray()
+    while True:
+        b = os.read(fd0, 1)
+        if not b or b == b"\n":
+            break
+        raw_line.extend(b)
+    line = raw_line.decode("utf-8", errors="ignore").strip()
+    if line.isdigit():
+        n = int(line) - 1
+        if 0 <= n < len(items):
+            idx = n
+    elif line:
+        for i, (val, _) in enumerate(items):
+            if val == line:
+                idx = i
+                break
+    sys.stdout.write(items[idx][0])
+    sys.exit(0)
+
+fd = sys.stdin.fileno()
+old_attrs = termios.tcgetattr(fd)
+try:
+    tty.setcbreak(fd)
+    err.write("\x1b[?25l")
+    err.flush()
+    while True:
+        ch = os.read(fd, 1)
+        if not ch or ch in (b"\r", b"\n"):
+            break
+        if ch == b"\x03":
+            raise KeyboardInterrupt
+        if ch in (b"k", b"K"):
+            idx = (idx - 1) % len(items)
+            render()
+        elif ch in (b"j", b"J"):
+            idx = (idx + 1) % len(items)
+            render()
+        elif ch == b"\x1b":
+            seq = b""
+            for _ in range(2):
+                r, _, _ = select.select([fd], [], [], 0.05)
+                if not r:
+                    break
+                seq += os.read(fd, 1)
+            if seq in (b"[A", b"OA"):
+                idx = (idx - 1) % len(items)
+                render()
+            elif seq in (b"[B", b"OB"):
+                idx = (idx + 1) % len(items)
+                render()
+        elif b"1" <= ch <= b"9":
+            n = ch[0] - ord("1")
+            if 0 <= n < len(items):
+                idx = n
+                render()
+except KeyboardInterrupt:
+    sys.exit(130)
+finally:
+    termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+    err.write("\x1b[?25h")
+    err.flush()
+
+sys.stdout.write(items[idx][0])
+PY
+  __selected="$(python3 -c "$__py_script" "$__title" "$__default_idx" "$@")"
+  printf -v "$__var" '%s' "$__selected"
+}
+
+prompt_checkbox() {
+  local __var="$1"
+  local __title="$2"
+  shift 2
+  local __py_script __selected
+  IFS= read -r -d '' __py_script <<'PY' || true
+import os, select, sys, termios, tty
+
+title = sys.argv[1]
+items = []
+checked = []
+for raw in sys.argv[2:]:
+    parts = raw.split("|", 2)
+    val = parts[0]
+    desc = parts[1] if len(parts) > 1 else ""
+    init = parts[2] == "1" if len(parts) > 2 else False
+    items.append((val, desc))
+    checked.append(init)
+
+idx = 0
+err = sys.stderr
+
+def render(first=False):
+    if not first:
+        err.write(f"\x1b[{len(items)}A")
+    for i, (val, desc) in enumerate(items):
+        mark = "x" if checked[i] else " "
+        pointer = ">" if (err.isatty() and i == idx) else " "
+        line = f"{pointer} [{mark}] {val}: {desc}"
+        if err.isatty() and i == idx:
+            err.write(f"\r\x1b[K\x1b[1m{line}\x1b[0m\n")
+        else:
+            err.write(f"\r\x1b[K{line}\n")
+    err.flush()
+
+err.write(f"{title}\n")
+render(first=True)
+
+if not (sys.stdin.isatty() and err.isatty()):
+    fd0 = sys.stdin.fileno()
+    raw_line = bytearray()
+    while True:
+        b = os.read(fd0, 1)
+        if not b or b == b"\n":
+            break
+        raw_line.extend(b)
+    line = raw_line.decode("utf-8", errors="ignore").strip()
+    if line.lower() == "none":
+        checked = [False] * len(items)
+    elif line:
+        checked = [False] * len(items)
+        tokens = [t for t in line.replace(",", " ").split() if t]
+        for tok in tokens:
+            if tok.isdigit():
+                n = int(tok) - 1
+                if 0 <= n < len(items):
+                    checked[n] = True
+            else:
+                for i, (val, _) in enumerate(items):
+                    if val == tok:
+                        checked[i] = True
+    sys.stdout.write(" ".join(items[i][0] for i in range(len(items)) if checked[i]))
+    sys.exit(0)
+
+fd = sys.stdin.fileno()
+old_attrs = termios.tcgetattr(fd)
+try:
+    tty.setcbreak(fd)
+    err.write("\x1b[?25l")
+    err.flush()
+    while True:
+        ch = os.read(fd, 1)
+        if not ch or ch in (b"\r", b"\n"):
+            break
+        if ch == b"\x03":
+            raise KeyboardInterrupt
+        if ch == b" ":
+            checked[idx] = not checked[idx]
+            render()
+        elif ch in (b"k", b"K"):
+            idx = (idx - 1) % len(items)
+            render()
+        elif ch in (b"j", b"J"):
+            idx = (idx + 1) % len(items)
+            render()
+        elif ch == b"\x1b":
+            seq = b""
+            for _ in range(2):
+                r, _, _ = select.select([fd], [], [], 0.05)
+                if not r:
+                    break
+                seq += os.read(fd, 1)
+            if seq in (b"[A", b"OA"):
+                idx = (idx - 1) % len(items)
+                render()
+            elif seq in (b"[B", b"OB"):
+                idx = (idx + 1) % len(items)
+                render()
+        elif b"1" <= ch <= b"9":
+            n = ch[0] - ord("1")
+            if 0 <= n < len(items):
+                idx = n
+                checked[n] = not checked[n]
+                render()
+except KeyboardInterrupt:
+    sys.exit(130)
+finally:
+    termios.tcsetattr(fd, termios.TCSADRAIN, old_attrs)
+    err.write("\x1b[?25h")
+    err.flush()
+
+sys.stdout.write(" ".join(items[i][0] for i in range(len(items)) if checked[i]))
+PY
+  __selected="$(python3 -c "$__py_script" "$__title" "$@")"
+  printf -v "$__var" '%s' "$__selected"
+}
+
+merge_json_mcp_server() {
+  local target_file="$1"
+  local root_key="$2"
+  local server_json="$3"
+  TARGET_FILE="$target_file" ROOT_KEY="$root_key" SERVER_JSON="$server_json" python3 - <<'PY'
+import json, os, pathlib, sys
+
+path = pathlib.Path(os.environ["TARGET_FILE"])
+root_key = os.environ["ROOT_KEY"]
+server_cfg = json.loads(os.environ["SERVER_JSON"])
+
+data = {}
+if path.exists():
+    raw = path.read_text(encoding="utf-8").strip()
+    if raw:
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            sys.stderr.write(f"WARNING: skipping {path}: invalid JSON ({exc})\n")
+            sys.exit(1)
+        if not isinstance(data, dict):
+            sys.stderr.write(f"WARNING: skipping {path}: expected top-level JSON object\n")
+            sys.exit(1)
+
+section = data.get(root_key)
+if section is None:
+    section = {}
+elif not isinstance(section, dict):
+    sys.stderr.write(f"WARNING: skipping {path}: '{root_key}' is not a JSON object\n")
+    sys.exit(1)
+
+section["ao"] = server_cfg
+data[root_key] = section
+path.parent.mkdir(parents=True, exist_ok=True)
+path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+PY
+}
+
+configure_local_harness() {
+  local harness="$1"
+  local cfg_home="${XDG_CONFIG_HOME:-${HOME}/.config}"
+  case "$harness" in
+    pi)
+      local pi_ext_dir="${HOME}/.pi/agent/extensions"
+      local pi_ext="${pi_ext_dir}/ao-mode.ts"
+      local old_pi_ext="${pi_ext_dir}/ao-mcp.ts"
+      local src_ext="${REPO_ROOT}/acp-broker/examples/pi/ao-mode.ts"
+      mkdir -p "$pi_ext_dir"
+      if [[ -f "$old_pi_ext" ]] && grep -q "managed by ao dev-setup" "$old_pi_ext"; then
+        rm -f "$old_pi_ext"
+      fi
+      if [[ -f "$pi_ext" ]] && ! grep -q "managed by ao dev-setup" "$pi_ext"; then
+        warn "Leaving existing custom Pi extension untouched: $pi_ext"
+        return 0
+      fi
+      cp "$src_ext" "$pi_ext"
+      log "Installed Pi AO mode/MCP extension at $pi_ext"
+      ;;
+    claude)
+      if merge_json_mcp_server "${HOME}/.claude.json" "mcpServers" '{"command":"ao","args":["mcp-serve"]}'; then
+        log "Configured Claude Code MCP server 'ao' in ${HOME}/.claude.json"
+      fi
+      ;;
+    opencode)
+      if merge_json_mcp_server "${cfg_home}/opencode/opencode.json" "mcp" '{"type":"local","command":["ao","mcp-serve"],"enabled":true}'; then
+        log "Configured OpenCode MCP server 'ao' in ${cfg_home}/opencode/opencode.json"
+      fi
+      ;;
+    agy)
+      if merge_json_mcp_server "${HOME}/.gemini/config/mcp_config.json" "mcpServers" '{"command":"ao","args":["mcp-serve"]}'; then
+        log "Configured Antigravity MCP server 'ao' in ${HOME}/.gemini/config/mcp_config.json"
+      fi
+      ;;
+    codex)
+      local codex_cfg="${HOME}/.codex/config.toml"
+      mkdir -p "$(dirname "$codex_cfg")"
+      if [[ -f "$codex_cfg" ]] && grep -q '^\[mcp_servers\.ao\]' "$codex_cfg"; then
+        log "Codex MCP server 'ao' already configured in $codex_cfg"
+      else
+        cat >> "$codex_cfg" <<'EOF'
+
+[mcp_servers.ao]
+command = "ao"
+args = ["mcp-serve"]
+EOF
+        log "Configured Codex MCP server 'ao' in $codex_cfg"
+      fi
+      ;;
+    *)
+      warn "Unknown harness '$harness'; skipping"
+      ;;
+  esac
+}
+
+write_ao_config_file() {
+  local cfg_path="$1"
+  local tenant="$2"
+  local mode="$3"
+  mkdir -p "$(dirname "$cfg_path")"
+  cat > "$cfg_path" <<EOF
+control_plane_url: http://ao.localhost:8793
+tenant: ${tenant}
+forge_access: off
+telemetry:
+  listen: 127.0.0.1:4318
+  execution_mode: ${mode}
+EOF
+  log "Wrote $cfg_path"
+}
+
+_WIZARD_ORG_NAME=""
+
+wizard_configure_cli_and_providers() {
+  local force="${1:-0}"
+  if ! is_interactive; then
+    return 0
+  fi
+  if [[ "$force" != "1" ]] && ! needs_first_run_wizard; then
+    return 0
+  fi
+
+  local cfg_path
+  cfg_path="$(ao_config_path)"
+  printf '\n=== First-Run Local Dev Setup Wizard ===\n' >&2
+  printf 'Configure local harnesses and ao CLI defaults (press Enter for defaults).\n\n' >&2
+
+  # Step 1: Detect installed local harnesses and offer checkboxes (only pi pre-checked)
+  local -a harness_items=()
+  local h_name h_label h_flag
+  for h_name in pi claude opencode codex agy; do
+    command -v "$h_name" >/dev/null 2>&1 || continue
+    case "$h_name" in
+      pi)       h_label="Pi (~/.pi/agent/extensions/ao-mode.ts)" ;;
+      claude)   h_label="Claude Code (~/.claude.json)" ;;
+      opencode) h_label="OpenCode (~/.config/opencode/opencode.json)" ;;
+      codex)    h_label="OpenAI Codex (~/.codex/config.toml)" ;;
+      agy)      h_label="Antigravity (~/.gemini/config/mcp_config.json)" ;;
+    esac
+    h_flag="0"
+    if [[ "$h_name" == "pi" ]]; then
+      h_flag="1"
+    fi
+    harness_items+=("${h_name}|${h_label}|${h_flag}")
+  done
+  if (("${#harness_items[@]}" == 0)); then
+    log "No supported local harnesses (pi, claude, opencode, codex, agy) detected on PATH; skipping harness configuration"
+  else
+    local selected_harnesses=""
+    prompt_checkbox selected_harnesses "Select detected harnesses to configure (Space to toggle, Enter to confirm):" "${harness_items[@]}"
+    if [[ -n "$selected_harnesses" ]]; then
+      local h
+      for h in $selected_harnesses; do
+        configure_local_harness "$h"
+      done
+    fi
+  fi
+
+  # Step 2: Onboard company/organization + first admin user + default harness mode
+  local user_file
+  user_file="$(dev_user_state_file)"
+  local tenant=""
+  if [[ "$force" == "1" || ! -f "$cfg_path" ]]; then
+    printf '\n' >&2
+    local org_default org_input mode
+    org_default="$(default_org_name)"
+    prompt_default org_input "Your company/organization" "$org_default"
+    _WIZARD_ORG_NAME="$org_input"
+    tenant="$(sanitize_tenant_slug "$org_input")"
+    prompt_radio mode "Select default harness mode:" 0 \
+      "ao|sandboxed through AO using only AO's configured models/providers (subagents also sandboxed via AO MCP)" \
+      "direct|run locally against your own providers/tools; forward OTLP telemetry only"
+    write_ao_config_file "$cfg_path" "$tenant" "$mode"
+  else
+    tenant="$(configured_ao_tenant)"
+    tenant="${tenant:-$(default_org_name)}"
+    log "Keeping existing $cfg_path"
+  fi
+
+  # Step 3: Onboard first admin user belonging to the organization (hashed locally with bcrypt)
+  if [[ "$force" == "1" || ! -f "$user_file" ]]; then
+    printf '\n--- First Admin User (%s) ---\n' "$tenant" >&2
+    local email_def user_def user_email user_name pw1 pw2 pw_hash
+    email_def="$(default_user_email "$tenant")"
+    prompt_default user_email "Email" "$email_def"
+    user_def="$(default_user_name "$user_email")"
+    prompt_default user_name "Username" "$user_def"
+    while true; do
+      pw1=""
+      pw2=""
+      prompt_password_hidden pw1 "Password"
+      if [[ -z "$pw1" ]]; then
+        warn "Password cannot be empty"
+        continue
+      fi
+      prompt_password_hidden pw2 "Confirm password"
+      if [[ "$pw1" != "$pw2" ]]; then
+        warn "Passwords do not match; please try again"
+        continue
+      fi
+      break
+    done
+    log "Hashing password with bcrypt (plaintext is never stored)"
+    pw_hash="$(printf '%s\n' "$pw1" | hash_dex_password)"
+    unset pw1 pw2
+    mkdir -p "$(dirname "$user_file")"
+    local tmp_u
+    tmp_u="$(mktemp)"
+    chmod 600 "$tmp_u"
+    USER_EMAIL="$user_email" USER_NAME="$user_name" USER_HASH="$pw_hash" ORG_TID="$tenant" ORG_NAME="${_WIZARD_ORG_NAME:-$tenant}" python3 - <<'PY' > "$tmp_u"
+import json, os
+doc = {
+    "user_id": "00000000-0000-0000-0000-000000000101",
+    "email": os.environ["USER_EMAIL"].strip(),
+    "username": os.environ["USER_NAME"].strip(),
+    "hash": os.environ["USER_HASH"].strip(),
+    "tenant_id": os.environ["ORG_TID"].strip(),
+    "org_name": os.environ["ORG_NAME"].strip(),
+}
+print(json.dumps(doc, indent=2))
+PY
+    mv "$tmp_u" "$user_file"
+    chmod 600 "$user_file"
+    log "Saved local Dex user profile for ${user_email} in $user_file (bcrypt hash only)"
+  else
+    log "Keeping existing local Dex user profile ($user_file)"
+  fi
+}
+
+wizard_complete_onboarding() {
+  local force="${1:-0}"
+  if ! is_interactive; then
+    return 0
+  fi
+  local marker
+  marker="$(dev_onboard_marker)"
+  if [[ "$force" != "1" && -f "$marker" ]]; then
+    return 0
+  fi
+
+  local ao_bin="$REPO_ROOT/control-plane/bin/ao"
+  if [[ ! -x "$ao_bin" ]]; then
+    return 0
+  fi
+
+  printf '\n=== Completing Local Onboarding ===\n' >&2
+  if "$ao_bin" login --status >/dev/null 2>&1; then
+    log "Already signed in to ao-control"
+  else
+    local active_org onboarded_email
+    active_org="$(configured_ao_tenant)"
+    onboarded_email="$(read_dev_user_field email)"
+    if [[ -n "$onboarded_email" ]]; then
+      printf 'Sign in to %s as %s with the password you just set.\n' "${active_org:-local}" "$onboarded_email" >&2
+    fi
+    local do_login
+    prompt_default do_login "Sign in with 'ao login' now? (Y/n)" "Y"
+    if [[ ! "$do_login" =~ ^[Nn] ]]; then
+      if ! "$ao_bin" login; then
+        warn "'ao login' did not complete; you can sign in anytime with 'ao login'"
+      fi
+    fi
+  fi
+
+  if "$ao_bin" login --status >/dev/null 2>&1; then
+    log "Configuring LLM/ACP providers via 'ao provider setup' (live catalog from ao-control)"
+    "$ao_bin" provider setup || warn "'ao provider setup' did not complete; re-run anytime with 'ao provider setup'"
+    log "Running 'ao doctor'"
+    "$ao_bin" doctor || true
+    log "Available AO models ('ao session models')"
+    "$ao_bin" session models || true
+  fi
+
+  mkdir -p "$(dirname "$marker")"
+  : > "$marker"
+  log "First-run onboarding complete. Subsequent 'make dev-up' runs will start the stack directly (re-run setup anytime with 'make dev-setup' or 'ao provider setup')."
 }
 
 dockerfile_for_image() {
@@ -211,17 +1000,78 @@ build_image() {
       read -r -a cache_flags <<< "${DOCKER_BUILDX_CACHE_FLAGS}"
       docker buildx build --load "${cache_flags[@]}" --build-arg REVISION=dev -f "$df" -t "$ref" "$ctx"
     else
-      docker build --build-arg REVISION=dev -f "$df" -t "$ref" "$ctx"
+      DOCKER_BUILDKIT=1 docker build --build-arg REVISION=dev -f "$df" -t "$ref" "$ctx"
     fi
   else
-    podman build --build-arg REVISION=dev -f "$df" -t "$ref" "$ctx"
+    podman build --layers=true --build-arg REVISION=dev -f "$df" -t "$ref" "$ctx"
   fi
+}
+
+prepull_base_images() {
+  local jobs="$1"
+  shift
+  local -a imgs=("$@")
+  local base_refs ref
+  base_refs="$({
+    local img df
+    for img in "${imgs[@]}"; do
+      df="$(dockerfile_for_image "$img")"
+      [[ -f "$df" ]] || continue
+      awk '
+        { sub(/\r$/, "") }
+        toupper($1) == "FROM" {
+          ref = ""
+          for (i = 2; i <= NF; i++) { if ($i !~ /^--/) { ref = $i; break } }
+          if (ref != "" && !(tolower(ref) in stages) && ref ~ /@sha256:/) print ref
+          for (i = 2; i < NF; i++) { if (toupper($i) == "AS") stages[tolower($(i+1))] = 1 }
+        }' "$df"
+    done
+  } | sort -u)"
+
+  local -a pull_pids=()
+  while IFS= read -r ref; do
+    [[ -n "$ref" ]] || continue
+    local has_img=0
+    if [[ "$CONTAINER_ENGINE" == "podman" ]]; then
+      podman image exists "$ref" && has_img=1 || true
+    else
+      docker image inspect "$ref" >/dev/null 2>&1 && has_img=1 || true
+    fi
+    if ((has_img == 0)); then
+      log "Pulling base image $ref"
+      "$CONTAINER_ENGINE" pull -q "$ref" >/dev/null &
+      pull_pids+=($!)
+      if (("${#pull_pids[@]}" >= jobs)); then
+        wait "${pull_pids[0]}"
+        pull_pids=("${pull_pids[@]:1}")
+      fi
+    fi
+  done <<< "$base_refs"
+  local pid
+  for pid in "${pull_pids[@]}"; do
+    wait "$pid"
+  done
 }
 
 load_image() {
   local name="$1"
   local ref="localhost/ao-dev/${name}:dev"
   local node="${CLUSTER_NAME}-control-plane"
+
+  if [[ "$FORCE_LOAD" != "1" ]]; then
+    local local_id node_id
+    local_id="$("$CONTAINER_ENGINE" image inspect --format '{{.Id}}' "$ref" 2>/dev/null | tr -d '[:space:]' || true)"
+    local_id="${local_id#sha256:}"
+    if [[ -n "$local_id" ]]; then
+      node_id="$("$CONTAINER_ENGINE" exec "$node" crictl inspecti -o go-template --template '{{.status.id}}' "$ref" 2>/dev/null | tr -d '[:space:]' || true)"
+      node_id="${node_id#sha256:}"
+      if [[ "$local_id" == "$node_id" ]]; then
+        log "Image $ref already up to date in kind node $node (${local_id:0:12}); skipping load"
+        return 0
+      fi
+    fi
+  fi
+
   log "Loading $ref into kind node $node"
 
   if "$CONTAINER_ENGINE" save "$ref" \
@@ -245,21 +1095,66 @@ build_and_load_all() {
     log "SKIP_BUILD=1: skipping local image builds"
     return 0
   fi
-  local img
-  for img in "${CORE_IMAGES[@]}"; do
-    build_image "$img"
-    load_image "$img"
-  done
+
+  local -a imgs=("${CORE_IMAGES[@]}")
+  local img df
   for img in "${FIXTURE_IMAGES[@]}"; do
-    local df
     df="$(dockerfile_for_image "$img")"
     if [[ -f "$df" ]]; then
-      build_image "$img"
-      load_image "$img"
+      imgs+=("$img")
     else
       warn "Fixture Dockerfile $df not yet present; skipping build for $img"
     fi
   done
+
+  local jobs="$IMAGE_JOBS"
+  if ! [[ "$jobs" =~ ^[0-9]+$ ]] || ((jobs < 1)); then
+    jobs=1
+  fi
+
+  if ((jobs > 1 && ${#imgs[@]} > 1)); then
+    prepull_base_images "$jobs" "${imgs[@]}"
+    local log_dir
+    log_dir="$(mktemp -d)"
+    declare -A pid_by_img=()
+    local -a active_pids=()
+    for img in "${imgs[@]}"; do
+      log "Queueing build for localhost/ao-dev/${img}:dev ($CONTAINER_ENGINE, IMAGE_JOBS=$jobs)"
+      build_image "$img" > "${log_dir}/${img}.log" 2>&1 &
+      local pid=$!
+      pid_by_img["$img"]="$pid"
+      active_pids+=("$pid")
+      if (("${#active_pids[@]}" >= jobs)); then
+        wait "${active_pids[0]}" || true
+        active_pids=("${active_pids[@]:1}")
+      fi
+    done
+
+    local failed=0
+    for img in "${imgs[@]}"; do
+      local rc=0
+      wait "${pid_by_img[$img]}" || rc=$?
+      if ((rc != 0)); then
+        failed=1
+        printf 'ERROR: build failed for localhost/ao-dev/%s:dev (exit %d):\n' "$img" "$rc" >&2
+        cat "${log_dir}/${img}.log" >&2
+      else
+        log "Built localhost/ao-dev/${img}:dev"
+      fi
+    done
+    rm -rf "$log_dir"
+    if ((failed != 0)); then
+      return 1
+    fi
+    for img in "${imgs[@]}"; do
+      load_image "$img"
+    done
+  else
+    for img in "${imgs[@]}"; do
+      build_image "$img"
+      load_image "$img"
+    done
+  fi
 }
 
 find_system_ca_bundle() {
@@ -364,7 +1259,7 @@ ensure_ao_secrets() {
     existing_org_db_url="$(read_secret_key ao-dev ao-dev-secrets org-context-database-url 2>/dev/null || true)"
     if [[ "$existing_db_url" == postgres://ao:* || "$existing_db_url" == postgresql://ao:* \
       || "$existing_org_db_url" == postgres://ao:* || "$existing_org_db_url" == postgresql://ao:* ]]; then
-      die "existing ao-dev-secrets still uses superuser 'ao' DB URLs; run 'make dev-down && make dev-up' to recreate with least-privilege NOBYPASSRLS roles (ao_app / orgctx_app)"
+      die "existing ao-dev-secrets still uses superuser 'ao' DB URLs; run 'make dev-destroy && make dev-up' to recreate with least-privilege NOBYPASSRLS roles (ao_app / orgctx_app)"
     fi
 
     local patch_args=()
@@ -387,6 +1282,11 @@ ensure_ao_secrets() {
       local org_pw_b64
       org_pw_b64="$(openssl rand -hex 24 | tr -d '\n' | base64 -w0)"
       patch_args+=("\"orgctx-app-password\":\"${org_pw_b64}\"")
+    fi
+    if ! kube -n ao-dev get secret ao-dev-secrets -o jsonpath='{.data.dex-app-password}' 2>/dev/null | grep -q .; then
+      local dex_pw_b64
+      dex_pw_b64="$(openssl rand -hex 24 | tr -d '\n' | base64 -w0)"
+      patch_args+=("\"dex-app-password\":\"${dex_pw_b64}\"")
     fi
     if ! kube -n ao-dev get secret ao-dev-secrets -o jsonpath='{.data.worker-token}' 2>/dev/null | grep -q .; then
       local wtok_b64
@@ -411,10 +1311,11 @@ ensure_ao_secrets() {
 
   log "Generating disposable dev secrets (ao-dev-secrets)"
 
-  local pg_pass ao_app_pass orgctx_app_pass control_tok worker_tok worker_op_tok session_sec nono_pass intake_tok openbao_tok github_app_pem
+  local pg_pass ao_app_pass orgctx_app_pass dex_app_pass control_tok worker_tok worker_op_tok session_sec nono_pass intake_tok openbao_tok github_app_pem
   pg_pass="$(openssl rand -hex 24)"
   ao_app_pass="$(openssl rand -hex 24)"
   orgctx_app_pass="$(openssl rand -hex 24)"
+  dex_app_pass="$(openssl rand -hex 24)"
   control_tok="$(openssl rand -hex 32)"
   worker_tok="$(openssl rand -hex 32)"
   worker_op_tok="$(openssl rand -hex 32)"
@@ -428,6 +1329,7 @@ ensure_ao_secrets() {
     --from-literal=postgres-password="$pg_pass" \
     --from-literal=ao-app-password="$ao_app_pass" \
     --from-literal=orgctx-app-password="$orgctx_app_pass" \
+    --from-literal=dex-app-password="$dex_app_pass" \
     --from-literal=database-url="postgres://ao_app:${ao_app_pass}@postgres.ao-dev.svc:5432/ao_control?sslmode=disable" \
     --from-literal=org-context-database-url="postgresql://orgctx_app:${orgctx_app_pass}@postgres.ao-dev.svc:5432/org_context?sslmode=disable" \
     --from-literal=control-token="$control_tok" \
@@ -457,7 +1359,7 @@ ensure_hatchet_keysets() {
     return 0
   fi
 
-  log "Step 1/3 Hatchet bootstrap: generating Tink keysets via hatchet-admin"
+  log "[1/5] Hatchet bootstrap: generating Tink keysets"
   local keys_dir
   keys_dir="$(mktemp -d)"
   chmod 700 "$keys_dir"
@@ -526,7 +1428,7 @@ ensure_hatchet_seed_and_token() {
     return 0
   fi
 
-  log "Step 2/3 & 3/3 Hatchet bootstrap: migrating DB, seeding tenant, and minting API token"
+  log "[3/5] Hatchet bootstrap: running database migrations"
   kube -n ao-dev apply -f "$MANIFESTS_DIR/hatchet.yaml" >/dev/null
   kube -n ao-dev delete job hatchet-bootstrap --ignore-not-found >/dev/null
 
@@ -619,8 +1521,26 @@ spec:
           emptyDir: {}
 EOF
 
+  local mig_try mig_done=0
+  for ((mig_try = 1; mig_try <= 90; mig_try++)); do
+    if kube -n ao-dev get pods -l job-name=hatchet-bootstrap \
+      -o jsonpath='{.items[0].status.initContainerStatuses[0].state.terminated.exitCode}' 2>/dev/null | grep -qx '0'; then
+      mig_done=1
+      break
+    fi
+    if kube -n ao-dev get job hatchet-bootstrap -o jsonpath='{.status.succeeded}' 2>/dev/null | grep -qx '1'; then
+      mig_done=1
+      break
+    fi
+    sleep 1
+  done
+  if ((mig_done == 1)); then
+    log "[4/5] Hatchet bootstrap: seeding Hatchet tenant"
+  fi
+
   kube -n ao-dev wait --for=condition=complete job/hatchet-bootstrap --timeout="$WAIT_TIMEOUT" >/dev/null
 
+  log "[5/5] Hatchet bootstrap: minting and storing API token"
   local jwt worker_tok worker_op_tok
   jwt="$(kube -n ao-dev logs job/hatchet-bootstrap -c bootstrap | grep -E '^eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$' | tail -n 1 | tr -d ' \t\r\n')"
   if [[ -z "$jwt" ]]; then
@@ -648,16 +1568,338 @@ EOF
   kube -n ao-dev delete job hatchet-bootstrap --ignore-not-found >/dev/null
 }
 
-seed_multi_tenant_dev_state() {
-  log "Seeding Tenant A & Tenant B records, catalog repos, Dex memberships, and least-privilege steward token"
-  kube -n ao-dev rollout status deployment/ao-control --timeout="$WAIT_TIMEOUT"
+apply_dex_dev_user() {
+  local include_e2e="${1:-0}"
+  local user_file
+  user_file="$(dev_user_state_file)"
+  if [[ ! -f "$user_file" && "$include_e2e" != "1" ]]; then
+    return 0
+  fi
 
+  local tmp_dex
+  tmp_dex="$(mktemp)"
+  chmod 600 "$tmp_dex"
+  trap 'rm -rf "$tmp_dex"' RETURN
+
+  USER_FILE="$user_file" INCLUDE_E2E="$include_e2e" python3 - <<'PY' > "$tmp_dex"
+import json, os, pathlib
+
+user_file = pathlib.Path(os.environ["USER_FILE"])
+include_e2e = os.environ.get("INCLUDE_E2E", "0") == "1"
+
+users = []
+if user_file.exists():
+    doc = json.loads(user_file.read_text(encoding="utf-8"))
+    if doc.get("email") and doc.get("hash") and doc.get("user_id"):
+        users.append({
+            "email": doc["email"],
+            "hash": doc["hash"],
+            "username": doc.get("username") or doc["email"].split("@")[0],
+            "userID": doc["user_id"],
+            "groups": ["ao-operators", "ao-planners", "ao-approvers"],
+        })
+
+if include_e2e or not users:
+    dev_hash = "$2a$10$aAf2bxLyBXKbdg1d/sgmGOapJkh4GCYrQWk4fdxu.63tnVQ7uE/RK"
+    users.extend([
+        {"email": "approver@example.local", "hash": dev_hash, "username": "approver", "userID": "00000000-0000-0000-0000-000000000001", "groups": ["ao-operators", "ao-planners", "ao-approvers"]},
+        {"email": "planner@example.local", "hash": dev_hash, "username": "planner", "userID": "00000000-0000-0000-0000-000000000002", "groups": ["ao-operators", "ao-planners"]},
+        {"email": "operator@example.local", "hash": dev_hash, "username": "operator", "userID": "00000000-0000-0000-0000-000000000003", "groups": ["ao-operators"]},
+        {"email": "approver-b@example.local", "hash": dev_hash, "username": "approver-b", "userID": "00000000-0000-0000-0000-000000000011", "groups": ["ao-operators", "ao-planners", "ao-approvers"]},
+        {"email": "operator-b@example.local", "hash": dev_hash, "username": "operator-b", "userID": "00000000-0000-0000-0000-000000000013", "groups": ["ao-operators"]},
+    ])
+
+def yaml_quote(s: str) -> str:
+    return json.dumps(s)
+
+lines = [
+    "issuer: http://dex.localhost:5556/dex",
+    "storage:",
+    "  type: postgres",
+    "  config:",
+    "    host: postgres.ao-dev.svc",
+    "    port: 5432",
+    "    database: dex",
+    "    user: dex_app",
+    "    password: $DEX_POSTGRES_PASSWORD",
+    "    ssl:",
+    "      mode: disable",
+    "expiry:",
+    '  signingKeys: "720h"',
+    '  idTokens: "168h"',
+    "  refreshTokens:",
+    '    reuseInterval: "3s"',
+    '    validIfNotUsedFor: "720h"',
+    '    absoluteLifetime: "2160h"',
+    "web:",
+    "  http: 0.0.0.0:5556",
+    "telemetry:",
+    "  http: 0.0.0.0:5558",
+    "oauth2:",
+    "  skipApprovalScreen: true",
+    "enablePasswordDB: true",
+    "staticClients:",
+    "  - id: ao-workbench",
+    '    name: "AO Workbench"',
+    "    secret: ao-workbench-dev-secret",
+    "    redirectURIs:",
+    "      - http://ao.localhost:8793/api/auth/callback",
+    "  - id: ao-cli",
+    '    name: "AO CLI"',
+    "    public: true",
+    "staticPasswords:",
+]
+for u in users:
+    lines.append(f"  - email: {yaml_quote(u['email'])}")
+    lines.append(f"    hash: {yaml_quote(u['hash'])}")
+    lines.append(f"    username: {yaml_quote(u['username'])}")
+    lines.append(f"    userID: {yaml_quote(u['userID'])}")
+    lines.append("    groups:")
+    for g in u["groups"]:
+        lines.append(f"      - {g}")
+print("\n".join(lines))
+PY
+
+  local prev_dex_hash="${2:-}"
+  if [[ -z "$prev_dex_hash" ]]; then
+    prev_dex_hash="$(kube -n ao-dev get configmap dex-config -o jsonpath='{.data.config\.yaml}' 2>/dev/null | sha256sum | awk '{print $1}' || true)"
+  fi
+  local cur_dex_hash new_dex_hash dex_ready
+  cur_dex_hash="$(kube -n ao-dev get configmap dex-config -o jsonpath='{.data.config\.yaml}' 2>/dev/null | sha256sum | awk '{print $1}' || true)"
+  new_dex_hash="$(sha256sum "$tmp_dex" | awk '{print $1}')"
+  dex_ready="$(kube -n ao-dev get deployment dex -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)"
+
+  if [[ "$cur_dex_hash" != "$new_dex_hash" ]]; then
+    log "Ensuring PostgreSQL database 'dex' exists for persistent OIDC signing keys"
+    kube -n ao-dev exec deploy/postgres -- \
+      psql -U ao -d postgres -v ON_ERROR_STOP=1 -tAc "SELECT 1 FROM pg_database WHERE datname = 'dex'" | grep -q 1 \
+      || kube -n ao-dev exec deploy/postgres -- psql -U ao -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE dex;" >/dev/null
+    log "Configuring Dex OIDC identity provider"
+    kube -n ao-dev create configmap dex-config \
+      --from-file=config.yaml="$tmp_dex" \
+      --dry-run=client -o yaml | kube apply --server-side --force-conflicts -f - >/dev/null
+  fi
+  rm -f "$tmp_dex"
+  trap - RETURN
+
+  if [[ "$prev_dex_hash" == "$new_dex_hash" && -n "$dex_ready" && "$dex_ready" != "0" ]]; then
+    log "Dex OIDC config unchanged; skipping restart"
+    return 0
+  fi
+
+  kube -n ao-dev rollout restart deployment/dex >/dev/null
+  wait_rollout ao-dev deployment/dex
+}
+
+seed_dev_org_state() {
+  local org_tid org_name user_file
+  org_tid="$(configured_ao_tenant)"
+  if [[ -z "$org_tid" ]]; then
+    if is_interactive; then
+      org_tid="$(default_org_name)"
+    else
+      org_tid="tenant-a"
+    fi
+  fi
+  org_name="${_WIZARD_ORG_NAME:-$(read_dev_user_field org_name)}"
+  org_name="${org_name:-$org_tid}"
+  user_file="$(dev_user_state_file)"
+
+  log "Seeding organization '${org_tid}' (user membership and worker token)"
+  wait_rollout ao-dev deployment/ao-control
+
+  # If PostgreSQL was wiped while ao-control remained running, restart ao-control
+  # so its embedded SQL migrations create the schema before seeding.
+  local has_tenants
+  has_tenants="$(kube -n ao-dev exec deploy/postgres -- psql -tAc "SELECT to_regclass('public.tenants');" -U ao_app -d ao_control 2>/dev/null | tr -d '[:space:]' || true)"
+  if [[ "$has_tenants" != "tenants" && "$has_tenants" != "public.tenants" ]]; then
+    log "Schema not initialized in ao_control database; restarting ao-control to run migrations"
+    kube -n ao-dev rollout restart deployment/ao-control >/dev/null
+    wait_rollout ao-dev deployment/ao-control
+  fi
+
+  local seed_sql
+  seed_sql="$(ORG_TID="$org_tid" ORG_NAME="$org_name" USER_FILE="$user_file" ENV_LOCAL_PATH="$ENV_LOCAL" python3 - <<'PY'
+import base64, json, os, pathlib, re
+
+def dex_sub(user_id: str, conn_id: str = "local") -> str:
+    # Dex IDTokenSubject protobuf: field 1 = user_id (string), field 2 = conn_id (string)
+    u = user_id.encode("utf-8")
+    c = conn_id.encode("utf-8")
+    wire = bytes([0x0a, len(u)]) + u + bytes([0x12, len(c)]) + c
+    return base64.b64encode(wire).decode("ascii")
+
+tid = os.environ.get("ORG_TID", "").strip().lower()
+if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,62}", tid):
+    tid = "local"
+name = (os.environ.get("ORG_NAME", "").strip() or tid).replace("'", "''")
+issuer = "http://dex.localhost:5556/dex"
+
+memberships = []
+ufile = pathlib.Path(os.environ.get("USER_FILE", ""))
+if ufile.exists():
+    doc = json.loads(ufile.read_text(encoding="utf-8"))
+    if doc.get("user_id"):
+        memberships.append((doc["user_id"], '["operator","planner","approver"]'))
+
+if not memberships:
+    # Non-interactive / CI fallback personas
+    memberships = [
+        ("00000000-0000-0000-0000-000000000001", '["operator","planner","approver"]'),
+        ("00000000-0000-0000-0000-000000000002", '["operator","planner"]'),
+        ("00000000-0000-0000-0000-000000000003", '["operator"]'),
+    ]
+
+print(f"""
+INSERT INTO tenants (id, slug, name, status, created_at)
+VALUES ('{tid}', '{tid}', '{name}', 'active', EXTRACT(EPOCH FROM NOW()))
+ON CONFLICT (id) DO UPDATE SET status = 'active', name = EXCLUDED.name;
+""")
+for uid, roles_json in memberships:
+    sub = dex_sub(uid)
+    print(f"""
+INSERT INTO tenant_memberships (issuer, subject, tenant_id, roles_json, created_at, updated_at)
+VALUES ('{issuer}', '{sub}', '{tid}', '{roles_json}'::jsonb, EXTRACT(EPOCH FROM NOW()), EXTRACT(EPOCH FROM NOW()))
+ON CONFLICT (issuer, subject, tenant_id) DO UPDATE
+  SET roles_json = EXCLUDED.roles_json, updated_at = EXTRACT(EPOCH FROM NOW());
+""")
+
+has_deepinfra = False
+env_local = pathlib.Path(os.environ.get("ENV_LOCAL_PATH", ""))
+if env_local.is_file():
+    for raw_line in env_local.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        if line.startswith("DEEPINFRA_API_KEY="):
+            val = line.split("=", 1)[1].strip().strip("'\"")
+            if val:
+                has_deepinfra = True
+                break
+
+if has_deepinfra:
+    di_model = (os.environ.get("DEEPINFRA_MODEL", "").strip() or "deepseek-ai/DeepSeek-V4.1-Flash-1214").replace("'", "''")
+    di_url = (os.environ.get("DEEPINFRA_BASE_URL", "").strip() or "https://api.deepinfra.com/v1/openai").rstrip("/").replace("'", "''")
+    di_meta = json.dumps({"protocol": "openai-chat", "scope": "org", "category": "api", "base_url": di_url}).replace("'", "''")
+    print(f"""
+BEGIN;
+SET LOCAL app.tenant_id = '{tid}';
+INSERT INTO provider_routes (tenant_id, id, alias, provider, model, billing_mode, priority, enabled, fallback_alias, metadata_json, created_at, updated_at)
+VALUES ('{tid}', 'route-deepinfra-default', 'build', 'deepinfra', '{di_model}', 'api', 10, 1, '', '{di_meta}'::jsonb, EXTRACT(EPOCH FROM NOW()), EXTRACT(EPOCH FROM NOW()))
+ON CONFLICT (tenant_id, alias, provider, model) DO UPDATE
+  SET enabled = 1, priority = EXCLUDED.priority, metadata_json = EXCLUDED.metadata_json, updated_at = EXTRACT(EPOCH FROM NOW());
+""")
+    for uid, _ in memberships:
+        sub = dex_sub(uid)
+        principal = f"user:{sub}"
+        print(f"""
+INSERT INTO user_provider_connections (tenant_id, principal, provider, account, status, opt_in_autonomous, scopes_json, connected_at, revoked_at, updated_at, metadata_json)
+VALUES ('{tid}', '{principal}', 'deepinfra', 'env:DEEPINFRA_API_KEY', 'connected', 0, '["org"]'::jsonb, EXTRACT(EPOCH FROM NOW()), NULL, EXTRACT(EPOCH FROM NOW()), '{{"source":"nono-env"}}'::jsonb)
+ON CONFLICT (tenant_id, principal, provider) DO UPDATE
+  SET status = 'connected', revoked_at = NULL, updated_at = EXTRACT(EPOCH FROM NOW());
+""")
+    print("COMMIT;")
+PY
+)"
+  printf '%s\n' "$seed_sql" | kube -n ao-dev exec -i deploy/postgres -- psql -v ON_ERROR_STOP=1 -U ao_app -d ao_control >/dev/null
+
+  # Wait for the kind NodePort path (127.0.0.1:8793 -> svc/ao-control) to finish
+  # programming endpoints; kube-proxy/Docker port-forwarding can briefly reset
+  # connections (curl exit 56) immediately after pod rollout completes.
+  require_cmd curl
+  local ready_ok=0 _try
+  for _try in $(seq 1 30); do
+    if curl -fsS --max-time 2 http://127.0.0.1:8793/readyz >/dev/null 2>&1; then
+      ready_ok=1
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$ready_ok" != "1" ]]; then
+    die "ao-control NodePort http://127.0.0.1:8793/readyz did not become ready within 30s"
+  fi
+
+  # Reuse the existing tenant-scoped steward token when it is still active for
+  # this org with >=4h TTL remaining, avoiding unnecessary worker-daemon restarts.
+  local existing_steward_tok control_tok introspect_resp worker_ready
+  existing_steward_tok="$(read_secret_key agent-sandboxes hatchet-client-secret steward-token 2>/dev/null || true)"
+  control_tok="$(read_secret_key ao-dev ao-dev-secrets control-token 2>/dev/null || true)"
+  worker_ready="$(kube -n agent-sandboxes get deployment worker-daemon -o jsonpath='{.status.readyReplicas}' 2>/dev/null || true)"
+  if [[ -n "$existing_steward_tok" && -n "$control_tok" && -n "$worker_ready" && "$worker_ready" != "0" ]]; then
+    local introspect_body
+    introspect_body="$(TOK="$existing_steward_tok" python3 -c 'import json, os; print(json.dumps({"token": os.environ["TOK"]}))')"
+    if introspect_resp="$(curl -fsS --max-time 3 \
+      -X POST http://127.0.0.1:8793/api/v1/tokens/introspect \
+      -H "Authorization: Bearer ${control_tok}" \
+      -H "Content-Type: application/json" \
+      -d "$introspect_body" 2>/dev/null)"; then
+      if INTROSPECT_RESP="$introspect_resp" ORG_TID="$org_tid" python3 - <<'PY'
+import datetime, json, os, sys
+doc = json.loads(os.environ["INTROSPECT_RESP"])
+if doc.get("tenant_id") != os.environ["ORG_TID"] or doc.get("job") != "kind-steward":
+    sys.exit(1)
+exp_raw = (doc.get("expires_at") or "").strip()
+if not exp_raw:
+    sys.exit(1)
+exp = datetime.datetime.fromisoformat(exp_raw.replace("Z", "+00:00"))
+now = datetime.datetime.now(datetime.timezone.utc)
+if (exp - now).total_seconds() < 4 * 3600:
+    sys.exit(1)
+PY
+      then
+        log "Reusing valid steward token for '${org_tid}' (worker-daemon unchanged)"
+        return 0
+      fi
+    fi
+  fi
+
+  # Mint a tenant-scoped steward token via ao-control using the dedicated worker-token
+  # so worker-daemon can access /mcp/ro/{cluster-ro,factory-state} without holding
+  # master control-token.
+  local worker_tok minted_resp="" steward_tok mint_ok=0
+  worker_tok="$(read_secret_key ao-dev ao-dev-secrets worker-token)"
+  for _try in $(seq 1 10); do
+    if minted_resp="$(curl -fsS --max-time 5 \
+      -X POST http://127.0.0.1:8793/api/v1/tokens/mint \
+      -H "Authorization: Bearer ${worker_tok}" \
+      -H "Content-Type: application/json" \
+      -d "{\"tenant_id\":\"${org_tid}\",\"job\":\"kind-steward\",\"attempt\":1,\"flow\":\"mcp\",\"allowed_mcp\":[\"cluster-ro\",\"factory-state\"],\"ttl_seconds\":86400}")"; then
+      mint_ok=1
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$mint_ok" != "1" ]]; then
+    die "failed to mint tenant-scoped steward token via http://127.0.0.1:8793/api/v1/tokens/mint"
+  fi
+  steward_tok="$(MINT_RESP="$minted_resp" python3 - <<'PY'
+import json, os
+raw = os.environ.get("MINT_RESP", "").strip()
+if not raw:
+    raise SystemExit(1)
+doc = json.loads(raw)
+tok = doc.get("token", "").strip()
+if not tok:
+    raise SystemExit(1)
+print(tok)
+PY
+)" || die "ao-control /api/v1/tokens/mint returned an invalid or empty steward token payload"
+
+  local st_b64
+  st_b64="$(printf '%s' "$steward_tok" | base64 -w0)"
+  kube -n agent-sandboxes patch secret hatchet-client-secret --type=merge \
+    -p "{\"data\":{\"steward-token\":\"${st_b64}\"}}" >/dev/null
+  kube -n agent-sandboxes rollout restart deployment/worker-daemon >/dev/null
+}
+
+seed_e2e_tenants() {
+  apply_dex_dev_user 1
+  log "Seeding two-tenant E2E fixtures (tenant-a, tenant-b, demo repos)"
   local seed_sql
   seed_sql="$(python3 - <<'PY'
 import base64
 
 def dex_sub(user_id: str, conn_id: str = "local") -> str:
-    # Dex IDTokenSubject protobuf: field 1 = user_id (string), field 2 = conn_id (string)
     u = user_id.encode("utf-8")
     c = conn_id.encode("utf-8")
     wire = bytes([0x0a, len(u)]) + u + bytes([0x12, len(c)]) + c
@@ -688,9 +1930,6 @@ ON CONFLICT (issuer, subject, tenant_id) DO UPDATE
   SET roles_json = EXCLUDED.roles_json, updated_at = EXTRACT(EPOCH FROM NOW());
 """)
 
-# Seed default tenant-a catalog project & demo repositories so multi-tenant
-# ForgeSyncService (UseTenantCatalog=true) reconciles PR deliveries automatically.
-# Executed inside a transaction with app.tenant_id set for NOBYPASSRLS FORCE RLS.
 print("""
 BEGIN;
 SET LOCAL app.tenant_id = 'tenant-a';
@@ -707,69 +1946,16 @@ COMMIT;
 PY
 )"
   printf '%s\n' "$seed_sql" | kube -n ao-dev exec -i deploy/postgres -- psql -v ON_ERROR_STOP=1 -U ao_app -d ao_control >/dev/null
-
-  # Wait for the kind NodePort path (127.0.0.1:8793 -> svc/ao-control) to finish
-  # programming endpoints; kube-proxy/Docker port-forwarding can briefly reset
-  # connections (curl exit 56) immediately after pod rollout completes.
-  require_cmd curl
-  local ready_ok=0 _try
-  for _try in $(seq 1 30); do
-    if curl -fsS --max-time 2 http://127.0.0.1:8793/readyz >/dev/null 2>&1; then
-      ready_ok=1
-      break
-    fi
-    sleep 1
-  done
-  if [[ "$ready_ok" != "1" ]]; then
-    die "ao-control NodePort http://127.0.0.1:8793/readyz did not become ready within 30s"
-  fi
-
-  # Mint a tenant-scoped steward token via ao-control using the dedicated worker-token
-  # so worker-daemon can access /mcp/ro/{cluster-ro,factory-state} in multi-tenant mode
-  # without holding master control-token. Retry transient transport errors in bash
-  # (portable across curl versions) and fail fast if minting still fails.
-  local worker_tok minted_resp="" steward_tok mint_ok=0
-  worker_tok="$(read_secret_key ao-dev ao-dev-secrets worker-token)"
-  for _try in $(seq 1 10); do
-    if minted_resp="$(curl -fsS --max-time 5 \
-      -X POST http://127.0.0.1:8793/api/v1/tokens/mint \
-      -H "Authorization: Bearer ${worker_tok}" \
-      -H "Content-Type: application/json" \
-      -d '{"tenant_id":"tenant-a","job":"kind-steward","attempt":1,"flow":"mcp","allowed_mcp":["cluster-ro","factory-state"],"ttl_seconds":86400}')"; then
-      mint_ok=1
-      break
-    fi
-    sleep 1
-  done
-  if [[ "$mint_ok" != "1" ]]; then
-    die "failed to mint tenant-scoped steward token via http://127.0.0.1:8793/api/v1/tokens/mint"
-  fi
-  steward_tok="$(MINT_RESP="$minted_resp" python3 - <<'PY'
-import json, os
-raw = os.environ.get("MINT_RESP", "").strip()
-if not raw:
-    raise SystemExit(1)
-doc = json.loads(raw)
-tok = doc.get("token", "").strip()
-if not tok:
-    raise SystemExit(1)
-print(tok)
-PY
-)" || die "ao-control /api/v1/tokens/mint returned an invalid or empty steward token payload"
-
-  local st_b64
-  st_b64="$(printf '%s' "$steward_tok" | base64 -w0)"
-  kube -n agent-sandboxes patch secret hatchet-client-secret --type=merge \
-    -p "{\"data\":{\"steward-token\":\"${st_b64}\"}}" >/dev/null
-  kube -n agent-sandboxes rollout restart deployment/worker-daemon >/dev/null
 }
 
 apply_env_local_overrides() {
-  if [[ ! -f "$ENV_LOCAL" ]]; then
+  local prev_nono_hash="${1:-}"
+  local prev_egress_hash="${2:-}"
+  if [[ ! -f "$ENV_LOCAL" && -z "${DEEPINFRA_API_KEY:-}" ]]; then
     return 0
   fi
 
-  log "Applying optional local provider overrides from deploy/kind/.env.local (values redacted)"
+  log "Applying local provider overrides (env / deploy/kind/.env.local; values redacted)"
   local workdir
   workdir="$(mktemp -d)"
   chmod 700 "$workdir"
@@ -781,20 +1967,24 @@ import json, os, pathlib, urllib.parse
 env_path = pathlib.Path(os.environ["ENV_LOCAL_PATH"])
 out_dir = pathlib.Path(os.environ["OUT_DIR"])
 vals = {}
-for raw_line in env_path.read_text(encoding="utf-8").splitlines():
-    line = raw_line.strip()
-    if not line or line.startswith("#"):
-        continue
-    if line.startswith("export "):
-        line = line[len("export "):].strip()
-    if "=" not in line:
-        continue
-    k, v = line.split("=", 1)
-    k = k.strip()
-    v = v.strip()
-    if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
-        v = v[1:-1]
-    vals[k] = v
+if env_path.is_file():
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k = k.strip()
+        v = v.strip()
+        if len(v) >= 2 and v[0] == v[-1] and v[0] in ("'", '"'):
+            v = v[1:-1]
+        vals[k] = v
+
+# Only opt-in provider keys placed explicitly in deploy/kind/.env.local are
+# wired automatically (never silently scrape ambient shell environment variables).
 
 allow_domains = [
     "fake-llm.ao-dev.svc",
@@ -831,6 +2021,27 @@ def add_domain(url_str: str) -> str:
         allow_domains.append(parsed.hostname)
     origin = f"{parsed.scheme}://{parsed.netloc}"
     return origin
+
+if vals.get("DEEPINFRA_API_KEY"):
+    base_url = vals.get("DEEPINFRA_BASE_URL", "https://api.deepinfra.com/v1/openai").rstrip("/")
+    origin = add_domain(base_url)
+    credentials.append("deepinfra")
+    custom_creds["deepinfra"] = {
+        "upstream": origin,
+        "credential_key": "env://CP_EGRESS_DEEPINFRA",
+        "inject_header": "Authorization",
+        "credential_format": "Bearer {}",
+    }
+    backends["deepinfra"] = {
+        "base_url": base_url,
+        "protocol": "openai-chat",
+        "transport": "nono",
+        "billing_mode": "api",
+        "timeout": "90s",
+    }
+    secret_env["CP_EGRESS_DEEPINFRA"] = vals["DEEPINFRA_API_KEY"]
+    chat_backend = "deepinfra"
+    chat_model = vals.get("DEEPINFRA_MODEL", "deepseek-ai/DeepSeek-V4.1-Flash-1214")
 
 if vals.get("AO_DEV_OPENAI_API_KEY"):
     base_url = vals.get("AO_DEV_OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
@@ -935,15 +2146,35 @@ else:
 PY
 
   if [[ ! -f "$workdir/noop" ]]; then
+    if [[ -z "$prev_nono_hash" ]]; then
+      prev_nono_hash="$(kube -n ao-dev get configmap nono-config -o jsonpath='{.data.egress-profile\.json}' 2>/dev/null | sha256sum | awk '{print $1}' || true)"
+    fi
+    if [[ -z "$prev_egress_hash" ]]; then
+      prev_egress_hash="$(kube -n ao-dev get configmap ao-egress-config -o jsonpath='{.data.gateway-config\.json}' 2>/dev/null | sha256sum | awk '{print $1}' || true)"
+    fi
+    local new_nono_hash new_egress_hash had_provider_env=0
+    new_nono_hash="$(sha256sum "$workdir/egress-profile.json" | awk '{print $1}')"
+    new_egress_hash="$(sha256sum "$workdir/gateway-config.json" | awk '{print $1}')"
+    if kube -n ao-dev get secret nono-provider-env >/dev/null 2>&1; then
+      had_provider_env=1
+    fi
+
     kube -n ao-dev create secret generic nono-provider-env \
       --from-env-file="$workdir/provider.env" \
-      --dry-run=client -o yaml | kube apply -f - >/dev/null
+      --dry-run=client -o yaml | kube apply --server-side --force-conflicts -f - >/dev/null
     kube -n ao-dev create configmap nono-config \
       --from-file=egress-profile.json="$workdir/egress-profile.json" \
-      --dry-run=client -o yaml | kube apply -f - >/dev/null
+      --dry-run=client -o yaml | kube apply --server-side --force-conflicts -f - >/dev/null
     kube -n ao-dev create configmap ao-egress-config \
       --from-file=gateway-config.json="$workdir/gateway-config.json" \
-      --dry-run=client -o yaml | kube apply -f - >/dev/null
+      --dry-run=client -o yaml | kube apply --server-side --force-conflicts -f - >/dev/null
+
+    if [[ "$prev_nono_hash" != "$new_nono_hash" || "$had_provider_env" == "0" ]]; then
+      kube -n ao-dev rollout restart deployment/nono >/dev/null
+    fi
+    if [[ "$prev_egress_hash" != "$new_egress_hash" ]]; then
+      kube -n ao-dev rollout restart deployment/ao-egress >/dev/null
+    fi
   fi
 
   rm -rf "$workdir"
@@ -952,23 +2183,23 @@ PY
 
 wait_for_stack() {
   log "Waiting for split-role AO stack to become Ready (timeout: $WAIT_TIMEOUT)"
-  kube -n agent-sandbox-system rollout status deployment/agent-sandbox-controller --timeout="$WAIT_TIMEOUT"
-  kube -n ao-dev rollout status deployment/postgres --timeout="$WAIT_TIMEOUT"
-  kube -n ao-dev rollout status deployment/openbao --timeout="$WAIT_TIMEOUT"
-  kube -n ao-dev rollout status deployment/dex --timeout="$WAIT_TIMEOUT"
-  kube -n ao-dev rollout status statefulset/hatchet-engine --timeout="$WAIT_TIMEOUT"
-  kube -n ao-dev rollout status deployment/hatchet-api --timeout="$WAIT_TIMEOUT"
+  wait_rollout agent-sandbox-system deployment/agent-sandbox-controller
+  wait_rollout ao-dev deployment/postgres
+  wait_rollout ao-dev deployment/openbao
+  wait_rollout ao-dev deployment/dex
+  wait_rollout ao-dev statefulset/hatchet-engine
+  wait_rollout ao-dev deployment/hatchet-api
   if [[ "$HATCHET_UI_REPLICAS" != "0" ]]; then
-    kube -n ao-dev rollout status deployment/hatchet-frontend --timeout="$WAIT_TIMEOUT"
+    wait_rollout ao-dev deployment/hatchet-frontend
   fi
-  kube -n ao-dev rollout status deployment/fake-llm --timeout="$WAIT_TIMEOUT"
-  kube -n ao-dev rollout status deployment/fake-git --timeout="$WAIT_TIMEOUT"
-  kube -n ao-dev rollout status deployment/nono --timeout="$WAIT_TIMEOUT"
-  kube -n ao-dev rollout status deployment/ao-control --timeout="$WAIT_TIMEOUT"
-  kube -n ao-dev rollout status deployment/ao-egress --timeout="$WAIT_TIMEOUT"
-  kube -n ao-dev rollout status deployment/ao-acp --timeout="$WAIT_TIMEOUT"
-  kube -n ao-dev rollout status deployment/org-context --timeout="$WAIT_TIMEOUT"
-  kube -n agent-sandboxes rollout status deployment/worker-daemon --timeout="$WAIT_TIMEOUT"
+  wait_rollout ao-dev deployment/fake-llm
+  wait_rollout ao-dev deployment/fake-git
+  wait_rollout ao-dev deployment/nono
+  wait_rollout ao-dev deployment/ao-control
+  wait_rollout ao-dev deployment/ao-egress
+  wait_rollout ao-dev deployment/ao-acp
+  wait_rollout ao-dev deployment/org-context
+  wait_rollout agent-sandboxes deployment/worker-daemon
 }
 
 cmd_up() {
@@ -978,6 +2209,8 @@ cmd_up() {
   require_cmd python3
   require_cmd go
   detect_engine
+
+  wizard_configure_cli_and_providers 0
 
   ensure_cluster
   patch_coredns
@@ -992,27 +2225,108 @@ cmd_up() {
   ensure_ao_secrets
   ensure_hatchet_keysets
 
-  log "Starting Postgres before Hatchet bootstrap"
-  kube apply -f "$MANIFESTS_DIR/postgres.yaml" >/dev/null
-  kube -n ao-dev rollout status deployment/postgres --timeout="$WAIT_TIMEOUT"
+  if ! hatchet_secrets_ready; then
+    log "[2/5] Hatchet bootstrap: starting PostgreSQL"
+    kube apply -f "$MANIFESTS_DIR/postgres.yaml" >/dev/null
+    wait_rollout ao-dev deployment/postgres
+  fi
 
   ensure_hatchet_seed_and_token
+
+  local pre_apply_dex_hash="" pre_apply_nono_hash="" pre_apply_egress_hash=""
+  pre_apply_dex_hash="$(kube -n ao-dev get configmap dex-config -o jsonpath='{.data.config\.yaml}' 2>/dev/null | sha256sum | awk '{print $1}' || true)"
+  pre_apply_nono_hash="$(kube -n ao-dev get configmap nono-config -o jsonpath='{.data.egress-profile\.json}' 2>/dev/null | sha256sum | awk '{print $1}' || true)"
+  pre_apply_egress_hash="$(kube -n ao-dev get configmap ao-egress-config -o jsonpath='{.data.gateway-config\.json}' 2>/dev/null | sha256sum | awk '{print $1}' || true)"
 
   log "Applying full split-role Kustomize stack"
   kube apply --server-side -k "$MANIFESTS_DIR" >/dev/null
 
-  apply_env_local_overrides
+  apply_env_local_overrides "$pre_apply_nono_hash" "$pre_apply_egress_hash"
+  apply_dex_dev_user 0 "$pre_apply_dex_hash"
 
   kube -n agent-sandboxes patch sandboxwarmpool ao-sandbox-warm --type=merge \
     -p "{\"spec\":{\"replicas\":${WARM_POOL_REPLICAS}}}" >/dev/null
   kube -n ao-dev scale deployment/hatchet-frontend --replicas="$HATCHET_UI_REPLICAS" >/dev/null
 
-  seed_multi_tenant_dev_state
+  seed_dev_org_state
   wait_for_stack
+  wizard_complete_onboarding 0
   cmd_status
 }
 
+rebootstrap_hatchet_and_dependents() {
+  ensure_hatchet_keysets
+  if ! kube -n ao-dev get secret hatchet-client-secret >/dev/null 2>&1 \
+    || ! kube -n agent-sandboxes get secret hatchet-client-secret >/dev/null 2>&1; then
+    log "[2/5] Hatchet bootstrap: verifying PostgreSQL"
+    wait_rollout ao-dev deployment/postgres
+  fi
+  ensure_hatchet_seed_and_token
+  kube -n ao-dev rollout restart statefulset/hatchet-engine deployment/hatchet-api deployment/ao-control deployment/org-context >/dev/null
+  kube -n agent-sandboxes rollout restart deployment/worker-daemon >/dev/null
+  wait_rollout ao-dev statefulset/hatchet-engine
+  wait_rollout ao-dev deployment/hatchet-api
+  wait_rollout ao-dev deployment/ao-control
+  wait_rollout ao-dev deployment/org-context
+  wait_rollout agent-sandboxes deployment/worker-daemon
+}
+
+hatchet_secrets_ready() {
+  kube -n ao-dev get secret hatchet-secrets >/dev/null 2>&1 \
+    && kube -n ao-dev get secret hatchet-client-secret >/dev/null 2>&1 \
+    && kube -n agent-sandboxes get secret hatchet-client-secret >/dev/null 2>&1
+}
+
+cmd_setup() {
+  if ! is_interactive; then
+    die "'setup' requires an interactive terminal"
+  fi
+  wizard_configure_cli_and_providers 1
+
+  if command -v kubectl >/dev/null 2>&1 && command -v kind >/dev/null 2>&1; then
+    detect_engine
+    if cluster_exists && kube cluster-info >/dev/null 2>&1; then
+      if ! hatchet_secrets_ready; then
+        rebootstrap_hatchet_and_dependents
+      fi
+      apply_env_local_overrides
+      apply_dex_dev_user 0
+      seed_dev_org_state
+      if [[ ! -x "$REPO_ROOT/control-plane/bin/ao" ]]; then
+        build_ao_cli
+      else
+        install_ao_cli
+      fi
+      wizard_complete_onboarding 1
+      return 0
+    fi
+  fi
+  log "Local configuration saved. Run 'make dev-up' to start the stack and complete sign-in."
+}
+
 cmd_down() {
+  require_cmd kind
+  detect_engine
+  if ! cluster_exists; then
+    log "kind cluster '$CLUSTER_NAME' does not exist"
+    return 0
+  fi
+  local running_nodes node
+  local -a to_stop=()
+  running_nodes="$("$CONTAINER_ENGINE" ps --filter "label=io.x-k8s.kind.cluster=${CLUSTER_NAME}" --format '{{.Names}}' 2>/dev/null || true)"
+  while IFS= read -r node; do
+    [[ -n "$node" ]] || continue
+    to_stop+=("$node")
+  done <<< "$running_nodes"
+  if (("${#to_stop[@]}" == 0)); then
+    log "kind cluster '$CLUSTER_NAME' is already stopped (state preserved; run 'make dev-destroy' to delete)"
+    return 0
+  fi
+  log "Stopping kind cluster '$CLUSTER_NAME' node container(s): ${to_stop[*]} (state preserved; run 'make dev-destroy' to delete)"
+  "$CONTAINER_ENGINE" stop "${to_stop[@]}" >/dev/null
+}
+
+cmd_destroy() {
   require_cmd kind
   detect_engine
   if cluster_exists; then
@@ -1038,56 +2352,64 @@ cmd_reload() {
       build_ao_cli
       build_image ao-control
       load_image ao-control
-      kube -n ao-dev rollout restart deployment/ao-control
-      kube -n ao-dev rollout status deployment/ao-control --timeout="$WAIT_TIMEOUT"
+      if ! hatchet_secrets_ready; then
+        rebootstrap_hatchet_and_dependents
+      else
+        kube -n ao-dev rollout restart deployment/ao-control >/dev/null
+        wait_rollout ao-dev deployment/ao-control
+      fi
       ;;
     ao-egress)
       build_image ao-control
       load_image ao-control
-      kube -n ao-dev rollout restart deployment/ao-egress
-      kube -n ao-dev rollout status deployment/ao-egress --timeout="$WAIT_TIMEOUT"
+      kube -n ao-dev rollout restart deployment/ao-egress >/dev/null
+      wait_rollout ao-dev deployment/ao-egress
       ;;
     ao-acp)
       build_image ao-acp
       load_image ao-acp
-      kube -n ao-dev rollout restart deployment/ao-acp
-      kube -n ao-dev rollout status deployment/ao-acp --timeout="$WAIT_TIMEOUT"
+      kube -n ao-dev rollout restart deployment/ao-acp >/dev/null
+      wait_rollout ao-dev deployment/ao-acp
       ;;
     worker-daemon)
       build_image worker-daemon
       load_image worker-daemon
-      kube -n agent-sandboxes rollout restart deployment/worker-daemon
-      kube -n agent-sandboxes rollout status deployment/worker-daemon --timeout="$WAIT_TIMEOUT"
+      if ! hatchet_secrets_ready; then
+        rebootstrap_hatchet_and_dependents
+      else
+        kube -n agent-sandboxes rollout restart deployment/worker-daemon >/dev/null
+        wait_rollout agent-sandboxes deployment/worker-daemon
+      fi
       ;;
     ao-sandbox)
       build_image ao-sandbox
       load_image ao-sandbox
-      kube -n agent-sandboxes delete pods -l app.kubernetes.io/name=ao-sandbox-dev --ignore-not-found
+      kube -n agent-sandboxes delete pods -l app.kubernetes.io/name=ao-sandbox-dev --ignore-not-found >/dev/null
       ;;
     org-context)
       build_image org-context
       load_image org-context
-      kube -n ao-dev rollout restart deployment/org-context
-      kube -n ao-dev rollout status deployment/org-context --timeout="$WAIT_TIMEOUT"
+      kube -n ao-dev rollout restart deployment/org-context >/dev/null
+      wait_rollout ao-dev deployment/org-context
       ;;
     fake-llm)
       build_image fake-llm
       load_image fake-llm
-      kube -n ao-dev rollout restart deployment/fake-llm
-      kube -n ao-dev rollout status deployment/fake-llm --timeout="$WAIT_TIMEOUT"
+      kube -n ao-dev rollout restart deployment/fake-llm >/dev/null
+      wait_rollout ao-dev deployment/fake-llm
       ;;
     fake-git)
       build_image fake-git
       load_image fake-git
-      kube -n ao-dev rollout restart deployment/fake-git
-      kube -n ao-dev rollout status deployment/fake-git --timeout="$WAIT_TIMEOUT"
+      kube -n ao-dev rollout restart deployment/fake-git >/dev/null
+      wait_rollout ao-dev deployment/fake-git
       ;;
     nono|config)
       kube apply --server-side -f "$MANIFESTS_DIR/nono.yaml" -f "$MANIFESTS_DIR/ao-egress.yaml" >/dev/null
       apply_env_local_overrides
-      kube -n ao-dev rollout restart deployment/nono deployment/ao-egress
-      kube -n ao-dev rollout status deployment/nono --timeout="$WAIT_TIMEOUT"
-      kube -n ao-dev rollout status deployment/ao-egress --timeout="$WAIT_TIMEOUT"
+      kube -n ao-dev rollout restart deployment/nono deployment/ao-egress >/dev/null
+      wait_rollout ao-dev deployment/nono
+      wait_rollout ao-dev deployment/ao-egress
       ;;
     *)
       die "unknown component '$comp' (supported: ao-control, ao-egress, ao-acp, worker-daemon, ao-sandbox, org-context, fake-llm, fake-git, nono, config)"
@@ -1095,22 +2417,139 @@ cmd_reload() {
   esac
 }
 
-cmd_reset() {
-  require_cmd kubectl
-  detect_engine
-  cluster_exists || die "kind cluster '$CLUSTER_NAME' is not running"
+prompt_confirm() {
+  local __prompt="$1"
+  local __reply=""
+  printf '%s [y/N]: ' "$__prompt" >&2
+  IFS= read -r __reply || true
+  [[ "$__reply" =~ ^[Yy]([Ee][Ss])?$ ]]
+}
 
-  log "Resetting fake-llm and fake-git fixture state"
-  if command -v curl >/dev/null 2>&1; then
-    curl -fsS -X POST http://127.0.0.1:8090/__admin/reset >/dev/null || warn "fake-llm reset endpoint unavailable"
-    curl -fsS -X POST http://127.0.0.1:8091/__admin/reset >/dev/null || warn "fake-git reset endpoint unavailable"
-  else
-    warn "curl not found on PATH; skipping HTTP fixture reset"
+cmd_reset() {
+  local want_config=0 want_db=0 want_fixtures=0 assume_yes=0 explicit=0
+  while (($# > 0)); do
+    case "$1" in
+      --config)   want_config=1; explicit=1 ;;
+      --db)       want_db=1; explicit=1 ;;
+      --fixtures) want_fixtures=1; explicit=1 ;;
+      --all)      want_config=1; want_db=1; want_fixtures=1; explicit=1 ;;
+      --yes|-y)   assume_yes=1 ;;
+      -h|--help)
+        printf 'Usage: %s reset [--config] [--db] [--fixtures] [--all] [--yes]\n' "$0" >&2
+        return 0
+        ;;
+      *)
+        die "unknown reset option '$1' (supported: --config, --db, --fixtures, --all, --yes)"
+        ;;
+    esac
+    shift
+  done
+
+  local has_cluster=0
+  if command -v kubectl >/dev/null 2>&1 && command -v kind >/dev/null 2>&1; then
+    detect_engine
+    if cluster_exists && kube cluster-info >/dev/null 2>&1; then
+      has_cluster=1
+    fi
   fi
 
-  log "Restarting ao-control to resync seeded specs and deliveries"
-  kube -n ao-dev rollout restart deployment/ao-control
-  kube -n ao-dev rollout status deployment/ao-control --timeout="$WAIT_TIMEOUT"
+  if ((explicit == 0)); then
+    if ! is_interactive && ((assume_yes == 0)); then
+      die "'reset' requires an interactive terminal for confirmations (or pass explicit flags like --fixtures --yes)"
+    fi
+    if ((assume_yes == 1)); then
+      want_config=1
+      want_db=1
+      want_fixtures=1
+    else
+      printf '\n=== Local Dev Reset (destructive actions require confirmation) ===\n' >&2
+      if prompt_confirm "Reset local AO config, credentials, and onboarding state (~/.config/ao, ~/.local/state/ao, deploy/kind/.env.local)?"; then
+        want_config=1
+      fi
+      if ((has_cluster == 1)); then
+        if prompt_confirm "Reset PostgreSQL databases (ao_control, hatchet, org_context) and OpenBao vault in kind?"; then
+          want_db=1
+        fi
+        if prompt_confirm "Reset fake-llm and fake-git fixture state?"; then
+          want_fixtures=1
+        fi
+      else
+        log "kind cluster '$CLUSTER_NAME' is not running; skipping cluster DB/fixture reset prompts"
+      fi
+    fi
+  elif ((assume_yes == 0)); then
+    if ! is_interactive; then
+      die "destructive reset flags require --yes when non-interactive"
+    fi
+    if ((want_config == 1)) && ! prompt_confirm "Confirm: reset local AO config, credentials, and onboarding state?"; then
+      want_config=0
+    fi
+    if ((want_db == 1)) && ! prompt_confirm "Confirm: wipe PostgreSQL databases and OpenBao vault in kind?"; then
+      want_db=0
+    fi
+    if ((want_fixtures == 1)) && ! prompt_confirm "Confirm: reset fake-llm and fake-git fixture state?"; then
+      want_fixtures=0
+    fi
+  fi
+
+  if ((want_config == 0 && want_db == 0 && want_fixtures == 0)); then
+    log "Nothing selected to reset."
+    return 0
+  fi
+
+  if ((want_config == 1)); then
+    local cfg_path cfg_dir marker user_file
+    cfg_path="$(ao_config_path)"
+    cfg_dir="$(dirname "$cfg_path")"
+    marker="$(dev_onboard_marker)"
+    user_file="$(dev_user_state_file)"
+    rm -f "$cfg_path" "${cfg_dir}/credentials.json" "$marker" "$user_file" "$ENV_LOCAL"
+    log "Reset local AO config, credentials, and onboarding state"
+  fi
+
+  if ((want_db == 1)); then
+    if ((has_cluster == 0)); then
+      warn "kind cluster '$CLUSTER_NAME' is not running; cannot reset in-cluster DB"
+    else
+      log "Wiping PostgreSQL databases, OpenBao vault, control-plane bundle storage, and Hatchet bootstrap secrets in kind"
+      kube -n ao-dev delete secret hatchet-secrets hatchet-client-secret --ignore-not-found >/dev/null
+      kube -n agent-sandboxes delete secret hatchet-client-secret --ignore-not-found >/dev/null
+      kube -n ao-dev delete job hatchet-bootstrap --ignore-not-found >/dev/null
+      kube -n ao-dev scale deployment/postgres deployment/openbao deployment/ao-control deployment/dex --replicas=0 >/dev/null 2>&1 || true
+      kube -n ao-dev wait --for=delete pod -l 'app.kubernetes.io/name in (postgres,openbao,ao-control,dex)' --timeout=60s >/dev/null 2>&1 || true
+      kube -n ao-dev delete pvc postgres-data openbao-data ao-control-data --ignore-not-found >/dev/null
+      kube apply --server-side -f "$MANIFESTS_DIR/postgres.yaml" -f "$MANIFESTS_DIR/openbao.yaml" -f "$MANIFESTS_DIR/ao-control.yaml" >/dev/null
+      kube -n ao-dev scale deployment/postgres deployment/openbao deployment/ao-control deployment/dex --replicas=1 >/dev/null 2>&1 || true
+      wait_rollout ao-dev deployment/postgres
+      wait_rollout ao-dev deployment/openbao
+      wait_rollout ao-dev deployment/dex
+      rebootstrap_hatchet_and_dependents
+      log "Database and vault reset complete (kind cluster and loaded images preserved)"
+    fi
+  fi
+
+  if ((want_fixtures == 1)); then
+    if ((has_cluster == 0)); then
+      warn "kind cluster '$CLUSTER_NAME' is not running; cannot reset fixtures"
+    else
+      log "Resetting fake-llm and fake-git fixture state"
+      if command -v curl >/dev/null 2>&1; then
+        curl -fsS -X POST http://127.0.0.1:8090/__admin/reset >/dev/null || warn "fake-llm reset endpoint unavailable"
+        curl -fsS -X POST http://127.0.0.1:8091/__admin/reset >/dev/null || warn "fake-git reset endpoint unavailable"
+      else
+        warn "curl not found on PATH; skipping HTTP fixture reset"
+      fi
+      if ((want_db == 0)); then
+        log "Restarting ao-control to resync seeded specs and deliveries"
+        kube -n ao-dev rollout restart deployment/ao-control >/dev/null
+        wait_rollout ao-dev deployment/ao-control
+      fi
+    fi
+  fi
+
+  if ((want_config == 1 || want_db == 1)); then
+    log "Reset complete. Run 'make dev-setup' (or 'make dev-up') to onboard cleanly."
+  fi
 }
 
 cmd_status() {
@@ -1134,17 +2573,27 @@ cmd_status() {
   printf '  fake-git Repos/PRs : http://fake-git.localhost:8091\n'
   printf '  org-context MCP    : http://org-context.localhost:8092/mcp/org-context\n'
 
-  printf '\n=== Seeded Dex OIDC Personas (password: dev-password) ===\n'
-  printf '  [tenant-a] approver@example.local    groups: [ao-operators, ao-planners, ao-approvers]\n'
-  printf '  [tenant-a] planner@example.local     groups: [ao-operators, ao-planners]\n'
-  printf '  [tenant-a] operator@example.local    groups: [ao-operators]\n'
-  printf '  [tenant-b] approver-b@example.local  groups: [ao-operators, ao-planners, ao-approvers]\n'
-  printf '  [tenant-b] operator-b@example.local  groups: [ao-operators]\n'
+  local active_org onboarded_email
+  active_org="$(configured_ao_tenant)"
+  active_org="${active_org:-$(default_org_name)}"
+  onboarded_email="$(read_dev_user_field email)"
+  if [[ -n "$onboarded_email" ]]; then
+    printf '\n=== Local Dex OIDC Account (%s) ===\n' "$active_org"
+    printf '  %s  roles: [operator, planner, approver]\n' "$onboarded_email"
+  else
+    printf '\n=== Local Dex OIDC Account (%s) ===\n' "$active_org"
+    printf "  Run 'make dev-setup' to configure your admin user account.\n"
+  fi
 
   printf '\n=== CLI Quickstart ===\n'
-  printf "  export PATH=\"%s/control-plane/bin:\$PATH\"\n" "$REPO_ROOT"
-  printf '  export AO_URL="http://ao.localhost:8793"\n'
+  if ! command -v ao >/dev/null 2>&1; then
+    printf "  export PATH=\"%s/control-plane/bin:\$PATH\"\n" "$REPO_ROOT"
+  fi
+  if [[ ! -f "$(ao_config_path)" ]]; then
+    printf '  export AO_URL="http://ao.localhost:8793"\n'
+  fi
   printf '  ao login\n'
+  printf '  ao provider setup\n'
 
   printf '\n=== Non-RFC-6761 DNS Fallback (/etc/hosts) ===\n'
   printf '  127.0.0.1 ao.localhost dex.localhost hatchet.localhost fake-llm.localhost fake-git.localhost org-context.localhost\n\n'
@@ -1190,6 +2639,8 @@ cmd_e2e() {
   if [[ ! -x "$ao_bin" ]]; then
     build_ao_cli
   fi
+
+  seed_e2e_tenants
 
   _E2E_WORKDIR="$(mktemp -d)"
   _E2E_PF_PID=""
@@ -1276,15 +2727,17 @@ main() {
   local subcmd="${1:-}"
   shift || true
   case "$subcmd" in
-    up)     cmd_up "$@" ;;
-    down)   cmd_down "$@" ;;
-    reload) cmd_reload "$@" ;;
-    reset)  cmd_reset "$@" ;;
-    status) cmd_status "$@" ;;
-    logs)   cmd_logs "$@" ;;
-    e2e)    cmd_e2e "$@" ;;
+    up)      cmd_up "$@" ;;
+    setup)   cmd_setup "$@" ;;
+    down)    cmd_down "$@" ;;
+    destroy) cmd_destroy "$@" ;;
+    reload)  cmd_reload "$@" ;;
+    reset)   cmd_reset "$@" ;;
+    status)  cmd_status "$@" ;;
+    logs)    cmd_logs "$@" ;;
+    e2e)     cmd_e2e "$@" ;;
     *)
-      die "usage: $0 <up|down|reload <component>|reset|status|logs [component]|e2e [ao e2e flags...]>"
+      die "usage: $0 <up|setup|down|destroy|reload <component>|reset [--config|--db|--fixtures|--all|--yes]|status|logs [component]|e2e [ao e2e flags...]>"
       ;;
   esac
 }

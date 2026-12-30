@@ -304,13 +304,24 @@ func packTarGzConfined(rootDir string, maxBytes int64) ([]byte, []string, int64,
 		if err != nil {
 			return nil, nil, 0, err
 		}
+		info, statErr := os.Lstat(localPath)
+		if statErr != nil {
+			return nil, nil, 0, statErr
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		fileMode := int64(0o600)
+		if info.Mode().Perm()&0o111 != 0 {
+			fileMode = 0o700
+		}
 		data, err := os.ReadFile(localPath) // #nosec G304 -- confined to evalRoot without symlinks
 		if err != nil {
 			return nil, nil, 0, err
 		}
 		hdr := &tar.Header{
 			Name: rel,
-			Mode: 0o600,
+			Mode: fileMode,
 			Size: int64(len(data)),
 		}
 		if err := tw.WriteHeader(hdr); err != nil {
@@ -355,7 +366,11 @@ func extractTarGzConfined(targetDir string, blob []byte, maxBytes int64) (int64,
 		if hdr.Typeflag != tar.TypeReg {
 			continue
 		}
-		cleanRel, err := ValidateRelPath(hdr.Name)
+		rawName := strings.TrimPrefix(hdr.Name, "./")
+		if rawName == "" || rawName == "." {
+			continue
+		}
+		cleanRel, err := ValidateRelPath(rawName)
 		if err != nil {
 			return 0, err
 		}
@@ -386,7 +401,11 @@ func extractTarGzConfined(targetDir string, blob []byte, maxBytes int64) (int64,
 			}
 		}
 		totalBytes += int64(len(data))
-		if err := os.WriteFile(dst, data, 0o600); err != nil {
+		perm := os.FileMode(0o600)
+		if hdr.Mode&0o111 != 0 {
+			perm = 0o700
+		}
+		if err := os.WriteFile(dst, data, perm); err != nil {
 			return 0, err
 		}
 	}

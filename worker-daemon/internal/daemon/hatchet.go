@@ -1496,6 +1496,22 @@ func (m *trackedMachine) ResourceStats(ctx context.Context) (machine.ResourceSta
 	}
 	return machine.ResourceStats{}, nil
 }
+func (m *trackedMachine) PodIP(ctx context.Context) (string, error) {
+	if ipProv, ok := m.inner.(interface {
+		PodIP(context.Context) (string, error)
+	}); ok {
+		return ipProv.PodIP(ctx)
+	}
+	return "", nil
+}
+func (m *trackedMachine) SyncMountFromGuest(ctx context.Context, hostDir, guestPath string) error {
+	if syncer, ok := m.inner.(interface {
+		SyncMountFromGuest(ctx context.Context, hostDir, guestPath string) error
+	}); ok {
+		return syncer.SyncMountFromGuest(ctx, hostDir, guestPath)
+	}
+	return nil
+}
 
 type fabricHandleMachine struct {
 	handle fabric.SandboxHandle
@@ -1726,10 +1742,42 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 		broker = interactive.NewACPBrokerStarter(interactive.ACPBrokerConfig{
 			MachineLookup:   bl.Machine,
 			ListenAddr:      listenAddr,
+			ReadyProbe:      interactive.DefaultTCPReadyProbe,
 			ControlPlaneURL: cfg.ControlPlane.URL,
 			EgressURL:       egressURL,
 			ACPURL:          acpURL,
 			SessionTokenFunc: func(ctx context.Context, spec interactive.BrokerSpec) (string, error) {
+				var forgeGrant *cp.ForgeGrant
+				if len(spec.ForgeRepos) > 0 {
+					repos := make([]cp.ForgeRepoGrant, 0, len(spec.ForgeRepos))
+					for _, fr := range spec.ForgeRepos {
+						repo := strings.TrimSpace(fr.Repository)
+						if repo == "" {
+							continue
+						}
+						access := strings.ToLower(strings.TrimSpace(fr.Access))
+						var write bool
+						switch access {
+						case "read":
+							write = false
+						case "write":
+							write = true
+						default:
+							return "", fmt.Errorf("daemon: invalid forge_repos access %q for %s (want read or write)", fr.Access, repo)
+						}
+						if fg := cp.NewForgeRepoGrant(repo, write); fg != nil && len(fg.Repositories) > 0 {
+							if write {
+								fg.Repositories[0].Permissions["issues"] = "write"
+							} else {
+								fg.Repositories[0].Permissions["issues"] = "read"
+							}
+							repos = append(repos, fg.Repositories[0])
+						}
+					}
+					if len(repos) > 0 {
+						forgeGrant = &cp.ForgeGrant{Repositories: repos}
+					}
+				}
 				resp, merr := tokenMinter.Mint(ctx, cp.TokenMintRequest{
 					TenantID:     cmp.Or(strings.TrimSpace(spec.TenantID), defaultTenantID),
 					Job:          "interactive-" + sanitizeMachineSegment(spec.SessionID),
@@ -1742,6 +1790,7 @@ func defaultInteractiveLeaseManager(cfg config.Config, backend machine.Backend, 
 					SessionMode:  cmp.Or(strings.TrimSpace(spec.SessionMode), interactive.SessionModeInteractive),
 					AllowedMCP:   []string{"romcp"},
 					TTLSeconds:   900,
+					Forge:        forgeGrant,
 				})
 				if merr != nil {
 					return "", merr

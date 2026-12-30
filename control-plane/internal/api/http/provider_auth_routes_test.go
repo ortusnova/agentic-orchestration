@@ -264,6 +264,92 @@ func TestProviderAuthRoutesConnectModelsAndRevoke(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || len(modelsResp2.Models) != 1 || len(modelsResp2.ConnectedProviders) != 0 {
 		t.Fatalf("expected 1 org model and 0 connected providers after revoke, got %+v", modelsResp2)
 	}
+
+	// 6. GET /api/v1/providers/supported requires auth and serves the canonical Go provider catalog.
+	unauthSupReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/providers/supported", nil)
+	unauthSupResp, err := srv.Client().Do(unauthSupReq)
+	if err != nil {
+		t.Fatalf("unauth supported providers GET: %v", err)
+	}
+	_ = unauthSupResp.Body.Close()
+	if unauthSupResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated GET /api/v1/providers/supported = %d, want 401", unauthSupResp.StatusCode)
+	}
+
+	supReq, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/providers/supported", nil)
+	setProxyHeaders(supReq, "alice", "eng", "")
+	supResp, err := srv.Client().Do(supReq)
+	if err != nil {
+		t.Fatalf("supported providers GET: %v", err)
+	}
+	var supDoc struct {
+		Providers []domain.SupportedProvider `json:"providers"`
+		Total     int                        `json:"total"`
+	}
+	_ = json.NewDecoder(supResp.Body).Decode(&supDoc)
+	_ = supResp.Body.Close()
+	if supResp.StatusCode != http.StatusOK || supDoc.Total != len(domain.SupportedProviders()) || supDoc.Total < 3 {
+		t.Fatalf("unexpected supported providers response: status=%d doc=%+v", supResp.StatusCode, supDoc)
+	}
+	for _, sp := range supDoc.Providers {
+		if sp.Ready {
+			t.Fatalf("expected unconfigured provider %q to report ready=false, got true", sp.ID)
+		}
+	}
+
+	// 7. Configuring an enabled route + connection flips ready=true (and api_key_optional needs only a route).
+	err = st.WithTx(context.Background(), testTenantID, func(repos store.Repos) error {
+		if _, err := repos.Catalog.CreateProviderRoute(context.Background(), domain.ProviderRoute{
+			ID:          "rt-deepinfra",
+			Alias:       "build",
+			Provider:    "deepinfra",
+			Model:       "deepseek-ai/DeepSeek-V4.1-Flash-1214",
+			BillingMode: "api",
+			Priority:    10,
+			Enabled:     true,
+		}); err != nil {
+			return err
+		}
+		if _, err := repos.Catalog.CreateProviderRoute(context.Background(), domain.ProviderRoute{
+			ID:          "rt-local",
+			Alias:       "local",
+			Provider:    "custom-openai",
+			Model:       "qwen3-coder",
+			BillingMode: "local",
+			Priority:    10,
+			Enabled:     true,
+		}); err != nil {
+			return err
+		}
+		_, err := repos.Connections.UpsertProviderConnection(context.Background(), domain.UserProviderConnection{
+			Principal: "user:alice",
+			Provider:  "deepinfra",
+			Status:    domain.ProviderConnectionConnected,
+			Scopes:    []string{"org"},
+		})
+		return err
+	})
+	if err != nil {
+		t.Fatalf("seed routes/connection: %v", err)
+	}
+	supReq2, _ := http.NewRequest(http.MethodGet, srv.URL+"/api/v1/providers/supported", nil)
+	setProxyHeaders(supReq2, "alice", "eng", "")
+	supResp2, err := srv.Client().Do(supReq2)
+	if err != nil {
+		t.Fatalf("supported providers GET 2: %v", err)
+	}
+	var supDoc2 struct {
+		Providers []domain.SupportedProvider `json:"providers"`
+	}
+	_ = json.NewDecoder(supResp2.Body).Decode(&supDoc2)
+	_ = supResp2.Body.Close()
+	readyByID := map[string]bool{}
+	for _, sp := range supDoc2.Providers {
+		readyByID[sp.ID] = sp.Ready
+	}
+	if !readyByID["deepinfra"] || !readyByID["custom-openai"] || readyByID["antigravity"] {
+		t.Fatalf("unexpected provider readiness map: %+v", readyByID)
+	}
 }
 
 func TestHTTPACPGatewayClientScrubsSecretsOnError(t *testing.T) {

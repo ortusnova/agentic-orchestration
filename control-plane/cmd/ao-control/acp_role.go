@@ -4,13 +4,82 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strings"
+	"time"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpgateway"
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
 	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 )
+
+const (
+	internalProviderRoutesPath  = "/api/v1/internal/provider-routes"
+	maxProviderRoutesRespBytes  = 1 << 20
+	providerRoutesLookupTimeout = 5 * time.Second
+)
+
+// newHTTPACPProviderRouteLookup queries ao-control's control-token-authenticated
+// GET /api/v1/internal/provider-routes endpoint for split --role=acp pods so
+// tenant-scoped DB provider_routes surface in GET /v1/providers without giving
+// --role=acp any database credentials (PRODUCT.md Invariant #11).
+func newHTTPACPProviderRouteLookup(controlURL string, controlToken secret.Secret) (func(context.Context, string) ([]acpgateway.TenantProviderRoute, error), error) {
+	base, err := url.Parse(strings.TrimSpace(controlURL))
+	if err != nil || base.Host == "" || base.User != nil || (base.Scheme != "http" && base.Scheme != "https") {
+		return nil, fmt.Errorf("invalid control plane URL %q", controlURL)
+	}
+	client := httpx.NewOutboundClient(httpx.OutboundPolicy{
+		Timeout:              providerRoutesLookupTimeout,
+		AllowPrivateNetworks: true,
+		AllowLoopback:        true,
+		AllowedHosts:         []string{base.Host},
+		RequireAllowedHosts:  true,
+		RedirectMode:         httpx.RedirectReject,
+	})
+	tok := secret.New(strings.TrimSpace(controlToken.Expose()))
+	return func(ctx context.Context, tenantID string) ([]acpgateway.TenantProviderRoute, error) {
+		tid := strings.TrimSpace(tenantID)
+		if tid == "" {
+			return nil, nil
+		}
+		endpoint := base.JoinPath(internalProviderRoutesPath)
+		q := endpoint.Query()
+		q.Set("tenant_id", tid)
+		endpoint.RawQuery = q.Encode()
+
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil) // #nosec G704 -- operator-configured control-plane URL
+		if reqErr != nil {
+			return nil, reqErr
+		}
+		if rawTok := tok.Expose(); rawTok != "" {
+			req.Header.Set("Authorization", "Bearer "+rawTok)
+		}
+		req.Header.Set("Accept", "application/json")
+		resp, doErr := client.Do(req) // #nosec G704 -- operator-configured control-plane URL
+		if doErr != nil {
+			return nil, doErr
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			return nil, fmt.Errorf("provider routes lookup returned HTTP %d", resp.StatusCode)
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxProviderRoutesRespBytes))
+		if readErr != nil {
+			return nil, readErr
+		}
+		var payload struct {
+			ProviderRoutes []acpgateway.TenantProviderRoute `json:"provider_routes"`
+		}
+		if decErr := json.Unmarshal(raw, &payload); decErr != nil {
+			return nil, decErr
+		}
+		return payload.ProviderRoutes, nil
+	}, nil
+}
 
 // buildACPGateway constructs the isolated ACP provider gateway for --role=acp
 // or --role=all. It holds ZERO database, Hatchet, or Kubernetes credentials.
@@ -34,6 +103,13 @@ func buildACPGateway(ctx context.Context, cfg Config, controlURL, resolvedContro
 	}
 	if strings.TrimSpace(acpCfg.ControlPlaneURL) == "" && strings.TrimSpace(controlURL) != "" {
 		acpCfg.ControlPlaneURL = controlURL
+	}
+	if acpCfg.ProviderRouteLookupFunc == nil && strings.TrimSpace(acpCfg.ControlPlaneURL) != "" {
+		lookupFn, lookupErr := newHTTPACPProviderRouteLookup(acpCfg.ControlPlaneURL, acpCfg.ControlToken)
+		if lookupErr != nil {
+			return nil, nil, fmt.Errorf("acp gateway provider routes lookup: %w", lookupErr)
+		}
+		acpCfg.ProviderRouteLookupFunc = lookupFn
 	}
 	if strings.TrimSpace(acpCfg.ConfigFile) == "" {
 		if cfg.Role == RoleACP {

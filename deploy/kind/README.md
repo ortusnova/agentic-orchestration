@@ -48,10 +48,11 @@ make dev-status
 | --- | --- |
 | `make dev-up` | Create/converge the `ao-dev` `kind` cluster, build/load local images + `control-plane/bin/ao`, bootstrap dev CA + Hatchet + multi-tenant memberships, and wait for Ready. |
 | `make dev-reload COMPONENT=<name>` | Rebuild and reload a single component (`ao-control`, `ao-egress`, `ao-acp`, `worker-daemon`, `ao-sandbox`, `org-context`, `fake-llm`, `fake-git`, `nono`, `config`) while preserving Postgres and Hatchet state. |
-| `make dev-reset` | Reset `fake-llm` and `fake-git` fixture state and restart `ao-control` without recreating the cluster. |
+| `make dev-reset` | Interactively reset local AO config/credentials, in-cluster Postgres/OpenBao DBs, and/or `fake-llm`/`fake-git` fixtures (prompts `[y/N]` for each). |
 | `make dev-status` | Show pod status, `*.localhost` URLs, Tenant A & Tenant B Dex personas, and CLI quickstart commands. |
 | `make dev-logs [COMPONENT=<name>]` | Tail logs for a specific component (or recent logs across `ao-dev`). |
-| `make dev-down` | Delete the `ao-dev` `kind` cluster cleanly. |
+| `make dev-down` | Stop the `ao-dev` `kind` node container(s) without deleting the cluster (state preserved for next `make dev-up`). |
+| `make dev-destroy` | Delete the `ao-dev` `kind` cluster cleanly. |
 | `make e2e` | Run the full portable E2E suite against the running `kind` cluster with `--enforce-ratchet`. |
 
 Optional environment knobs:

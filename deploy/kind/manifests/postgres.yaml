@@ -1,6 +1,22 @@
-# Local PostgreSQL 17 with pgvector for ao_control, hatchet, and org_context.
+# Local PostgreSQL 17 with pgvector for ao_control, hatchet, dex, and org_context.
 # Dedicated non-superuser NOBYPASSRLS runtime roles (ao_app, orgctx_app) ensure
 # PostgreSQL FORCE ROW LEVEL SECURITY is genuinely enforced on every query.
+# Backed by an RWO PersistentVolumeClaim so databases persist across pod restarts and reboots.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: postgres-data
+  namespace: ao-dev
+  labels:
+    app.kubernetes.io/name: postgres
+    app.kubernetes.io/part-of: agentic-orchestration
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 2Gi
+---
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -15,18 +31,32 @@ data:
     set -euo pipefail
     psql -v ON_ERROR_STOP=1 --username "$POSTGRES_USER" --dbname "$POSTGRES_DB" \
       -v ao_app_pass="$AO_APP_PASSWORD" \
-      -v orgctx_app_pass="$ORGCTX_APP_PASSWORD" <<'EOSQL'
+      -v orgctx_app_pass="$ORGCTX_APP_PASSWORD" \
+      -v dex_app_pass="$DEX_APP_PASSWORD" <<'EOSQL'
     CREATE ROLE ao_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD :'ao_app_pass';
     CREATE ROLE orgctx_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD :'orgctx_app_pass';
+    CREATE ROLE dex_app LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD :'dex_app_pass';
 
     CREATE DATABASE ao_control OWNER ao_app;
     CREATE DATABASE hatchet;
+    CREATE DATABASE dex OWNER dex_app;
     CREATE DATABASE org_context OWNER orgctx_app;
 
     REVOKE ALL ON DATABASE ao_control FROM PUBLIC;
     GRANT ALL PRIVILEGES ON DATABASE ao_control TO ao_app;
+    REVOKE ALL ON DATABASE dex FROM PUBLIC;
+    GRANT ALL PRIVILEGES ON DATABASE dex TO dex_app;
     REVOKE ALL ON DATABASE org_context FROM PUBLIC;
     GRANT ALL PRIVILEGES ON DATABASE org_context TO orgctx_app;
+
+    \connect dex
+    ALTER SCHEMA public OWNER TO dex_app;
+    REVOKE ALL ON SCHEMA public FROM PUBLIC;
+    GRANT ALL ON SCHEMA public TO dex_app;
+    ALTER DEFAULT PRIVILEGES FOR ROLE dex_app IN SCHEMA public
+      GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO dex_app;
+    ALTER DEFAULT PRIVILEGES FOR ROLE dex_app IN SCHEMA public
+      GRANT USAGE, SELECT, UPDATE ON SEQUENCES TO dex_app;
 
     \connect ao_control
     ALTER SCHEMA public OWNER TO ao_app;
@@ -101,6 +131,11 @@ spec:
                 secretKeyRef:
                   name: ao-dev-secrets
                   key: orgctx-app-password
+            - name: DEX_APP_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ao-dev-secrets
+                  key: dex-app-password
             - name: POSTGRES_DB
               value: postgres
             - name: PGDATA
@@ -155,8 +190,8 @@ spec:
               readOnly: true
       volumes:
         - name: pgdata
-          emptyDir:
-            sizeLimit: 2Gi
+          persistentVolumeClaim:
+            claimName: postgres-data
         - name: pgrun
           emptyDir:
             sizeLimit: 32Mi

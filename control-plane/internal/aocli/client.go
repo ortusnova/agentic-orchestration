@@ -3,6 +3,7 @@ package aocli
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -94,6 +95,12 @@ type ControlPlaneClient struct {
 	streamClient *http.Client
 }
 
+var errRedirectBlocked = errors.New("aocli: HTTP redirects are not allowed")
+
+func rejectRedirect(_ *http.Request, _ []*http.Request) error {
+	return errRedirectBlocked
+}
+
 // NewControlPlaneClient validates cfg and creates a thin control-plane client.
 func NewControlPlaneClient(cfg ClientConfig) (*ControlPlaneClient, error) {
 	cleanURL := strings.TrimRight(strings.TrimSpace(cfg.BaseURL), "/")
@@ -106,17 +113,28 @@ func NewControlPlaneClient(cfg ClientConfig) (*ControlPlaneClient, error) {
 	}
 	hc := cfg.HTTPClient
 	if hc == nil {
-		hc = &http.Client{Timeout: timeout}
+		hc = &http.Client{
+			Timeout: timeout,
+			Transport: &http.Transport{
+				TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
+				ResponseHeaderTimeout: timeout,
+			},
+			CheckRedirect: rejectRedirect,
+		}
 	}
 	sc := cfg.StreamClient
 	if sc == nil {
 		tr := hc.Transport
 		if tr == nil {
 			tr = &http.Transport{
+				TLSClientConfig:       &tls.Config{MinVersion: tls.VersionTLS12},
 				ResponseHeaderTimeout: timeout,
 			}
 		}
-		sc = &http.Client{Transport: tr}
+		sc = &http.Client{
+			Transport:     tr,
+			CheckRedirect: rejectRedirect,
+		}
 	}
 	tok := strings.TrimSpace(cfg.Token.Expose())
 	ck := strings.TrimSpace(cfg.Cookie)
@@ -479,14 +497,24 @@ func (c *ControlPlaneClient) StreamWorkstreamEvents(
 
 // Interactive Sessions & Models
 
+// ForgeRepoSpec declares one opt-in zero-credential GitHub repository grant
+// for an interactive sandbox session (enforced by ao-egress -> nono).
+type ForgeRepoSpec struct {
+	Repository string `json:"repository"`
+	Access     string `json:"access"`
+}
+
 type CreateSessionRequest struct {
 	Profile            string           `json:"profile"`
 	WorkspaceURI       string           `json:"workspace_uri,omitempty"`
+	SeedCheckpointRef  string           `json:"seed_checkpoint_ref,omitempty"`
 	Bindings           []map[string]any `json:"bindings,omitempty"`
+	ForgeRepos         []ForgeRepoSpec  `json:"forge_repos,omitempty"`
 	Model              string           `json:"model,omitempty"`
 	Nested             *bool            `json:"nested,omitempty"`
 	IdleTimeoutSeconds *int             `json:"idle_timeout_seconds,omitempty"`
 	RequestedScopes    []string         `json:"requested_scopes,omitempty"`
+	Metadata           map[string]any   `json:"metadata,omitempty"`
 }
 
 func (c *ControlPlaneClient) CreateSession(ctx context.Context, req CreateSessionRequest) (map[string]any, error) {
@@ -568,6 +596,10 @@ func (c *ControlPlaneClient) ListModels(ctx context.Context, profile string) (ma
 	return c.doJSON(ctx, http.MethodGet, "/api/v1/models", q, nil)
 }
 
+func (c *ControlPlaneClient) ListSupportedProviders(ctx context.Context) (map[string]any, error) {
+	return c.doJSON(ctx, http.MethodGet, "/api/v1/providers/supported", nil, nil)
+}
+
 // Per-User Provider Custody (OpenBao via acp-gateway)
 
 func (c *ControlPlaneClient) ListAuthProviders(ctx context.Context, includeRevoked bool) (map[string]any, error) {
@@ -586,6 +618,19 @@ func (c *ControlPlaneClient) ConnectAuthProvider(
 	optInAutonomous bool,
 	scopes []string,
 ) (map[string]any, error) {
+	return c.ConnectAuthProviderWithFiles(ctx, provider, credential, account, optInAutonomous, scopes, nil, nil)
+}
+
+func (c *ControlPlaneClient) ConnectAuthProviderWithFiles(
+	ctx context.Context,
+	provider string,
+	credential string,
+	account string,
+	optInAutonomous bool,
+	scopes []string,
+	files map[string]string,
+	env map[string]string,
+) (map[string]any, error) {
 	if scopes == nil {
 		scopes = []string{}
 	}
@@ -595,10 +640,35 @@ func (c *ControlPlaneClient) ConnectAuthProvider(
 		"opt_in_autonomous": optInAutonomous,
 		"scopes":            scopes,
 	}
-	if credential != "" {
+	if strings.TrimSpace(credential) != "" {
 		payload["credential"] = credential
 	}
-	return c.doJSON(ctx, http.MethodPost, "/api/v1/auth/connect", nil, payload)
+	if len(files) > 0 {
+		payload["files"] = files
+	}
+	if len(env) > 0 {
+		payload["env"] = env
+	}
+	// Ensure uploaded raw provider credentials/files/env values are scrubbed
+	// from any client error output if an upstream proxy or gateway echoes them.
+	redactedClient := *c
+	extraSecrets := make([]string, 0, len(c.secrets)+1+len(files)+len(env))
+	extraSecrets = append(extraSecrets, c.secrets...)
+	if s := strings.TrimSpace(credential); s != "" {
+		extraSecrets = append(extraSecrets, s)
+	}
+	for _, v := range files {
+		if s := strings.TrimSpace(v); s != "" {
+			extraSecrets = append(extraSecrets, s)
+		}
+	}
+	for _, v := range env {
+		if s := strings.TrimSpace(v); s != "" {
+			extraSecrets = append(extraSecrets, s)
+		}
+	}
+	redactedClient.secrets = extraSecrets
+	return redactedClient.doJSON(ctx, http.MethodPost, "/api/v1/auth/connect", nil, payload)
 }
 
 func (c *ControlPlaneClient) RevokeAuthProvider(ctx context.Context, provider string) (map[string]any, error) {
@@ -703,6 +773,12 @@ func catalogResourceEndpoints(resource string) (catalogResourceSpec, bool) {
 		return catalogResourceSpec{
 			basePath:     "/api/v1/metering/quotas",
 			createMethod: http.MethodPut,
+		}, true
+	case "provider-routes", "provider-route", "routes":
+		return catalogResourceSpec{
+			basePath:     "/api/v1/catalog/provider-routes",
+			createMethod: http.MethodPost,
+			supportsDel:  true,
 		}, true
 	default:
 		return catalogResourceSpec{}, false

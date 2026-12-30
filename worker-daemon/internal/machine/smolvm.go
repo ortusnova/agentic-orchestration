@@ -148,7 +148,32 @@ func CreateArgs(spec Spec) ([]string, error) {
 	if spec.Share != "" {
 		args = append(args, "-v", spec.Share+":"+GuestShare)
 	}
+	cowIdx := 0
 	for _, m := range spec.Mounts {
+		if m.CopyOnWrite && !m.ReadOnly {
+			if err := validateCoWGuestPath(m.Guest); err != nil {
+				return nil, fmt.Errorf("smolvm: %w", err)
+			}
+			if spec.User != "" {
+				if err := validateCoWUserSpec(spec.User); err != nil {
+					return nil, fmt.Errorf("smolvm: %w", err)
+				}
+			}
+			lower := fmt.Sprintf("/mnt/ao-cow-lower-%d", cowIdx)
+			upper := fmt.Sprintf("/var/lib/ao-cow/upper-%d", cowIdx)
+			work := fmt.Sprintf("/var/lib/ao-cow/work-%d", cowIdx)
+			cowIdx++
+			args = append(args, "-v", m.Host+":"+lower+":ro")
+			initCmd := fmt.Sprintf(
+				"mkdir -p -m 0700 /var/lib/ao-cow && mkdir -p %s %s %s %s && mount -t overlay overlay -o lowerdir=%s,upperdir=%s,workdir=%s %s",
+				lower, upper, work, m.Guest, lower, upper, work, m.Guest,
+			)
+			if spec.User != "" {
+				initCmd += " && chown " + spec.User + " " + m.Guest
+			}
+			args = append(args, "--init", initCmd)
+			continue
+		}
 		v := m.Host + ":" + m.Guest
 		if m.ReadOnly {
 			v += ":ro"
@@ -169,6 +194,49 @@ func CreateArgs(spec Spec) ([]string, error) {
 		args = append(args, "--mount-socket", f.HostSocket+":"+guestSocket(f.Name))
 	}
 	return args, nil
+}
+
+func validateCoWUserSpec(user string) error {
+	if user == "" || len(user) > 64 {
+		return fmt.Errorf("invalid CoW user %q", user)
+	}
+	colons := 0
+	for i := 0; i < len(user); i++ {
+		c := user[i]
+		if c == ':' {
+			colons++
+			if colons > 1 || i == 0 || i == len(user)-1 {
+				return fmt.Errorf("invalid CoW user %q", user)
+			}
+			continue
+		}
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == '-'
+		if !ok {
+			return fmt.Errorf("unsafe character in CoW user %q", user)
+		}
+	}
+	return nil
+}
+
+func validateCoWGuestPath(guest string) error {
+	if guest == "" || !strings.HasPrefix(guest, "/") || guest == "/" || strings.Contains(guest, "..") {
+		return fmt.Errorf("invalid CoW guest path %q", guest)
+	}
+	for i := 0; i < len(guest); i++ {
+		c := guest[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '/' || c == '.' || c == '_' || c == '-'
+		if !ok {
+			return fmt.Errorf("unsafe character in CoW guest path %q", guest)
+		}
+	}
+	for _, reserved := range []string{GuestShare, "/mnt/ao-cow-lower", "/var/lib/ao-cow", "/etc", "/proc", "/sys", "/dev", "/run"} {
+		if guest == reserved || strings.HasPrefix(guest, reserved+"/") {
+			return fmt.Errorf("CoW guest path %q targets reserved path %q", guest, reserved)
+		}
+	}
+	return nil
 }
 
 // networkArgs are the flags of designs D8, D15 and D16 for n: virtio-net

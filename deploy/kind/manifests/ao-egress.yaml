@@ -91,6 +91,10 @@ spec:
             - -control-token-file=/run/secrets/ao/control-token
             - -nono=nono.ao-dev.svc:7690
             - -nono-pass-file=/run/secrets/ao/nono-pass
+            - -forge-nono=/usr/local/bin/nono
+            - -forge-ca-cert=/run/secrets/dev-ca/ca.crt
+            - -forge-ca-key=/run/secrets/dev-ca/ca.key
+            - -forge-dir=/tmp/forge-tokens
             - -llm-ca-cert=/run/secrets/dev-ca/ca.crt
             - -llm-ca-key=/run/secrets/dev-ca/ca.key
             - -llm-gateway-config=/etc/ao-egress/gateway-config.json
@@ -131,7 +135,7 @@ spec:
               memory: 64Mi
             limits:
               cpu: 500m
-              memory: 256Mi
+              memory: 512Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

@@ -7,9 +7,11 @@
 FROM docker.io/library/golang:1.27.4-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28 AS go
 ENV CGO_ENABLED=0 GOWORK=off GOFLAGS=-trimpath
 WORKDIR /src
-COPY pkg/ pkg/
+COPY pkg/secret/ pkg/secret/
 COPY acp-broker/ acp-broker/
-RUN mkdir -p /out && if [ -x /staged/acp-broker ]; then \
+RUN --mount=type=cache,target=/go/pkg/mod \
+    --mount=type=cache,target=/root/.cache/go-build \
+    mkdir -p /out && if [ -x /staged/acp-broker ]; then \
       cp /staged/acp-broker /out/acp-broker; \
     else \
       cd acp-broker && CGO_ENABLED=0 GOWORK=off go build -trimpath -ldflags="-s -w" -o /out/acp-broker ./cmd/acp-broker; \
@@ -19,18 +21,15 @@ FROM docker.io/library/node:26.15.0-trixie@sha256:dbb2466ce9312874d6fb2e7424c0b8
 
 FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 ARG TARGETARCH
-ARG REVISION=unknown
 ARG UV_VERSION=0.13.6
 ARG UV_SHA256_AMD64=f29c3e94ffabd7e6f3ba521dba169a9b7ec12100bf3257087f0f24f6123f3645
 ARG UV_SHA256_ARM64=229e194255c7958d86d56e8790d969a6f74736592133f0dfd0076f754c642c1d
-LABEL org.opencontainers.image.title="ao-sandbox" \
-      org.opencontainers.image.source="https://github.com/ortusnova/agentic-orchestration" \
-      org.opencontainers.image.revision="${REVISION}"
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
       bash \
       ca-certificates \
       curl \
+      gh \
       git \
       jq \
       libatomic1 \
@@ -75,6 +74,10 @@ RUN ln -s /usr/local/go/bin/go /usr/local/bin/go \
  && printf '#!/bin/sh\nexec /usr/local/bin/acp-broker sandbox-agent "$@"\n' > /usr/local/bin/agent-acp \
  && chmod 0755 /usr/local/bin/agent-acp \
  && git config --system --add safe.directory '*'
+ARG REVISION=unknown
+LABEL org.opencontainers.image.title="ao-sandbox" \
+      org.opencontainers.image.source="https://github.com/ortusnova/agentic-orchestration" \
+      org.opencontainers.image.revision="${REVISION}"
 ENV PATH=/usr/local/go/bin:/usr/local/bin:/usr/bin:/bin \
     HOME=/workspace \
     TMPDIR=/tmp \

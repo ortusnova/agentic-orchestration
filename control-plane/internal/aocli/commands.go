@@ -1067,7 +1067,7 @@ func shouldReadAttachStdin(opts Options) bool {
 
 func runSessionCmd(ctx context.Context, args []string, g *globalFlags, opts Options) int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
-		_, _ = fmt.Fprintln(opts.Stderr, "usage: ao session {create,list,get,checkpoint,stop,delete,grant,attach,models} [flags]")
+		_, _ = fmt.Fprintln(opts.Stderr, "usage: ao session {create,list,get,checkpoint,diff,apply,stop,delete,grant,attach,models} [flags]")
 		if len(args) == 0 {
 			return ExitUsage
 		}
@@ -1084,6 +1084,7 @@ func runSessionCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 		var (
 			profile      string
 			workspaceURI string
+			localDir     string
 			bindings     stringSliceFlag
 			model        string
 			nested       *bool
@@ -1092,6 +1093,7 @@ func runSessionCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 		)
 		fs.StringVar(&profile, "profile", "standard", "session profile name (default: standard)")
 		fs.StringVar(&workspaceURI, "workspace", "", "primary workspace URI (git://, scratch://, or files://)")
+		fs.StringVar(&localDir, "local", "", "pack and seed a local Host-RO directory into the sandbox (Tier 1 snapshot)")
 		fs.Var(&bindings, "binding", "workspace binding URI[:MODE[:MOUNT]] (repeatable)")
 		fs.StringVar(&model, "model", "", "initial model identifier")
 		fs.Var(&boolTargetFlag{target: &nested, value: true}, "nested", "request nested smolvm sandbox")
@@ -1125,6 +1127,20 @@ func runSessionCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 			Model:           model,
 			Nested:          nested,
 			RequestedScopes: scopes,
+		}
+		if strings.TrimSpace(localDir) != "" {
+			synced, serr := client.SyncLocalWorkspaceSnapshot(ctx, localDir)
+			if serr != nil {
+				return handleClientError(serr, opts.Stderr)
+			}
+			if req.WorkspaceURI == "" {
+				req.WorkspaceURI = synced.WorkspaceURI
+			}
+			req.SeedCheckpointRef = synced.SnapshotRef
+			req.Metadata = map[string]any{
+				"local_workspace_path": synced.RootDir,
+				"workspace_tier":       "remote-snapshot",
+			}
 		}
 		if idleTimeout.set {
 			v := idleTimeout.val
@@ -1506,6 +1522,148 @@ func runSessionCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 		}
 		return ExitOK
 
+	case "diff", "apply":
+		isApply := action == "apply"
+		fs := flag.NewFlagSet("ao session "+action, flag.ContinueOnError)
+		fs.SetOutput(opts.Stderr)
+		g.register(fs)
+		var (
+			dir          string
+			statOnly     bool
+			noCheckpoint bool
+			yes          bool
+		)
+		fs.StringVar(&dir, "dir", "", "host workspace directory to compare/apply against (defaults to session local_workspace_path or cwd)")
+		fs.BoolVar(&noCheckpoint, "no-checkpoint", false, "use the session's existing checkpoint_ref without triggering a fresh checkpoint")
+		if isApply {
+			fs.BoolVar(&yes, "yes", false, "apply changes without interactive confirmation")
+		} else {
+			fs.BoolVar(&statOnly, "stat", false, "show only changed file paths without line diffs")
+		}
+		if err := parseFlagsInterspersed(fs, rest); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				fs.Usage()
+				return ExitOK
+			}
+			return ExitUsage
+		}
+		if fs.NArg() < 1 {
+			_, _ = fmt.Fprintf(opts.Stderr, "ao: session %s requires a session_id\n", action)
+			return ExitUsage
+		}
+		sid := fs.Arg(0)
+		client, _, code := newClientFromFlags(ctx, g, opts)
+		if code != ExitOK {
+			return code
+		}
+		sessResp, err := client.GetSession(ctx, sid)
+		if err != nil {
+			return handleClientError(err, opts.Stderr)
+		}
+		sessMap, _ := sessResp["session"].(map[string]any)
+		if sessMap == nil {
+			sessMap = sessResp
+		}
+		// Fail closed: never trust server-returned metadata.local_workspace_path
+		// as a host write/delete target when --dir is omitted; default strictly
+		// to the current working directory.
+		if strings.TrimSpace(dir) == "" {
+			dir = "."
+		}
+		ckptRef := stringField(sessMap, "checkpoint_ref", "")
+		if !noCheckpoint {
+			ckptResp, cerr := client.CheckpointSession(ctx, sid, false)
+			if cerr != nil {
+				return handleClientError(cerr, opts.Stderr)
+			}
+			if ref := stringField(ckptResp, "checkpoint_ref", ""); ref != "" {
+				ckptRef = ref
+			}
+		}
+		if ckptRef == "" {
+			_, _ = fmt.Fprintf(opts.Stderr, "ao: session %s has no checkpoint_ref to %s\n", sid, action)
+			return ExitError
+		}
+		archive, err := client.DownloadWorkspaceSnapshot(ctx, ckptRef, DefaultMaxSnapshotCompressedBytes)
+		if err != nil {
+			return handleClientError(err, opts.Stderr)
+		}
+		diff, err := DiffWorkspaceSnapshot(ctx, dir, archive)
+		if err != nil {
+			_, _ = fmt.Fprintf(opts.Stderr, "ao: compute workspace diff: %v\n", err)
+			return ExitError
+		}
+		if !isApply {
+			if g.JSON {
+				entries := make([]map[string]any, 0, len(diff.Entries))
+				for _, e := range diff.Entries {
+					entries = append(entries, map[string]any{
+						"path":   e.Path,
+						"status": e.Status,
+					})
+				}
+				if werr := writeJSON(opts.Stdout, map[string]any{
+					"session_id":     sid,
+					"checkpoint_ref": ckptRef,
+					"host_dir":       diff.HostDir,
+					"changes":        entries,
+				}); werr != nil {
+					_, _ = fmt.Fprintf(opts.Stderr, "ao: write diff output: %v\n", werr)
+					return ExitError
+				}
+			} else {
+				_, _ = io.WriteString(opts.Stdout, FormatWorkspaceDiff(diff, statOnly))
+			}
+			return ExitOK
+		}
+		if len(diff.Entries) == 0 {
+			if g.JSON {
+				if werr := writeJSON(opts.Stdout, map[string]any{"session_id": sid, "checkpoint_ref": ckptRef, "applied": 0}); werr != nil {
+					_, _ = fmt.Fprintf(opts.Stderr, "ao: write apply output: %v\n", werr)
+					return ExitError
+				}
+			} else {
+				_, _ = fmt.Fprintln(opts.Stdout, "No changes to apply.")
+			}
+			return ExitOK
+		}
+		if !yes {
+			_, _ = io.WriteString(opts.Stderr, FormatWorkspaceDiff(diff, true))
+			_, _ = fmt.Fprintf(opts.Stderr, "Apply %d change(s) to %s? [y/N]: ", len(diff.Entries), diff.HostDir)
+			br := bufio.NewReader(opts.Stdin)
+			ans, rerr := br.ReadString('\n')
+			if rerr != nil && !errors.Is(rerr, io.EOF) {
+				_, _ = fmt.Fprintf(opts.Stderr, "ao: read confirmation: %v\n", rerr)
+				return ExitError
+			}
+			ans = strings.ToLower(strings.TrimSpace(ans))
+			if ans != "y" && ans != "yes" {
+				_, _ = fmt.Fprintln(opts.Stderr, "Aborted.")
+				return ExitOK
+			}
+		}
+		added, modified, deleted, err := ApplyWorkspaceDiff(diff)
+		if err != nil {
+			_, _ = fmt.Fprintf(opts.Stderr, "ao: apply workspace diff: %v\n", err)
+			return ExitError
+		}
+		if g.JSON {
+			if werr := writeJSON(opts.Stdout, map[string]any{
+				"session_id":     sid,
+				"checkpoint_ref": ckptRef,
+				"host_dir":       diff.HostDir,
+				"added":          added,
+				"modified":       modified,
+				"deleted":        deleted,
+			}); werr != nil {
+				_, _ = fmt.Fprintf(opts.Stderr, "ao: write apply summary: %v\n", werr)
+				return ExitError
+			}
+		} else {
+			_, _ = fmt.Fprintf(opts.Stdout, "Applied changes to %s (added=%d, modified=%d, deleted=%d).\n", diff.HostDir, added, modified, deleted)
+		}
+		return ExitOK
+
 	default:
 		_, _ = fmt.Fprintf(opts.Stderr, "ao: unsupported session action %q\n", action)
 		return ExitUsage
@@ -1535,12 +1693,14 @@ func runAuthCmd(ctx context.Context, args []string, g *globalFlags, opts Options
 		var (
 			credential      string
 			credentialFile  string
+			credentialDir   string
 			account         string
 			optInAutonomous bool
 			scopes          stringSliceFlag
 		)
 		fs.StringVar(&credential, "credential", "", "provider credential/token (prefer --credential-file)")
 		fs.StringVar(&credentialFile, "credential-file", "", "file holding the provider credential")
+		fs.StringVar(&credentialDir, "dir", "", "directory of credential files (e.g. ~/.gemini/antigravity) to bundle into OpenBao custody")
 		fs.StringVar(&account, "account", "", "optional account label")
 		fs.BoolVar(&optInAutonomous, "opt-in-autonomous", false, "opt in to delegated autonomous use")
 		fs.Var(&scopes, "scope", "scope tag (repeatable)")
@@ -1555,21 +1715,55 @@ func runAuthCmd(ctx context.Context, args []string, g *globalFlags, opts Options
 			_, _ = fmt.Fprintln(opts.Stderr, "ao: auth connect requires a provider name")
 			return ExitUsage
 		}
-		provider := fs.Arg(0)
-		cred := strings.TrimSpace(credential)
-		if cred == "" && strings.TrimSpace(credentialFile) != "" {
-			var err error
-			cred, err = readTrimmedFile(credentialFile, opts.Env)
-			if err != nil {
-				_, _ = fmt.Fprintf(opts.Stderr, "ao: cannot read credential file %s: %v\n", credentialFile, err)
+		provider := strings.ToLower(strings.TrimSpace(fs.Arg(0)))
+		cfg, _, _, cfgRC := loadClientConfigOrReport(g, opts)
+		if cfgRC != ExitOK {
+			return cfgRC
+		}
+		provCfg := lookupAuthProviderConfig(cfg, provider)
+		if strings.TrimSpace(account) == "" && strings.TrimSpace(provCfg.Account) != "" {
+			account = strings.TrimSpace(provCfg.Account)
+		}
+		if !optInAutonomous && provCfg.OptInAutonomous {
+			optInAutonomous = true
+		}
+		if len(scopes) == 0 && len(provCfg.Scopes) > 0 {
+			scopes = append(scopes, provCfg.Scopes...)
+		}
+		if strings.TrimSpace(credentialFile) == "" && strings.TrimSpace(provCfg.CredentialFile) != "" {
+			credentialFile = strings.TrimSpace(provCfg.CredentialFile)
+		}
+		if strings.TrimSpace(credentialDir) == "" && strings.TrimSpace(provCfg.CredentialDir) != "" {
+			credentialDir = strings.TrimSpace(provCfg.CredentialDir)
+		}
+
+		cred, credSource, err := resolveAuthConnectCredential(ctx, provider, credential, credentialFile, provCfg, opts)
+		if err != nil {
+			_, _ = fmt.Fprintf(opts.Stderr, "ao: %v\n", err)
+			return ExitUsage
+		}
+		var files map[string]string
+		if strings.TrimSpace(credentialDir) != "" {
+			var dirErr error
+			files, dirErr = loadCredentialFilesDir(credentialDir, opts.Env)
+			if dirErr != nil {
+				_, _ = fmt.Fprintf(opts.Stderr, "ao: cannot read credential directory %s: %v\n", credentialDir, dirErr)
 				return ExitUsage
 			}
+		}
+		if cred == "" && len(files) == 0 {
+			_, _ = fmt.Fprintf(opts.Stderr, "ao: no credential found for %s (set auth_providers.%s in %s, export the provider token env var, or run interactively to enter it)\n",
+				provider, provider, DefaultConfigPath(opts.Env))
+			return ExitUsage
+		}
+		if credSource != "" && !g.JSON {
+			_, _ = fmt.Fprintf(opts.Stderr, "ao: using %s credential from %s\n", provider, credSource)
 		}
 		client, _, code := newClientFromFlags(ctx, g, opts)
 		if code != ExitOK {
 			return code
 		}
-		data, err := client.ConnectAuthProvider(ctx, provider, cred, account, optInAutonomous, scopes)
+		data, err := client.ConnectAuthProviderWithFiles(ctx, provider, cred, account, optInAutonomous, scopes, files, nil)
 		if err != nil {
 			return handleClientError(err, opts.Stderr)
 		}
@@ -1673,8 +1867,14 @@ func runACPProxyCmd(ctx context.Context, args []string, g *globalFlags, opts Opt
 	fs := flag.NewFlagSet("ao acp-proxy", flag.ContinueOnError)
 	fs.SetOutput(opts.Stderr)
 	g.register(fs)
-	var wsURLFlag string
+	var (
+		wsURLFlag       string
+		forgeAccessFlag string
+		forgeRepoFlags  stringSliceFlag
+	)
 	fs.StringVar(&wsURLFlag, "ws-url", "", "explicit ws(s)://.../api/v1/acp URL (default: derived from --url)")
+	fs.StringVar(&forgeAccessFlag, "forge-access", "", "zero-credential GitHub egress mode for auto-detected origin repo (off, read, write; default: config.yml forge_access or off)")
+	fs.Var(&forgeRepoFlags, "forge-repo", "grant zero-credential GitHub egress to owner/repo[:read|write] (repeatable)")
 	if err := parseFlagsInterspersed(fs, args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fs.Usage()
@@ -1719,14 +1919,39 @@ func runACPProxyCmd(ctx context.Context, args []string, g *globalFlags, opts Opt
 		hdrs.Add("Cookie", "workbench_session="+cookie)
 	}
 
+	forgeAccess, err := resolveForgeAccess(forgeAccessFlag, opts.Env, cfg)
+	if err != nil {
+		_, _ = fmt.Fprintf(opts.Stderr, "ao: %v\n", err)
+		return ExitUsage
+	}
+	explicitForgeRepos, err := ParseForgeRepoFlags(forgeRepoFlags, forgeAccess)
+	if err != nil {
+		_, _ = fmt.Fprintf(opts.Stderr, "ao: %v\n", err)
+		return ExitUsage
+	}
+
+	var frameTransformer func(ctx context.Context, line string) (string, error)
+	if httpBase := deriveHTTPBaseURL(resolveBaseURLWithConfig(g, opts.Env, cfg), wsURL); httpBase != "" {
+		if snapClient, cerr := NewControlPlaneClient(ClientConfig{
+			BaseURL: httpBase,
+			Token:   secret.New(token),
+			Cookie:  cookie,
+			Headers: extraHeaders,
+			Timeout: max(resolveTimeoutWithConfig(g, cfg), 60*time.Second),
+		}); cerr == nil {
+			frameTransformer = newACPProxyLocalWorkspaceTransformerWithForge(snapClient, forgeAccess, explicitForgeRepos)
+		}
+	}
+
 	err = RunACPProxy(ctx, ACPProxyOptions{
-		WSURL:        wsURL,
-		Headers:      hdrs,
-		Secrets:      []string{token, cookie},
-		Timeout:      resolveTimeoutWithConfig(g, cfg),
-		DrainTimeout: opts.DrainTimeout,
-		Stdin:        opts.Stdin,
-		Stdout:       opts.Stdout,
+		WSURL:                wsURL,
+		Headers:              hdrs,
+		Secrets:              []string{token, cookie},
+		Timeout:              resolveTimeoutWithConfig(g, cfg),
+		DrainTimeout:         opts.DrainTimeout,
+		Stdin:                opts.Stdin,
+		Stdout:               opts.Stdout,
+		TransformClientFrame: frameTransformer,
 	})
 	if err != nil {
 		if errors.Is(err, context.Canceled) {

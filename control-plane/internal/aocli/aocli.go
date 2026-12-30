@@ -40,7 +40,8 @@ Commands:
   goal             manage operator goals (list, add, pause, resume, reprioritize)
   workstream       manage durable workstreams (list, get, create, cancel)
   budget-override  grant additional USD/token budget or reset runaway lock
-  catalog          manage tenant catalog resources (flows, workclasses, projects, repos, quotas)
+  catalog          manage tenant catalog resources (flows, workclasses, projects, repos, quotas, provider-routes)
+  provider         list and onboard implemented LLM/ACP providers (list, setup)
   tenant           manage tenants and user RBAC memberships (list, create, members)
   onboard          inspect readiness or declaratively bootstrap a tenant (status, bootstrap)
   inbox            show unified ranked human-attention & backlog inbox
@@ -49,11 +50,13 @@ Commands:
   approve          approve a pending HITL gate or RBAC story
   reject           reject a pending HITL gate or RBAC story
   attach           attach interactively to a live workstream or session SSE stream
+  run              run any interactive harness or command inside an isolated AO sandbox PTY
+  shell            open an interactive bash shell inside an isolated AO sandbox PTY
   session          manage interactive sandbox sessions (create, list, get, checkpoint, stop, delete, grant, attach, models)
   auth             manage personal LLM provider connections (connect, revoke, status)
   acp-proxy        bidirectional stdio-to-WebSocket ACP shim for editors and acp-ui
   mcp-serve        stdio JSON-RPC 2.0 MCP bridge forwarding to ao-control (/mcp/remote)
-  launch           start a local harness or remote AO sandbox session (direct|delegated|sandbox)
+  launch           start a harness in ao/direct mode or attach to an AO sandbox session
   telemetry-proxy  loopback OTLP/HTTP proxy forwarding local harness telemetry to ao-control
   doctor           verify control-plane auth, OTLP relay, local telemetry proxy, MCP, and sessions
   config           inspect declarative ao client configuration (path, show)
@@ -136,6 +139,8 @@ func Run(ctx context.Context, argv []string, opts Options) int {
 		return runBudgetOverrideCmd(ctx, cmdArgs, g, opts)
 	case "catalog":
 		return runCatalogCmd(ctx, cmdArgs, g, opts)
+	case "provider", "providers":
+		return runProviderCmd(ctx, cmdArgs, g, opts)
 	case "tenant", "tenants":
 		return runTenantCmd(ctx, cmdArgs, g, opts)
 	case "onboard", "onboarding":
@@ -150,6 +155,10 @@ func Run(ctx context.Context, argv []string, opts Options) int {
 		return runDecisionCmd(ctx, cmd, cmdArgs, g, opts)
 	case "attach":
 		return runAttachCmd(ctx, cmdArgs, g, opts)
+	case "run":
+		return runSandboxRunCmd(ctx, cmdArgs, g, opts)
+	case "shell":
+		return runSandboxShellCmd(ctx, cmdArgs, g, opts)
 	case "session":
 		return runSessionCmd(ctx, cmdArgs, g, opts)
 	case "auth":

@@ -534,7 +534,7 @@ func runTelemetryProxyCmd(ctx context.Context, args []string, g *globalFlags, op
 	)
 	fs.StringVar(&listenAddr, "listen", "", "loopback listen address (default: config.yml telemetry.listen or 127.0.0.1:4318)")
 	fs.BoolVar(&allowNonLoopback, "allow-non-loopback", false, "allow binding to non-loopback interfaces")
-	fs.StringVar(&executionMode, "execution-mode", "", "default ao.execution_mode attribute stamped when absent (direct|delegated|sandbox)")
+	fs.StringVar(&executionMode, "execution-mode", "", "default ao.execution_mode attribute stamped when absent (ao|direct)")
 	fs.StringVar(&hostName, "host-name", "", "default host.name attribute stamped when absent (defaults to OS hostname)")
 	fs.IntVar(&queueSize, "queue-size", defaultTelemetryQueueSize, "bounded in-memory retry queue capacity")
 	fs.BoolVar(&syncMode, "sync", false, "forward each OTLP request synchronously instead of async buffering")

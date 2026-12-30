@@ -79,6 +79,20 @@ telemetry:
 	}
 }
 
+func TestNormalizeExecutionMode(t *testing.T) {
+	t.Parallel()
+
+	if got := NormalizeExecutionMode("sandbox"); got != "ao" {
+		t.Fatalf("NormalizeExecutionMode(sandbox) = %q, want ao", got)
+	}
+	if got := NormalizeExecutionMode("ao"); got != "ao" {
+		t.Fatalf("NormalizeExecutionMode(ao) = %q, want ao", got)
+	}
+	if got := NormalizeExecutionMode("direct"); got != "direct" {
+		t.Fatalf("NormalizeExecutionMode(direct) = %q, want direct", got)
+	}
+}
+
 func TestLoadClientConfig_MissingDefaultVsExplicitAndMalformed(t *testing.T) {
 	t.Parallel()
 

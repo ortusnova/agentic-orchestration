@@ -540,7 +540,11 @@ func TestLoginViaControlPlaneDiscoveryAndCLIMCPServe(t *testing.T) {
 	srvURL = srv.URL
 
 	credsFile := filepath.Join(t.TempDir(), "credentials.json")
-	env := map[string]string{"AO_CREDENTIALS_FILE": credsFile}
+	env := map[string]string{
+		"AO_CREDENTIALS_FILE": credsFile,
+		"HOME":                t.TempDir(),
+		"XDG_CONFIG_HOME":     t.TempDir(),
+	}
 
 	// 1. ao login discovers issuer from --url /api/auth/mode and saves 0600 credentials.
 	code, out, errOut := runCLI(t, []string{"login", "--url", srv.URL, "--json"}, env, nil)

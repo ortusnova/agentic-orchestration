@@ -285,7 +285,7 @@ jobs:
           AO_REQUIRE_POSTGRES_TESTS: "1"
         run: make -C org-context test
       - if: ${{ fromJSON(needs.changes.outputs.plan)['org-context'].run }}
-        run: make -C org-context lint
+        run: make -C org-context lint LINTER=golangci-lint
       - name: Run govulncheck
         if: ${{ fromJSON(needs.changes.outputs.plan)['org-context'].run }}
         working-directory: org-context
@@ -333,7 +333,7 @@ jobs:
       - if: ${{ fromJSON(needs.changes.outputs.plan).deploy.run }}
         run: make -C deploy test
       - if: ${{ fromJSON(needs.changes.outputs.plan).deploy.run }}
-        run: make -C deploy lint
+        run: make -C deploy lint LINTER=golangci-lint
       - name: Run govulncheck
         if: ${{ fromJSON(needs.changes.outputs.plan).deploy.run }}
         run: |

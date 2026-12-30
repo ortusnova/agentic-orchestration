@@ -2,6 +2,7 @@
 # its 5 production container images. The root Makefile's test and lint run these too.
 
 SHELL := bash
+LINTER ?= $(shell if [ -z "$$CI" ] && command -v guff >/dev/null 2>&1; then echo guff; else echo golangci-lint; fi)
 
 .PHONY: help build dist test lint check-latest stage-bins images lean-images live-test pins
 
@@ -43,7 +44,7 @@ test: ## Run all control-plane unit and integration tests with -race
 	go test -race -count=1 $(if $(RUN),-run '$(RUN)') ./...
 
 lint: ## Lint the Go code and shellcheck scripts
-	golangci-lint run ./...
+	$(LINTER) run ./...
 	shellcheck -x pin-images.sh
 
 pins: ## Verify every Dockerfile base image is pinned by digest

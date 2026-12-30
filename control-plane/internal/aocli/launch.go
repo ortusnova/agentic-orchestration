@@ -13,16 +13,15 @@ import (
 )
 
 const launchUsage = `Usage:
-  ao launch [--mode direct|delegated] [flags] -- <harness> [harness-args...]
-  ao launch --mode sandbox [--workspace URI] [--profile standard] [--model alias] [--nested|--no-nested] [--acp]
+  ao launch [--mode ao|direct] [flags] -- <harness> [harness-args...]
+  ao launch --mode ao [--workspace URI] [--profile standard] [--model alias] [--nested|--no-nested] [--acp]
 
 Modes:
-  direct     Run the harness directly on localhost against its own providers while exporting
-             OTLP telemetry to the local ao telemetry-proxy (default).
-  delegated  Run the harness on localhost with AO telemetry, AO_URL, and remote MCP/gateway
-             environment wired for subagent delegation.
-  sandbox    Create a remote AO interactive sandbox session (gVisor or smolvm) and attach
-             via SSE (default) or stdio ACP-over-WebSocket (--acp).
+  ao      Run sandboxed through AO using only AO's configured models/providers (subagents
+          also sandboxed via AO MCP). With '-- <harness>', launches the harness in ao mode;
+          without a harness command, creates and attaches to an AO interactive sandbox session.
+  direct  Run the harness directly on localhost against its own providers and tools while
+          forwarding OTLP telemetry to the local ao telemetry-proxy.
 `
 
 func runLaunchCmd(ctx context.Context, args []string, g *globalFlags, opts Options) int {
@@ -44,13 +43,13 @@ func runLaunchCmd(ctx context.Context, args []string, g *globalFlags, opts Optio
 		noAttach     bool
 		printEnvOnly bool
 	)
-	fs.StringVar(&mode, "mode", "", "session mode: direct, delegated, or sandbox (default: config.yml telemetry.execution_mode or direct)")
+	fs.StringVar(&mode, "mode", "", "session mode: ao or direct (default: config.yml telemetry.execution_mode or direct)")
 	fs.StringVar(&telemetryURL, "telemetry-url", "", "local OTLP/HTTP endpoint for harness telemetry (default: config.yml telemetry.proxy_url or http://127.0.0.1:4318)")
 	fs.StringVar(&workspaceURI, "workspace", "", "sandbox workspace URI (auto-detected from git remote or scratch:// when omitted)")
-	fs.StringVar(&profile, "profile", "standard", "sandbox session profile (sandbox mode)")
-	fs.StringVar(&model, "model", "", "initial model alias (sandbox mode)")
-	fs.Var(&boolTargetFlag{target: &nested, value: true}, "nested", "request nested smolvm sandbox (sandbox mode)")
-	fs.Var(&boolTargetFlag{target: &nested, value: false}, "no-nested", "request non-nested gVisor warm pool (sandbox mode)")
+	fs.StringVar(&profile, "profile", "standard", "sandbox session profile (ao mode without a harness command)")
+	fs.StringVar(&model, "model", "", "initial model alias (ao mode without a harness command)")
+	fs.Var(&boolTargetFlag{target: &nested, value: true}, "nested", "request nested smolvm sandbox (ao mode)")
+	fs.Var(&boolTargetFlag{target: &nested, value: false}, "no-nested", "request non-nested gVisor warm pool (ao mode)")
 	fs.BoolVar(&acpMode, "acp", false, "bridge stdio to WS /api/v1/acp after creating sandbox session")
 	fs.BoolVar(&noAttach, "no-attach", false, "create sandbox session and print details without attaching")
 	fs.BoolVar(&printEnvOnly, "print-env", false, "print computed environment variables as JSON without executing the harness")
@@ -67,16 +66,19 @@ func runLaunchCmd(ctx context.Context, args []string, g *globalFlags, opts Optio
 	if rc != ExitOK {
 		return rc
 	}
-	mode = strings.ToLower(strings.TrimSpace(firstNonEmpty(mode, opts.Env("AO_EXECUTION_MODE"), cfg.EffectiveExecutionMode())))
+	mode = NormalizeExecutionMode(firstNonEmpty(mode, opts.Env("AO_EXECUTION_MODE"), cfg.EffectiveExecutionMode()))
 	telemetryURL = firstNonEmpty(telemetryURL, opts.Env("AO_TELEMETRY_PROXY_URL"), cfg.EffectiveTelemetryProxyURL())
 
 	switch mode {
-	case "direct", "delegated":
+	case "direct":
 		return runLaunchLocalHarness(ctx, mode, telemetryURL, printEnvOnly, fs.Args(), g, cfg, opts)
-	case "sandbox":
+	case "ao":
+		if len(fs.Args()) > 0 || printEnvOnly {
+			return runLaunchLocalHarness(ctx, mode, telemetryURL, printEnvOnly, fs.Args(), g, cfg, opts)
+		}
 		return runLaunchSandboxSession(ctx, workspaceURI, profile, model, nested, acpMode, noAttach, g, opts)
 	default:
-		_, _ = fmt.Fprintf(opts.Stderr, "ao: invalid --mode %q (expected direct, delegated, or sandbox)\n", mode)
+		_, _ = fmt.Fprintf(opts.Stderr, "ao: invalid --mode %q (expected ao or direct)\n", mode)
 		return ExitUsage
 	}
 }
@@ -92,7 +94,7 @@ func runLaunchLocalHarness(
 	opts Options,
 ) int {
 	if len(cmdArgs) == 0 && !printEnvOnly {
-		_, _ = fmt.Fprintln(opts.Stderr, "ao: launch requires a harness command (e.g. `ao launch --mode delegated -- claude`)")
+		_, _ = fmt.Fprintln(opts.Stderr, "ao: launch requires a harness command (e.g. `ao launch --mode ao -- pi`)")
 		return ExitUsage
 	}
 
@@ -222,10 +224,10 @@ func buildLocalHarnessEnv(mode, harnessName, telemetryURL, controlPlaneURL strin
 	if controlPlaneURL != "" {
 		env["AO_URL"] = controlPlaneURL
 	}
-	if mode == "delegated" {
-		env["AO_DELEGATED"] = "1"
+	if mode == "ao" {
+		env["AO_MODE"] = "ao"
 	} else {
-		env["AO_DELEGATED"] = "0"
+		env["AO_MODE"] = "direct"
 	}
 	return env
 }

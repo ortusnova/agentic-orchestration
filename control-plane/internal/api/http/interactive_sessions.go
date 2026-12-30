@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -15,6 +16,8 @@ import (
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/filespolicy"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/ports"
+	"github.com/ortusnova/agentic-orchestration/pkg/httpx"
+	"github.com/ortusnova/agentic-orchestration/pkg/secret"
 	"github.com/ortusnova/agentic-orchestration/pkg/workclass"
 )
 
@@ -23,6 +26,7 @@ const (
 	defaultGrantTTLSeconds        = 900
 	maxBrokerResponseBytes        = 256 << 10
 	subscriberChannelBuffer       = 256
+	maxPendingSessionPermissions  = 64
 )
 
 // InteractiveSessionStore abstracts tenant-scoped CNPG/SQLite persistence for
@@ -165,6 +169,14 @@ type InteractiveSessionConfig struct {
 	Logger              *slog.Logger
 	Clock               func() time.Time
 	AllowedModelsFn     func(ctx context.Context, principal domain.Principal, profile string) ([]string, error)
+	SnapshotStore       WorkspaceSnapshotStore
+}
+
+// ForgeRepoSpec declares one opt-in zero-credential GitHub repository grant
+// (enforced by ao-egress -> nono) for an interactive sandbox session.
+type ForgeRepoSpec struct {
+	Repository string `json:"repository"`
+	Access     string `json:"access"`
 }
 
 // CreateSessionRequest is the wire payload for POST /api/v1/sessions.
@@ -173,7 +185,9 @@ type CreateSessionRequest struct {
 	WorkstreamID       string                       `json:"workstream_id,omitempty"`
 	Profile            string                       `json:"profile"`
 	WorkspaceURI       string                       `json:"workspace_uri"`
+	SeedCheckpointRef  string                       `json:"seed_checkpoint_ref,omitempty"`
 	Bindings           []filespolicy.BindingRequest `json:"bindings"`
+	ForgeRepos         []ForgeRepoSpec              `json:"forge_repos,omitempty"`
 	Model              string                       `json:"model"`
 	Provider           string                       `json:"provider"`
 	Nested             *bool                        `json:"nested"`
@@ -218,6 +232,17 @@ type SessionDTO struct {
 	StoppedAt          *float64           `json:"stopped_at"`
 	Metadata           map[string]any     `json:"metadata"`
 	ActiveGrants       []GrantDTO         `json:"active_grants,omitempty"`
+	Usage              *SessionUsageDTO   `json:"usage,omitempty"`
+}
+
+// SessionUsageDTO summarizes cumulative token and USD spend recorded for a session.
+type SessionUsageDTO struct {
+	RecordCount  int64   `json:"record_count"`
+	InputTokens  int64   `json:"input_tokens"`
+	OutputTokens int64   `json:"output_tokens"`
+	CachedTokens int64   `json:"cached_tokens"`
+	TotalTokens  int64   `json:"total_tokens"`
+	TotalCostUSD float64 `json:"total_cost_usd"`
 }
 
 // GrantDTO is the JSON wire representation of one interactive_session_grants record.
@@ -319,6 +344,37 @@ type BrokerCommandRequest struct {
 type PromptRequest struct {
 	PromptText   string
 	ToolRequests []map[string]any
+	// OnPermission is invoked when a live sandbox acp-broker emits a pending
+	// ACP session/request_permission prompt during the turn.
+	OnPermission func(reqID string, params map[string]any)
+}
+
+// ResolvePermissionRequest captures an audited permission decision for a
+// pending ACP session/request_permission prompt.
+type ResolvePermissionRequest struct {
+	RequestID   string
+	Outcome     string // "selected" or "cancelled"
+	OptionID    string
+	OptionKind  string
+	ToolTitle   string
+	ToolKind    string
+	ToolPaths   []string
+	ToolScopes  []string
+	Source      string
+	SkipForward bool // true when the caller forwards the raw JSON-RPC response on an ACPStreamDialer
+}
+
+// ResolvePermissionResult returns the committed audit ID and forwarding status
+// for a resolved permission request.
+type ResolvePermissionResult struct {
+	SessionID       string
+	ACPSessionID    string
+	RequestID       string
+	Outcome         string
+	OptionID        string
+	Decision        string
+	ApprovalAuditID int64
+	Forwarded       bool
 }
 
 // SessionEscalationRequest is the payload for POST /api/v1/sessions/{id}/escalate,
@@ -368,6 +424,23 @@ type BrokerCallbackResponse struct {
 	Session  SessionDTO `json:"session"`
 }
 
+type tenantSessionKey struct {
+	tenantID  domain.TenantID
+	sessionID string
+}
+
+func makeTenantSessionKey(tenantID domain.TenantID, sessionID string) tenantSessionKey {
+	return tenantSessionKey{
+		tenantID:  tenantID.Normalized(),
+		sessionID: strings.TrimSpace(sessionID),
+	}
+}
+
+type pendingBrokerPermission struct {
+	requestID string
+	params    map[string]any
+}
+
 // InteractiveSessionManager coordinates durable interactive sandbox sessions,
 // capability grants, Hatchet v1 leases, event fanout, and telemetry.
 type InteractiveSessionManager struct {
@@ -379,20 +452,26 @@ type InteractiveSessionManager struct {
 	promptRunner        PromptRunner
 	disableEchoFallback bool
 	brokerClient        *http.Client
+	brokerDialFn        func(ctx context.Context, network, addr string) (net.Conn, error)
 	deployEnv           string
 	defaultModel        string
 	log                 *slog.Logger
 	clock               func() time.Time
 	allowedModelsFn     func(ctx context.Context, principal domain.Principal, profile string) ([]string, error)
+	snapshots           WorkspaceSnapshotStore
 
 	subMu       sync.RWMutex
-	subscribers map[string]map[chan domain.SessionEvent]struct{}
+	subscribers map[tenantSessionKey]map[chan domain.SessionEvent]struct{}
 
 	turnMu      sync.Mutex
-	activeTurns map[string]*activePromptTurn
+	activeTurns map[tenantSessionKey]*activePromptTurn
 
 	brokerTokensMu sync.RWMutex
-	brokerTokens   map[string]string
+	brokerTokens   map[tenantSessionKey]secret.Secret
+	brokerLastSeq  map[tenantSessionKey]int64
+
+	pendingPermsMu sync.Mutex
+	pendingPerms   map[tenantSessionKey]map[string]pendingBrokerPermission
 }
 
 type activePromptTurn struct {
@@ -441,8 +520,27 @@ func NewInteractiveSessionManager(cfg InteractiveSessionConfig) (*InteractiveSes
 	}
 	defModel := strings.TrimSpace(cfg.DefaultModel)
 	brokerClient := cfg.BrokerClient
+	var brokerDialFn func(ctx context.Context, network, addr string) (net.Conn, error)
 	if brokerClient == nil {
-		brokerClient = &http.Client{Timeout: 30 * time.Second}
+		policy := httpx.OutboundPolicy{
+			Timeout:              30 * time.Second,
+			AllowPrivateNetworks: true,
+			AllowLoopback:        false,
+			RedirectMode:         httpx.RedirectReject,
+		}
+		brokerClient = httpx.NewOutboundClient(policy)
+		brokerDialFn = httpx.SafeDialContext(policy)
+	} else {
+		cloned := *brokerClient
+		if cloned.CheckRedirect == nil {
+			cloned.CheckRedirect = httpx.RejectRedirect
+		}
+		brokerClient = &cloned
+		if tr, ok := brokerClient.Transport.(*http.Transport); ok && tr != nil && tr.DialContext != nil {
+			brokerDialFn = tr.DialContext
+		} else {
+			brokerDialFn = (&net.Dialer{Timeout: 10 * time.Second}).DialContext
+		}
 	}
 	return &InteractiveSessionManager{
 		svc:                 svc,
@@ -453,14 +551,18 @@ func NewInteractiveSessionManager(cfg InteractiveSessionConfig) (*InteractiveSes
 		promptRunner:        cfg.PromptRunner,
 		disableEchoFallback: cfg.DisableEchoFallback,
 		brokerClient:        brokerClient,
+		brokerDialFn:        brokerDialFn,
 		deployEnv:           strings.TrimSpace(cfg.DeployEnv),
 		defaultModel:        defModel,
 		log:                 log,
 		clock:               clk,
 		allowedModelsFn:     cfg.AllowedModelsFn,
-		subscribers:         make(map[string]map[chan domain.SessionEvent]struct{}),
-		activeTurns:         make(map[string]*activePromptTurn),
-		brokerTokens:        make(map[string]string),
+		snapshots:           cfg.SnapshotStore,
+		subscribers:         make(map[tenantSessionKey]map[chan domain.SessionEvent]struct{}),
+		activeTurns:         make(map[tenantSessionKey]*activePromptTurn),
+		brokerTokens:        make(map[tenantSessionKey]secret.Secret),
+		brokerLastSeq:       make(map[tenantSessionKey]int64),
+		pendingPerms:        make(map[tenantSessionKey]map[string]pendingBrokerPermission),
 	}, nil
 }
 

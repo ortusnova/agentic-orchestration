@@ -817,6 +817,9 @@ func validateMounts(mounts []machine.Mount) error {
 	for _, mnt := range mounts {
 		host := strings.TrimSpace(mnt.Host)
 		guest := strings.TrimSpace(mnt.Guest)
+		if mnt.CopyOnWrite {
+			return fmt.Errorf("k8s-sandbox: CopyOnWrite mount %q is unsupported on k8s-sandbox backend", guest)
+		}
 		if host == "" || guest == "" {
 			return errors.New("mount host and guest paths must be non-empty")
 		}
@@ -874,6 +877,210 @@ func (m *Machine) syncMountToGuest(ctx context.Context, mnt machine.Mount) error
 	if code != 0 {
 		return fmt.Errorf("k8s-sandbox: sync mount %q -> %q exited %d: %s", hostPath, guestPath, code, strings.TrimSpace(stderr.String()))
 	}
+	return nil
+}
+
+const (
+	maxSyncFromGuestBytes       int64 = 512 << 20
+	maxSyncFromGuestEntries           = 50000
+	maxSyncFromGuestTrailingPad int64 = 1 << 20
+)
+
+// SyncMountFromGuest streams guestPath out of the sandbox pod via tar-over-exec
+// and replaces hostDir's contents atomically (confined against path traversal,
+// symlinks, entry floods, and byte overflow) so checkpointing captures live
+// sandbox edits.
+func (m *Machine) SyncMountFromGuest(ctx context.Context, hostDir, guestPath string) error {
+	cleanHost := filepath.Clean(strings.TrimSpace(hostDir))
+	cleanGuest := path.Clean(strings.TrimSpace(guestPath))
+	if cleanHost == "" || cleanHost == "." || cleanHost == "/" ||
+		cleanGuest == "" || !strings.HasPrefix(cleanGuest, "/") ||
+		cleanGuest == "/" || cleanGuest == machine.GuestShare || strings.HasPrefix(cleanGuest, machine.GuestShare+"/") ||
+		strings.Contains(guestPath, "..") || strings.ContainsRune(guestPath, 0) {
+		return fmt.Errorf("k8s-sandbox: invalid mount sync paths host=%q guest=%q", hostDir, guestPath)
+	}
+	if info, lerr := os.Lstat(cleanHost); lerr == nil && info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("k8s-sandbox: refusing to sync into symlink host path %q", cleanHost)
+	}
+	if err := os.MkdirAll(filepath.Dir(cleanHost), 0o700); err != nil {
+		return fmt.Errorf("k8s-sandbox: prepare host parent dir: %w", err)
+	}
+	stageDir, err := os.MkdirTemp(filepath.Dir(cleanHost), ".k8s-sync-*")
+	if err != nil {
+		return fmt.Errorf("k8s-sandbox: create staging dir: %w", err)
+	}
+	cleanupStage := true
+	defer func() {
+		if cleanupStage {
+			_ = os.RemoveAll(stageDir)
+		}
+	}()
+
+	pr, pw := io.Pipe()
+	extractErrCh := make(chan error, 1)
+	go func() {
+		var err error
+		defer func() {
+			if rec := recover(); rec != nil {
+				err = fmt.Errorf("k8s-sandbox: tar extractor panic: %v", rec)
+			}
+			_ = pr.CloseWithError(err)
+			extractErrCh <- err
+		}()
+		err = extractGuestTarConfined(stageDir, pr, maxSyncFromGuestBytes)
+		if err == nil {
+			// Drain bounded GNU tar trailing zero-padding blocks after the tar EOF
+			// marker so the pod exec writer never hits a closed-pipe write error.
+			_, _ = io.Copy(io.Discard, io.LimitReader(pr, maxSyncFromGuestTrailingPad))
+		}
+	}()
+
+	var stderr bytes.Buffer
+	code, execErr := m.Exec(ctx, machine.Exec{
+		Argv:   []string{"sh", "-c", `set -e; test -d "$1" && tar -cf - -C "$1" .`, "sh", cleanGuest},
+		Stdout: pw,
+		Stderr: &stderr,
+	})
+	_ = pw.Close()
+	extractErr := <-extractErrCh
+
+	if execErr != nil {
+		return fmt.Errorf("k8s-sandbox: sync mount %q -> %q: %w", cleanGuest, cleanHost, execErr)
+	}
+	if code != 0 {
+		return fmt.Errorf("k8s-sandbox: sync mount %q -> %q exited %d: %s", cleanGuest, cleanHost, code, strings.TrimSpace(stderr.String()))
+	}
+	if extractErr != nil {
+		return fmt.Errorf("k8s-sandbox: extract mount %q -> %q: %w", cleanGuest, cleanHost, extractErr)
+	}
+
+	if err := replaceDirContents(cleanHost, stageDir); err != nil {
+		return fmt.Errorf("k8s-sandbox: commit synced mount %q: %w", cleanHost, err)
+	}
+	cleanupStage = false
+	return nil
+}
+
+func extractGuestTarConfined(targetDir string, r io.Reader, maxBytes int64) error {
+	if maxBytes <= 0 {
+		maxBytes = maxSyncFromGuestBytes
+	}
+	root, err := os.OpenRoot(targetDir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = root.Close() }()
+
+	tr := tar.NewReader(r)
+	var totalBytes int64
+	entries := 0
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		entries++
+		if entries > maxSyncFromGuestEntries {
+			return fmt.Errorf("synced workspace exceeds entry limit (%d)", maxSyncFromGuestEntries)
+		}
+		rawName := strings.TrimPrefix(hdr.Name, "./")
+		if rawName == "" || rawName == "." {
+			continue
+		}
+		if hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink {
+			// Skip symlinks inside guest workspaces rather than persisting links on host.
+			continue
+		}
+		if strings.ContainsRune(rawName, 0) || strings.Contains(rawName, `\`) || strings.HasPrefix(rawName, "/") {
+			return fmt.Errorf("unsafe tar path %q", hdr.Name)
+		}
+		cleanRel := path.Clean(rawName)
+		if cleanRel == "." || cleanRel == ".." || strings.HasPrefix(cleanRel, "../") {
+			return fmt.Errorf("tar path %q escapes target", hdr.Name)
+		}
+		if hdr.Typeflag == tar.TypeDir {
+			if err := mkdirAllRoot(root, cleanRel, 0o700); err != nil {
+				return err
+			}
+			continue
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			continue
+		}
+		if dir := path.Dir(cleanRel); dir != "." && dir != "" {
+			if err := mkdirAllRoot(root, dir, 0o700); err != nil {
+				return err
+			}
+		}
+		limit := maxBytes - totalBytes
+		if limit < 0 {
+			return fmt.Errorf("synced workspace exceeds limit %d bytes", maxBytes)
+		}
+		perm := os.FileMode(0o600)
+		if hdr.Mode&0o111 != 0 {
+			perm = 0o700
+		}
+		f, err := root.OpenFile(cleanRel, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+		if err != nil {
+			return err
+		}
+		n, err := io.Copy(f, io.LimitReader(tr, limit+1))
+		cerr := f.Close()
+		if err != nil {
+			return err
+		}
+		if cerr != nil {
+			return cerr
+		}
+		totalBytes += n
+		if totalBytes > maxBytes {
+			return fmt.Errorf("synced workspace exceeds limit %d bytes", maxBytes)
+		}
+	}
+}
+
+func mkdirAllRoot(root *os.Root, relDir string, perm os.FileMode) error {
+	cleaned := path.Clean(relDir)
+	if cleaned == "." || cleaned == "" {
+		return nil
+	}
+	cur := ""
+	for part := range strings.SplitSeq(cleaned, "/") {
+		if part == "" || part == "." {
+			continue
+		}
+		if cur == "" {
+			cur = part
+		} else {
+			cur = cur + "/" + part
+		}
+		if err := root.Mkdir(cur, perm); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+func replaceDirContents(dstDir, stageDir string) error {
+	// Atomic sibling swap with rollback when dstDir exists, falling back to
+	// direct rename if dstDir does not exist yet.
+	if _, err := os.Lstat(dstDir); errors.Is(err, os.ErrNotExist) {
+		return os.Rename(stageDir, dstDir)
+	} else if err != nil {
+		return err
+	}
+	backupDir := dstDir + ".k8s-sync-old-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+	if err := os.Rename(dstDir, backupDir); err != nil {
+		return err
+	}
+	if err := os.Rename(stageDir, dstDir); err != nil {
+		_ = os.Rename(backupDir, dstDir)
+		return err
+	}
+	_ = os.RemoveAll(backupDir)
 	return nil
 }
 

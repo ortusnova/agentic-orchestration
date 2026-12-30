@@ -19,13 +19,28 @@ import (
 // overridable via --config or AO_CONFIG). Zero secrets belong in this file;
 // authentication tokens live in 0600 credentials.json via `ao login`.
 type ClientConfigFile struct {
-	ControlPlaneURL string                `yaml:"control_plane_url,omitempty" json:"control_plane_url,omitempty"`
-	URL             string                `yaml:"url,omitempty" json:"-"`
-	Tenant          string                `yaml:"tenant,omitempty" json:"tenant,omitempty"`
-	Project         string                `yaml:"project,omitempty" json:"project,omitempty"`
-	CredentialsFile string                `yaml:"credentials_file,omitempty" json:"credentials_file,omitempty"`
-	TimeoutSeconds  float64               `yaml:"timeout_seconds,omitempty" json:"timeout_seconds,omitempty"`
-	Telemetry       TelemetryClientConfig `yaml:"telemetry,omitempty" json:"telemetry"`
+	ControlPlaneURL string                              `yaml:"control_plane_url,omitempty" json:"control_plane_url,omitempty"`
+	URL             string                              `yaml:"url,omitempty" json:"-"`
+	Tenant          string                              `yaml:"tenant,omitempty" json:"tenant,omitempty"`
+	Project         string                              `yaml:"project,omitempty" json:"project,omitempty"`
+	CredentialsFile string                              `yaml:"credentials_file,omitempty" json:"credentials_file,omitempty"`
+	TimeoutSeconds  float64                             `yaml:"timeout_seconds,omitempty" json:"timeout_seconds,omitempty"`
+	ForgeAccess     string                              `yaml:"forge_access,omitempty" json:"forge_access,omitempty"`
+	AuthProviders   map[string]AuthProviderClientConfig `yaml:"auth_providers,omitempty" json:"auth_providers,omitempty"`
+	Telemetry       TelemetryClientConfig               `yaml:"telemetry,omitempty" json:"telemetry"`
+}
+
+// AuthProviderClientConfig declares non-secret credential discovery rules for
+// `ao auth connect <provider>` in ~/.config/ao/config.yml (never stores raw
+// secrets in config.yml).
+type AuthProviderClientConfig struct {
+	CredentialFile    string   `yaml:"credential_file,omitempty" json:"credential_file,omitempty"`
+	CredentialEnv     string   `yaml:"credential_env,omitempty" json:"credential_env,omitempty"`
+	CredentialCommand string   `yaml:"credential_command,omitempty" json:"credential_command,omitempty"`
+	CredentialDir     string   `yaml:"credential_dir,omitempty" json:"credential_dir,omitempty"`
+	Account           string   `yaml:"account,omitempty" json:"account,omitempty"`
+	OptInAutonomous   bool     `yaml:"opt_in_autonomous,omitempty" json:"opt_in_autonomous,omitempty"`
+	Scopes            []string `yaml:"scopes,omitempty" json:"scopes,omitempty"`
 }
 
 // TelemetryClientConfig declares local loopback OTLP proxy settings shared by
@@ -64,9 +79,52 @@ func (c ClientConfigFile) EffectiveTelemetryProxyURL() string {
 	return "http://" + listen
 }
 
-// EffectiveExecutionMode returns telemetry.execution_mode or built-in default "direct".
+// NormalizeExecutionMode canonicalizes execution mode names to "ao" or "direct"
+// (mapping legacy "sandbox" to "ao"). Unknown non-empty values are returned
+// trimmed and lowercased so callers can reject them fail-closed.
+func NormalizeExecutionMode(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "":
+		return ""
+	case "ao", "sandbox":
+		return "ao"
+	case "direct":
+		return "direct"
+	default:
+		return strings.ToLower(strings.TrimSpace(raw))
+	}
+}
+
+// EffectiveExecutionMode returns the normalized telemetry.execution_mode or
+// built-in default "direct".
 func (c ClientConfigFile) EffectiveExecutionMode() string {
-	return firstNonEmpty(c.Telemetry.ExecutionMode, "direct")
+	if m := NormalizeExecutionMode(c.Telemetry.ExecutionMode); m != "" {
+		return m
+	}
+	return "direct"
+}
+
+// NormalizeForgeAccess canonicalizes opt-in sandbox forge egress access to
+// "off", "read", or "write", failing closed on unknown values.
+func NormalizeForgeAccess(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "off", "none", "false", "disabled":
+		return "off", nil
+	case "read", "ro":
+		return "read", nil
+	case "write", "rw":
+		return "write", nil
+	default:
+		return "", fmt.Errorf("invalid forge_access %q (want off, read, or write)", raw)
+	}
+}
+
+func resolveForgeAccess(flagVal string, getenv func(string) string, cfg ClientConfigFile) (string, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	raw := firstNonEmpty(flagVal, getenv("AO_FORGE_ACCESS"), cfg.ForgeAccess)
+	return NormalizeForgeAccess(raw)
 }
 
 // DefaultConfigPath returns the canonical XDG declarative config path for `ao`:

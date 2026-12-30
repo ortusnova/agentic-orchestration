@@ -1,10 +1,8 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"fmt"
-	"net/http"
 	"strings"
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/acpgateway"
@@ -120,23 +118,6 @@ func buildCrossRoleClients(
 
 	return egClient, acpStatus, acpGWClient, budgetProv, roEgressProv, roTenantEgressProv, nil
 }
-
-type inProcessResponseRecorder struct {
-	header http.Header
-	status int
-	body   bytes.Buffer
-}
-
-func newInProcessResponseRecorder() *inProcessResponseRecorder {
-	return &inProcessResponseRecorder{
-		header: make(http.Header),
-		status: http.StatusOK,
-	}
-}
-
-func (r *inProcessResponseRecorder) Header() http.Header         { return r.header }
-func (r *inProcessResponseRecorder) WriteHeader(code int)        { r.status = code }
-func (r *inProcessResponseRecorder) Write(p []byte) (int, error) { return r.body.Write(p) }
 
 func buildHatchetReader(cfg Config) (apihttp.HatchetReader, error) {
 	if strings.TrimSpace(cfg.HatchetURL) == "" || strings.TrimSpace(cfg.HatchetTenant) == "" {

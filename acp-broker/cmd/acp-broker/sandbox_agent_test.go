@@ -210,8 +210,9 @@ func TestServeSandboxAgentExecutesRealLLMTurnAndWorkspaceTool(t *testing.T) {
 			"choices": []map[string]any{{
 				"finish_reason": "stop",
 				"message": map[string]any{
-					"role":    "assistant",
-					"content": "Created hello.txt in /workspace.",
+					"role":              "assistant",
+					"reasoning_content": "File written successfully, now reply concisely.",
+					"content":           "Created hello.txt in /workspace.",
 				},
 			}},
 			"usage": map[string]any{"prompt_tokens": 20, "completion_tokens": 7},
@@ -263,7 +264,7 @@ func TestServeSandboxAgentExecutesRealLLMTurnAndWorkspaceTool(t *testing.T) {
 		},
 	})
 
-	var sawToolUpdate, sawTextUpdate bool
+	var sawToolUpdate, sawThoughtUpdate, sawTextUpdate bool
 	var finalRes map[string]any
 	for range 10 {
 		msg := read()
@@ -274,6 +275,11 @@ func TestServeSandboxAgentExecutesRealLLMTurnAndWorkspaceTool(t *testing.T) {
 			case "tool_call_update":
 				if upd["status"] == "completed" && upd["title"] == "write_file" {
 					sawToolUpdate = true
+				}
+			case "agent_thought_chunk":
+				content, _ := upd["content"].(map[string]any)
+				if content["text"] == "File written successfully, now reply concisely." {
+					sawThoughtUpdate = true
 				}
 			case "agent_message_chunk":
 				content, _ := upd["content"].(map[string]any)
@@ -296,8 +302,8 @@ func TestServeSandboxAgentExecutesRealLLMTurnAndWorkspaceTool(t *testing.T) {
 	if gotAuth != "Bearer sess-tok-abc" {
 		t.Fatalf("egress Authorization = %q, want Bearer sess-tok-abc", gotAuth)
 	}
-	if !sawToolUpdate || !sawTextUpdate {
-		t.Fatalf("expected tool_call_update (%v) and agent_message_chunk (%v)", sawToolUpdate, sawTextUpdate)
+	if !sawToolUpdate || !sawThoughtUpdate || !sawTextUpdate {
+		t.Fatalf("expected tool_call_update (%v), agent_thought_chunk (%v), and agent_message_chunk (%v)", sawToolUpdate, sawThoughtUpdate, sawTextUpdate)
 	}
 	usage, _ := finalRes["usage"].(map[string]any)
 	if usage["totalTokens"] != float64(47) {
@@ -309,7 +315,73 @@ func TestServeSandboxAgentExecutesRealLLMTurnAndWorkspaceTool(t *testing.T) {
 	}
 
 	// Path traversal outside workspace must fail closed.
-	if _, err := executeSandboxWorkspaceTool(workdir, "read_file", `{"path":"../etc/passwd"}`); err == nil {
+	if _, err := executeSandboxWorkspaceTool(t.Context(), workdir, "read_file", `{"path":"../etc/passwd"}`); err == nil {
 		t.Fatal("expected workspace escape to fail closed")
+	}
+}
+
+func TestExecuteSandboxWorkspaceToolsEditGrepBash(t *testing.T) {
+	workdir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(workdir, "notes.txt"), []byte("alpha\nbeta commit line\ngamma\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// edit_file replaces target text in place.
+	editOut, err := executeSandboxWorkspaceTool(t.Context(), workdir, "edit_file", `{"path":"notes.txt","target":"beta","replacement":"BETA"}`)
+	if err != nil {
+		t.Fatalf("edit_file: %v", err)
+	}
+	if !strings.Contains(editOut, "replaced 1") {
+		t.Fatalf("unexpected edit_file output: %q", editOut)
+	}
+	raw, err := os.ReadFile(filepath.Join(workdir, "notes.txt"))
+	if err != nil || !strings.Contains(string(raw), "BETA commit line") {
+		t.Fatalf("edit_file did not update file: %q (err=%v)", string(raw), err)
+	}
+
+	// grep finds matches inside workspace.
+	grepOut, err := executeSandboxWorkspaceTool(t.Context(), workdir, "grep", `{"pattern":"commit"}`)
+	if err != nil {
+		t.Fatalf("grep: %v", err)
+	}
+	if !strings.Contains(grepOut, "notes.txt:2:BETA commit line") {
+		t.Fatalf("unexpected grep output: %q", grepOut)
+	}
+
+	// bash runs commands in workdir and strips AO supervisor/egress tokens from child env.
+	t.Setenv("AO_SESSION_TOKEN", "secret-session-tok")
+	t.Setenv("AO_EGRESS_TOKEN", "secret-egress-tok")
+	t.Setenv("AO_CONTROL_TOKEN", "secret-control-tok")
+	bashOut, err := executeSandboxWorkspaceTool(t.Context(), workdir, "bash", `{"command":"pwd && echo tok=$AO_SESSION_TOKEN:$AO_EGRESS_TOKEN:$AO_CONTROL_TOKEN"}`)
+	if err != nil {
+		t.Fatalf("bash: %v", err)
+	}
+	if !strings.Contains(bashOut, "exit_code=0") || !strings.Contains(bashOut, "tok=::") {
+		t.Fatalf("unexpected bash output (tokens must be stripped): %q", bashOut)
+	}
+	if strings.Contains(bashOut, "secret-") {
+		t.Fatalf("bash leaked stripped AO tokens: %q", bashOut)
+	}
+
+	// Non-zero exit code is returned to the model cleanly with output rather than aborting.
+	failOut, err := executeSandboxWorkspaceTool(t.Context(), workdir, "bash", `{"command":"echo oops >&2; exit 7"}`)
+	if err != nil {
+		t.Fatalf("bash non-zero exit should return result string, got err: %v", err)
+	}
+	if !strings.Contains(failOut, "exit_code=7") || !strings.Contains(failOut, "oops") {
+		t.Fatalf("unexpected non-zero bash output: %q", failOut)
+	}
+}
+
+func TestSandboxSystemPromptReflectsForgeEgressMode(t *testing.T) {
+	t.Parallel()
+
+	enabled := sandboxSystemPrompt(true)
+	if !strings.Contains(enabled, "gh api repos/<owner>/<repo>/...") || !strings.Contains(enabled, "/graphql") {
+		t.Fatalf("forge-enabled system prompt missing REST/GraphQL guidance: %q", enabled)
+	}
+	disabled := sandboxSystemPrompt(false)
+	if !strings.Contains(disabled, "forge_access") || strings.Contains(disabled, "Zero-credential GitHub egress is enabled") {
+		t.Fatalf("forge-disabled system prompt unexpected: %q", disabled)
 	}
 }

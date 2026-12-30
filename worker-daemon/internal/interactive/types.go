@@ -42,6 +42,13 @@ const (
 	LeaseStateFailed     LeaseState = "failed"
 )
 
+// ForgeRepoGrant declares an opt-in zero-credential forge repository access
+// grant forwarded from control-plane into the session's scoped egress token.
+type ForgeRepoGrant struct {
+	Repository string `json:"repository"`
+	Access     string `json:"access,omitempty"`
+}
+
 // LeaseRequest is the Hatchet input payload for interactive:sandbox-lease.
 type LeaseRequest struct {
 	SessionID           string              `json:"session_id"`
@@ -55,6 +62,7 @@ type LeaseRequest struct {
 	WorkspaceURI        string              `json:"workspace_uri,omitempty"`
 	WorkspaceMode       workspace.Mode      `json:"workspace_mode,omitempty"`
 	Bindings            []workspace.Binding `json:"bindings,omitempty"`
+	ForgeRepos          []ForgeRepoGrant    `json:"forge_repos,omitempty"`
 	Model               string              `json:"model,omitempty"`
 	CapabilityGrantID   string              `json:"capability_grant_id,omitempty"`
 	IdleTimeoutSeconds  int                 `json:"idle_timeout_seconds,omitempty"`
@@ -130,6 +138,17 @@ func (r LeaseRequest) Validate() error {
 	}
 	if len(r.EffectiveBindings()) == 0 {
 		return errors.New("interactive: at least one workspace binding or workspace_uri is required")
+	}
+	for _, fr := range r.ForgeRepos {
+		repo := strings.TrimSpace(fr.Repository)
+		owner, name, ok := strings.Cut(repo, "/")
+		if !ok || owner == "" || name == "" || strings.Contains(name, "/") || strings.Contains(repo, "..") {
+			return fmt.Errorf("interactive: invalid forge repository %q (want owner/repo)", fr.Repository)
+		}
+		access := strings.ToLower(strings.TrimSpace(fr.Access))
+		if access != "read" && access != "write" {
+			return fmt.Errorf("interactive: invalid forge access %q for %s (want read or write)", fr.Access, repo)
+		}
 	}
 	return nil
 }

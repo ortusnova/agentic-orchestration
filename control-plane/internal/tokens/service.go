@@ -62,6 +62,7 @@ type Config struct {
 
 type cachedForgeTokens struct {
 	tenantID  string
+	sessionID string
 	resp      ForgeTokenResponse
 	expiresAt time.Time
 }
@@ -422,6 +423,7 @@ func (s *Service) Revoke(ctx context.Context, req RevokeRequest) (RevokeResponse
 			return RevokeResponse{}, err
 		}
 		n, err = s.store.RevokeBySession(ctx, tenantID, sess)
+		s.evictForgeSession(tenantID, sess)
 	}
 	if err != nil {
 		return RevokeResponse{}, fmt.Errorf("tokens: revoke: %w", err)
@@ -494,8 +496,26 @@ func (s *Service) ForgeTokens(ctx context.Context, rawToken string) (*ForgeToken
 
 	repos := make([]MintedForgeRepository, 0, len(rec.Grant.Forge.Repositories))
 	earliestExp := rec.ExpiresAt
+	mintCtx := ForgeMintContext{
+		TenantID:  rec.Grant.TenantID,
+		Principal: rec.Grant.Principal,
+	}
+	isSessionFlow := rec.Grant.Flow == "session"
+	if isSessionFlow && (strings.TrimSpace(mintCtx.TenantID) == "" || strings.TrimSpace(mintCtx.Principal) == "") {
+		return nil, fmt.Errorf("%w: session forge hydration requires verified tenant and principal", ErrForgeUnavailable)
+	}
 	for _, rg := range rec.Grant.Forge.Repositories {
-		minted, err := s.forgeMinter.MintRepositoryToken(ctx, rg)
+		var (
+			minted MintedForgeToken
+			err    error
+		)
+		if cm, ok := s.forgeMinter.(ContextualForgeMinter); ok {
+			minted, err = cm.MintRepositoryTokenForContext(ctx, mintCtx, rg)
+		} else if isSessionFlow {
+			return nil, fmt.Errorf("%w: session forge hydration requires tenant- and principal-scoped forge minter", ErrForgeUnavailable)
+		} else {
+			minted, err = s.forgeMinter.MintRepositoryToken(ctx, rg)
+		}
 		if err != nil {
 			return nil, fmt.Errorf("%w: mint %s: %w", ErrForgeUnavailable, rg.Repository, err)
 		}
@@ -533,6 +553,7 @@ func (s *Service) ForgeTokens(ctx context.Context, rawToken string) (*ForgeToken
 	s.forgeMu.Lock()
 	s.forgeCache[hash] = cachedForgeTokens{
 		tenantID:  rec.Grant.TenantID,
+		sessionID: rec.Grant.SessionID,
 		resp:      cloneForgeTokenResponse(resp),
 		expiresAt: earliestExp,
 	}
@@ -577,6 +598,16 @@ func (s *Service) evictForgeJob(tenantID, job string, attempt uint64) {
 			continue
 		}
 		delete(s.forgeCache, k)
+	}
+	s.forgeMu.Unlock()
+}
+
+func (s *Service) evictForgeSession(tenantID, sessionID string) {
+	s.forgeMu.Lock()
+	for k, v := range s.forgeCache {
+		if v.tenantID == tenantID && v.sessionID == sessionID {
+			delete(s.forgeCache, k)
+		}
 	}
 	s.forgeMu.Unlock()
 }

@@ -9,6 +9,81 @@ See [PRODUCT.md](PRODUCT.md) for the executive product overview, component and
 domain glossary, the **12 Design Invariants**, and the **Agent & Architect
 Review Checklist**.
 
+## Quickstart
+
+Boot the full local multi-tenant split-role stack (`ao-control`, `ao-egress`,
+`ao-acp`, `nono`, OpenBao, Hatchet, PostgreSQL + `pgvector`, Dex OIDC,
+`worker-daemon`, and `ao-sandbox`), configure your LLM providers, and run
+sandboxed sessions from your coding harness.
+
+**Prerequisites:** `go` (see `go.work`), `kind`, `kubectl`, `openssl`,
+`python3`, and **Docker** or **rootless Podman** (auto-detected). 16 GiB RAM
+recommended (8 GiB minimum with `HATCHET_UI_REPLICAS=0 WARM_POOL_REPLICAS=1`).
+
+### 1. Start the local stack & onboard
+
+```sh
+git clone https://github.com/ortusnova/agentic-orchestration.git
+cd agentic-orchestration
+
+make dev-up
+```
+
+On first interactive run, `make dev-up` runs a short onboarding wizard that:
+- detects installed local harnesses (pre-checking `pi`) and installs their AO
+  integration,
+- onboards your company/organization and first admin user (email, username, and
+  bcrypt-hashed password for local Dex OIDC), writing `~/.config/ao/config.yml`,
+- links `ao` into your `$PATH`, boots the stack, signs you in with `ao login`
+  (Web UI at `http://ao.localhost:8793`), and launches `ao provider setup` +
+  `ao doctor` + `ao session models`.
+
+Subsequent `make dev-up` runs skip the wizard and bring up the `kind` stack
+directly. Re-run setup anytime with `make dev-setup` (or pass
+`DEV_NON_INTERACTIVE=1` for headless/CI runs).
+
+### 2. Configure LLM / ACP providers
+
+Provider onboarding lives in the `ao` CLI and reads the live list of
+implemented providers directly from `ao-control` (`GET /api/v1/providers/supported`
+— currently **DeepInfra**, **Custom OpenAI-Compatible (Local or Remote)**, and
+**Antigravity (`agy`)** per-user or tenant-shared subscriptions):
+
+```sh
+ao provider list     # show implemented providers advertised by ao-control
+ao provider setup    # interactive provider & route onboarding (API keys, local URLs, or subscriptions)
+ao session models    # confirm active providers & logical model aliases
+```
+
+### 3. Run sandboxed sessions from your harness (e.g., `pi`)
+
+Harnesses run in one of two modes: **`ao`** (sandboxed — AO is the only way
+the harness reaches models, workspace execution, and subagents via `ao mcp-serve`)
+or **`direct`** (local execution with OTLP telemetry forwarded to AO).
+
+- **Launch your harness in `ao` mode:** `make dev-up` / `make dev-setup`
+  configures your selected harnesses (installing
+  [acp-broker/examples/pi/ao-mode.ts](acp-broker/examples/pi/ao-mode.ts) to
+  `~/.pi/agent/extensions/ao-mode.ts` for `pi`). Inside `pi`, use `/ao` to
+  toggle between **`ao`** (sandboxed, restricting `/model` strictly to models
+  advertised by `GET /api/v1/models` and blocking local tools) and **`direct`**
+  mode, or launch directly from your shell:
+  ```sh
+  ao launch --mode ao -- pi                 # start pi in ao mode (/ao toggles live)
+  ao launch --mode ao --model build         # attach directly to an AO sandbox (SSE)
+  ao launch --mode ao --model build --acp   # stdio ACP <-> WS /api/v1/acp
+  ```
+
+Day-to-day commands: `make dev-reload COMPONENT=<name>`,
+`make dev-logs COMPONENT=<name>`, `make dev-reset`, `make e2e`,
+`make dev-down` (stop cluster), and `make dev-destroy` (delete cluster).
+
+See [deploy/kind/README.md](deploy/kind/README.md) for local stack details,
+[docs/local-harnesses.md](docs/local-harnesses.md) for wiring other local
+harnesses (`claude`, `codex`, `opencode`, `agy`) and `ao telemetry-proxy`, and
+[deploy/self-hosted/README.md](deploy/self-hosted/README.md) for single-box
+Compose deployment.
+
 ## Architecture
 
 - **One orchestrator:** Hatchet (all autonomous engineering stories, stewards,

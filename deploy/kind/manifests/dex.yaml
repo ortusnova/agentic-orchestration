@@ -1,5 +1,5 @@
-# Local Dex OIDC provider (v2.45.1, in-memory storage, zero DB) for browser PKCE SSO,
-# RFC 8628 Device Flow (`ao login`), and multi-role RBAC personas.
+# Local Dex OIDC provider (v2.45.1, PostgreSQL-backed storage) for browser PKCE
+# SSO, RFC 8628 Device Flow (`ao login`), and multi-role RBAC personas.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -12,7 +12,22 @@ data:
   config.yaml: |
     issuer: http://dex.localhost:5556/dex
     storage:
-      type: memory
+      type: postgres
+      config:
+        host: postgres.ao-dev.svc
+        port: 5432
+        database: dex
+        user: dex_app
+        password: $DEX_POSTGRES_PASSWORD
+        ssl:
+          mode: disable
+    expiry:
+      signingKeys: "720h"
+      idTokens: "168h"
+      refreshTokens:
+        reuseInterval: "3s"
+        validIfNotUsedFor: "720h"
+        absoluteLifetime: "2160h"
     web:
       http: 0.0.0.0:5556
     telemetry:
@@ -105,6 +120,12 @@ spec:
             - dex
             - serve
             - /etc/dex/config.yaml
+          env:
+            - name: DEX_POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: ao-dev-secrets
+                  key: dex-app-password
           ports:
             - name: http
               containerPort: 5556

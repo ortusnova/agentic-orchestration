@@ -14,6 +14,7 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/service"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/filespolicy"
 )
 
@@ -97,7 +98,7 @@ func (m *InteractiveSessionManager) Grant(ctx context.Context, principal domain.
 	grantDTO := grantToDTO(outcome.Grant)
 	activeDTOs := grantsToDTOs(outcome.ActiveGrants)
 	if outcome.Event.Seq > 0 {
-		m.broadcastEvent(sess.ID.String(), outcome.Event)
+		m.broadcastEvent(tenantID, sess.ID.String(), outcome.Event)
 	}
 	return GrantSessionResponse{
 		Grant:           grantDTO,
@@ -206,6 +207,18 @@ func (m *InteractiveSessionManager) SetConfigOption(
 	default:
 		return nil, newSessionError(http.StatusBadRequest, "unknown_config_option", fmt.Sprintf("unsupported config option %q", cid))
 	}
+}
+
+// ConfigOptionsForPrincipal resolves entitled models for principal (when
+// allowedModelsFn is configured) and renders ACP configOptions for sess.
+func (m *InteractiveSessionManager) ConfigOptionsForPrincipal(ctx context.Context, principal domain.Principal, sess domain.Session) []ConfigOptionDTO {
+	var models []string
+	if m.allowedModelsFn != nil && principal.IsAuthenticated() {
+		if allowed, err := m.allowedModelsFn(ctx, principal, sess.Profile); err == nil {
+			models = allowed
+		}
+	}
+	return m.ConfigOptions(sess, models)
 }
 
 // ConfigOptions renders ACP configOptions for sess.
@@ -433,6 +446,17 @@ func grantToDTO(g domain.SessionGrant) GrantDTO {
 		ExpiresAt: timeToEpochSeconds(g.ExpiresAt),
 		CreatedAt: timeToEpochSeconds(g.CreatedAt),
 		RevokedAt: timePtrToEpochSeconds(g.RevokedAt),
+	}
+}
+
+func usageAggregateToDTO(agg store.UsageAggregate) *SessionUsageDTO {
+	return &SessionUsageDTO{
+		RecordCount:  agg.RecordCount,
+		InputTokens:  agg.InputTokens,
+		OutputTokens: agg.OutputTokens,
+		CachedTokens: agg.CachedTokens,
+		TotalTokens:  agg.TotalTokens,
+		TotalCostUSD: agg.TotalCostUSD,
 	}
 }
 

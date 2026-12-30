@@ -21,10 +21,11 @@ import (
 // WorkspaceMount describes one materialized workspace binding mounted into the
 // leased interactive sandbox.
 type WorkspaceMount struct {
-	URI       string
-	LocalDir  string
-	MountPath string
-	ReadOnly  bool
+	URI         string
+	LocalDir    string
+	MountPath   string
+	ReadOnly    bool
+	CopyOnWrite bool
 }
 
 // SandboxSpec describes the sandbox a SandboxLeaser should allocate for an
@@ -60,6 +61,14 @@ type SandboxLeaser interface {
 	Release(ctx context.Context, handle SandboxHandle) error
 }
 
+// sandboxMountSyncer is optionally implemented by SandboxLeaser backends
+// (such as k8s-sandbox) whose workspace mounts are copied into the guest
+// filesystem rather than shared live, so edits inside the sandbox are synced
+// back to the worker host directory before checkpointing.
+type sandboxMountSyncer interface {
+	SyncFromGuest(ctx context.Context, handle SandboxHandle, hostDir, guestPath string) error
+}
+
 // BrokerSpec configures the human-first acp-broker attached to a leased sandbox.
 type BrokerSpec struct {
 	SessionID    string
@@ -72,6 +81,7 @@ type BrokerSpec struct {
 	Workspace    string
 	Model        string
 	ResumedFrom  string
+	ForgeRepos   []ForgeRepoGrant
 }
 
 // BrokerHandle represents a running human-first acp-broker instance.
@@ -344,20 +354,42 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 			m.telemetry.RecordSpan(ctx, sp)
 		}
 	}()
+	notifyEarlyFailure := func(backend string, err error) (LeaseResult, error) {
+		res := LeaseResult{
+			SessionID:    req.SessionID,
+			TenantID:     req.TenantID,
+			WorkstreamID: req.WorkstreamID,
+			Principal:    req.Principal,
+			State:        LeaseStateFailed,
+			Backend:      backend,
+			Reason:       err.Error(),
+			SessionMode:  SessionModeInteractive,
+		}
+		if m.callbacks != nil && strings.TrimSpace(req.SessionID) != "" {
+			cbCtx, cbCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+			if strings.TrimSpace(req.TenantID) != "" {
+				cbCtx = cp.WithTenantID(cbCtx, req.TenantID)
+			}
+			m.callbacks.OnLeaseEnded(cbCtx, res)
+			cbCancel()
+		}
+		return res, err
+	}
+
 	if err := req.Validate(); err != nil {
-		return LeaseResult{SessionID: req.SessionID, State: LeaseStateFailed, SessionMode: SessionModeInteractive}, err
+		return notifyEarlyFailure("", err)
 	}
 	if m.workspaces == nil {
-		return LeaseResult{SessionID: req.SessionID, State: LeaseStateFailed, SessionMode: SessionModeInteractive}, errors.New("interactive: workspace registry is required")
+		return notifyEarlyFailure("", errors.New("interactive: workspace registry is required"))
 	}
 
 	bindings := req.EffectiveBindings()
 	if err := ValidateWorkspacesAgainstPolicy(req, bindings, m.profiles, m.workClassCatalog); err != nil {
-		return LeaseResult{SessionID: req.SessionID, TenantID: req.TenantID, State: LeaseStateFailed, SessionMode: SessionModeInteractive}, err
+		return notifyEarlyFailure("", err)
 	}
 	for _, b := range bindings {
 		if err := m.workspaces.Validate(b); err != nil {
-			return LeaseResult{SessionID: req.SessionID, TenantID: req.TenantID, State: LeaseStateFailed, SessionMode: SessionModeInteractive}, err
+			return notifyEarlyFailure("", err)
 		}
 	}
 
@@ -367,7 +399,7 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 	}
 	sessionRoot := filepath.Join(rootDir, sanitizeSessionDir(req.SessionID))
 	if err := os.MkdirAll(sessionRoot, 0o700); err != nil {
-		return LeaseResult{SessionID: req.SessionID, State: LeaseStateFailed, SessionMode: SessionModeInteractive}, fmt.Errorf("interactive: create session dir: %w", err)
+		return notifyEarlyFailure("", fmt.Errorf("interactive: create session dir: %w", err))
 	}
 
 	materialized := make([]*workspace.MaterializedWorkspace, 0, len(bindings))
@@ -380,6 +412,9 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 		_ = os.RemoveAll(sessionRoot)
 	}
 
+	if strings.TrimSpace(req.TenantID) != "" {
+		ctx = cp.WithTenantID(ctx, req.TenantID)
+	}
 	mergedEnv := map[string]string{
 		"ACP_SESSION_MODE": SessionModeInteractive,
 		"AO_SESSION_ID":    req.SessionID,
@@ -390,7 +425,7 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 		ws, err := m.workspaces.Materialize(ctx, b, targetDir)
 		if err != nil {
 			cleanupWorkspaces()
-			return LeaseResult{SessionID: req.SessionID, State: LeaseStateFailed, SessionMode: SessionModeInteractive}, err
+			return notifyEarlyFailure("", err)
 		}
 		materialized = append(materialized, ws)
 		maps.Copy(mergedEnv, ws.CloneSandboxEnv())
@@ -408,10 +443,11 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 			}
 		}
 		mounts[i] = WorkspaceMount{
-			URI:       ws.Binding.URI,
-			LocalDir:  ws.LocalDir,
-			MountPath: mountPath,
-			ReadOnly:  ws.ReadOnly,
+			URI:         ws.Binding.URI,
+			LocalDir:    ws.LocalDir,
+			MountPath:   mountPath,
+			ReadOnly:    ws.ReadOnly,
+			CopyOnWrite: ws.CopyOnWrite,
 		}
 	}
 	backend := TargetBackend(req.Nested)
@@ -434,7 +470,7 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 	sb, err := m.leaser.Acquire(ctx, sbSpec)
 	if err != nil {
 		cleanupWorkspaces()
-		return LeaseResult{SessionID: req.SessionID, State: LeaseStateFailed, Backend: backend, SessionMode: SessionModeInteractive}, err
+		return notifyEarlyFailure(backend, err)
 	}
 	if sb.Backend != "" {
 		backend = sb.Backend
@@ -453,13 +489,14 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 			Workspace:    primary.LocalDir,
 			Model:        req.Model,
 			ResumedFrom:  req.ResumeCheckpointRef,
+			ForgeRepos:   req.ForgeRepos,
 		})
 		if err != nil {
 			relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
 			_ = m.leaser.Release(relCtx, sb)
 			relCancel()
 			cleanupWorkspaces()
-			return LeaseResult{SessionID: req.SessionID, State: LeaseStateFailed, Backend: backend, SessionMode: SessionModeInteractive}, err
+			return notifyEarlyFailure(backend, err)
 		}
 	}
 
@@ -519,9 +556,15 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 			primaryRef string
 			results    []workspace.SyncResult
 		)
-		for _, ws := range materialized {
-			if ws.ReadOnly {
+		syncer, hasSyncer := m.leaser.(sandboxMountSyncer)
+		for i, ws := range materialized {
+			if ws.ReadOnly || ws.CopyOnWrite {
 				continue
+			}
+			if hasSyncer {
+				if serr := syncer.SyncFromGuest(cctx, sb, ws.LocalDir, mounts[i].MountPath); serr != nil {
+					return "", results, fmt.Errorf("interactive: sync guest workspace %q before checkpoint: %w", mounts[i].MountPath, serr)
+				}
 			}
 			sr, cerr := m.workspaces.Checkpoint(cctx, ws)
 			if cerr != nil {
@@ -606,8 +649,14 @@ func (m *LeaseManager) RunLease(ctx context.Context, req LeaseRequest) (res Leas
 		select {
 		case <-ctx.Done():
 			cctx, ccancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
-			ref, syncRes, _ := checkpointAll(cctx)
+			ref, syncRes, cerr := checkpointAll(cctx)
 			ccancel()
+			if cerr != nil {
+				m.log.Warn("interactive lease shutdown checkpoint failed",
+					slog.String("session_id", req.SessionID),
+					slog.String("error", cerr.Error()),
+				)
+			}
 			res := teardown(LeaseStateHibernated, "context cancelled", ref, syncRes)
 			return res, nil
 

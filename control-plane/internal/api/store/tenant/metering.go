@@ -195,6 +195,91 @@ func (r *MeteringRepo) AggregateUsage(ctx context.Context, filter UsageFilter) (
 	return agg, nil
 }
 
+// AggregateUsageBySessions computes cumulative token and USD totals grouped by
+// session_id for the requested tenant-scoped sessionIDs in a single batched
+// query (avoiding N+1 lookups on session/list).
+func (r *MeteringRepo) AggregateUsageBySessions(ctx context.Context, sessionIDs []string) (map[string]UsageAggregate, error) {
+	tid, err := r.requireTenant()
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]UsageAggregate, len(sessionIDs))
+	if len(sessionIDs) == 0 {
+		return out, nil
+	}
+	unique := make([]string, 0, len(sessionIDs))
+	seen := make(map[string]struct{}, len(sessionIDs))
+	for _, raw := range sessionIDs {
+		sid := strings.TrimSpace(raw)
+		if sid == "" {
+			continue
+		}
+		if _, dup := seen[sid]; dup {
+			continue
+		}
+		seen[sid] = struct{}{}
+		unique = append(unique, sid)
+	}
+	if len(unique) == 0 {
+		return out, nil
+	}
+
+	const chunkSize = 200
+	for start := 0; start < len(unique); start += chunkSize {
+		end := min(start+chunkSize, len(unique))
+		if err := r.aggregateUsageChunk(ctx, tid, unique[start:end], out); err != nil {
+			return nil, err
+		}
+	}
+	return out, nil
+}
+
+func (r *MeteringRepo) aggregateUsageChunk(ctx context.Context, tid string, chunk []string, out map[string]UsageAggregate) error {
+	placeholders := make([]string, len(chunk))
+	args := make([]any, 0, 1+len(chunk))
+	args = append(args, tid)
+	for i, sid := range chunk {
+		placeholders[i] = "?"
+		args = append(args, sid)
+	}
+	query := `
+		SELECT session_id, COUNT(*),
+			COALESCE(SUM(input_tokens), 0),
+			COALESCE(SUM(output_tokens), 0),
+			COALESCE(SUM(cached_tokens), 0),
+			COALESCE(SUM(cost_usd), 0)
+		FROM usage_records
+		WHERE tenant_id = ? AND session_id IN (` + strings.Join(placeholders, ", ") + `)
+		GROUP BY session_id`
+	rows, qerr := r.dbtx.QueryContext(ctx, r.rebind(query), args...)
+	if qerr != nil {
+		return fmt.Errorf("aggregate usage_records by sessions: %w", qerr)
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var sid string
+		var agg UsageAggregate
+		if scanErr := rows.Scan(
+			&sid,
+			&agg.RecordCount,
+			&agg.InputTokens,
+			&agg.OutputTokens,
+			&agg.CachedTokens,
+			&agg.TotalCostUSD,
+		); scanErr != nil {
+			return fmt.Errorf("scan usage_records by session: %w", scanErr)
+		}
+		agg.TotalTokens = agg.InputTokens + agg.OutputTokens + agg.CachedTokens
+		if agg.RecordCount > 0 {
+			out[sid] = agg
+		}
+	}
+	if rerr := rows.Err(); rerr != nil {
+		return fmt.Errorf("iterate usage_records by sessions: %w", rerr)
+	}
+	return nil
+}
+
 // UpsertQuotaWindow inserts or updates a tenant-scoped QuotaWindow keyed by
 // (tenant_id, scope, scope_id, period).
 func (r *MeteringRepo) UpsertQuotaWindow(ctx context.Context, q domain.QuotaWindow) (domain.QuotaWindow, error) {

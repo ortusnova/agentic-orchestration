@@ -835,6 +835,265 @@ func (s *InteractiveSessionService) UpdateSessionIdleTimeout(
 	return updated, nil
 }
 
+// UpdateSessionMetadata merges metadata keys into sessionID and touches activity.
+func (s *InteractiveSessionService) UpdateSessionMetadata(
+	ctx context.Context,
+	tenantID domain.TenantID,
+	sessionID string,
+	metadata map[string]any,
+) (domain.Session, error) {
+	cleanTID, err := s.checkTenantStore(tenantID)
+	if err != nil {
+		return domain.Session{}, err
+	}
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return domain.Session{}, domain.NewError(domain.ErrCodeValidation, "session_id is required")
+	}
+	if len(metadata) == 0 {
+		return s.GetSession(ctx, cleanTID, sid)
+	}
+	var updated domain.Session
+	if err := s.store.WithTx(ctx, cleanTID, func(repos store.Repos) error {
+		var err error
+		updated, err = repos.Sessions.UpdateSession(ctx, sid, store.InteractiveSessionUpdate{
+			Metadata:      maps.Clone(metadata),
+			TouchActivity: true,
+		})
+		return err
+	}); err != nil {
+		return domain.Session{}, err
+	}
+	return updated, nil
+}
+
+// PermissionDecisionInput captures an authenticated principal's audited
+// decision on an interactive ACP session/request_permission prompt.
+type PermissionDecisionInput struct {
+	SessionID  string
+	RequestID  string
+	Outcome    string // "selected" or "cancelled"
+	OptionID   string
+	OptionKind string // e.g. "allow_once", "allow_always", "reject_once", "reject_always"
+	ToolTitle  string
+	ToolKind   string
+	Source     string // e.g. "acp_ws", "session_commands"
+	Principal  domain.Principal
+	Now        time.Time
+}
+
+// PermissionDecisionOutcome returns the immutable approval_audit row and
+// ordered permission_resolved session event committed atomically.
+type PermissionDecisionOutcome struct {
+	Session  domain.Session
+	Approval domain.ApprovalRecord
+	Event    domain.SessionEvent
+}
+
+// RecordPermissionDecision atomically verifies session existence in tenantID,
+// touches session activity, appends an immutable ApprovalRecord in
+// approval_audit, and appends an ordered permission_resolved session event.
+func (s *InteractiveSessionService) RecordPermissionDecision(
+	ctx context.Context,
+	tenantID domain.TenantID,
+	in PermissionDecisionInput,
+) (PermissionDecisionOutcome, error) {
+	cleanTID, err := s.checkTenantStore(tenantID)
+	if err != nil {
+		return PermissionDecisionOutcome{}, err
+	}
+	if !in.Principal.IsAuthenticated() {
+		return PermissionDecisionOutcome{}, domain.NewError(domain.ErrCodeUnauthorized, "authenticated principal is required to resolve a permission request")
+	}
+	sid := strings.TrimSpace(in.SessionID)
+	if sid == "" {
+		return PermissionDecisionOutcome{}, domain.NewError(domain.ErrCodeValidation, "session_id is required")
+	}
+	reqID := strings.TrimSpace(in.RequestID)
+	if reqID == "" {
+		return PermissionDecisionOutcome{}, domain.NewError(domain.ErrCodeValidation, "permission request id is required")
+	}
+	outcome := strings.ToLower(strings.TrimSpace(in.Outcome))
+	optID := strings.TrimSpace(in.OptionID)
+	optKind := strings.ToLower(strings.TrimSpace(in.OptionKind))
+	switch outcome {
+	case "selected":
+		if optID == "" {
+			return PermissionDecisionOutcome{}, domain.NewError(domain.ErrCodeValidation, "option_id is required when permission outcome is selected")
+		}
+	case "cancelled":
+		// Cancelled outcomes do not require an option_id.
+	default:
+		return PermissionDecisionOutcome{}, domain.NewError(domain.ErrCodeValidation, fmt.Sprintf("invalid permission outcome %q (want selected or cancelled)", in.Outcome))
+	}
+
+	decision := classifyPermissionDecision(outcome, optID, optKind)
+	source := strings.TrimSpace(in.Source)
+	if source == "" {
+		source = "acp_ws"
+	}
+	toolTitle := strings.TrimSpace(in.ToolTitle)
+	toolKind := strings.TrimSpace(in.ToolKind)
+	now := in.Now
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+
+	reason := buildPermissionAuditReason(source, outcome, optID, optKind, toolTitle, toolKind)
+	var out PermissionDecisionOutcome
+	if err := s.store.WithTx(ctx, cleanTID, func(repos store.Repos) error {
+		sess, getErr := repos.Sessions.GetSession(ctx, sid)
+		if getErr != nil {
+			return getErr
+		}
+		updated, updErr := repos.Sessions.UpdateSession(ctx, sess.ID.String(), store.InteractiveSessionUpdate{
+			TouchActivity: true,
+		})
+		if updErr != nil {
+			return updErr
+		}
+		auditRec := domain.ApprovalRecord{
+			GateID:        fmt.Sprintf("acp-perm:%s:%s", updated.ID.String(), reqID),
+			Principal:     in.Principal.CanonicalID(),
+			PrincipalKey:  in.Principal.Key(),
+			PrincipalName: in.Principal.DisplayName(),
+			Roles:         domain.NormalizeRoles(in.Principal.Roles),
+			AuthMethod:    in.Principal.AuthMethod,
+			AMR:           in.Principal.NormalizedAMR(),
+			Decision:      decision,
+			Reason:        reason,
+			CreatedAt:     now,
+		}
+		if vErr := auditRec.Validate(); vErr != nil {
+			return vErr
+		}
+		auditID, insErr := repos.Approvals.InsertApprovalAudit(ctx, auditRec)
+		if insErr != nil {
+			return insErr
+		}
+		auditRec.ID = auditID
+
+		evPayload := map[string]any{
+			"type":            "permission_resolved",
+			"sessionId":       updated.ACPSessionID,
+			"id":              reqID,
+			"outcome":         outcome,
+			"option":          optID,
+			"optionKind":      optKind,
+			"decision":        string(decision),
+			"resolvedBy":      in.Principal.CanonicalID(),
+			"source":          source,
+			"approvalAuditId": auditID,
+		}
+		if toolTitle != "" {
+			evPayload["toolTitle"] = toolTitle
+		}
+		if toolKind != "" {
+			evPayload["toolKind"] = toolKind
+		}
+		ev, evErr := repos.Sessions.AppendSessionEvent(ctx, updated.ID.String(), "permission_resolved", evPayload)
+		if evErr != nil {
+			return evErr
+		}
+		out = PermissionDecisionOutcome{
+			Session:  updated,
+			Approval: auditRec,
+			Event:    ev,
+		}
+		return nil
+	}); err != nil {
+		return PermissionDecisionOutcome{}, err
+	}
+	return out, nil
+}
+
+func classifyPermissionDecision(outcome, optID, optKind string) domain.ApprovalDecision {
+	if outcome == "cancelled" {
+		return domain.DecisionCancel
+	}
+	if optKind != "" {
+		if strings.HasPrefix(optKind, "reject") || strings.HasPrefix(optKind, "deny") {
+			return domain.DecisionReject
+		}
+		return domain.DecisionApprove
+	}
+	lowerOpt := strings.ToLower(optID)
+	if strings.HasPrefix(lowerOpt, "reject") || strings.HasPrefix(lowerOpt, "deny") {
+		return domain.DecisionReject
+	}
+	return domain.DecisionApprove
+}
+
+func buildPermissionAuditReason(source, outcome, optID, optKind, toolTitle, toolKind string) string {
+	var parts []string
+	parts = append(parts, source+": "+outcome)
+	if optID != "" {
+		parts = append(parts, "option="+optID)
+	}
+	if optKind != "" {
+		parts = append(parts, "kind="+optKind)
+	}
+	if toolTitle != "" {
+		parts = append(parts, "tool="+toolTitle)
+	} else if toolKind != "" {
+		parts = append(parts, "tool_kind="+toolKind)
+	}
+	return strings.Join(parts, " ")
+}
+
+// GetSessionUsage returns cumulative token and USD metering recorded for
+// sessionID within tenantID.
+func (s *InteractiveSessionService) GetSessionUsage(
+	ctx context.Context,
+	tenantID domain.TenantID,
+	sessionID string,
+) (store.UsageAggregate, error) {
+	cleanTID, err := s.checkTenantStore(tenantID)
+	if err != nil {
+		return store.UsageAggregate{}, err
+	}
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return store.UsageAggregate{}, domain.NewError(domain.ErrCodeValidation, "session_id is required")
+	}
+	var agg store.UsageAggregate
+	if err := s.store.Read(ctx, cleanTID, func(repos store.Repos) error {
+		var err error
+		agg, err = repos.Metering.AggregateUsage(ctx, store.UsageFilter{SessionID: sid})
+		return err
+	}); err != nil {
+		return store.UsageAggregate{}, err
+	}
+	return agg, nil
+}
+
+// AggregateUsageBySessions returns cumulative token and USD metering per
+// session ID within a single tenant-scoped batched query.
+func (s *InteractiveSessionService) AggregateUsageBySessions(
+	ctx context.Context,
+	tenantID domain.TenantID,
+	sessionIDs []string,
+) (map[string]store.UsageAggregate, error) {
+	cleanTID, err := s.checkTenantStore(tenantID)
+	if err != nil {
+		return nil, err
+	}
+	if len(sessionIDs) == 0 {
+		return make(map[string]store.UsageAggregate), nil
+	}
+	var out map[string]store.UsageAggregate
+	if err := s.store.Read(ctx, cleanTID, func(repos store.Repos) error {
+		var aerr error
+		out, aerr = repos.Metering.AggregateUsageBySessions(ctx, sessionIDs)
+		return aerr
+	}); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // AppendSessionEvent appends one ordered append-only event for sessionID.
 func (s *InteractiveSessionService) AppendSessionEvent(
 	ctx context.Context,

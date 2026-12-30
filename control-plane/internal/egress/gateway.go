@@ -415,14 +415,34 @@ func (g *Gate) lookupTenantProviderRoutes(ctx context.Context, tenantID, alias s
 }
 
 func (g *Gate) resolveTenantGatewayAlias(ctx context.Context, tenantID, model string) (*GatewayAlias, *GatewayTarget, bool, error) {
-	routes, err := g.lookupTenantProviderRoutes(ctx, tenantID, model)
-	if err != nil || len(routes) == 0 {
+	reqModel := strings.TrimSpace(model)
+	routes, err := g.lookupTenantProviderRoutes(ctx, tenantID, reqModel)
+	if err != nil {
 		return nil, nil, false, err
 	}
 	enabled := make([]TenantProviderRoute, 0, len(routes))
 	for _, r := range routes {
-		if r.Enabled && strings.EqualFold(strings.TrimSpace(r.Alias), model) {
+		if r.Enabled && strings.EqualFold(strings.TrimSpace(r.Alias), reqModel) {
 			enabled = append(enabled, r)
+		}
+	}
+	// Also resolve exact upstream model IDs (e.g. "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+	// or "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash-1214") advertised by
+	// acp-gateway GET /v1/providers from the tenant's enabled provider_routes.
+	if len(enabled) == 0 && reqModel != "" {
+		allRoutes, allErr := g.lookupTenantProviderRoutes(ctx, tenantID, "")
+		if allErr != nil {
+			return nil, nil, false, allErr
+		}
+		for _, r := range allRoutes {
+			if !r.Enabled {
+				continue
+			}
+			prov := strings.TrimSpace(r.Provider)
+			mdl := strings.TrimSpace(r.Model)
+			if strings.EqualFold(mdl, reqModel) || (prov != "" && strings.EqualFold(prov+"/"+mdl, reqModel)) {
+				enabled = append(enabled, r)
+			}
 		}
 	}
 	if len(enabled) == 0 {
