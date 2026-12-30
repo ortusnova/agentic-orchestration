@@ -81,6 +81,12 @@ For every persisted catalog, routing, credential, quota, flow, or policy entity 
 - **Always-multi-tenant & self-hostable neutrality:**
   - Reject any new `MultiTenant`, `RequireTenant`, or `DefaultTenantID` field/flag or `if !MultiTenant` branch.
   - Reject any cluster-specific topology assumption, hardcoded worker hostname, or external estate-repo coupling.
+- **No hardcoded operational cutoffs or unsynced client/server limits:**
+  - Reject any new size cap, routing threshold, timeout, or capacity cutoff hardcoded as an unconfigurable magic constant instead of wired to declarative config (`config.yml`, CLI/server flags, env vars, or tenant policy) with `Default*` used solely as the fallback default.
+  - Reject silently duplicated limits between CLI and server without server-advertised capability discovery.
+- **Unified third-party supply-chain pinning (`versions.yaml`, Invariant #13):**
+  - Reject any unpinned/floating external container image tag (`:latest`, `:pg17`, etc.) in Dockerfiles, Kubernetes manifests, or GitHub workflows.
+  - Reject any per-tool `*-version.sh` script, hand-duplicated image/binary pin outside `/versions.yaml`, or drift caught by `make deps-check`.
 - **Compute vs. domain separation & retired components:**
   - Reject domain workflow state, approval custody, or direct DB/vault access inside `worker-daemon`.
   - Reject any reintroduced retired legacy orchestrator polling/headers/config or AEL-specific parsing inside `ao` runtime binaries (`ao-control`, `ao`, `worker-daemon`, `pkg/workclass`, `acp-broker`).
@@ -129,8 +135,9 @@ make ael-check
 #    Stage 1 .ael/ Architecture PRs only:
 #    AEL_ALLOW_SPEC_EDIT=1 make ael-check && ael --no-daemon diff --base origin/main --fail-on-breaking
 
-# 5. Repository hygiene, CI scripts & GitHub Actions workflow validation
-make no-placeholder no-personal-hostnames
+# 5. Repository hygiene, unified dependency pins, CI scripts & GitHub Actions workflow validation
+make deps-check no-placeholder no-personal-hostnames
+python3 .github/scripts/test_deps.py
 python3 .github/scripts/test_ci_changes.py
 python3 .github/scripts/test_ratchet_guard.py
 python3 .github/scripts/test_ael_gates.py
