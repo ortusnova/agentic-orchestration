@@ -124,6 +124,42 @@ type OpenPRClient interface {
 	PullFiles(ctx context.Context, owner, repo string, number int) ([]string, error)
 }
 
+// FileMutation describes a single file write or delete applied when opening a
+// planning_store hygiene pull request.
+type FileMutation struct {
+	Kind    string `json:"kind"` // "write" or "delete"
+	Path    string `json:"path"`
+	Content []byte `json:"content,omitempty"`
+}
+
+// HygienePRRequest describes a clean hygiene pull request against a
+// planning_store repository.
+type HygienePRRequest struct {
+	Owner         string         `json:"owner"`
+	Repo          string         `json:"repo"`
+	BaseBranch    string         `json:"base_branch"`
+	Branch        string         `json:"branch"`
+	CommitMessage string         `json:"commit_message"`
+	Title         string         `json:"title"`
+	Body          string         `json:"body"`
+	Mutations     []FileMutation `json:"mutations"`
+}
+
+// HygienePRResult describes a pull request created (or matched idempotently)
+// by HygienePRClient.
+type HygienePRResult struct {
+	Number    int    `json:"number"`
+	URL       string `json:"url"`
+	Branch    string `json:"branch"`
+	CommitSHA string `json:"commit_sha"`
+}
+
+// HygienePRClient commits validated file mutations to a clean branch on a Git
+// forge (GitHub or Forgejo) and opens a pull request.
+type HygienePRClient interface {
+	OpenHygienePR(ctx context.Context, req HygienePRRequest) (HygienePRResult, error)
+}
+
 // ForgeClient abstracts read-only closed-PR pagination and commit message
 // lookups against a Git forge (GitHub, Forgejo, or any future adapter).
 type ForgeClient interface {

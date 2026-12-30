@@ -761,10 +761,14 @@ func NewRunnerWithContext(ctx context.Context, cfg RunnerConfig, deps RunnerDepe
 	}
 	if (specEnabled || plannerEnabled) && store == nil {
 		if strings.TrimSpace(wfCfg.PlanningStore.URL) != "" {
-			store = &HTTPPlanningStore{
+			httpStore := &HTTPPlanningStore{
 				BaseURL:   wfCfg.PlanningStore.URL,
 				TokenFile: firstNonEmptyStr(wfCfg.PlanningStore.TokenFile, wfCfg.ControlPlane.TokenFile),
 				HTTP:      httpClient,
+			}
+			store = httpStore
+			if writer == nil {
+				writer = httpStore
 			}
 		} else {
 			psDir := wfCfg.PlanningStore.Dir

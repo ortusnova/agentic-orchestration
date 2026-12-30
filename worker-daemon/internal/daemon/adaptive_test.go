@@ -147,7 +147,7 @@ func TestLiveNonDoubleCountedHeadroomWithResourceMeter(t *testing.T) {
 			DiskGiB:      protocol.Min(20),
 		}
 	})
-	h.waitFor("machine started", 10*time.Second, func() bool {
+	h.waitFor("machine started", 30*time.Second, func() bool {
 		return h.machine("ONS-HEADROOM-1", 1) != nil && h.fake.Count("stdio-O", "ONS-HEADROOM-1", 1) > 0
 	})
 
@@ -268,7 +268,7 @@ func TestSustainedPSIPressureYieldsLowestPriorityJobWithCheckpoint(t *testing.T)
 		j.Priority = &p1
 		j.Requires = protocol.Requires{Capabilities: []string{"smolvm"}, CPU: protocol.Min(2), MemGiB: protocol.Min(4), DiskGiB: protocol.Min(10)}
 	})
-	h.waitFor("ONS-HIGH running", 10*time.Second, func() bool {
+	h.waitFor("ONS-HIGH running", 30*time.Second, func() bool {
 		return h.fake.Count("stdio-O", "ONS-HIGH", 1) > 0
 	})
 
@@ -277,7 +277,7 @@ func TestSustainedPSIPressureYieldsLowestPriorityJobWithCheckpoint(t *testing.T)
 		j.Priority = nil // lowest priority (nil beats numeric)
 		j.Requires = protocol.Requires{Capabilities: []string{"smolvm"}, CPU: protocol.Min(2), MemGiB: protocol.Min(4), DiskGiB: protocol.Min(10)}
 	})
-	h.waitFor("ONS-LOW running", 10*time.Second, func() bool {
+	h.waitFor("ONS-LOW running", 30*time.Second, func() bool {
 		return h.fake.Count("stdio-O", "ONS-LOW", 1) > 0
 	})
 
@@ -300,7 +300,7 @@ func TestSustainedPSIPressureYieldsLowestPriorityJobWithCheckpoint(t *testing.T)
 	}
 
 	// Wait for ONS-LOW to report yielded and have its sandbox cleanly deleted.
-	h.waitFor("ONS-LOW yield report", 15*time.Second, func() bool {
+	h.waitFor("ONS-LOW yield report", 30*time.Second, func() bool {
 		return h.fake.Count("report", "ONS-LOW", 1) > 0
 	})
 

@@ -284,11 +284,12 @@ func RegisterTenantSpecPRRoutes(
 	})
 }
 
-// HTTPSpecPRClient implements SpecPRClient by delegating directly to the
-// canonical control-plane/internal/forge ports.OpenPRClient adapter.
+// HTTPSpecPRClient implements SpecPRClient (and ports.HygienePRClient) by
+// delegating directly to the canonical control-plane/internal/forge adapter.
 type HTTPSpecPRClient struct {
-	kind   domain.ForgeKind
-	client ports.OpenPRClient
+	kind    domain.ForgeKind
+	client  ports.OpenPRClient
+	hygiene ports.HygienePRClient
 }
 
 // NewHTTPSpecPRClient builds an HTTPSpecPRClient for github or forgejo backed
@@ -302,10 +303,82 @@ func NewHTTPSpecPRClient(kind domain.ForgeKind, baseURL, token string, client *h
 	if !ok {
 		return nil, domain.NewError(domain.ErrCodeValidation, fmt.Sprintf("forge provider %q does not support open PR inspection", kind))
 	}
+	hygieneClient, _ := prov.(ports.HygienePRClient)
 	return &HTTPSpecPRClient{
-		kind:   kind,
-		client: prClient,
+		kind:    kind,
+		client:  prClient,
+		hygiene: hygieneClient,
 	}, nil
+}
+
+// HygienePRClient aliases ports.HygienePRClient so cmd/ao-control wires
+// planning-store PR writers strictly through apihttp without importing ports/forge.
+type HygienePRClient = ports.HygienePRClient
+
+// OpenHygienePR commits validated planning_store mutations and opens a PR via
+// the underlying forge provider.
+func (c *HTTPSpecPRClient) OpenHygienePR(ctx context.Context, req ports.HygienePRRequest) (ports.HygienePRResult, error) {
+	if c == nil || c.hygiene == nil {
+		return ports.HygienePRResult{}, &ForgeError{Forge: c.kind, Message: "planning store PR writer is not configured"}
+	}
+	return c.hygiene.OpenHygienePR(ctx, req)
+}
+
+type mintedGitHubHygienePRClient struct {
+	baseURL    string
+	mintToken  func(ctx context.Context, repo string) (string, error)
+	httpClient *http.Client
+	fallback   HygienePRClient
+}
+
+// NewMintedGitHubHygienePRClient returns a HygienePRClient that mints a fresh
+// short-lived repository-scoped GitHub token per PR via mintToken, falling back
+// to fallback when minting is unavailable.
+func NewMintedGitHubHygienePRClient(
+	baseURL string,
+	mintToken func(ctx context.Context, repo string) (string, error),
+	httpClient *http.Client,
+	fallback HygienePRClient,
+) HygienePRClient {
+	return &mintedGitHubHygienePRClient{
+		baseURL:    strings.TrimSpace(baseURL),
+		mintToken:  mintToken,
+		httpClient: httpClient,
+		fallback:   fallback,
+	}
+}
+
+func (c *mintedGitHubHygienePRClient) OpenHygienePR(ctx context.Context, req ports.HygienePRRequest) (ports.HygienePRResult, error) {
+	if c.mintToken != nil {
+		tok, err := c.mintToken(ctx, req.Owner+"/"+req.Repo)
+		if err == nil && strings.TrimSpace(tok) != "" {
+			prov, pErr := forge.NewGitHubProvider(c.baseURL, tok, c.httpClient)
+			if pErr != nil {
+				return ports.HygienePRResult{}, pErr
+			}
+			return prov.OpenHygienePR(ctx, req)
+		}
+		if c.fallback == nil {
+			if err != nil {
+				return ports.HygienePRResult{}, &ForgeError{
+					Forge:   domain.ForgeKindGitHub,
+					Message: "mint repository token for hygiene PR failed",
+					Cause:   err,
+				}
+			}
+			return ports.HygienePRResult{}, &ForgeError{
+				Forge:   domain.ForgeKindGitHub,
+				Message: "minted repository token for hygiene PR was empty",
+			}
+		}
+	}
+	if c.fallback == nil {
+		return ports.HygienePRResult{}, &ForgeError{
+			Forge:   domain.ForgeKindGitHub,
+			Message: "planning store PR writer is not configured",
+		}
+	}
+	return c.fallback.OpenHygienePR(ctx, req)
 }
 
 // ListOpenPulls returns open pull requests for owner/repo.

@@ -94,11 +94,12 @@ type SCMPRCreator interface {
 	CreatePR(ctx context.Context, repo, baseBranch, headBranch, title, body string) (PRResult, error)
 }
 
-// HTTPPlanningStore implements read-only PlanningStore by fetching a verified
-// planning-store snapshot from workbench (/api/v1/planning-store/snapshot)
+// HTTPPlanningStore implements PlanningStore and PlanningStoreWriter by
+// calling ao-control's /api/v1/planning-store/{snapshot,hygiene-pr} endpoints
 // authenticated via an internal control-plane bearer token. This allows
-// in-cluster stewards-worker pods to inspect goals.yaml and openspec/changes/
-// with zero public internet egress and zero GitHub tokens.
+// in-cluster stewards-worker pods to inspect goals.yaml/openspec/changes/ and
+// open validated spec-hygiene PRs with zero public internet egress and zero
+// direct GitHub tokens.
 type HTTPPlanningStore struct {
 	BaseURL   string
 	Token     secret.Secret
@@ -106,6 +107,11 @@ type HTTPPlanningStore struct {
 	HTTP      *http.Client
 	Timeout   time.Duration
 }
+
+var (
+	_ PlanningStore       = (*HTTPPlanningStore)(nil)
+	_ PlanningStoreWriter = (*HTTPPlanningStore)(nil)
+)
 
 type httpPlanningStoreSnapshot struct {
 	GoalsYAML string            `json:"goals_yaml"`
@@ -228,6 +234,77 @@ func (s *HTTPPlanningStore) ReadFile(ctx context.Context, relPath string) ([]byt
 		return []byte(content), nil
 	}
 	return nil, os.ErrNotExist
+}
+
+// OpenHygienePR submits validated file mutations to ao-control's
+// POST /api/v1/planning-store/hygiene-pr endpoint so in-cluster steward
+// workers can open planning_store PRs without holding raw forge credentials.
+func (s *HTTPPlanningStore) OpenHygienePR(ctx context.Context, req PRRequest) (PRResult, error) {
+	if s == nil || strings.TrimSpace(s.BaseURL) == "" {
+		return PRResult{}, errors.New("steward: planning_store url is required")
+	}
+	if len(req.Mutations) == 0 {
+		return PRResult{}, errors.New("steward: no file mutations provided")
+	}
+	for _, m := range req.Mutations {
+		if err := ValidateMutablePlanningPath(m.Path); err != nil {
+			return PRResult{}, err
+		}
+	}
+
+	timeout := s.Timeout
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	cctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	base := strings.TrimRight(strings.TrimSpace(s.BaseURL), "/")
+	base = strings.TrimSuffix(base, "/snapshot")
+	endpoint := base + "/hygiene-pr"
+
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return PRResult{}, fmt.Errorf("steward: encode hygiene PR request: %w", err)
+	}
+	httpReq, err := http.NewRequestWithContext(cctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return PRResult{}, err
+	}
+	httpReq.Header.Set("Accept", "application/json")
+	httpReq.Header.Set("Content-Type", "application/json")
+	tok, err := resolveBearerToken(s.Token.Expose(), s.TokenFile)
+	if err != nil {
+		return PRResult{}, fmt.Errorf("steward: read planning_store token_file: %w", err)
+	}
+	if tok != "" {
+		httpReq.Header.Set("Authorization", "Bearer "+tok)
+	}
+	if tid := strings.TrimSpace(cp.TenantIDFromContext(ctx)); tid != "" {
+		httpReq.Header.Set(cp.HeaderTenantID, tid)
+	}
+
+	client := s.HTTP
+	if client == nil {
+		client = &http.Client{Timeout: timeout}
+	}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return PRResult{}, fmt.Errorf("steward: planning_store POST hygiene-pr: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return PRResult{}, fmt.Errorf("steward: read planning_store hygiene-pr response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return PRResult{}, fmt.Errorf("steward: planning_store hygiene-pr HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var res PRResult
+	if err := json.Unmarshal(body, &res); err != nil {
+		return PRResult{}, fmt.Errorf("steward: decode planning_store hygiene-pr result: %w", err)
+	}
+	return res, nil
 }
 
 func resolveBearerToken(inline, tokenFile string) (string, error) {

@@ -2,7 +2,9 @@ package forge
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -13,8 +15,9 @@ import (
 )
 
 var (
-	_ ports.ForgeProvider = (*ForgejoProvider)(nil)
-	_ ports.OpenPRClient  = (*ForgejoProvider)(nil)
+	_ ports.ForgeProvider   = (*ForgejoProvider)(nil)
+	_ ports.OpenPRClient    = (*ForgejoProvider)(nil)
+	_ ports.HygienePRClient = (*ForgejoProvider)(nil)
 )
 
 // ForgejoProvider implements ports.ForgeProvider for the Forgejo/Gitea REST API
@@ -133,6 +136,131 @@ func (p *ForgejoProvider) PullFiles(ctx context.Context, owner, repo string, num
 		return nil, err
 	}
 	return decodePullFiles(domain.ForgeKindForgejo, raw)
+}
+
+// OpenHygienePR commits req.Mutations atomically to req.Branch via Forgejo's
+// multi-file contents API and opens (or idempotently returns an existing open)
+// pull request.
+func (p *ForgejoProvider) OpenHygienePR(ctx context.Context, req ports.HygienePRRequest) (ports.HygienePRResult, error) {
+	norm, err := normalizeHygienePRRequest(domain.ForgeKindForgejo, req)
+	if err != nil {
+		return ports.HygienePRResult{}, err
+	}
+	if p.http.baseURL == "" {
+		return ports.HygienePRResult{}, &ports.ForgeError{Forge: domain.ForgeKindForgejo, Message: "forge base URL is not configured"}
+	}
+	ownerEsc := url.PathEscape(norm.Owner)
+	repoEsc := url.PathEscape(norm.Repo)
+	repoBase := fmt.Sprintf("%s/api/v1/repos/%s/%s", p.http.baseURL, ownerEsc, repoEsc)
+
+	// 1. Idempotency check: return any existing open PR matching branch/base.
+	if existing, listErr := p.ListOpenPulls(ctx, norm.Owner, norm.Repo, 50); listErr == nil {
+		for _, pr := range existing {
+			if pr.HeadBranch == norm.Branch && (pr.BaseBranch == "" || pr.BaseBranch == norm.BaseBranch) {
+				return ports.HygienePRResult{
+					Number:    pr.Number,
+					URL:       pr.HTMLURL,
+					Branch:    norm.Branch,
+					CommitSHA: pr.HeadSHA,
+				}, nil
+			}
+		}
+	}
+
+	// 2. Inspect existing file SHAs on base branch to choose create/update/delete.
+	type fjFileOp struct {
+		Operation string `json:"operation"`
+		Path      string `json:"path"`
+		Content   string `json:"content,omitempty"`
+		SHA       string `json:"sha,omitempty"`
+	}
+	ops := make([]fjFileOp, 0, len(norm.Mutations))
+	for _, m := range norm.Mutations {
+		contentURL := fmt.Sprintf("%s/contents/%s?ref=%s", repoBase, escapePathSegments(m.Path), url.QueryEscape(norm.BaseBranch))
+		rawFile, _, getErr := p.http.doGet(ctx, contentURL, p.setHeaders)
+		existingSHA := ""
+		if getErr == nil {
+			var fMeta struct {
+				SHA string `json:"sha"`
+			}
+			if uErr := json.Unmarshal(rawFile, &fMeta); uErr == nil {
+				existingSHA = strings.TrimSpace(fMeta.SHA)
+			}
+		} else {
+			var fe *ports.ForgeError
+			if !errors.As(getErr, &fe) || fe.StatusCode != http.StatusNotFound {
+				return ports.HygienePRResult{}, getErr
+			}
+		}
+		if m.Kind == "delete" {
+			if existingSHA == "" {
+				continue
+			}
+			ops = append(ops, fjFileOp{
+				Operation: "delete",
+				Path:      m.Path,
+				SHA:       existingSHA,
+			})
+			continue
+		}
+		op := "create"
+		if existingSHA != "" {
+			op = "update"
+		}
+		ops = append(ops, fjFileOp{
+			Operation: op,
+			Path:      m.Path,
+			Content:   base64.StdEncoding.EncodeToString(m.Content),
+			SHA:       existingSHA,
+		})
+	}
+	if len(ops) == 0 {
+		return ports.HygienePRResult{}, &ports.ForgeError{Forge: domain.ForgeKindForgejo, Message: "no applicable file mutations to commit"}
+	}
+
+	// 3. Apply all mutations atomically onto req.Branch.
+	commitRaw, err := p.http.doJSON(ctx, http.MethodPost, repoBase+"/contents", map[string]any{
+		"branch":     norm.BaseBranch,
+		"new_branch": norm.Branch,
+		"message":    norm.CommitMessage,
+		"files":      ops,
+	}, p.setHeaders)
+	if err != nil {
+		return ports.HygienePRResult{}, err
+	}
+	var commitResp struct {
+		Commit struct {
+			SHA string `json:"sha"`
+		} `json:"commit"`
+	}
+	if err := json.Unmarshal(commitRaw, &commitResp); err != nil {
+		return ports.HygienePRResult{}, &ports.ForgeError{Forge: domain.ForgeKindForgejo, Message: "invalid contents commit response", Cause: err}
+	}
+	commitSHA := strings.TrimSpace(commitResp.Commit.SHA)
+
+	// 4. Open pull request.
+	prRaw, err := p.http.doJSON(ctx, http.MethodPost, repoBase+"/pulls", map[string]any{
+		"title": norm.Title,
+		"body":  norm.Body,
+		"head":  norm.Branch,
+		"base":  norm.BaseBranch,
+	}, p.setHeaders)
+	if err != nil {
+		return ports.HygienePRResult{}, err
+	}
+	var prResp struct {
+		Number  int    `json:"number"`
+		HTMLURL string `json:"html_url"`
+	}
+	if err := json.Unmarshal(prRaw, &prResp); err != nil || prResp.Number <= 0 {
+		return ports.HygienePRResult{}, &ports.ForgeError{Forge: domain.ForgeKindForgejo, Message: "invalid pull request response", Cause: err}
+	}
+	return ports.HygienePRResult{
+		Number:    prResp.Number,
+		URL:       strings.TrimSpace(prResp.HTMLURL),
+		Branch:    norm.Branch,
+		CommitSHA: commitSHA,
+	}, nil
 }
 
 // VerifyWebhookSignature verifies X-Forgejo-Signature, X-Gitea-Signature,

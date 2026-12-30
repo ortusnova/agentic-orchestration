@@ -65,6 +65,45 @@ func buildForgeServices(cfg Config, st *store.Store, forgeHTTPClient *http.Clien
 	return svc, specPRClient, nil
 }
 
+func buildHygienePRClient(
+	cfg Config,
+	specPRClient apihttp.SpecPRClient,
+	forgeMinter tokens.ForgeMinter,
+	forgeHTTPClient *http.Client,
+) apihttp.HygienePRClient {
+	var fallback apihttp.HygienePRClient
+	if hc, ok := specPRClient.(apihttp.HygienePRClient); ok {
+		fallback = hc
+	}
+	fk := domain.ForgeKind(strings.ToLower(strings.TrimSpace(cfg.ForgeKind)))
+	if forgeMinter != nil && (fk == "" || fk == domain.ForgeKindGitHub) {
+		baseURL := strings.TrimSpace(cfg.ForgeURL)
+		if baseURL == "" {
+			baseURL = strings.TrimSpace(cfg.GitHubAppBaseURL)
+		}
+		return apihttp.NewMintedGitHubHygienePRClient(
+			baseURL,
+			func(ctx context.Context, repo string) (string, error) {
+				minted, err := forgeMinter.MintRepositoryToken(ctx, tokens.ForgeRepoGrant{
+					Repository: repo,
+					Access:     "write",
+					Permissions: map[string]string{
+						"contents":      "write",
+						"pull_requests": "write",
+					},
+				})
+				if err != nil {
+					return "", err
+				}
+				return minted.Token, nil
+			},
+			forgeHTTPClient,
+			fallback,
+		)
+	}
+	return fallback
+}
+
 func resolveForgeToken(cfg Config) (string, error) {
 	tok := strings.TrimSpace(cfg.ForgeToken.Expose())
 	if tok == "" && strings.TrimSpace(cfg.ForgeTokenFile) != "" {
