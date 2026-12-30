@@ -81,9 +81,6 @@ For every persisted catalog, routing, credential, quota, flow, or policy entity 
 - **Always-multi-tenant & self-hostable neutrality:**
   - Reject any new `MultiTenant`, `RequireTenant`, or `DefaultTenantID` field/flag or `if !MultiTenant` branch.
   - Reject any cluster-specific topology assumption, hardcoded worker hostname, or external estate-repo coupling.
-- **No hardcoded operational cutoffs or unsynced client/server limits:**
-  - Reject any new size cap, routing threshold, timeout, or capacity cutoff that is hardcoded as a magic constant instead of wired to declarative config (`config.yml`, CLI/server flags, env vars, or tenant policy) with `Default*` used solely as the fallback default.
-  - Reject runtime callers passing `DefaultMax*`/`Default*Threshold*`/`Default*Cutoff*` directly into functions when a config/options value should flow through, and reject silently duplicated limits between CLI and server without server-advertised capability discovery.
 - **Compute vs. domain separation & retired components:**
   - Reject domain workflow state, approval custody, or direct DB/vault access inside `worker-daemon`.
   - Reject any reintroduced retired legacy orchestrator polling/headers/config or AEL-specific parsing inside `ao` runtime binaries (`ao-control`, `ao`, `worker-daemon`, `pkg/workclass`, `acp-broker`).

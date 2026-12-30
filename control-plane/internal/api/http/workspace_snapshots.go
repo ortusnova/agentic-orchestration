@@ -287,7 +287,7 @@ func (rt *InteractiveSessionRouter) handleGetWorkspaceCapabilities(w http.Respon
 	}
 	hostID, err := normalizeLocalCoWHostID(r.URL.Query().Get("host_id"))
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid_host_id", err.Error())
+		writeError(w, http.StatusBadRequest, "invalid_host_id", "host_id must be 1..128 alphanumeric, '.', '_', or '-' characters")
 		return
 	}
 	caps := WorkspaceCapabilities{

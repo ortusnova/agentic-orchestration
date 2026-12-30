@@ -76,7 +76,7 @@ func TestResolveWorkspaceConfigPrecedenceAndValidation(t *testing.T) {
 func TestPackWorkspaceSnapshotShallowGitShrinksLargeHistory(t *testing.T) {
 	t.Parallel()
 	if _, err := exec.LookPath("git"); err != nil {
-		t.Skip("git binary not installed")
+		t.Fatalf("git binary not installed: %v", err)
 	}
 
 	dir := t.TempDir()

@@ -500,14 +500,27 @@ func prepareShallowGitSnapshot(ctx context.Context, absDir string, depth int, tr
 	// (required by Git to recognize the directory as a repository even when
 	// git clone --bare stored refs in packed-refs).
 	if branchName == "" {
-		_ = os.WriteFile(filepath.Join(tmpGit, "HEAD"), []byte(headSHA+"\n"), 0o600)
-		if mkerr := os.MkdirAll(filepath.Join(tmpGit, "refs", "heads"), 0o700); mkerr == nil {
-			_ = os.WriteFile(filepath.Join(tmpGit, "refs", "heads", ".keep"), nil, 0o600)
+		if err := os.WriteFile(filepath.Join(tmpGit, "HEAD"), []byte(headSHA+"\n"), 0o600); err != nil {
+			cleanup()
+			return "", nil, func() {}, false
+		}
+		if mkerr := os.MkdirAll(filepath.Join(tmpGit, "refs", "heads"), 0o700); mkerr != nil {
+			cleanup()
+			return "", nil, func() {}, false
+		}
+		if err := os.WriteFile(filepath.Join(tmpGit, "refs", "heads", ".keep"), nil, 0o600); err != nil {
+			cleanup()
+			return "", nil, func() {}, false
 		}
 	} else {
 		dstHeadRef := filepath.Join(tmpGit, "refs", "heads", filepath.FromSlash(branchName))
-		if mkerr := os.MkdirAll(filepath.Dir(dstHeadRef), 0o700); mkerr == nil {
-			_ = os.WriteFile(dstHeadRef, []byte(headSHA+"\n"), 0o600)
+		if mkerr := os.MkdirAll(filepath.Dir(dstHeadRef), 0o700); mkerr != nil {
+			cleanup()
+			return "", nil, func() {}, false
+		}
+		if err := os.WriteFile(dstHeadRef, []byte(headSHA+"\n"), 0o600); err != nil {
+			cleanup()
+			return "", nil, func() {}, false
 		}
 	}
 
@@ -532,7 +545,9 @@ func prepareShallowGitSnapshot(ctx context.Context, absDir string, depth int, tr
 		}
 		dstRef := filepath.Join(tmpGit, "refs", "remotes", "origin", filepath.FromSlash(remoteBranch))
 		if mkerr := os.MkdirAll(filepath.Dir(dstRef), 0o700); mkerr == nil {
-			_ = os.WriteFile(dstRef, []byte(remoteSHA+"\n"), 0o600)
+			if werr := os.WriteFile(dstRef, []byte(remoteSHA+"\n"), 0o600); werr != nil {
+				continue
+			}
 		}
 	}
 
