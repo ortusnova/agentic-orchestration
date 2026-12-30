@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/cp"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/deliverable/ops"
 	"github.com/ortusnova/agentic-orchestration/worker-daemon/internal/hatchet"
@@ -867,5 +868,137 @@ control_plane:
 	retiredYAML := "\nversion: v1\ndeploy_env: dev\n" + retiredKey + ":\n  url: http://ao-control.ao-dev.svc.cluster.local:8793\n  token_file: /run/secrets/control-token\n"
 	if _, err := ParseWorkflowsYAML([]byte(retiredYAML)); err == nil {
 		t.Fatalf("ParseWorkflowsYAML accepted retired %s key, want error", retiredKey)
+	}
+}
+
+func TestRunnerHTTPPlanningStoreWiresSpecStewardWriter(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	ctrlTokPath := filepath.Join(dir, "control-token")
+	if err := os.WriteFile(ctrlTokPath, []byte("steward-ctrl-secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hatchetTokPath := filepath.Join(dir, "hatchet-token")
+	if err := os.WriteFile(hatchetTokPath, []byte("hatchet-tok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var (
+		mu          sync.Mutex
+		gotAuth     string
+		gotTenant   string
+		gotReq      PRRequest
+		hygieneHits int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/planning-store/hygiene-pr":
+			mu.Lock()
+			hygieneHits++
+			gotAuth = r.Header.Get("Authorization")
+			gotTenant = r.Header.Get(cp.HeaderTenantID)
+			_ = json.NewDecoder(r.Body).Decode(&gotReq)
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(PRResult{
+				Number:    108,
+				URL:       "https://github.com/acme/specs/pull/108",
+				Branch:    gotReq.Branch,
+				CommitSHA: "abcdef1234567890",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	wfYAML := `version: v1
+deploy_env: prod
+worker_id: steward-worker-test
+state_dir: ` + filepath.Join(dir, "state") + `
+dry_run: false
+hatchet:
+  url: http://127.0.0.1:7070
+  token_file: ` + hatchetTokPath + `
+planning_store:
+  url: ` + srv.URL + `/api/v1/planning-store
+  token_file: ` + ctrlTokPath + `
+  repo: acme/specs
+  base_branch: main
+  openspec_dir: openspec
+workflows:
+  spec-steward:
+    enabled: true
+    dry_run: false
+`
+	wfPath := filepath.Join(dir, "steward-workflows.yaml")
+	if err := os.WriteFile(wfPath, []byte(wfYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := LoadRunnerConfigFiles(wfPath, "", "", false)
+	if err != nil {
+		t.Fatalf("LoadRunnerConfigFiles: %v", err)
+	}
+	runner, err := NewRunner(cfg, RunnerDependencies{
+		SkipWorkerInit: true,
+		HTTPClient:     srv.Client(),
+		Probe:          fakeProbe{},
+	})
+	if err != nil {
+		t.Fatalf("NewRunner: %v", err)
+	}
+	specSt := runner.SpecSteward()
+	if specSt == nil || specSt.Writer == nil {
+		t.Fatalf("expected SpecSteward.Writer to be wired for HTTPPlanningStore, got specSt=%v", specSt)
+	}
+
+	ctx := cp.WithTenantID(context.Background(), "tenant-alpha")
+	snap := SpecSnapshot{
+		RunID:             "run-1",
+		Trigger:           "cron",
+		DeployEnv:         "prod",
+		PlanningStoreRepo: "acme/specs",
+		BaseBranch:        "main",
+		DryRun:            false,
+	}
+	plan := SpecHygienePlan{
+		RunID:   "run-1",
+		Trigger: "cron",
+		Branch:  "steward/spec-hygiene-0123456789ab",
+		PRTitle: "chore(spec): hygiene",
+		PRBody:  "automated",
+		Mutations: []FileMutation{
+			{Kind: MutationWrite, Path: "openspec/triage/spec-steward-report.md", Content: []byte("# report\n")},
+		},
+	}
+
+	report, err := specSt.OpenHygienePR(ctx, snap, plan)
+	if err != nil {
+		t.Fatalf("OpenHygienePR: %v", err)
+	}
+	if !report.PROpened || report.PR == nil || report.PR.Number != 108 || report.PR.CommitSHA != "abcdef1234567890" {
+		t.Fatalf("unexpected SpecStewardReport: %+v", report)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if hygieneHits != 1 || gotAuth != "Bearer steward-ctrl-secret" || gotTenant != "tenant-alpha" {
+		t.Fatalf("hits=%d auth=%q tenant=%q", hygieneHits, gotAuth, gotTenant)
+	}
+	if gotReq.Repository != "acme/specs" || gotReq.Branch != "steward/spec-hygiene-0123456789ab" || len(gotReq.Mutations) != 1 {
+		t.Fatalf("unexpected posted PRRequest: %+v", gotReq)
+	}
+
+	// Defense in depth: protected paths rejected client-side before sending HTTP POST.
+	badPlan := plan
+	badPlan.Mutations = []FileMutation{{Kind: MutationWrite, Path: "openspec/decisions/d1.md", Content: []byte("nope")}}
+	if _, err := specSt.OpenHygienePR(ctx, snap, badPlan); err == nil {
+		t.Fatal("expected protected path to fail closed client-side")
+	}
+	if hygieneHits != 1 {
+		t.Fatalf("protected path must not send HTTP POST, hits=%d", hygieneHits)
 	}
 }
