@@ -219,7 +219,7 @@ func (p *ForgejoProvider) OpenHygienePR(ctx context.Context, req ports.HygienePR
 	}
 
 	// 3. Apply all mutations atomically onto req.Branch.
-	commitRaw, _, err := p.http.doJSON(ctx, http.MethodPost, repoBase+"/contents", map[string]any{
+	commitRaw, err := p.http.doJSON(ctx, http.MethodPost, repoBase+"/contents", map[string]any{
 		"branch":     norm.BaseBranch,
 		"new_branch": norm.Branch,
 		"message":    norm.CommitMessage,
@@ -239,7 +239,7 @@ func (p *ForgejoProvider) OpenHygienePR(ctx context.Context, req ports.HygienePR
 	commitSHA := strings.TrimSpace(commitResp.Commit.SHA)
 
 	// 4. Open pull request.
-	prRaw, _, err := p.http.doJSON(ctx, http.MethodPost, repoBase+"/pulls", map[string]any{
+	prRaw, err := p.http.doJSON(ctx, http.MethodPost, repoBase+"/pulls", map[string]any{
 		"title": norm.Title,
 		"body":  norm.Body,
 		"head":  norm.Branch,

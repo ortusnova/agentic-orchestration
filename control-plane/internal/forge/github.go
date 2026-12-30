@@ -213,7 +213,7 @@ func (p *GitHubProvider) OpenHygienePR(ctx context.Context, req ports.HygienePRR
 			})
 			continue
 		}
-		blobRaw, _, bErr := p.http.doJSON(ctx, http.MethodPost, repoBase+"/git/blobs", map[string]string{
+		blobRaw, bErr := p.http.doJSON(ctx, http.MethodPost, repoBase+"/git/blobs", map[string]string{
 			"content":  base64.StdEncoding.EncodeToString(m.Content),
 			"encoding": "base64",
 		}, p.setHeaders)
@@ -236,7 +236,7 @@ func (p *GitHubProvider) OpenHygienePR(ctx context.Context, req ports.HygienePRR
 	}
 
 	// 5. Create new tree on top of baseTreeSHA.
-	treeRaw, _, err := p.http.doJSON(ctx, http.MethodPost, repoBase+"/git/trees", map[string]any{
+	treeRaw, err := p.http.doJSON(ctx, http.MethodPost, repoBase+"/git/trees", map[string]any{
 		"base_tree": baseTreeSHA,
 		"tree":      treeEntries,
 	}, p.setHeaders)
@@ -252,7 +252,7 @@ func (p *GitHubProvider) OpenHygienePR(ctx context.Context, req ports.HygienePRR
 	newTreeSHA := strings.TrimSpace(treeResp.SHA)
 
 	// 6. Create commit pointing to newTreeSHA with parent baseCommitSHA.
-	newCommitRaw, _, err := p.http.doJSON(ctx, http.MethodPost, repoBase+"/git/commits", map[string]any{
+	newCommitRaw, err := p.http.doJSON(ctx, http.MethodPost, repoBase+"/git/commits", map[string]any{
 		"message": norm.CommitMessage,
 		"tree":    newTreeSHA,
 		"parents": []string{baseCommitSHA},
@@ -269,7 +269,7 @@ func (p *GitHubProvider) OpenHygienePR(ctx context.Context, req ports.HygienePRR
 	newCommitSHA := strings.TrimSpace(newCommitResp.SHA)
 
 	// 7. Create or update refs/heads/<branch>.
-	_, _, refErr := p.http.doJSON(ctx, http.MethodPost, repoBase+"/git/refs", map[string]string{
+	_, refErr := p.http.doJSON(ctx, http.MethodPost, repoBase+"/git/refs", map[string]string{
 		"ref": "refs/heads/" + norm.Branch,
 		"sha": newCommitSHA,
 	}, p.setHeaders)
@@ -277,7 +277,7 @@ func (p *GitHubProvider) OpenHygienePR(ctx context.Context, req ports.HygienePRR
 		var fe *ports.ForgeError
 		if errors.As(refErr, &fe) && fe.StatusCode == http.StatusUnprocessableEntity {
 			patchURL := fmt.Sprintf("%s/git/refs/heads/%s", repoBase, escapePathSegments(norm.Branch))
-			if _, _, patchErr := p.http.doJSON(ctx, http.MethodPatch, patchURL, map[string]any{
+			if _, patchErr := p.http.doJSON(ctx, http.MethodPatch, patchURL, map[string]any{
 				"sha":   newCommitSHA,
 				"force": true,
 			}, p.setHeaders); patchErr != nil {
@@ -289,7 +289,7 @@ func (p *GitHubProvider) OpenHygienePR(ctx context.Context, req ports.HygienePRR
 	}
 
 	// 8. Open pull request.
-	prRaw, _, err := p.http.doJSON(ctx, http.MethodPost, repoBase+"/pulls", map[string]any{
+	prRaw, err := p.http.doJSON(ctx, http.MethodPost, repoBase+"/pulls", map[string]any{
 		"title": norm.Title,
 		"body":  norm.Body,
 		"head":  norm.Branch,

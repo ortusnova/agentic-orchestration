@@ -315,12 +315,13 @@ func (c *httpClient) doGet(ctx context.Context, endpoint string, setHeaders func
 	return c.doRequest(ctx, http.MethodGet, endpoint, nil, setHeaders)
 }
 
-func (c *httpClient) doJSON(ctx context.Context, method, endpoint string, payload any, setHeaders func(*http.Request)) ([]byte, http.Header, error) {
+func (c *httpClient) doJSON(ctx context.Context, method, endpoint string, payload any, setHeaders func(*http.Request)) ([]byte, error) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
-		return nil, nil, &ports.ForgeError{Forge: c.kind, Message: "encode request JSON failed", Cause: err}
+		return nil, &ports.ForgeError{Forge: c.kind, Message: "encode request JSON failed", Cause: err}
 	}
-	return c.doRequest(ctx, method, endpoint, raw, setHeaders)
+	body, _, err := c.doRequest(ctx, method, endpoint, raw, setHeaders)
+	return body, err
 }
 
 func (c *httpClient) doRequest(ctx context.Context, method, endpoint string, reqBody []byte, setHeaders func(*http.Request)) ([]byte, http.Header, error) {
