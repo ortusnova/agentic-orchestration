@@ -2,7 +2,9 @@ package forge
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -13,8 +15,9 @@ import (
 )
 
 var (
-	_ ports.ForgeProvider = (*GitHubProvider)(nil)
-	_ ports.OpenPRClient  = (*GitHubProvider)(nil)
+	_ ports.ForgeProvider   = (*GitHubProvider)(nil)
+	_ ports.OpenPRClient    = (*GitHubProvider)(nil)
+	_ ports.HygienePRClient = (*GitHubProvider)(nil)
 )
 
 // GitHubProvider implements ports.ForgeProvider for the GitHub REST API and
@@ -127,6 +130,187 @@ func (p *GitHubProvider) PullFiles(ctx context.Context, owner, repo string, numb
 		return nil, err
 	}
 	return decodePullFiles(domain.ForgeKindGitHub, raw)
+}
+
+// OpenHygienePR commits req.Mutations atomically to req.Branch via GitHub's
+// Git Data API and opens (or idempotently returns an existing open) pull request.
+func (p *GitHubProvider) OpenHygienePR(ctx context.Context, req ports.HygienePRRequest) (ports.HygienePRResult, error) {
+	norm, err := normalizeHygienePRRequest(domain.ForgeKindGitHub, req)
+	if err != nil {
+		return ports.HygienePRResult{}, err
+	}
+	if p.http.baseURL == "" {
+		return ports.HygienePRResult{}, &ports.ForgeError{Forge: domain.ForgeKindGitHub, Message: "forge base URL is not configured"}
+	}
+	ownerEsc := url.PathEscape(norm.Owner)
+	repoEsc := url.PathEscape(norm.Repo)
+	repoBase := fmt.Sprintf("%s/repos/%s/%s", p.http.baseURL, ownerEsc, repoEsc)
+
+	// 1. Idempotency check: return any existing open PR for this branch/base.
+	existingURL := fmt.Sprintf("%s/pulls?state=open&head=%s&base=%s&per_page=10",
+		repoBase, url.QueryEscape(norm.Owner+":"+norm.Branch), url.QueryEscape(norm.BaseBranch))
+	if rawExisting, _, listErr := p.http.doGet(ctx, existingURL, p.setHeaders); listErr == nil {
+		if existing, decErr := decodeOpenPullRequests(domain.ForgeKindGitHub, rawExisting); decErr == nil {
+			for _, pr := range existing {
+				if pr.HeadBranch == norm.Branch && (pr.BaseBranch == "" || pr.BaseBranch == norm.BaseBranch) {
+					return ports.HygienePRResult{
+						Number:    pr.Number,
+						URL:       pr.HTMLURL,
+						Branch:    norm.Branch,
+						CommitSHA: pr.HeadSHA,
+					}, nil
+				}
+			}
+		}
+	}
+
+	// 2. Resolve base branch HEAD commit SHA.
+	refEndpoint := fmt.Sprintf("%s/git/ref/heads/%s", repoBase, escapePathSegments(norm.BaseBranch))
+	refRaw, _, err := p.http.doGet(ctx, refEndpoint, p.setHeaders)
+	if err != nil {
+		return ports.HygienePRResult{}, err
+	}
+	var refResp struct {
+		Object struct {
+			SHA string `json:"sha"`
+		} `json:"object"`
+	}
+	if err := json.Unmarshal(refRaw, &refResp); err != nil || strings.TrimSpace(refResp.Object.SHA) == "" {
+		return ports.HygienePRResult{}, &ports.ForgeError{Forge: domain.ForgeKindGitHub, Message: "invalid base ref response", Cause: err}
+	}
+	baseCommitSHA := strings.TrimSpace(refResp.Object.SHA)
+
+	// 3. Resolve base commit tree SHA.
+	commitRaw, _, err := p.http.doGet(ctx, fmt.Sprintf("%s/git/commits/%s", repoBase, url.PathEscape(baseCommitSHA)), p.setHeaders)
+	if err != nil {
+		return ports.HygienePRResult{}, err
+	}
+	var commitResp struct {
+		Tree struct {
+			SHA string `json:"sha"`
+		} `json:"tree"`
+	}
+	if err := json.Unmarshal(commitRaw, &commitResp); err != nil || strings.TrimSpace(commitResp.Tree.SHA) == "" {
+		return ports.HygienePRResult{}, &ports.ForgeError{Forge: domain.ForgeKindGitHub, Message: "invalid base commit response", Cause: err}
+	}
+	baseTreeSHA := strings.TrimSpace(commitResp.Tree.SHA)
+
+	// 4. Create blobs for writes and assemble atomic tree entries (sha: null deletes).
+	type ghTreeEntry struct {
+		Path string  `json:"path"`
+		Mode string  `json:"mode"`
+		Type string  `json:"type"`
+		SHA  *string `json:"sha"`
+	}
+	treeEntries := make([]ghTreeEntry, 0, len(norm.Mutations))
+	for _, m := range norm.Mutations {
+		if m.Kind == "delete" {
+			treeEntries = append(treeEntries, ghTreeEntry{
+				Path: m.Path,
+				Mode: "100644",
+				Type: "blob",
+				SHA:  nil,
+			})
+			continue
+		}
+		blobRaw, _, bErr := p.http.doJSON(ctx, http.MethodPost, repoBase+"/git/blobs", map[string]string{
+			"content":  base64.StdEncoding.EncodeToString(m.Content),
+			"encoding": "base64",
+		}, p.setHeaders)
+		if bErr != nil {
+			return ports.HygienePRResult{}, bErr
+		}
+		var blobResp struct {
+			SHA string `json:"sha"`
+		}
+		if err := json.Unmarshal(blobRaw, &blobResp); err != nil || strings.TrimSpace(blobResp.SHA) == "" {
+			return ports.HygienePRResult{}, &ports.ForgeError{Forge: domain.ForgeKindGitHub, Message: "invalid blob response", Cause: err}
+		}
+		sha := strings.TrimSpace(blobResp.SHA)
+		treeEntries = append(treeEntries, ghTreeEntry{
+			Path: m.Path,
+			Mode: "100644",
+			Type: "blob",
+			SHA:  &sha,
+		})
+	}
+
+	// 5. Create new tree on top of baseTreeSHA.
+	treeRaw, _, err := p.http.doJSON(ctx, http.MethodPost, repoBase+"/git/trees", map[string]any{
+		"base_tree": baseTreeSHA,
+		"tree":      treeEntries,
+	}, p.setHeaders)
+	if err != nil {
+		return ports.HygienePRResult{}, err
+	}
+	var treeResp struct {
+		SHA string `json:"sha"`
+	}
+	if err := json.Unmarshal(treeRaw, &treeResp); err != nil || strings.TrimSpace(treeResp.SHA) == "" {
+		return ports.HygienePRResult{}, &ports.ForgeError{Forge: domain.ForgeKindGitHub, Message: "invalid tree response", Cause: err}
+	}
+	newTreeSHA := strings.TrimSpace(treeResp.SHA)
+
+	// 6. Create commit pointing to newTreeSHA with parent baseCommitSHA.
+	newCommitRaw, _, err := p.http.doJSON(ctx, http.MethodPost, repoBase+"/git/commits", map[string]any{
+		"message": norm.CommitMessage,
+		"tree":    newTreeSHA,
+		"parents": []string{baseCommitSHA},
+	}, p.setHeaders)
+	if err != nil {
+		return ports.HygienePRResult{}, err
+	}
+	var newCommitResp struct {
+		SHA string `json:"sha"`
+	}
+	if err := json.Unmarshal(newCommitRaw, &newCommitResp); err != nil || strings.TrimSpace(newCommitResp.SHA) == "" {
+		return ports.HygienePRResult{}, &ports.ForgeError{Forge: domain.ForgeKindGitHub, Message: "invalid commit response", Cause: err}
+	}
+	newCommitSHA := strings.TrimSpace(newCommitResp.SHA)
+
+	// 7. Create or update refs/heads/<branch>.
+	_, _, refErr := p.http.doJSON(ctx, http.MethodPost, repoBase+"/git/refs", map[string]string{
+		"ref": "refs/heads/" + norm.Branch,
+		"sha": newCommitSHA,
+	}, p.setHeaders)
+	if refErr != nil {
+		var fe *ports.ForgeError
+		if errors.As(refErr, &fe) && fe.StatusCode == http.StatusUnprocessableEntity {
+			patchURL := fmt.Sprintf("%s/git/refs/heads/%s", repoBase, escapePathSegments(norm.Branch))
+			if _, _, patchErr := p.http.doJSON(ctx, http.MethodPatch, patchURL, map[string]any{
+				"sha":   newCommitSHA,
+				"force": true,
+			}, p.setHeaders); patchErr != nil {
+				return ports.HygienePRResult{}, patchErr
+			}
+		} else {
+			return ports.HygienePRResult{}, refErr
+		}
+	}
+
+	// 8. Open pull request.
+	prRaw, _, err := p.http.doJSON(ctx, http.MethodPost, repoBase+"/pulls", map[string]any{
+		"title": norm.Title,
+		"body":  norm.Body,
+		"head":  norm.Branch,
+		"base":  norm.BaseBranch,
+	}, p.setHeaders)
+	if err != nil {
+		return ports.HygienePRResult{}, err
+	}
+	var prResp struct {
+		Number  int    `json:"number"`
+		HTMLURL string `json:"html_url"`
+	}
+	if err := json.Unmarshal(prRaw, &prResp); err != nil || prResp.Number <= 0 {
+		return ports.HygienePRResult{}, &ports.ForgeError{Forge: domain.ForgeKindGitHub, Message: "invalid pull request response", Cause: err}
+	}
+	return ports.HygienePRResult{
+		Number:    prResp.Number,
+		URL:       strings.TrimSpace(prResp.HTMLURL),
+		Branch:    norm.Branch,
+		CommitSHA: newCommitSHA,
+	}, nil
 }
 
 // VerifyWebhookSignature verifies the GitHub X-Hub-Signature-256 HMAC-SHA256

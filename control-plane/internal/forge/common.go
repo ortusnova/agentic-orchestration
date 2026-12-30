@@ -4,6 +4,7 @@
 package forge
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -311,6 +312,18 @@ func splitRepository(kind domain.ForgeKind, repository string) (string, string, 
 }
 
 func (c *httpClient) doGet(ctx context.Context, endpoint string, setHeaders func(*http.Request)) ([]byte, http.Header, error) {
+	return c.doRequest(ctx, http.MethodGet, endpoint, nil, setHeaders)
+}
+
+func (c *httpClient) doJSON(ctx context.Context, method, endpoint string, payload any, setHeaders func(*http.Request)) ([]byte, http.Header, error) {
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return nil, nil, &ports.ForgeError{Forge: c.kind, Message: "encode request JSON failed", Cause: err}
+	}
+	return c.doRequest(ctx, method, endpoint, raw, setHeaders)
+}
+
+func (c *httpClient) doRequest(ctx context.Context, method, endpoint string, reqBody []byte, setHeaders func(*http.Request)) ([]byte, http.Header, error) {
 	if c.baseURL == "" {
 		return nil, nil, &ports.ForgeError{Forge: c.kind, Message: "forge base URL is not configured"}
 	}
@@ -322,9 +335,16 @@ func (c *httpClient) doGet(ctx context.Context, endpoint string, setHeaders func
 	if err != nil || !strings.EqualFold(targetParsed.Scheme, baseParsed.Scheme) || !strings.EqualFold(targetParsed.Host, baseParsed.Host) {
 		return nil, nil, &ports.ForgeError{Forge: c.kind, Message: "refused cross-origin forge endpoint"}
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetParsed.String(), http.NoBody) // #nosec G704 -- target validated same-origin with operator-configured forge baseURL
+	var bodyReader io.Reader = http.NoBody
+	if reqBody != nil {
+		bodyReader = bytes.NewReader(reqBody)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, targetParsed.String(), bodyReader) // #nosec G704 -- target validated same-origin with operator-configured forge baseURL
 	if err != nil {
 		return nil, nil, &ports.ForgeError{Forge: c.kind, Message: "build request failed", Cause: err}
+	}
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
 	if setHeaders != nil {
 		setHeaders(req)
@@ -367,6 +387,79 @@ func (c *httpClient) doGet(ctx context.Context, endpoint string, setHeaders func
 		}
 	}
 	return body, resp.Header, nil
+}
+
+func escapePathSegments(rel string) string {
+	parts := strings.Split(rel, "/")
+	escaped := make([]string, len(parts))
+	for i, part := range parts {
+		escaped[i] = url.PathEscape(part)
+	}
+	return strings.Join(escaped, "/")
+}
+
+func validateSafeBranchName(branch string) error {
+	b := strings.TrimSpace(branch)
+	if b == "" || strings.HasPrefix(b, "/") || strings.HasSuffix(b, "/") || strings.Contains(b, "..") || strings.Contains(b, "//") {
+		return fmt.Errorf("invalid branch name %q", branch)
+	}
+	for _, r := range b {
+		if r <= 0x20 || r == 0x7f || r == '~' || r == '^' || r == ':' || r == '?' || r == '*' || r == '[' || r == '\\' {
+			return fmt.Errorf("invalid character in branch name %q", branch)
+		}
+	}
+	return nil
+}
+
+func normalizeHygienePRRequest(kind domain.ForgeKind, req ports.HygienePRRequest) (ports.HygienePRRequest, error) {
+	req.Owner = strings.TrimSpace(req.Owner)
+	req.Repo = strings.TrimSpace(req.Repo)
+	req.BaseBranch = strings.TrimSpace(req.BaseBranch)
+	req.Branch = strings.TrimSpace(req.Branch)
+	req.Title = strings.TrimSpace(req.Title)
+	req.CommitMessage = strings.TrimSpace(req.CommitMessage)
+	if req.Owner == "" || req.Repo == "" {
+		return req, &ports.ForgeError{Forge: kind, Message: "owner and repo are required"}
+	}
+	if req.BaseBranch == "" {
+		req.BaseBranch = "main"
+	}
+	if err := validateSafeBranchName(req.BaseBranch); err != nil {
+		return req, &ports.ForgeError{Forge: kind, Message: err.Error()}
+	}
+	if err := validateSafeBranchName(req.Branch); err != nil {
+		return req, &ports.ForgeError{Forge: kind, Message: err.Error()}
+	}
+	if req.Branch == req.BaseBranch {
+		return req, &ports.ForgeError{Forge: kind, Message: "hygiene PR branch must differ from base branch"}
+	}
+	if req.Title == "" {
+		return req, &ports.ForgeError{Forge: kind, Message: "PR title is required"}
+	}
+	if req.CommitMessage == "" {
+		req.CommitMessage = req.Title
+	}
+	if len(req.Mutations) == 0 {
+		return req, &ports.ForgeError{Forge: kind, Message: "at least one file mutation is required"}
+	}
+	cleaned := make([]ports.FileMutation, 0, len(req.Mutations))
+	for _, m := range req.Mutations {
+		kindStr := strings.ToLower(strings.TrimSpace(m.Kind))
+		if kindStr != "write" && kindStr != "delete" {
+			return req, &ports.ForgeError{Forge: kind, Message: fmt.Sprintf("unsupported mutation kind %q", m.Kind)}
+		}
+		p := strings.TrimPrefix(strings.TrimSpace(strings.ReplaceAll(m.Path, "\\", "/")), "./")
+		if p == "" || strings.HasPrefix(p, "/") || strings.Contains(p, "..") || strings.Contains(p, "//") {
+			return req, &ports.ForgeError{Forge: kind, Message: fmt.Sprintf("invalid mutation path %q", m.Path)}
+		}
+		cleaned = append(cleaned, ports.FileMutation{
+			Kind:    kindStr,
+			Path:    p,
+			Content: m.Content,
+		})
+	}
+	req.Mutations = cleaned
+	return req, nil
 }
 
 func readBoundedBody(r io.Reader, limit int64) ([]byte, error) {

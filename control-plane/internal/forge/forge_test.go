@@ -577,3 +577,207 @@ func TestWrapForgeHTTPClient_PrivateNetworkPolicyByForgeKind(t *testing.T) {
 		t.Fatalf("forgejo loopback target must fail closed with outbound policy error, got: %v", err)
 	}
 }
+
+func TestGitHubProvider_OpenHygienePR_AtomicCommitAndIdempotent(t *testing.T) {
+	t.Parallel()
+
+	var (
+		createdBlobs   int
+		sawTreeDelete  bool
+		sawRefPatch    bool
+		existingOpenPR bool
+		refExists      bool
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer gh-tok" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/org/specs/pulls":
+			if existingOpenPR {
+				_, _ = w.Write([]byte(`[{"number":42,"title":"existing","html_url":"https://github.com/org/specs/pull/42","head":{"ref":"steward/spec-hygiene-abc","sha":"sha-existing"},"base":{"ref":"main"}}]`))
+				return
+			}
+			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/org/specs/git/ref/heads/main":
+			_, _ = w.Write([]byte(`{"object":{"sha":"base-commit-sha"}}`))
+		case r.Method == http.MethodGet && r.URL.Path == "/repos/org/specs/git/commits/base-commit-sha":
+			_, _ = w.Write([]byte(`{"tree":{"sha":"base-tree-sha"}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/org/specs/git/blobs":
+			createdBlobs++
+			_, _ = w.Write([]byte(`{"sha":"blob-sha-1"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/org/specs/git/trees":
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode tree req: %v", err)
+			}
+			for _, item := range body["tree"].([]any) {
+				entry := item.(map[string]any)
+				if entry["path"] == "openspec/changes/old/tasks.md" && entry["sha"] == nil {
+					sawTreeDelete = true
+				}
+			}
+			_, _ = w.Write([]byte(`{"sha":"new-tree-sha"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/org/specs/git/commits":
+			_, _ = w.Write([]byte(`{"sha":"new-commit-sha"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/org/specs/git/refs":
+			if refExists {
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_, _ = w.Write([]byte(`{"message":"Reference already exists"}`))
+				return
+			}
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"ref":"refs/heads/steward/spec-hygiene-abc"}`))
+		case r.Method == http.MethodPatch && r.URL.Path == "/repos/org/specs/git/refs/heads/steward/spec-hygiene-abc":
+			sawRefPatch = true
+			_, _ = w.Write([]byte(`{"ref":"refs/heads/steward/spec-hygiene-abc"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/org/specs/pulls":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"number":77,"html_url":"https://github.com/org/specs/pull/77"}`))
+		default:
+			t.Errorf("unexpected GitHub request: %s %s", r.Method, r.URL.RequestURI())
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	prov, err := NewGitHubProvider(srv.URL, "gh-tok", srv.Client())
+	if err != nil {
+		t.Fatalf("NewGitHubProvider: %v", err)
+	}
+	req := ports.HygienePRRequest{
+		Owner:         "org",
+		Repo:          "specs",
+		BaseBranch:    "main",
+		Branch:        "steward/spec-hygiene-abc",
+		CommitMessage: "chore(spec): hygiene",
+		Title:         "chore(spec): hygiene",
+		Body:          "automated",
+		Mutations: []ports.FileMutation{
+			{Kind: "write", Path: "openspec/triage/spec-steward-report.md", Content: []byte("# report\n")},
+			{Kind: "delete", Path: "openspec/changes/old/tasks.md"},
+		},
+	}
+
+	res, err := prov.OpenHygienePR(context.Background(), req)
+	if err != nil {
+		t.Fatalf("OpenHygienePR: %v", err)
+	}
+	if res.Number != 77 || res.CommitSHA != "new-commit-sha" || res.URL != "https://github.com/org/specs/pull/77" {
+		t.Fatalf("unexpected PRResult: %+v", res)
+	}
+	if createdBlobs != 1 || !sawTreeDelete {
+		t.Fatalf("createdBlobs=%d sawTreeDelete=%v, want 1/true", createdBlobs, sawTreeDelete)
+	}
+
+	// Retry when branch ref already exists (422) falls back cleanly to PATCH ref.
+	refExists = true
+	if _, err := prov.OpenHygienePR(context.Background(), req); err != nil {
+		t.Fatalf("OpenHygienePR ref-patch retry: %v", err)
+	}
+	if !sawRefPatch {
+		t.Fatal("expected PATCH /git/refs/heads/... fallback on 422")
+	}
+
+	// Existing open PR returns idempotently without creating a duplicate PR.
+	existingOpenPR = true
+	res2, err := prov.OpenHygienePR(context.Background(), req)
+	if err != nil {
+		t.Fatalf("OpenHygienePR idempotent: %v", err)
+	}
+	if res2.Number != 42 || res2.CommitSHA != "sha-existing" {
+		t.Fatalf("expected idempotent existing PR #42, got %+v", res2)
+	}
+
+	// Invalid request fails closed before network I/O.
+	bad := req
+	bad.Branch = "main"
+	if _, err := prov.OpenHygienePR(context.Background(), bad); err == nil {
+		t.Fatal("expected error when branch == base_branch")
+	}
+}
+
+func TestForgejoProvider_OpenHygienePR_MultiFileAndIdempotent(t *testing.T) {
+	t.Parallel()
+
+	var (
+		existingOpenPR bool
+		gotOps         []map[string]any
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "token fj-tok" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/org/specs/pulls":
+			if existingOpenPR {
+				_, _ = w.Write([]byte(`[{"number":9,"title":"existing","html_url":"https://git.example/org/specs/pulls/9","head":{"ref":"steward/spec-hygiene-xyz","sha":"fj-existing"},"base":{"ref":"main"}}]`))
+				return
+			}
+			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/org/specs/contents/openspec/triage/report.md":
+			http.NotFound(w, r)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/repos/org/specs/contents/openspec/changes/old/tasks.md":
+			_, _ = w.Write([]byte(`{"sha":"old-file-sha"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/repos/org/specs/contents":
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode contents req: %v", err)
+			}
+			for _, f := range body["files"].([]any) {
+				gotOps = append(gotOps, f.(map[string]any))
+			}
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"commit":{"sha":"fj-commit-sha"}}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/repos/org/specs/pulls":
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"number":12,"html_url":"https://git.example/org/specs/pulls/12"}`))
+		default:
+			t.Errorf("unexpected Forgejo request: %s %s", r.Method, r.URL.RequestURI())
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	prov, err := NewForgejoProvider(srv.URL, "fj-tok", srv.Client())
+	if err != nil {
+		t.Fatalf("NewForgejoProvider: %v", err)
+	}
+	req := ports.HygienePRRequest{
+		Owner:         "org",
+		Repo:          "specs",
+		BaseBranch:    "main",
+		Branch:        "steward/spec-hygiene-xyz",
+		CommitMessage: "chore(spec): hygiene",
+		Title:         "chore(spec): hygiene",
+		Body:          "automated",
+		Mutations: []ports.FileMutation{
+			{Kind: "write", Path: "openspec/triage/report.md", Content: []byte("# report\n")},
+			{Kind: "delete", Path: "openspec/changes/old/tasks.md"},
+		},
+	}
+
+	res, err := prov.OpenHygienePR(context.Background(), req)
+	if err != nil {
+		t.Fatalf("OpenHygienePR: %v", err)
+	}
+	if res.Number != 12 || res.CommitSHA != "fj-commit-sha" || res.URL != "https://git.example/org/specs/pulls/12" {
+		t.Fatalf("unexpected PRResult: %+v", res)
+	}
+	if len(gotOps) != 2 || gotOps[0]["operation"] != "create" || gotOps[1]["operation"] != "delete" {
+		t.Fatalf("unexpected Forgejo file ops: %+v", gotOps)
+	}
+
+	existingOpenPR = true
+	res2, err := prov.OpenHygienePR(context.Background(), req)
+	if err != nil {
+		t.Fatalf("OpenHygienePR idempotent: %v", err)
+	}
+	if res2.Number != 9 || res2.CommitSHA != "fj-existing" {
+		t.Fatalf("expected existing PR #9, got %+v", res2)
+	}
+}
