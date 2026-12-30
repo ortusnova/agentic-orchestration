@@ -1,0 +1,99 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Single automated dependency updater for agentic-orchestration (PRODUCT.md Invariant #13). All third-party OCI images, binaries, toolchains, and CI tools are pinned once in /versions.yaml and synchronized across consumers via `make deps-sync`.",
+  "extends": [
+    "config:recommended"
+  ],
+  "schedule": [
+    "before 6am on monday"
+  ],
+  "minimumReleaseAge": "7 days",
+  "prConcurrentLimit": 8,
+  "labels": [
+    "dependencies"
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Track digest-pinned OCI images declared in /versions.yaml",
+      "managerFilePatterns": [
+        "/^versions\\.yaml$/"
+      ],
+      "matchStrings": [
+        "#\\s*renovate:\\s*datasource=(?<datasource>docker)\\s+depName=(?<depName>[^\\s]+)\\n\\s+image:\\s*[^\\n]+\\n\\s+tag:\\s*(?<currentValue>[^\\s]+)\\n\\s+digest:\\s*(?<currentDigest>sha256:[0-9a-f]{64})"
+      ]
+    },
+    {
+      "customType": "regex",
+      "description": "Track binary releases, toolchains, and CI tool packages declared in /versions.yaml",
+      "managerFilePatterns": [
+        "/^versions\\.yaml$/"
+      ],
+      "matchStrings": [
+        "#\\s*renovate:\\s*datasource=(?<datasource>[^\\s]+)\\s+depName=(?<depName>[^\\s]+)(?:\\n\\s+(?:repo|package):\\s*[^\\n]+)?\\n\\s+version:\\s*(?<currentValue>[^\\s]+)"
+      ]
+    }
+  ],
+  "dockerfile": {
+    "enabled": false
+  },
+  "kubernetes": {
+    "enabled": false
+  },
+  "packageRules": [
+    {
+      "description": "Group Go module minor/patch updates",
+      "matchManagers": [
+        "gomod"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "groupName": "go modules"
+    },
+    {
+      "description": "Group workbench frontend npm minor/patch updates",
+      "matchManagers": [
+        "npm"
+      ],
+      "matchUpdateTypes": [
+        "minor",
+        "patch"
+      ],
+      "groupName": "workbench npm"
+    },
+    {
+      "description": "Group GitHub Actions workflow updates",
+      "matchManagers": [
+        "github-actions"
+      ],
+      "groupName": "github actions"
+    },
+    {
+      "description": "Group /versions.yaml OCI image digest & patch/minor updates",
+      "matchFileNames": [
+        "versions.yaml"
+      ],
+      "matchDatasources": [
+        "docker"
+      ],
+      "groupName": "versions.yaml OCI images",
+      "prBodyNotes": [
+        "Run `make deps-sync && make deps-check` to propagate updated `/versions.yaml` digests to all Dockerfiles, manifests, and workflows."
+      ]
+    },
+    {
+      "description": "Remind to update checksums and sync consumers when /versions.yaml binaries/packages bump",
+      "matchFileNames": [
+        "versions.yaml"
+      ],
+      "matchDatasources": [
+        "!docker"
+      ],
+      "prBodyNotes": [
+        "Update per-arch `sha256_*` checksums in `/versions.yaml` and run `make deps-sync && make deps-check`."
+      ]
+    }
+  ]
+}
