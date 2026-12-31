@@ -8,6 +8,8 @@
 /PRODUCT.md @briancappello
 /AGENTS.md @briancappello
 /Makefile @briancappello
+/versions.yaml @briancappello
+/renovate.json @briancappello
 /docs/REVIEW_BASELINE.md @briancappello
 /docs/go-architecture-conventions.md @briancappello
 /docs/architecture-review-and-cleanup-plan.md @briancappello
@@ -36,7 +38,7 @@
 /.github/workflows/ci.yml @briancappello
 /.github/workflows/e2e-kind.yml @briancappello
 /.github/workflows/release.yml @briancappello
-/.github/workflows/dependabot-auto-merge.yml @briancappello
+/.github/workflows/renovate-auto-merge.yml @briancappello
 /.github/scripts/ @briancappello
 /.github/scripts/check-no-retired-names.py @briancappello
 /.github/scripts/test_no_retired_names.py @briancappello

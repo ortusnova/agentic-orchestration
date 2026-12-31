@@ -1,4 +1,4 @@
-# Local Dex OIDC provider (v2.45.1, PostgreSQL-backed storage) for browser PKCE
+# Local Dex OIDC provider (v2.46.1, PostgreSQL-backed storage) for browser PKCE
 # SSO, RFC 8628 Device Flow (`ao login`), and multi-role RBAC personas.
 apiVersion: v1
 kind: ConfigMap
@@ -44,6 +44,8 @@ data:
       - id: ao-cli
         name: "AO CLI"
         public: true
+        redirectURIs:
+          - /dex/device/callback
     # All static dev personas share password: dev-password
     # Tenant A personas (0001-0003) preserve default E2E identities;
     # Tenant B personas (0011, 0013) exercise strict cross-tenant isolation.
@@ -114,7 +116,7 @@ spec:
           type: RuntimeDefault
       containers:
         - name: dex
-          image: ghcr.io/dexidp/dex:v2.45.1@sha256:8499afd690c437f52301efd2b05b2455da5bd2dfc20332cd697dc9937f808462
+          image: ghcr.io/dexidp/dex:v2.46.1@sha256:65b72ca0f4b0bf6d4ada84ec21da8851782563404ac7b8f926923d27ceced9ab
           imagePullPolicy: IfNotPresent
           args:
             - dex

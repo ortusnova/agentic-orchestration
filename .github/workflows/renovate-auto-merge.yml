@@ -1,10 +1,9 @@
-# Merge Dependabot pull requests automatically once CI succeeds.
+# Merge Renovate pull requests automatically once CI succeeds.
 # Runs on workflow_run (default branch context) so GITHUB_TOKEN has write
-# permissions for Dependabot PRs without checking out untrusted code, and so
-# merges wait for the full CI workflow without coupling the branch ruleset to
-# individual job names.
+# permissions for Renovate PRs without checking out untrusted code, and so
+# merges wait for the full CI, E2E (kind), and Architecture (AEL) workflows.
 
-name: Dependabot Auto-Merge
+name: Renovate Auto-Merge
 
 on:
   workflow_run:
@@ -16,12 +15,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: dependabot-auto-merge
+  group: renovate-auto-merge
   cancel-in-progress: false
 
 jobs:
   merge:
-    name: Auto-merge passing Dependabot PRs
+    name: Auto-merge passing Renovate PRs
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     if: >-
@@ -39,7 +38,7 @@ jobs:
       RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
       RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
     steps:
-      - name: Merge passing Dependabot PRs
+      - name: Merge passing Renovate PRs
         run: |
           set -euo pipefail
 
@@ -66,7 +65,6 @@ jobs:
               return 0
             fi
 
-            # Wait briefly if GitHub has not finished computing mergeability.
             local pr_json mergeable_state head_sha
             for _ in 1 2 3 4 5; do
               pr_json=$(gh api "repos/${REPO}/pulls/${pr_number}")
@@ -83,13 +81,7 @@ jobs:
             done
 
             if [ "$mergeable_state" = "dirty" ]; then
-              echo "PR #${pr_number}: merge conflict detected; requesting Dependabot rebase."
-              local last_comment
-              last_comment=$(gh api --paginate --slurp "repos/${REPO}/issues/${pr_number}/comments?per_page=100" \
-                | jq -r '(add // []) | last | .body // ""')
-              if [ "$last_comment" != "@dependabot rebase" ]; then
-                gh pr comment "$pr_number" --repo "$REPO" --body "@dependabot rebase"
-              fi
+              echo "PR #${pr_number}: merge conflict detected; skipping until Renovate rebases."
               return 0
             fi
 
@@ -103,44 +95,25 @@ jobs:
           }
 
           if [ "$EVENT_NAME" = "workflow_run" ]; then
-            pr_number=$(gh api --paginate --slurp "repos/${REPO}/pulls?state=open&base=main&per_page=100" \
-              | jq -r --arg sha "$RUN_HEAD_SHA" --arg branch "$RUN_HEAD_BRANCH" --arg repo "$REPO" '
-                first(
-                  (add // [])[]
-                  | select(.user.login == "dependabot[bot]")
-                  | select(.draft == false)
-                  | select(.head.repo.full_name == $repo)
-                  | select(.head.ref == $branch)
-                  | select(.head.sha == $sha)
-                  | .number
-                ) // ""
+            pr_number=$(gh api --paginate --slurp "repos/${REPO}/pulls?state=open&per_page=100" \
+              | jq -r --arg sha "$RUN_HEAD_SHA" --arg branch "$RUN_HEAD_BRANCH" '
+                add
+                | map(select(.user.login == "renovate[bot]" and .head.sha == $sha and .head.ref == $branch))
+                | first | .number // empty
               ')
-
             if [ -z "$pr_number" ]; then
-              echo "No matching open Dependabot PR for ${RUN_HEAD_BRANCH} @ ${RUN_HEAD_SHA}."
+              echo "No open Renovate PR matches ${RUN_HEAD_BRANCH} (${RUN_HEAD_SHA})."
               exit 0
             fi
-
             merge_pr "$pr_number" "$RUN_HEAD_SHA"
-            exit 0
+          else
+            gh api --paginate --slurp "repos/${REPO}/pulls?state=open&per_page=100" \
+              | jq -r '
+                add
+                | map(select(.user.login == "renovate[bot]" and (.draft | not)))
+                | .[] | "\(.number) \(.head.sha)"
+              ' | while read -r pr_number head_sha; do
+                [ -n "$pr_number" ] || continue
+                merge_pr "$pr_number" "$head_sha"
+              done
           fi
-
-          # workflow_dispatch: sweep all open Dependabot PRs whose latest CI run on HEAD succeeded.
-          prs=$(gh api --paginate --slurp "repos/${REPO}/pulls?state=open&base=main&per_page=100" \
-            | jq -r --arg repo "$REPO" '
-              (add // [])[]
-              | select(.user.login == "dependabot[bot]")
-              | select(.draft == false)
-              | select(.head.repo.full_name == $repo)
-              | "\(.number) \(.head.sha)"
-            ')
-
-          if [ -z "$prs" ]; then
-            echo "No open Dependabot PRs targeting main."
-            exit 0
-          fi
-
-          while read -r pr_number head_sha; do
-            [ -n "$pr_number" ] || continue
-            merge_pr "$pr_number" "$head_sha"
-          done <<<"$prs"

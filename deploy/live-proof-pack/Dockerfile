@@ -13,9 +13,9 @@ RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
       "passt=${PASST_VERSION}" "dnsmasq-base=${DNSMASQ_VERSION}" iproute2 \
  && rm -rf /var/lib/apt/lists/*
-ARG SMOLVM_VERSION=1.33.0
-ARG SMOLVM_SHA256=97e0c64d50abc407499802daa6c849ac010ef29d44e1d97664d8a78067927274
-ARG SMOLVM_SHA256_ARM64=ca80082c399b71b8f4afe405f1325e01fad6ca2c4817c89723ede92bee8f2737
+ARG SMOLVM_VERSION=1.46.5
+ARG SMOLVM_SHA256=809d95cf62c92e845305c5e56014f30b933f8ffb47e624c7738bcb9580e094ba
+ARG SMOLVM_SHA256_ARM64=ab0a96b1b439412e23a901e31d49863f372e74501c2677067ce022b2adad4daa
 RUN set -eu; \
     arch="${TARGETARCH:-$(uname -m)}"; \
     case "${arch}" in \
@@ -30,7 +30,7 @@ RUN set -eu; \
     tar --no-same-owner -xzf /tmp/smolvm.tgz -C /opt/smolvm --strip-components=1; \
     ln -s /opt/smolvm/smolvm /usr/local/bin/smolvm; \
     rm -f /tmp/smolvm.tgz
-ARG GO_VERSION=1.27.3
+ARG GO_VERSION=1.27.5
 COPY check-tools.sh nested-probe.sh /opt/live-proof/
 RUN /opt/live-proof/check-tools.sh "${GO_VERSION}" "${SMOLVM_VERSION}" "${PASST_VERSION}" "${DNSMASQ_VERSION}"
 # The agent harness, for root, as in the stage-0 pack (install-harness.sh).

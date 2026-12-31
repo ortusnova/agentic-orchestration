@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
-  GOLANGCI_LINT_VERSION: v2.15.0
+  GOLANGCI_LINT_VERSION: v2.16.0
   GOVULNCHECK_VERSION: v1.11.0
   OPENSPEC_VERSION: 1.13.0
 
@@ -100,13 +100,21 @@ jobs:
         run: make -C ${{ matrix.module }} test
       - if: ${{ fromJSON(needs.changes.outputs.plan)[matrix.module].run }}
         run: make -C ${{ matrix.module }} lint LINTER=golangci-lint
+      - name: Cache govulncheck binary
+        if: ${{ fromJSON(needs.changes.outputs.plan)[matrix.module].run }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/bin/govulncheck
+          key: govulncheck-${{ runner.os }}-${{ runner.arch }}-${{ env.GOVULNCHECK_VERSION }}
       - name: Run govulncheck
         if: ${{ fromJSON(needs.changes.outputs.plan)[matrix.module].run }}
         working-directory: ${{ matrix.module }}
         run: |
           set -euo pipefail
           mkdir -p "$HOME/.local/bin"
-          GOBIN="$HOME/.local/bin" GOWORK=off go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+          if [[ ! -x "$HOME/.local/bin/govulncheck" ]]; then
+            GOBIN="$HOME/.local/bin" GOWORK=off go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+          fi
           "$HOME/.local/bin/govulncheck" ./...
       # The worker daemon ships for linux/amd64, linux/arm64 and darwin/arm64.
       - if: ${{ fromJSON(needs.changes.outputs.plan)[matrix.module].run && matrix.module == 'worker-daemon' }}
@@ -119,7 +127,7 @@ jobs:
     timeout-minutes: 15
     services:
       postgres:
-        image: pgvector/pgvector:pg17
+        image: docker.io/pgvector/pgvector:1.0.0-pg18@sha256:63e9cea029fb69c2afb405eadc3e39e40d0619028d7745d203c04fd3352d3f2d
         env:
           POSTGRES_USER: postgres
           POSTGRES_HOST_AUTH_METHOD: trust
@@ -182,13 +190,21 @@ jobs:
         run: make -C control-plane test
       - if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane'].run }}
         run: make -C control-plane lint LINTER=golangci-lint
+      - name: Cache govulncheck binary
+        if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane'].run }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/bin/govulncheck
+          key: govulncheck-${{ runner.os }}-${{ runner.arch }}-${{ env.GOVULNCHECK_VERSION }}
       - name: Run govulncheck
         if: ${{ fromJSON(needs.changes.outputs.plan)['control-plane'].run }}
         working-directory: control-plane
         run: |
           set -euo pipefail
           mkdir -p "$HOME/.local/bin"
-          GOBIN="$HOME/.local/bin" GOWORK=off go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+          if [[ ! -x "$HOME/.local/bin/govulncheck" ]]; then
+            GOBIN="$HOME/.local/bin" GOWORK=off go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+          fi
           "$HOME/.local/bin/govulncheck" ./...
 
   workbench:
@@ -231,7 +247,7 @@ jobs:
     timeout-minutes: 15
     services:
       postgres:
-        image: pgvector/pgvector:pg17
+        image: docker.io/pgvector/pgvector:1.0.0-pg18@sha256:63e9cea029fb69c2afb405eadc3e39e40d0619028d7745d203c04fd3352d3f2d
         env:
           POSTGRES_USER: postgres
           POSTGRES_HOST_AUTH_METHOD: trust
@@ -286,13 +302,21 @@ jobs:
         run: make -C org-context test
       - if: ${{ fromJSON(needs.changes.outputs.plan)['org-context'].run }}
         run: make -C org-context lint LINTER=golangci-lint
+      - name: Cache govulncheck binary
+        if: ${{ fromJSON(needs.changes.outputs.plan)['org-context'].run }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/bin/govulncheck
+          key: govulncheck-${{ runner.os }}-${{ runner.arch }}-${{ env.GOVULNCHECK_VERSION }}
       - name: Run govulncheck
         if: ${{ fromJSON(needs.changes.outputs.plan)['org-context'].run }}
         working-directory: org-context
         run: |
           set -euo pipefail
           mkdir -p "$HOME/.local/bin"
-          GOBIN="$HOME/.local/bin" GOWORK=off go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+          if [[ ! -x "$HOME/.local/bin/govulncheck" ]]; then
+            GOBIN="$HOME/.local/bin" GOWORK=off go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+          fi
           "$HOME/.local/bin/govulncheck" ./...
       - if: ${{ fromJSON(needs.changes.outputs.plan)['org-context'].run }}
         run: make -C org-context build
@@ -334,12 +358,20 @@ jobs:
         run: make -C deploy test
       - if: ${{ fromJSON(needs.changes.outputs.plan).deploy.run }}
         run: make -C deploy lint LINTER=golangci-lint
+      - name: Cache govulncheck binary
+        if: ${{ fromJSON(needs.changes.outputs.plan).deploy.run }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.local/bin/govulncheck
+          key: govulncheck-${{ runner.os }}-${{ runner.arch }}-${{ env.GOVULNCHECK_VERSION }}
       - name: Run govulncheck
         if: ${{ fromJSON(needs.changes.outputs.plan).deploy.run }}
         run: |
           set -euo pipefail
           mkdir -p "$HOME/.local/bin"
-          GOBIN="$HOME/.local/bin" GOWORK=off go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+          if [[ ! -x "$HOME/.local/bin/govulncheck" ]]; then
+            GOBIN="$HOME/.local/bin" GOWORK=off go install "golang.org/x/vuln/cmd/govulncheck@${GOVULNCHECK_VERSION}"
+          fi
           for mod in deploy/envfile deploy/workflow deploy/kind/fixtures/fake-git deploy/kind/fixtures/fake-llm; do
             echo "== $mod: govulncheck"
             (cd "$mod" && "$HOME/.local/bin/govulncheck" ./...)
@@ -370,7 +402,8 @@ jobs:
         run: npm install -g @fission-ai/openspec@${{ env.OPENSPEC_VERSION }}
       - if: ${{ fromJSON(needs.changes.outputs.plan).repo.run }}
         run: |
-          make licenses no-placeholder no-personal-hostnames no-retired-names specs
+          make deps-check licenses no-placeholder no-personal-hostnames no-retired-names specs
+          python3 .github/scripts/test_deps.py
           python3 .github/scripts/test_ci_changes.py
           python3 .github/scripts/test_no_retired_names.py
 

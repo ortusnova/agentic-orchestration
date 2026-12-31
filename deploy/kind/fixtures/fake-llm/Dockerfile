@@ -2,7 +2,7 @@
 # Multi-arch digest-pinned, non-root PodSecurity: restricted (10001:10001),
 # readOnlyRootFilesystem-ready.
 # Build: docker build -t fake-llm deploy/kind/fixtures/fake-llm
-FROM docker.io/library/golang:1.27.4-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28 AS go
+FROM docker.io/library/golang:1.27.5-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50 AS go
 ENV CGO_ENABLED=0 GOWORK=off GOFLAGS=-trimpath
 WORKDIR /src
 COPY go.mod *.go ./
@@ -12,7 +12,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     mkdir -p /out \
  && go build -trimpath -ldflags="-s -w" -o /out/fake-llm .
 
-FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates \
  && rm -rf /var/lib/apt/lists/* \

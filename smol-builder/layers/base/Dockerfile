@@ -1,7 +1,7 @@
 # Base layer for every stack: Linux, non-root UID 1000 (PodSecurity restricted
 # compatible for k8s-sandbox/gVisor and smolvm), and core build tools.
 # Harness-agnostic: agent harnesses are layered cleanly by downstream stacks.
-FROM docker.io/library/debian:trixie-slim@sha256:1e1a22175fbf1b32157ddaf0219e1db4e5401fab2b94ed285add64d18587cd2d
+FROM docker.io/library/debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 
 ARG TARGETARCH=amd64
 

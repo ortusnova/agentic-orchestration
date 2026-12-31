@@ -1,0 +1,197 @@
+# Canonical single source of truth for EVERY third-party OCI image, binary
+# archive, toolchain, and CI tool pinned in agentic-orchestration.
+#
+# Constitution (PRODUCT.md Invariant #13, CODEOWNERS-protected):
+# - Never create per-tool *-version.sh scripts or hand-duplicate pins.
+# - Every external container image MUST be pinned by immutable tag@sha256 digest.
+# - Every downloaded binary archive MUST be pinned by per-arch SHA-256/SHA-512.
+# - To update any pin: edit this file (or merge a Renovate PR) and run
+#   `make deps-sync`. CI enforces `make deps-check` fail-closed on every PR.
+
+oci_images:
+  golang:
+    # renovate: datasource=docker depName=docker.io/library/golang
+    image: docker.io/library/golang
+    tag: 1.27.5-trixie
+    digest: sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50
+
+  node:
+    # renovate: datasource=docker depName=docker.io/library/node
+    image: docker.io/library/node
+    tag: 26.15.1-trixie
+    digest: sha256:92161bd46fb90ae229ff170d73c37f231bb152f52d2264b72b8ac5d00c760f21
+
+  debian_slim:
+    # renovate: datasource=docker depName=docker.io/library/debian
+    image: docker.io/library/debian
+    tag: trixie-slim
+    digest: sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
+
+  nono:
+    # renovate: datasource=docker depName=ghcr.io/nolabs-ai/nono
+    image: ghcr.io/nolabs-ai/nono
+    tag: 0.84.0
+    digest: sha256:a9597cbe13e04655a07cc139dd05bb8872c8664f35979d737212caf883f38c98
+
+  pgvector:
+    # renovate: datasource=docker depName=docker.io/pgvector/pgvector
+    image: docker.io/pgvector/pgvector
+    tag: 1.0.0-pg18
+    digest: sha256:63e9cea029fb69c2afb405eadc3e39e40d0619028d7745d203c04fd3352d3f2d
+
+  openbao:
+    # renovate: datasource=docker depName=ghcr.io/openbao/openbao
+    image: ghcr.io/openbao/openbao
+    tag: 2.7.4
+    digest: sha256:6e7c059d654591ae0bc342e9d86d7f8e8c63ecc3353d1b7ea9087da302969908
+
+  dex:
+    # renovate: datasource=docker depName=ghcr.io/dexidp/dex
+    image: ghcr.io/dexidp/dex
+    tag: v2.46.1
+    digest: sha256:65b72ca0f4b0bf6d4ada84ec21da8851782563404ac7b8f926923d27ceced9ab
+
+  hatchet_migrate:
+    # renovate: datasource=docker depName=ghcr.io/hatchet-dev/hatchet/hatchet-migrate
+    image: ghcr.io/hatchet-dev/hatchet/hatchet-migrate
+    tag: v0.124.6
+    digest: sha256:617de6f2939c2346426d6a17a114c1e8205e8fc59dacdfbb2c5baaedcafade6b
+
+  hatchet_admin:
+    # renovate: datasource=docker depName=ghcr.io/hatchet-dev/hatchet/hatchet-admin
+    image: ghcr.io/hatchet-dev/hatchet/hatchet-admin
+    tag: v0.124.6
+    digest: sha256:fb2bde4817a811f9be3968b5c58a24e72262cb0d715e0d3d0f3891796ac36c90
+
+  hatchet_engine:
+    # renovate: datasource=docker depName=ghcr.io/hatchet-dev/hatchet/hatchet-engine
+    image: ghcr.io/hatchet-dev/hatchet/hatchet-engine
+    tag: v0.124.6
+    digest: sha256:50ba07913f8eeb8323d764e0e52d93d9fc245895a3e9a8132ebcd878307656c9
+
+  hatchet_api:
+    # renovate: datasource=docker depName=ghcr.io/hatchet-dev/hatchet/hatchet-api
+    image: ghcr.io/hatchet-dev/hatchet/hatchet-api
+    tag: v0.124.6
+    digest: sha256:58630f78e815c012c00decfa874d8aeed2804fa3724006a408a63806d338b9dd
+
+  hatchet_frontend:
+    # renovate: datasource=docker depName=ghcr.io/hatchet-dev/hatchet/hatchet-frontend
+    image: ghcr.io/hatchet-dev/hatchet/hatchet-frontend
+    tag: v0.124.6
+    digest: sha256:3ad3453d70b50a3ce0790c611ae14c0fcc8dd95848b4d8fd819e28755dfae1e4
+
+  agent_sandbox_controller:
+    # renovate: datasource=docker depName=registry.k8s.io/agent-sandbox/agent-sandbox-controller
+    image: registry.k8s.io/agent-sandbox/agent-sandbox-controller
+    tag: v1.0.15
+    digest: sha256:31481ec7aaa0f41dfa051be08dd1229c33b2e81eb2c5cc6229ede91bd1f3a6f0
+
+binaries:
+  smolvm:
+    # renovate: datasource=github-releases depName=smol-machines/smolvm
+    repo: smol-machines/smolvm
+    version: 1.46.5
+    min_version: 1.32.4
+    sha256_amd64: 809d95cf62c92e845305c5e56014f30b933f8ffb47e624c7738bcb9580e094ba
+    sha256_arm64: ab0a96b1b439412e23a901e31d49863f372e74501c2677067ce022b2adad4daa
+
+  nono:
+    # renovate: datasource=github-releases depName=nolabs-ai/nono
+    repo: nolabs-ai/nono
+    version: 0.84.0
+    sha256_amd64: 2d113ca50d83caf8c8ce3e04a7cc563c5a7e27056f591eaf44dc0d555baf7b85
+    sha256_arm64: 537361bf7d6d442e393f7879c7dd0867a451141a0f7523857c5da068fe7a5d11
+
+  go:
+    # renovate: datasource=golang-version depName=go
+    version: 1.27.5
+    sha256_amd64: 174b28eaedab04ef98bf14ee72d24122d14f66fcde618c76028b61d9f88fff91
+    sha256_arm64: 6646f0fca41f88090aef3ebbfc2b93a80b33c329f16f8a140302809eea0ebbdb
+
+  node:
+    # renovate: datasource=node-version depName=node
+    version: 26.15.1
+    sha256_amd64: 382e7f8a496c242fcfa2063d23d7904cb5b0629a6cb059e26548f047511e41ae
+    sha256_arm64: 47740c479c839dec174bfffccda8207540211c4d33031759fa168472f2fa6420
+
+  uv:
+    # renovate: datasource=github-releases depName=astral-sh/uv
+    repo: astral-sh/uv
+    version: 0.14.0
+    sha256_amd64: 5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9
+    sha256_arm64: 8c02faed8eca1fba99194a9ee56c4795ff78d894bb28559cc2898257d7a88fef
+
+  rustup:
+    version: 1.29.2
+    sha256_amd64: 5be191e8c70a5007074254cb74d78dbfdd25cd5a61c27de7b8e5410122ec24f4
+    sha256_arm64: a9c168dbea81a84671c6b7a5c1795cb0eb699020110d107ddfca427bd797e697
+
+  golangci_lint:
+    # renovate: datasource=github-releases depName=golangci/golangci-lint
+    repo: golangci/golangci-lint
+    version: 2.16.0
+    sha256_amd64: 9bb2f6f4a1d527a30f4dbf185efcb6435e86578f3bef62eb0a476467ca15e758
+    sha256_arm64: 528fd13315d32c624407cbd1f8e0193cbb469c3911ff5c998fbc5a40091e1066
+
+  shellcheck:
+    # renovate: datasource=github-releases depName=koalaman/shellcheck
+    repo: koalaman/shellcheck
+    version: 0.12.0
+    sha256_amd64: 28827970d4166f58329182a0593f506ea54b40e34f18414ff43392baff9dc754
+    sha256_arm64: ce1d8583a588c1065afc6808ee2d80746d463228323281e625300b3c5df35491
+
+  ael:
+    # renovate: datasource=github-releases depName=ortusnova/ael
+    repo: ortusnova/ael
+    version: ortusnova-v0.3.0.1
+    sha256_amd64: 1695f7b86b8e57f71f1cd5b7f7f1f1d3402179817869eb389c0d52460bcbfe86
+    sha256_arm64: b061e24f5e2e1eacafbfd6e2dd8842c30fbb63093c6984f74d2316c50eb7a8e8
+
+  kind:
+    # renovate: datasource=github-releases depName=kubernetes-sigs/kind
+    repo: kubernetes-sigs/kind
+    version: v0.33.0
+    sha256_amd64: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+    sha256_arm64: 20022bee6cfcd5086cb7234d218e3454e6090022f2a8f55d1fa7fcf42c3867a2
+
+  kubectl:
+    # renovate: datasource=github-releases depName=kubernetes/kubernetes
+    repo: kubernetes/kubernetes
+    version: v1.38.0
+    sha256_amd64: 1926169e7cc6b4db41157ea544fb523ef2bf610602d2685839e5628fea9c6cdd
+    sha256_arm64: 221b7e17e75568a6b65f8c73e8c2db5392784c0083328b83e9c80e603817eee0
+
+  agy:
+    version: 1.6.3-6436761342181376
+    sha512_amd64: f54007ef7aaafea36535459780c4450f86bf37c402503a87d880363645400eab63fda19fcf2deb55e451bbf901968ece1590e648a91e43be3ac072314ce1104f
+    sha512_arm64: 2dfabab22d081f94d9b6abfddd2a06dc2afacbd64fc13889d128f644c1cdc1742db510351c38925a12d1f5da2c7c9bab5ce88f938df62517d8205e4e25b741a6
+
+packages:
+  python:
+    # renovate: datasource=python-version depName=python
+    version: 3.15.2
+
+  actionlint:
+    # renovate: datasource=github-releases depName=rhysd/actionlint
+    repo: rhysd/actionlint
+    version: v1.7.12
+
+  govulncheck:
+    # renovate: datasource=go depName=golang.org/x/vuln
+    version: v1.11.0
+
+  openspec:
+    # renovate: datasource=npm depName=@fission-ai/openspec
+    version: 1.13.0
+
+  pi_coding_agent:
+    # renovate: datasource=npm depName=@earendil-works/pi-coding-agent
+    package: "@earendil-works/pi-coding-agent"
+    version: 1.0.0
+
+  passt:
+    version: 0.0~git20250503.587980c-2+deb13u1
+
+  dnsmasq_base:
+    version: 2.91-1+deb13u2

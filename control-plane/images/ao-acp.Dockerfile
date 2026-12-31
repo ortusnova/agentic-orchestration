@@ -5,7 +5,7 @@
 # Multi-arch digest-pinned, non-root PodSecurity: restricted (10001:10001),
 # readOnlyRootFilesystem-ready.
 # Build from the repository root: make -C control-plane lean-images.
-FROM docker.io/library/golang:1.27.4-trixie@sha256:0265811751813d84b20ece57dc7af6c2f9832595c5e8dc3d138f05aca9f9bf28 AS go
+FROM docker.io/library/golang:1.27.5-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50 AS go
 ENV CGO_ENABLED=0 GOWORK=off GOFLAGS=-trimpath
 WORKDIR /src
 COPY pkg/httpx/go.mod pkg/httpx/
@@ -25,7 +25,7 @@ RUN --mount=type=cache,target=/go/pkg/mod \
       cd control-plane && CGO_ENABLED=0 GOWORK=off go build -trimpath -ldflags="-s -w" -o /out/ao-control ./cmd/ao-control; \
     fi
 
-FROM docker.io/library/node:26.15.0-trixie@sha256:dbb2466ce9312874d6fb2e7424c0b85a11ba3da17d1c322d0760c78c47d031ff
+FROM docker.io/library/node:26.15.1-trixie@sha256:92161bd46fb90ae229ff170d73c37f231bb152f52d2264b72b8ac5d00c760f21
 ARG TARGETARCH
 ARG PI_CODING_AGENT_PKG=@earendil-works/pi-coding-agent@1.0.0
 ARG AGY_VERSION=1.6.3-6436761342181376

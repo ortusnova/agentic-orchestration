@@ -79,9 +79,9 @@ make dev-reload COMPONENT=config
 ## Topology & Security Boundaries
 
 - **`ao-dev` namespace (`PodSecurity: restricted`):**
-  - `postgres` (`pgvector/pgvector:0.8.0-pg17`, non-root UID `999`) initializes dedicated non-superuser `NOBYPASSRLS` runtime roles (`ao_app` for `ao_control` and `orgctx_app` for `org_context`) so PostgreSQL `FORCE ROW LEVEL SECURITY` is genuinely enforced on every query.
-  - `openbao` (`2.2.0`, digest-pinned, non-root) provides isolated per-user provider credential custody strictly to `ao-acp`.
-  - `dex` (`v2.45.1`), `hatchet-engine` + `hatchet-api` + `hatchet-frontend` (`v0.124.6`), `fake-llm` (TLS `:8443` + HTTP `:8090`), `fake-git` (`:8091` + TLS `:8444`).
+  - `postgres` (`pgvector/pgvector:1.0.0-pg18`, non-root UID `999`) initializes dedicated non-superuser `NOBYPASSRLS` runtime roles (`ao_app` for `ao_control` and `orgctx_app` for `org_context`) so PostgreSQL `FORCE ROW LEVEL SECURITY` is genuinely enforced on every query.
+  - `openbao` (`2.7.4`, digest-pinned, non-root) provides isolated per-user provider credential custody strictly to `ao-acp`.
+  - `dex` (`v2.46.1`), `hatchet-engine` + `hatchet-api` + `hatchet-frontend` (`v0.124.6`), `fake-llm` (TLS `:8443` + HTTP `:8090`), `fake-git` (`:8091` + TLS `:8444`).
   - Unmodified upstream `nono` (`v0.84.0`, digest-pinned, trusting the combined system + disposable dev CA bundle).
   - Always-multi-tenant split-role `ao-egress` (`--role=egress`), `ao-acp` (`--role=acp`, zero DB credentials; isolated OpenBao custody vault access), `ao-control` (`--role=control`, least-privilege `ao-cluster-ro` RBAC without Secrets), and `org-context` (`--multi-tenant`).
 - **`agent-sandbox-system` namespace (`PodSecurity: restricted`):** official `kubernetes-sigs/agent-sandbox` controller (`v1.0.13`).

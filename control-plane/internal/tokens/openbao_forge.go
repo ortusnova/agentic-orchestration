@@ -224,13 +224,15 @@ func (m *OpenBaoForgeMinter) MintRepositoryTokenForContext(ctx context.Context, 
 		return MintedForgeToken{}, err
 	}
 
-	pathElems := make([]string, 0, 4+len(m.mountParts)+len(m.prefixParts))
-	pathElems = append(pathElems, "v1")
-	pathElems = append(pathElems, m.mountParts...)
-	pathElems = append(pathElems, "data", "tenants", url.PathEscape(tenantID))
-	pathElems = append(pathElems, m.prefixParts...)
-	pathElems = append(pathElems, url.PathEscape(uid), url.PathEscape(m.provider))
-	endpoint := m.baseURL.JoinPath(pathElems...).String()
+	u := m.baseURL.JoinPath("v1")
+	for _, seg := range m.mountParts {
+		u = u.JoinPath(url.PathEscape(seg))
+	}
+	u = u.JoinPath("data", "tenants", url.PathEscape(tenantID))
+	for _, seg := range m.prefixParts {
+		u = u.JoinPath(url.PathEscape(seg))
+	}
+	endpoint := u.JoinPath(url.PathEscape(uid), url.PathEscape(m.provider)).String()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, http.NoBody) // #nosec G704 -- operator-configured OpenBao address with validated segments
 	if err != nil {
 		return MintedForgeToken{}, fmt.Errorf("tokens: build openbao request: %w", err)

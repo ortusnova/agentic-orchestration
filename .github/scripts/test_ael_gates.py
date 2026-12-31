@@ -395,11 +395,11 @@ class AelPrGateTests(unittest.TestCase):
         self.assertIn("python3 .github/scripts/test_ael_gates.py", workflow_text)
         self.assertNotIn("ael-breaking-approved", workflow_text)
 
-        dependabot_wf = (
-            REPO_ROOT / ".github" / "workflows" / "dependabot-auto-merge.yml"
+        renovate_wf = (
+            REPO_ROOT / ".github" / "workflows" / "renovate-auto-merge.yml"
         ).read_text(encoding="utf-8")
-        self.assertIn('"E2E (kind)"', dependabot_wf)
-        self.assertIn("--auto", dependabot_wf)
+        self.assertIn('"E2E (kind)"', renovate_wf)
+        self.assertIn("--auto", renovate_wf)
 
     def test_verify_breaking_label_accepts_human_maintainer(self) -> None:
         def fake_req(url: str, token: str, method: str = "GET", payload=None):
