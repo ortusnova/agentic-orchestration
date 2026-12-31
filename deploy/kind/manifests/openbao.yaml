@@ -1,6 +1,6 @@
-# Persistent local OpenBao server (storage "file" on RWO PVC) for per-user
-# provider credential custody in ao-dev. Auto-initializes on first boot with
-# the deterministic dev root token (ao-dev-secrets/openbao-token) and auto-
+# Persistent local OpenBao server (integrated storage "raft" on RWO PVC) for
+# per-user provider credential custody in ao-dev. Auto-initializes on first boot
+# with the deterministic dev root token (ao-dev-secrets/openbao-token) and auto-
 # unseals across pod restarts and host reboots so connected credentials persist.
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -28,11 +28,12 @@ metadata:
 data:
   config.hcl: |
     ui = false
-    disable_mlock = true
     api_addr = "http://openbao.ao-dev.svc:8200"
+    cluster_addr = "http://127.0.0.1:8201"
 
-    storage "file" {
-      path = "/openbao/file"
+    storage "raft" {
+      path    = "/openbao/file"
+      node_id = "openbao-dev-1"
     }
 
     listener "tcp" {
@@ -121,6 +122,23 @@ spec:
                 umask 077
                 printf '%s\n' "$UNSEAL_KEY" > "$KEY_FILE"
                 bao operator unseal "$UNSEAL_KEY" >/dev/null
+                # Wait for single-node raft leader election before writing policies/tokens.
+                leader=0
+                j=0
+                while [ "$j" -lt 60 ]; do
+                  if bao status 2>&1 | grep -q 'HA Mode.*active'; then
+                    leader=1
+                    break
+                  fi
+                  j=$((j + 1))
+                  sleep 0.25
+                done
+                if [ "$leader" -ne 1 ]; then
+                  echo "openbao: timed out waiting for single-node raft leader election" >&2
+                  kill -TERM "$BAO_PID" 2>/dev/null || true
+                  wait "$BAO_PID" || true
+                  exit 1
+                fi
                 export BAO_TOKEN="$INIT_ROOT"
                 bao secrets enable -path=secret kv-v2 >/dev/null 2>&1 || true
                 bao policy write ao-tenant-custody - <<'EOF' >/dev/null
@@ -131,9 +149,9 @@ spec:
                 capabilities = ["list", "read", "delete"]
               }
               EOF
-                if [ -n "${BAO_DEV_ROOT_TOKEN_ID:-}" ]; then
+                if [ -n "${AO_OPENBAO_BOOTSTRAP_TOKEN:-}" ]; then
                   bao write auth/token/create-orphan - >/dev/null <<EOF
-              {"id":"${BAO_DEV_ROOT_TOKEN_ID}","policies":["ao-tenant-custody"],"no_default_policy":false,"renewable":false}
+              {"id":"${AO_OPENBAO_BOOTSTRAP_TOKEN}","policies":["ao-tenant-custody"],"no_default_policy":false,"renewable":false}
               EOF
                   bao token revoke -self >/dev/null 2>&1 || true
                 fi
@@ -152,7 +170,7 @@ spec:
 
               wait "$BAO_PID"
           env:
-            - name: BAO_DEV_ROOT_TOKEN_ID
+            - name: AO_OPENBAO_BOOTSTRAP_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: ao-dev-secrets
