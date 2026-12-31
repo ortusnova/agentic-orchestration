@@ -1,0 +1,265 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ao-acp-config
+  namespace: ao-dev
+data:
+  acp-gateway.json: |
+    {
+      "default_policy": "default",
+      "agents": {
+        "pi-primary": {
+          "provider": "pi-primary",
+          "driver": "pi-http",
+          "adapter": "pi-http",
+          "protocol": "openai-chat",
+          "scope": "org",
+          "billing_mode": "api",
+          "models": ["default", "build", "plan", "review", "local"],
+          "fallback_provider": "pi-fallback",
+          "fallback_model": "fallback"
+        },
+        "pi-fault": {
+          "provider": "pi-fault",
+          "driver": "pi-http",
+          "adapter": "pi-http",
+          "protocol": "openai-chat",
+          "scope": "org",
+          "billing_mode": "api",
+          "models": ["fault-primary"],
+          "fallback_provider": "pi-fallback",
+          "fallback_model": "fallback"
+        },
+        "pi-fallback": {
+          "provider": "pi-fallback",
+          "driver": "pi-http",
+          "adapter": "pi-http",
+          "protocol": "openai-chat",
+          "scope": "org",
+          "billing_mode": "api",
+          "models": ["fallback", "default", "build"]
+        }
+      },
+      "policies": {
+        "default": {
+          "agent": "pi-primary",
+          "model": "default",
+          "fallback_provider": "pi-fallback",
+          "fallback_model": "fallback"
+        },
+        "build": {
+          "agent": "pi-primary",
+          "model": "build",
+          "fallback_provider": "pi-fallback",
+          "fallback_model": "fallback"
+        },
+        "plan": {
+          "agent": "pi-primary",
+          "model": "plan",
+          "fallback_provider": "pi-fallback",
+          "fallback_model": "fallback"
+        },
+        "review": {
+          "agent": "pi-primary",
+          "model": "review",
+          "fallback_provider": "pi-fallback",
+          "fallback_model": "fallback"
+        },
+        "fault-primary": {
+          "agent": "pi-fault",
+          "model": "fault-primary",
+          "fallback_provider": "pi-fallback",
+          "fallback_model": "fallback"
+        },
+        "fallback": {
+          "agent": "pi-fallback",
+          "model": "fallback"
+        }
+      },
+      "egress": {
+        "llm_gateway_url": "http://ao-egress.ao-dev.svc:7691/v1/llm"
+      },
+      "breaker": {
+        "quota_cooldown": "30s",
+        "auth_cooldown": "30s"
+      }
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: ao-egress-config
+  namespace: ao-dev
+data:
+  gateway-config.json: |
+    {
+      "backends": {
+        "fake-llm": {
+          "base_url": "https://fake-llm.ao-dev.svc:8443/v1",
+          "protocol": "openai-chat",
+          "transport": "nono",
+          "billing_mode": "api",
+          "timeout": "60s"
+        }
+      },
+      "aliases": {
+        "build": [
+          {"backend": "fake-llm", "model": "dev-build"}
+        ],
+        "plan": [
+          {"backend": "fake-llm", "model": "dev-plan"}
+        ],
+        "review": [
+          {"backend": "fake-llm", "model": "dev-review"}
+        ],
+        "default": [
+          {"backend": "fake-llm", "model": "dev-default"}
+        ],
+        "local": [
+          {"backend": "fake-llm", "model": "dev-local"}
+        ],
+        "embed": [
+          {"backend": "fake-llm", "model": "dev-embed"}
+        ],
+        "fault-primary": [
+          {"backend": "fake-llm", "model": "fault-primary"},
+          {"backend": "fake-llm", "model": "dev-fallback"}
+        ],
+        "fallback": [
+          {"backend": "fake-llm", "model": "dev-fallback"}
+        ]
+      }
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nono-config
+  namespace: ao-dev
+data:
+  egress-profile.json: |
+    {
+      "meta": {
+        "name": "ao-dev-egress-e2e",
+        "description": "Kind E2E egress profile allowing local HTTPS fake-llm fixture."
+      },
+      "network": {
+        "allow_domain": [
+          "fake-llm.ao-dev.svc",
+          "fake-llm.ao-dev.svc.cluster.local",
+          "fake-llm"
+        ],
+        "credentials": [
+          "fake_llm"
+        ],
+        "custom_credentials": {
+          "fake_llm": {
+            "upstream": "https://fake-llm.ao-dev.svc:8443",
+            "credential_key": "env://CP_EGRESS_FAKE_LLM",
+            "inject_header": "Authorization",
+            "credential_format": "Bearer {}"
+          }
+        }
+      }
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: org-context-config
+  namespace: ao-dev
+data:
+  sources.json: |
+    {
+      "sources": [
+        {
+          "id": "demo-sample-app",
+          "name": "Demo Sample App",
+          "repo_url": "http://fake-git.ao-dev.svc:8091/demo/sample-app.git",
+          "branch": "main",
+          "source_type": "git",
+          "acl_scope": "public",
+          "namespace": "default",
+          "tenant_id": "tenant-a"
+        },
+        {
+          "id": "demo-sample-specs",
+          "name": "Demo Sample Specs",
+          "repo_url": "http://fake-git.ao-dev.svc:8091/demo/sample-specs.git",
+          "branch": "main",
+          "source_type": "git",
+          "acl_scope": "public",
+          "namespace": "default",
+          "tenant_id": "tenant-a"
+        }
+      ]
+    }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: worker-daemon-config
+  namespace: agent-sandboxes
+data:
+  config.json: |
+    {
+      "worker_id": "ao-dev-worker",
+      "deploy_env": "dev",
+      "backend": "k8s-sandbox",
+      "control_plane": {
+        "url": "http://ao-control.ao-dev.svc.cluster.local:8793",
+        "identity_header": "X-AO-Worker-Identity"
+      },
+      "hatchet": {
+        "url": "http://hatchet-engine.ao-dev.svc.cluster.local:7070",
+        "token_file": "/run/secrets/hatchet/hatchet-api-token",
+        "backend": "k8s-sandbox",
+        "steward_workflows_config": "/etc/worker-daemon/steward-workflows.yaml",
+        "release_steward_config": "/etc/worker-daemon/release-steward.json",
+        "steward_register_workflows": true,
+        "bundles_url": "http://ao-control.ao-dev.svc.cluster.local:8793",
+        "egress_url": "http://ao-egress.ao-dev.svc.cluster.local:7691",
+        "review_gateway_url": "http://ao-egress.ao-dev.svc.cluster.local:7691",
+        "forge_api_url": "http://fake-git.ao-dev.svc.cluster.local:8091",
+        "forge_git_url": "http://fake-git.ao-dev.svc.cluster.local:8091",
+        "control_token_file": "/run/secrets/hatchet/worker-token",
+        "acp_gateway": {
+          "url": "http://ao-acp.ao-dev.svc.cluster.local:7692",
+          "token_file": "/run/secrets/hatchet/worker-token",
+          "sandbox_mode": "http",
+          "sandbox_url": "http://ao-acp.ao-dev.svc.cluster.local:7692/v1/sandbox/register"
+        }
+      },
+      "k8s_sandbox": {
+        "namespace": "agent-sandboxes",
+        "template": "ao-sandbox-dev",
+        "warm_pool": "ao-sandbox-warm",
+        "runtime_class": "",
+        "container_name": "sandbox",
+        "run_as_user": 1000,
+        "run_as_group": 1000,
+        "forwarder_host": "$POD_IP",
+        "sandbox_register_url": "http://ao-acp.ao-dev.svc.cluster.local:7692/v1/sandbox/register"
+      },
+      "run_slots": 2,
+      "reserve": {
+        "cpu": 0.25,
+        "mem_gib": 0.25
+      },
+      "floor": {
+        "disk_gib": 0.25
+      },
+      "smallest_job": {
+        "cpu": 0.25,
+        "mem_gib": 0.25,
+        "disk_gib": 0.25
+      },
+      "pressure": {
+        "high_pct": 90,
+        "recovery_pct": 80,
+        "swap_in_pages_per_sec": 100000
+      },
+      "state_dir": "/var/lib/worker-daemon",
+      "disk_path": "/var/lib/worker-daemon",
+      "log_level": "info"
+    }

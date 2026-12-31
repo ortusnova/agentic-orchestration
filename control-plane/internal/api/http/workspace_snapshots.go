@@ -17,13 +17,18 @@ import (
 
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/domain"
 	"github.com/ortusnova/agentic-orchestration/control-plane/internal/api/store"
+	"github.com/ortusnova/agentic-orchestration/control-plane/internal/ports"
 )
 
 const (
 	// DefaultMaxWorkspaceSnapshotBytes caps compressed .tar.gz local workspace
-	// snapshot uploads (100 MiB). Larger trees should use a Tier 2 client-local
-	// smolvm CoW worker rather than remote tarball upload.
+	// snapshot uploads (100 MiB) when -workspace-snapshot-max-bytes is unset.
 	DefaultMaxWorkspaceSnapshotBytes int64 = 100 << 20
+
+	// DefaultMaxWorkspaceSnapshotUncompressedBytes advertises the default Tier 1
+	// uncompressed workspace threshold (500 MiB) when
+	// -workspace-snapshot-max-uncompressed-bytes is unset.
+	DefaultMaxWorkspaceSnapshotUncompressedBytes int64 = 500 << 20
 
 	// WorkspaceSnapshotPrefix prefixes content-addressed local workspace
 	// snapshots stored in the tenant-scoped checkpoint namespace.
@@ -34,6 +39,24 @@ const (
 
 	maxConcurrentSnapshotUploadsPerTenant = 4
 )
+
+// WorkspaceWorkerLister lists active orchestrator workers so
+// GET /api/v1/workspaces/capabilities can report whether a Tier 2 client-local
+// smolvm CoW worker is currently online for a caller's host_id.
+type WorkspaceWorkerLister interface {
+	ListWorkers(ctx context.Context) ([]ports.WorkerInfo, error)
+}
+
+// WorkspaceCapabilities describes the control plane's configured Tier 1
+// snapshot limits and whether a matching Tier 2 local CoW smolvm worker is
+// online for the requested host_id.
+type WorkspaceCapabilities struct {
+	Tier1MaxUncompressedBytes int64  `json:"tier1_max_uncompressed_bytes"`
+	Tier1MaxCompressedBytes   int64  `json:"tier1_max_compressed_bytes"`
+	Tier2Available            bool   `json:"tier2_available"`
+	Tier2WorkerID             string `json:"tier2_worker_id,omitempty"`
+	DeployEnv                 string `json:"deploy_env,omitempty"`
+}
 
 var (
 	// ErrSnapshotNotFound indicates the requested workspace snapshot does not exist
@@ -50,6 +73,7 @@ var (
 	snapshotRefRe      = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 	snapshotSHA256Re   = regexp.MustCompile(`^[0-9a-f]{64}$`)
 	scopedLocalWSRefRe = regexp.MustCompile(`^local-ws-([0-9a-f]{12})-([0-9a-f]{8,64})$`)
+	localCoWHostRe     = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 )
 
 // WorkspaceSnapshotMeta describes a stored tenant-scoped workspace snapshot or
@@ -183,6 +207,107 @@ func (rt *InteractiveSessionRouter) maxSnapshotBytes() int64 {
 		return rt.maxSnapshotBytesLimit
 	}
 	return DefaultMaxWorkspaceSnapshotBytes
+}
+
+func (rt *InteractiveSessionRouter) maxSnapshotUncompressedBytes() int64 {
+	if rt.maxSnapshotUncompressedLimit > 0 {
+		return rt.maxSnapshotUncompressedLimit
+	}
+	return DefaultMaxWorkspaceSnapshotUncompressedBytes
+}
+
+func normalizeLocalCoWHostID(raw string) (string, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return "", nil
+	}
+	if !localCoWHostRe.MatchString(s) {
+		return "", fmt.Errorf("invalid local_cow_host %q", raw)
+	}
+	return s, nil
+}
+
+func parseWorkerLabelMap(labels []string) map[string]string {
+	out := make(map[string]string, len(labels))
+	for _, entry := range labels {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if k != "" {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+func matchTier2LocalCoWWorker(workers []ports.WorkerInfo, deployEnv, hostID string) (string, bool) {
+	wantEnv := strings.TrimSpace(deployEnv)
+	wantHost := strings.ToLower(strings.TrimSpace(hostID))
+	if wantHost == "" {
+		return "", false
+	}
+	for _, w := range workers {
+		if strings.EqualFold(strings.TrimSpace(w.Status), "INACTIVE") {
+			continue
+		}
+		lbl := parseWorkerLabelMap(w.Labels)
+		if wantEnv != "" && lbl["deploy_env"] != wantEnv {
+			continue
+		}
+		if pg, hasPG := lbl["pressure_gate_open"]; hasPG && !strings.EqualFold(pg, "true") {
+			continue
+		}
+		if !strings.EqualFold(lbl["backend"], LeaseBackendSmolvm) {
+			continue
+		}
+		if !strings.EqualFold(lbl["local_cow"], "true") {
+			continue
+		}
+		if strings.ToLower(strings.TrimSpace(lbl["local_cow_host"])) != wantHost {
+			continue
+		}
+		wid := strings.TrimSpace(lbl["worker_id"])
+		if wid == "" {
+			wid = strings.TrimSpace(w.Name)
+		}
+		if wid == "" {
+			wid = strings.TrimSpace(w.ID)
+		}
+		return wid, true
+	}
+	return "", false
+}
+
+func (rt *InteractiveSessionRouter) handleGetWorkspaceCapabilities(w http.ResponseWriter, r *http.Request) {
+	if _, _, ok := requirePrincipalTenant(w, r); !ok {
+		return
+	}
+	hostID, err := normalizeLocalCoWHostID(r.URL.Query().Get("host_id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_host_id", "host_id must be 1..128 alphanumeric, '.', '_', or '-' characters")
+		return
+	}
+	caps := WorkspaceCapabilities{
+		Tier1MaxUncompressedBytes: rt.maxSnapshotUncompressedBytes(),
+		Tier1MaxCompressedBytes:   rt.maxSnapshotBytes(),
+		DeployEnv:                 rt.deployEnv,
+	}
+	if hostID != "" && rt.workerLister != nil {
+		workers, lerr := rt.workerLister.ListWorkers(r.Context())
+		if lerr != nil {
+			rt.log.Warn("workspace capabilities worker lookup failed",
+				slog.String("host_id", hostID),
+				slog.String("error", lerr.Error()),
+			)
+		} else if wid, found := matchTier2LocalCoWWorker(workers, rt.deployEnv, hostID); found {
+			caps.Tier2Available = true
+			caps.Tier2WorkerID = wid
+		}
+	}
+	writeJSON(w, http.StatusOK, caps)
 }
 
 func (rt *InteractiveSessionRouter) handleHeadWorkspaceSnapshot(w http.ResponseWriter, r *http.Request) {

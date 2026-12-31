@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -57,15 +58,44 @@ func containsGitPathSegment(slashPath string) bool {
 }
 
 const (
-	// DefaultMaxSnapshotUncompressedBytes is the empirical Tier 1 remote K8s
-	// snapshot threshold (500 MiB uncompressed). Larger trees should use a
-	// Tier 2 client-local smolvm CoW worker to avoid transfer & emptyDir bloat.
+	// DefaultMaxSnapshotUncompressedBytes is the default Tier 1 remote K8s
+	// snapshot threshold (500 MiB uncompressed) when neither config.yml nor
+	// ao-control specifies a custom limit.
 	DefaultMaxSnapshotUncompressedBytes int64 = 500 << 20
-	// DefaultMaxSnapshotCompressedBytes caps compressed .tar.gz uploads (100 MiB).
+	// DefaultMaxSnapshotCompressedBytes is the default compressed .tar.gz
+	// upload cap (100 MiB) when neither config.yml nor ao-control specifies a
+	// custom limit.
 	DefaultMaxSnapshotCompressedBytes int64 = 100 << 20
+	// DefaultTier1GitDepth is the default shallow Git pack depth for Tier 1
+	// remote snapshots so repos with large commit histories stay compact.
+	DefaultTier1GitDepth = 1
 	// workspaceSnapshotPrefix matches the control-plane content-addressed prefix.
 	workspaceSnapshotPrefix = "local-ws-"
 )
+
+// ErrTier1SnapshotTooLarge is returned (wrapped) when a local workspace exceeds
+// the configured Tier 1 uncompressed or compressed snapshot cutoff, signaling
+// callers in `workspace.tier: auto` mode to flip to a Tier 2 local CoW worker.
+var ErrTier1SnapshotTooLarge = errors.New("workspace exceeds Tier 1 snapshot cutoff")
+
+// WorkspaceCapabilities mirrors GET /api/v1/workspaces/capabilities from ao-control.
+type WorkspaceCapabilities struct {
+	Tier1MaxUncompressedBytes int64  `json:"tier1_max_uncompressed_bytes"`
+	Tier1MaxCompressedBytes   int64  `json:"tier1_max_compressed_bytes"`
+	Tier2Available            bool   `json:"tier2_available"`
+	Tier2WorkerID             string `json:"tier2_worker_id,omitempty"`
+	DeployEnv                 string `json:"deploy_env,omitempty"`
+}
+
+// PackWorkspaceOptions configures Tier 1 Host-RO workspace snapshot packing.
+type PackWorkspaceOptions struct {
+	MaxUncompressedBytes int64
+	MaxCompressedBytes   int64
+	OriginGitHubRepo     string
+	// GitDepth sets shallow .git packing depth. Nil defaults to
+	// DefaultTier1GitDepth (1); an explicit 0 packs the full sanitized .git dir.
+	GitDepth *int
+}
 
 var defaultIgnoredDirs = map[string]struct{}{
 	".git":         {},
@@ -418,12 +448,143 @@ func ParseForgeRepoFlags(rawFlags []string, defaultAccess string) ([]ForgeRepoSp
 // `remote "origin"` entry is added so sandboxed git commands can fetch/push
 // through ao-egress -> nono.
 func PackWorkspaceSnapshotWithOrigin(ctx context.Context, dir string, maxUncompressedBytes, maxCompressedBytes int64, originGitHubRepo string) (*PackedWorkspaceSnapshot, error) {
+	return PackWorkspaceSnapshotWithOptions(ctx, dir, PackWorkspaceOptions{
+		MaxUncompressedBytes: maxUncompressedBytes,
+		MaxCompressedBytes:   maxCompressedBytes,
+		OriginGitHubRepo:     originGitHubRepo,
+	})
+}
+
+// prepareShallowGitSnapshot creates an ephemeral shallow bare clone of absDir's
+// current branch at depth and synthesizes a deterministic index for HEAD so
+// Tier 1 snapshots stay compact even when local .git/objects/pack is hundreds
+// of MiB. Returns (rootDirForGitFiles, relGitFiles, cleanup, ok).
+func prepareShallowGitSnapshot(ctx context.Context, absDir string, depth int, tracks []sanitizedBranchTrack) (string, []string, func(), bool) {
+	if depth <= 0 {
+		return "", nil, func() {}, false
+	}
+	// Verify HEAD resolves to a real commit (skip shallow clone on unborn repos).
+	headOut, err := exec.CommandContext(ctx, "git", "-C", absDir, "rev-parse", "--verify", "HEAD").Output() // #nosec G204 -- fixed git binary
+	if err != nil {
+		return "", nil, func() {}, false
+	}
+	headSHA := strings.TrimSpace(string(headOut))
+	if headSHA == "" {
+		return "", nil, func() {}, false
+	}
+
+	branchName := ""
+	if brOut, berr := exec.CommandContext(ctx, "git", "-C", absDir, "symbolic-ref", "--short", "HEAD").Output(); berr == nil { // #nosec G204 -- fixed git binary
+		branchName = strings.TrimSpace(string(brOut))
+	}
+
+	tmpParent, err := os.MkdirTemp("", "ao-git-shallow-*")
+	if err != nil {
+		return "", nil, func() {}, false
+	}
+	cleanup := func() { _ = os.RemoveAll(tmpParent) }
+	tmpGit := filepath.Join(tmpParent, ".git")
+
+	cloneArgs := []string{"clone", "--bare", "--no-local", "--quiet", "--depth", strconv.Itoa(depth), "--single-branch"}
+	if branchName != "" {
+		cloneArgs = append(cloneArgs, "--branch", branchName)
+	}
+	cloneArgs = append(cloneArgs, "file://"+absDir, tmpGit)
+	if cerr := exec.CommandContext(ctx, "git", cloneArgs...).Run(); cerr != nil { // #nosec G204 -- fixed git binary with local file:// source
+		cleanup()
+		return "", nil, func() {}, false
+	}
+
+	// Ensure HEAD points to the checked-out branch/commit and materialize a
+	// loose ref under .git/refs/ so tar extractors always create .git/refs/
+	// (required by Git to recognize the directory as a repository even when
+	// git clone --bare stored refs in packed-refs).
+	if branchName == "" {
+		if err := os.WriteFile(filepath.Join(tmpGit, "HEAD"), []byte(headSHA+"\n"), 0o600); err != nil {
+			cleanup()
+			return "", nil, func() {}, false
+		}
+		if mkerr := os.MkdirAll(filepath.Join(tmpGit, "refs", "heads"), 0o700); mkerr != nil {
+			cleanup()
+			return "", nil, func() {}, false
+		}
+		if err := os.WriteFile(filepath.Join(tmpGit, "refs", "heads", ".keep"), nil, 0o600); err != nil {
+			cleanup()
+			return "", nil, func() {}, false
+		}
+	} else {
+		dstHeadRef := filepath.Join(tmpGit, "refs", "heads", filepath.FromSlash(branchName))
+		if mkerr := os.MkdirAll(filepath.Dir(dstHeadRef), 0o700); mkerr != nil {
+			cleanup()
+			return "", nil, func() {}, false
+		}
+		if err := os.WriteFile(dstHeadRef, []byte(headSHA+"\n"), 0o600); err != nil {
+			cleanup()
+			return "", nil, func() {}, false
+		}
+	}
+
+	// Preserve origin remote-tracking refs for tracked branches whose upstream
+	// commit is reachable in the shallow clone so `git rev-parse @{upstream}`
+	// resolves inside the sandbox.
+	for _, tr := range tracks {
+		remoteBranch := strings.TrimPrefix(tr.MergeRef, "refs/heads/")
+		if remoteBranch == "" {
+			continue
+		}
+		refOut, rerr := exec.CommandContext(ctx, "git", "-C", absDir, "rev-parse", "--verify", "refs/remotes/origin/"+remoteBranch).Output() // #nosec G204 -- fixed git binary
+		if rerr != nil {
+			continue
+		}
+		remoteSHA := strings.TrimSpace(string(refOut))
+		if remoteSHA == "" {
+			continue
+		}
+		if exec.CommandContext(ctx, "git", "--git-dir", tmpGit, "cat-file", "-e", remoteSHA+"^{commit}").Run() != nil { // #nosec G204 -- fixed git binary
+			continue
+		}
+		dstRef := filepath.Join(tmpGit, "refs", "remotes", "origin", filepath.FromSlash(remoteBranch))
+		if mkerr := os.MkdirAll(filepath.Dir(dstRef), 0o700); mkerr == nil {
+			if werr := os.WriteFile(dstRef, []byte(remoteSHA+"\n"), 0o600); werr != nil {
+				continue
+			}
+		}
+	}
+
+	// Build a deterministic index matching HEAD without reading/modifying absDir.
+	rtCmd := exec.CommandContext(ctx, "git", "--git-dir", tmpGit, "read-tree", "HEAD") // #nosec G204 -- fixed git binary
+	rtCmd.Env = append(os.Environ(), "GIT_INDEX_FILE="+filepath.Join(tmpGit, "index"))
+	if rterr := rtCmd.Run(); rterr != nil {
+		cleanup()
+		return "", nil, func() {}, false
+	}
+
+	gitFiles, ok := collectSanitizedGitFiles(tmpParent)
+	if !ok || len(gitFiles) == 0 {
+		cleanup()
+		return "", nil, func() {}, false
+	}
+	return tmpParent, gitFiles, cleanup, true
+}
+
+// PackWorkspaceSnapshotWithOptions creates a deterministic, content-addressed
+// .tar.gz snapshot of dir (strictly read-only on the host), honoring configured
+// Tier 1 cutoffs and shallow Git depth.
+func PackWorkspaceSnapshotWithOptions(ctx context.Context, dir string, opts PackWorkspaceOptions) (*PackedWorkspaceSnapshot, error) {
+	maxUncompressedBytes := opts.MaxUncompressedBytes
 	if maxUncompressedBytes <= 0 {
 		maxUncompressedBytes = DefaultMaxSnapshotUncompressedBytes
 	}
+	maxCompressedBytes := opts.MaxCompressedBytes
 	if maxCompressedBytes <= 0 {
 		maxCompressedBytes = DefaultMaxSnapshotCompressedBytes
 	}
+	gitDepth := DefaultTier1GitDepth
+	if opts.GitDepth != nil {
+		gitDepth = *opts.GitDepth
+	}
+	originGitHubRepo := opts.OriginGitHubRepo
+
 	absDir, err := filepath.Abs(strings.TrimSpace(dir))
 	if err != nil {
 		return nil, fmt.Errorf("resolve workspace path %q: %w", dir, err)
@@ -440,11 +601,44 @@ func PackWorkspaceSnapshotWithOrigin(ctx context.Context, dir string, maxUncompr
 	if err != nil {
 		return nil, fmt.Errorf("scan workspace %q: %w", absDir, err)
 	}
-	gitFiles, hasGitDir := collectSanitizedGitFiles(absDir)
-	allFiles := make([]string, 0, len(files)+len(gitFiles))
-	allFiles = append(allFiles, files...)
-	allFiles = append(allFiles, gitFiles...)
-	slices.Sort(allFiles)
+
+	var (
+		gitRoot   = absDir
+		gitFiles  []string
+		hasGitDir bool
+		tracks    []sanitizedBranchTrack
+	)
+	if fi, gerr := os.Lstat(filepath.Join(absDir, ".git")); gerr == nil && fi.IsDir() && fi.Mode()&os.ModeSymlink == 0 {
+		hasGitDir = true
+		if strings.TrimSpace(originGitHubRepo) != "" {
+			tracks = collectSanitizedBranchTracking(ctx, absDir)
+		}
+		if gitDepth > 0 {
+			if shallowRoot, shallowFiles, cleanup, ok := prepareShallowGitSnapshot(ctx, absDir, gitDepth, tracks); ok {
+				defer cleanup()
+				gitRoot = shallowRoot
+				gitFiles = shallowFiles
+			}
+		}
+		if len(gitFiles) == 0 {
+			gitFiles, hasGitDir = collectSanitizedGitFiles(absDir)
+		}
+	}
+
+	type packEntry struct {
+		rel  string
+		root string
+	}
+	allEntries := make([]packEntry, 0, len(files)+len(gitFiles))
+	for _, rel := range files {
+		allEntries = append(allEntries, packEntry{rel: rel, root: absDir})
+	}
+	for _, rel := range gitFiles {
+		allEntries = append(allEntries, packEntry{rel: rel, root: gitRoot})
+	}
+	slices.SortFunc(allEntries, func(a, b packEntry) int {
+		return strings.Compare(a.rel, b.rel)
+	})
 
 	var buf bytes.Buffer
 	gw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
@@ -459,10 +653,6 @@ func PackWorkspaceSnapshotWithOrigin(ctx context.Context, dir string, maxUncompr
 	var uncompressed int64
 	zeroTime := time.Unix(0, 0).UTC()
 	if hasGitDir {
-		var tracks []sanitizedBranchTrack
-		if strings.TrimSpace(originGitHubRepo) != "" {
-			tracks = collectSanitizedBranchTracking(ctx, absDir)
-		}
 		cfgBytes := []byte(buildSanitizedGitConfig(originGitHubRepo, tracks))
 		uncompressed += int64(len(cfgBytes))
 		if err := tw.WriteHeader(&tar.Header{
@@ -478,11 +668,12 @@ func PackWorkspaceSnapshotWithOrigin(ctx context.Context, dir string, maxUncompr
 			return nil, fmt.Errorf("write sanitized .git/config: %w", err)
 		}
 	}
-	for _, rel := range allFiles {
+	for _, entry := range allEntries {
+		rel := entry.rel
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		full := filepath.Join(absDir, filepath.FromSlash(rel))
+		full := filepath.Join(entry.root, filepath.FromSlash(rel))
 		fi, serr := os.Lstat(full)
 		if serr != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 			continue
@@ -490,8 +681,8 @@ func PackWorkspaceSnapshotWithOrigin(ctx context.Context, dir string, maxUncompr
 		uncompressed += fi.Size()
 		if uncompressed > maxUncompressedBytes {
 			return nil, fmt.Errorf(
-				"workspace %q exceeds Tier 1 remote snapshot threshold (%d MiB uncompressed); use a Tier 2 local smolvm worker (--nested / local worker) or add large artifacts to .gitignore",
-				absDir, maxUncompressedBytes/(1024*1024),
+				"%w: workspace %q exceeds Tier 1 remote snapshot threshold (%d MiB uncompressed); start a Tier 2 local smolvm worker, raise workspace.tier1_max_uncompressed_mb in ~/.config/ao/config.yml, or add large artifacts to .gitignore",
+				ErrTier1SnapshotTooLarge, absDir, maxUncompressedBytes/(1024*1024),
 			)
 		}
 		fileMode := int64(0o600)
@@ -508,7 +699,7 @@ func PackWorkspaceSnapshotWithOrigin(ctx context.Context, dir string, maxUncompr
 		if err := tw.WriteHeader(hdr); err != nil {
 			return nil, fmt.Errorf("write tar header %q: %w", rel, err)
 		}
-		f, oerr := os.Open(full) // #nosec G304 -- path collected strictly beneath absDir
+		f, oerr := os.Open(full) // #nosec G304 -- path collected strictly beneath entry.root
 		if oerr != nil {
 			return nil, fmt.Errorf("open workspace file %q: %w", rel, oerr)
 		}
@@ -519,8 +710,8 @@ func PackWorkspaceSnapshotWithOrigin(ctx context.Context, dir string, maxUncompr
 		}
 		if int64(buf.Len()) > maxCompressedBytes {
 			return nil, fmt.Errorf(
-				"workspace %q exceeds Tier 1 compressed snapshot cap (%d MiB); use a Tier 2 local smolvm worker or add large artifacts to .gitignore",
-				absDir, maxCompressedBytes/(1024*1024),
+				"%w: workspace %q exceeds Tier 1 compressed snapshot cap (%d MiB); start a Tier 2 local smolvm worker, raise workspace.tier1_max_compressed_mb in ~/.config/ao/config.yml (and ao-control -workspace-snapshot-max-bytes), or add large artifacts to .gitignore",
+				ErrTier1SnapshotTooLarge, absDir, maxCompressedBytes/(1024*1024),
 			)
 		}
 	}
@@ -533,8 +724,8 @@ func PackWorkspaceSnapshotWithOrigin(ctx context.Context, dir string, maxUncompr
 	archive := buf.Bytes()
 	if int64(len(archive)) > maxCompressedBytes {
 		return nil, fmt.Errorf(
-			"workspace %q exceeds Tier 1 compressed snapshot cap (%d MiB); use a Tier 2 local smolvm worker or add large artifacts to .gitignore",
-			absDir, maxCompressedBytes/(1024*1024),
+			"%w: workspace %q exceeds Tier 1 compressed snapshot cap (%d MiB); start a Tier 2 local smolvm worker, raise workspace.tier1_max_compressed_mb in ~/.config/ao/config.yml (and ao-control -workspace-snapshot-max-bytes), or add large artifacts to .gitignore",
+			ErrTier1SnapshotTooLarge, absDir, maxCompressedBytes/(1024*1024),
 		)
 	}
 
@@ -657,17 +848,57 @@ func (c *ControlPlaneClient) DownloadWorkspaceSnapshot(ctx context.Context, ref 
 	return data, nil
 }
 
+// GetWorkspaceCapabilities queries GET /api/v1/workspaces/capabilities from
+// ao-control to discover server-configured Tier 1 snapshot cutoffs and whether
+// a matching Tier 2 local smolvm CoW worker is currently online for hostID.
+func (c *ControlPlaneClient) GetWorkspaceCapabilities(ctx context.Context, hostID string) (WorkspaceCapabilities, error) {
+	u := c.baseURL + "/api/v1/workspaces/capabilities"
+	if trimmed := strings.TrimSpace(hostID); trimmed != "" {
+		u += "?host_id=" + url.QueryEscape(trimmed)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, http.NoBody)
+	if err != nil {
+		return WorkspaceCapabilities{}, err
+	}
+	c.applyHeaders(req, "application/json")
+	resp, err := c.httpClient.Do(req) // #nosec G704 -- operator-configured control plane URL
+	if err != nil {
+		return WorkspaceCapabilities{}, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return WorkspaceCapabilities{}, err
+	}
+	if resp.StatusCode >= 400 {
+		return WorkspaceCapabilities{}, c.checkResponseError(resp.StatusCode, raw)
+	}
+	var caps WorkspaceCapabilities
+	if err := json.Unmarshal(raw, &caps); err != nil {
+		return WorkspaceCapabilities{}, fmt.Errorf("decode workspace capabilities: %w", err)
+	}
+	return caps, nil
+}
+
 // SyncLocalWorkspaceSnapshot packs dir (Host-RO), checks CAS HEAD deduplication,
 // and uploads only on cache miss.
 func (c *ControlPlaneClient) SyncLocalWorkspaceSnapshot(ctx context.Context, dir string) (*SyncedWorkspaceSnapshot, error) {
-	return c.SyncLocalWorkspaceSnapshotWithOrigin(ctx, dir, "")
+	return c.SyncLocalWorkspaceSnapshotWithOptions(ctx, dir, PackWorkspaceOptions{})
 }
 
 // SyncLocalWorkspaceSnapshotWithOrigin packs dir (optionally including a clean
 // credential-free GitHub HTTPS origin remote in .git/config), checks CAS HEAD
 // deduplication, and uploads only on cache miss.
 func (c *ControlPlaneClient) SyncLocalWorkspaceSnapshotWithOrigin(ctx context.Context, dir, originGitHubRepo string) (*SyncedWorkspaceSnapshot, error) {
-	packed, err := PackWorkspaceSnapshotWithOrigin(ctx, dir, DefaultMaxSnapshotUncompressedBytes, DefaultMaxSnapshotCompressedBytes, originGitHubRepo)
+	return c.SyncLocalWorkspaceSnapshotWithOptions(ctx, dir, PackWorkspaceOptions{
+		OriginGitHubRepo: originGitHubRepo,
+	})
+}
+
+// SyncLocalWorkspaceSnapshotWithOptions packs dir with explicit Tier 1 cutoffs
+// and Git depth, checks CAS HEAD deduplication, and uploads only on cache miss.
+func (c *ControlPlaneClient) SyncLocalWorkspaceSnapshotWithOptions(ctx context.Context, dir string, opts PackWorkspaceOptions) (*SyncedWorkspaceSnapshot, error) {
+	packed, err := PackWorkspaceSnapshotWithOptions(ctx, dir, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -700,6 +931,130 @@ func (c *ControlPlaneClient) SyncLocalWorkspaceSnapshotWithOrigin(ctx context.Co
 		CompressedBytes:   packed.CompressedBytes,
 		Cached:            cached,
 	}, nil
+}
+
+// ResolvedLocalWorkspace is the unified outcome of local workspace preparation
+// across Tier 1 (remote CAS snapshot) and Tier 2 (client-local smolvm CoW).
+type ResolvedLocalWorkspace struct {
+	Tier            string // "remote-snapshot" or "local-cow"
+	RootDir         string
+	WorkspaceURI    string // "scratch://<slug>" or "local://<abs-path>"
+	SnapshotRef     string // non-empty for Tier 1
+	LocalCoWHost    string // non-empty for Tier 2
+	Nested          bool   // true for Tier 2
+	Tier2WorkerID   string
+	FileCount       int
+	CompressedBytes int64
+	Cached          bool
+}
+
+func resolveEffectiveTier1Limits(wsCfg ResolvedWorkspaceConfig, caps WorkspaceCapabilities) (int64, int64) {
+	maxUncomp := caps.Tier1MaxUncompressedBytes
+	if wsCfg.Tier1MaxUncompressedByte > 0 {
+		if maxUncomp <= 0 || wsCfg.Tier1MaxUncompressedByte < maxUncomp {
+			maxUncomp = wsCfg.Tier1MaxUncompressedByte
+		}
+	}
+	maxComp := caps.Tier1MaxCompressedBytes
+	if wsCfg.Tier1MaxCompressedByte > 0 {
+		if maxComp <= 0 || wsCfg.Tier1MaxCompressedByte < maxComp {
+			maxComp = wsCfg.Tier1MaxCompressedByte
+		}
+	}
+	return maxUncomp, maxComp
+}
+
+// ResolveLocalWorkspaceForSession prepares localDir for an interactive AO
+// sandbox session. It queries ao-control's workspace capabilities (single
+// source of truth for Tier 1 cutoffs and Tier 2 local smolvm worker presence),
+// applies Tier 1 shallow-git snapshot packing when appropriate, and
+// automatically flips to a Tier 2 local CoW smolvm mount when workspace.tier
+// is "auto" and the repo exceeds the configured Tier 1 cutoff with a matching
+// host worker online.
+func ResolveLocalWorkspaceForSession(
+	ctx context.Context,
+	client *ControlPlaneClient,
+	localDir string,
+	originGitHubRepo string,
+	wsCfg ResolvedWorkspaceConfig,
+) (*ResolvedLocalWorkspace, error) {
+	absDir, err := filepath.Abs(strings.TrimSpace(localDir))
+	if err != nil {
+		return nil, fmt.Errorf("resolve workspace path %q: %w", localDir, err)
+	}
+	info, err := os.Stat(absDir)
+	if err != nil {
+		return nil, fmt.Errorf("stat workspace %q: %w", absDir, err)
+	}
+	if !info.IsDir() {
+		return nil, fmt.Errorf("workspace %q is not a directory", absDir)
+	}
+
+	tier := wsCfg.Tier
+	if tier == "" {
+		tier = "auto"
+	}
+
+	var caps WorkspaceCapabilities
+	if client != nil {
+		if fetched, cerr := client.GetWorkspaceCapabilities(ctx, wsCfg.HostID); cerr == nil {
+			caps = fetched
+		}
+	}
+
+	makeTier2 := func() *ResolvedLocalWorkspace {
+		return &ResolvedLocalWorkspace{
+			Tier:          "local-cow",
+			RootDir:       absDir,
+			WorkspaceURI:  "local://" + absDir,
+			LocalCoWHost:  wsCfg.HostID,
+			Nested:        true,
+			Tier2WorkerID: caps.Tier2WorkerID,
+		}
+	}
+
+	if tier == "local" {
+		if !caps.Tier2Available || wsCfg.HostID == "" {
+			return nil, fmt.Errorf(
+				"workspace.tier=local requested for %q, but no Tier 2 local smolvm CoW worker is online for host_id %q; start worker-daemon on this host with backend=smolvm and local_cow.allowed_roots covering %q",
+				absDir, wsCfg.HostID, absDir,
+			)
+		}
+		return makeTier2(), nil
+	}
+
+	maxUncomp, maxComp := resolveEffectiveTier1Limits(wsCfg, caps)
+	gitDepth := wsCfg.Tier1GitDepth
+	packOpts := PackWorkspaceOptions{
+		MaxUncompressedBytes: maxUncomp,
+		MaxCompressedBytes:   maxComp,
+		OriginGitHubRepo:     originGitHubRepo,
+		GitDepth:             &gitDepth,
+	}
+
+	synced, err := client.SyncLocalWorkspaceSnapshotWithOptions(ctx, absDir, packOpts)
+	if err == nil {
+		return &ResolvedLocalWorkspace{
+			Tier:            "remote-snapshot",
+			RootDir:         synced.RootDir,
+			WorkspaceURI:    synced.WorkspaceURI,
+			SnapshotRef:     synced.SnapshotRef,
+			FileCount:       synced.FileCount,
+			CompressedBytes: synced.CompressedBytes,
+			Cached:          synced.Cached,
+		}, nil
+	}
+
+	if tier == "auto" && errors.Is(err, ErrTier1SnapshotTooLarge) {
+		if caps.Tier2Available && wsCfg.HostID != "" {
+			return makeTier2(), nil
+		}
+		return nil, fmt.Errorf(
+			"%w (no Tier 2 local smolvm CoW worker is online for host_id %q to auto-flip; start worker-daemon on this host with local_cow.allowed_roots or adjust workspace.tier1_max_compressed_mb)",
+			err, wsCfg.HostID,
+		)
+	}
+	return nil, err
 }
 
 // WorkspaceDiffEntry describes one file difference between a host workspace
@@ -783,11 +1138,17 @@ func readSnapshotArchiveEntries(tarGz []byte, maxBytes int64) (map[string]archiv
 // DiffWorkspaceSnapshot compares a sandbox checkpoint archive against hostDir
 // without modifying any host file.
 func DiffWorkspaceSnapshot(ctx context.Context, hostDir string, snapshotTarGz []byte) (*WorkspaceDiff, error) {
+	return DiffWorkspaceSnapshotWithLimit(ctx, hostDir, snapshotTarGz, 0)
+}
+
+// DiffWorkspaceSnapshotWithLimit compares a sandbox checkpoint archive against
+// hostDir with an explicit uncompressed archive ceiling (0 uses the default).
+func DiffWorkspaceSnapshotWithLimit(ctx context.Context, hostDir string, snapshotTarGz []byte, maxUncompressedBytes int64) (*WorkspaceDiff, error) {
 	absDir, err := filepath.Abs(strings.TrimSpace(hostDir))
 	if err != nil {
 		return nil, err
 	}
-	sandboxFiles, err := readSnapshotArchiveEntries(snapshotTarGz, DefaultMaxSnapshotUncompressedBytes)
+	sandboxFiles, err := readSnapshotArchiveEntries(snapshotTarGz, maxUncompressedBytes)
 	if err != nil {
 		return nil, err
 	}

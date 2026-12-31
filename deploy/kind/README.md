@@ -7,59 +7,53 @@ Self-contained, offline-by-default local Kubernetes (`kind`) environment for dev
 - **Memory:** **16 GiB RAM recommended** (8 GiB bare minimum headless with `HATCHET_UI_REPLICAS=0 WARM_POOL_REPLICAS=1`).
 - **Tools:** `kind`, `kubectl`, `go`, `openssl`, `python3`, and either **Docker** or **rootless Podman** (`CONTAINER_ENGINE` is auto-detected; `KIND_EXPERIMENTAL_PROVIDER=podman` is exported automatically on Podman).
 
-## Quickstart
+## Quickstart & Onboarding
 
 ```bash
-# Build all local images + control-plane/bin/ao, create the kind cluster,
-# generate a disposable dev CA, bootstrap Hatchet zero-touch, seed Tenant A &
-# Tenant B memberships, and start the stack:
-make dev-up
-
-# Inspect pods, clickable *.localhost URLs, Dex persona logins, and CLI hints:
-make dev-status
+make dev-up      # first run: wizard (harnesses, org, admin Dex user) -> stack -> ao login -> ao provider setup -> ao doctor
+make dev-setup   # re-run onboarding anytime
+make dev-status  # pods, *.localhost URLs, active AO_CONFIG hint
 ```
 
-### Interactive UI & CLI Login (Multi-Tenant Personas)
+Headless/CI (skip wizard): `DEV_NON_INTERACTIVE=1 make dev-up`.
 
-1. **Browser SSO (PKCE via Dex):** Open `http://ao.localhost:8793` and sign in with one of the seeded Dex personas (all share password `dev-password`):
-   - **Tenant A (`tenant-a`):**
-     - `approver@example.local` (`[ao-operators, ao-planners, ao-approvers]`)
-     - `planner@example.local` (`[ao-operators, ao-planners]`)
-     - `operator@example.local` (`[ao-operators]`)
-   - **Tenant B (`tenant-b`):**
-     - `approver-b@example.local` (`[ao-operators, ao-planners, ao-approvers]`)
-     - `operator-b@example.local` (`[ao-operators]`)
-2. **Terminal CLI (RFC 8628 Device Flow):**
-   ```bash
-   export PATH="$PWD/control-plane/bin:$PATH"
-   export AO_URL="http://ao.localhost:8793"
-   ao login
-   ```
+### Dual Config (Remote + Local Dev)
 
-> **Note on `*.localhost` resolution:** Modern Linux (`systemd-resolved`), macOS, and WSL2 resolve `*.localhost` to `127.0.0.1` per RFC 6761 automatically. **Do not** browse to `http://127.0.0.1:8793` for OIDC login because `--oidc-redirect-url` is bound to `http://ao.localhost:8793/api/auth/callback` (a host mismatch causes a `workbench_login` cookie mismatch). On environments without RFC 6761 wildcard resolution, add this line to `/etc/hosts`:
->
-> ```text
-> 127.0.0.1 ao.localhost dex.localhost hatchet.localhost fake-llm.localhost fake-git.localhost org-context.localhost
-> ```
+If `~/.config/ao/config.yml` points to a remote control plane, `make dev-up` / `make dev-setup` defaults to creating `~/.config/ao/config.dev.yml` (pinned to `credentials.dev.json`) without touching your remote config or credentials.
+
+```bash
+export AO_CONFIG=~/.config/ao/config.dev.yml   # target local kind in your shell
+AO_CONFIG=~/.config/ao/config.dev.yml make dev-setup  # bootstrap dual-config directly
+```
+
+### Browser UI & `*.localhost` DNS
+
+Open `http://ao.localhost:8793` (not `127.0.0.1:8793` — OIDC redirect is bound to `ao.localhost`). If your OS lacks RFC 6761 `*.localhost` resolution, add to `/etc/hosts`:
+
+```text
+127.0.0.1 ao.localhost dex.localhost hatchet.localhost org-context.localhost
+```
 
 ## Day-to-Day Commands
 
 | Command | Description |
 | --- | --- |
-| `make dev-up` | Create/converge the `ao-dev` `kind` cluster, build/load local images + `control-plane/bin/ao`, bootstrap dev CA + Hatchet + multi-tenant memberships, and wait for Ready. |
-| `make dev-reload COMPONENT=<name>` | Rebuild and reload a single component (`ao-control`, `ao-egress`, `ao-acp`, `worker-daemon`, `ao-sandbox`, `org-context`, `fake-llm`, `fake-git`, `nono`, `config`) while preserving Postgres and Hatchet state. |
-| `make dev-reset` | Interactively reset local AO config/credentials, in-cluster Postgres/OpenBao DBs, and/or `fake-llm`/`fake-git` fixtures (prompts `[y/N]` for each). |
-| `make dev-status` | Show pod status, `*.localhost` URLs, Tenant A & Tenant B Dex personas, and CLI quickstart commands. |
+| `make dev-up` | Create/converge the clean `ao-dev` `kind` cluster (no fake E2E fixtures), build/load local images + `control-plane/bin/ao`, bootstrap dev CA + Hatchet + your local org/admin user, and run first-time onboarding. |
+| `make dev-setup` | Re-run the interactive onboarding wizard (`config.yml` or dual `config.dev.yml`, Dex admin user, `ao login`, `ao provider setup`, `ao doctor`). |
+| `make dev-reload COMPONENT=<name>` | Rebuild and reload a single component (`ao-control`, `ao-egress`, `ao-acp`, `worker-daemon`, `ao-sandbox`, `org-context`, `nono`, `config`) while preserving Postgres and Hatchet state. |
+| `make dev-reset` | Interactively reset local AO config/credentials and/or in-cluster Postgres/OpenBao DBs (prompts `[y/N]` for each). |
+| `make dev-status` | Show pod status, `*.localhost` URLs, active `AO_CONFIG` hint, local Dex admin account, and CLI quickstart commands. |
 | `make dev-logs [COMPONENT=<name>]` | Tail logs for a specific component (or recent logs across `ao-dev`). |
 | `make dev-down` | Stop the `ao-dev` `kind` node container(s) without deleting the cluster (state preserved for next `make dev-up`). |
 | `make dev-destroy` | Delete the `ao-dev` `kind` cluster cleanly. |
-| `make e2e` | Run the full portable E2E suite against the running `kind` cluster with `--enforce-ratchet`. |
+| `make e2e` | Temporarily apply the `deploy/kind/overlays/e2e/` test fixture overlay (`fake-llm`, `fake-git`), run the full portable E2E suite with `--enforce-ratchet`, and restore the clean dev stack. |
 
 Optional environment knobs:
 
 - `CONTAINER_ENGINE=podman|docker` — override container engine auto-detection.
 - `WARM_POOL_REPLICAS=1` — tune `SandboxWarmPool/ao-sandbox-warm` size (default `1`).
 - `HATCHET_UI_REPLICAS=0` — disable `hatchet-frontend` in headless/CI runs (default `1`).
+- `AO_DEV_E2E_FIXTURES=1` — opt-in to deploy the E2E `fake-llm`/`fake-git` overlay directly on `make dev-up` (used by CI).
 - `CLUSTER_NAME=ao-dev` — override `kind` cluster name.
 
 ## Local Ports (`127.0.0.1` Only)
@@ -67,11 +61,10 @@ Optional environment knobs:
 All `kind` `extraPortMappings` bind strictly to loopback `127.0.0.1`:
 
 - `http://ao.localhost:8793` -> `ao-control` (embedded Svelte UI, Control API, `WS /api/v1/acp`)
-- `http://dex.localhost:5556/dex` -> Dex OIDC provider (`storage: memory`)
+- `http://dex.localhost:5556/dex` -> Dex OIDC provider (PostgreSQL-backed)
 - `http://hatchet.localhost:8088` -> Hatchet dashboard (with `/api/*` proxied to `hatchet-api`)
-- `http://fake-llm.localhost:8090` -> `fake-llm` admin inspection (`/__admin/requests`)
-- `http://fake-git.localhost:8091` -> `fake-git` smart-HTTP and GitHub-compatible REST API
 - `http://org-context.localhost:8092` -> `org-context` multi-tenant MCP service (`/mcp/org-context`)
+- *(E2E overlay only)* `http://fake-llm.localhost:8090` & `http://fake-git.localhost:8091`
 
 ## Optional Real-Provider Override (`.env.local`)
 

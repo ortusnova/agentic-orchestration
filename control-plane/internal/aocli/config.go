@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -26,8 +27,159 @@ type ClientConfigFile struct {
 	CredentialsFile string                              `yaml:"credentials_file,omitempty" json:"credentials_file,omitempty"`
 	TimeoutSeconds  float64                             `yaml:"timeout_seconds,omitempty" json:"timeout_seconds,omitempty"`
 	ForgeAccess     string                              `yaml:"forge_access,omitempty" json:"forge_access,omitempty"`
+	Workspace       WorkspaceClientConfig               `yaml:"workspace,omitempty" json:"workspace,omitempty"`
 	AuthProviders   map[string]AuthProviderClientConfig `yaml:"auth_providers,omitempty" json:"auth_providers,omitempty"`
 	Telemetry       TelemetryClientConfig               `yaml:"telemetry,omitempty" json:"telemetry"`
+}
+
+// WorkspaceClientConfig declares local workspace tier selection, Tier 1
+// snapshot cutoffs, shallow Git packing depth, and Tier 2 local CoW host
+// affinity in ~/.config/ao/config.yml.
+type WorkspaceClientConfig struct {
+	// Tier selects workspace transfer mode: "auto" (default: Tier 1 snapshot,
+	// automatically flipping to Tier 2 local smolvm CoW when exceeding cutoff
+	// and a matching host worker is online), "remote" (Tier 1 only), or "local"
+	// (Tier 2 local smolvm CoW only).
+	Tier string `yaml:"tier,omitempty" json:"tier,omitempty"`
+	// Tier1MaxUncompressedMB optionally overrides the Tier 1 uncompressed
+	// threshold in MiB (0 inherits the control plane's advertised limit).
+	Tier1MaxUncompressedMB int64 `yaml:"tier1_max_uncompressed_mb,omitempty" json:"tier1_max_uncompressed_mb,omitempty"`
+	// Tier1MaxCompressedMB optionally overrides the Tier 1 compressed .tar.gz
+	// upload cap in MiB (0 inherits the control plane's advertised limit).
+	Tier1MaxCompressedMB int64 `yaml:"tier1_max_compressed_mb,omitempty" json:"tier1_max_compressed_mb,omitempty"`
+	// Tier1GitDepth sets the shallow Git pack depth for Tier 1 snapshots
+	// (default: 1; set explicitly to 0 to pack full .git history).
+	Tier1GitDepth *int `yaml:"tier1_git_depth,omitempty" json:"tier1_git_depth,omitempty"`
+	// HostID identifies this workstation when matching a Tier 2 local smolvm
+	// worker's local_cow_host Hatchet label (defaults to telemetry.host_name or
+	// os.Hostname()).
+	HostID string `yaml:"host_id,omitempty" json:"host_id,omitempty"`
+}
+
+// ResolvedWorkspaceConfig holds effective workspace tier & cutoff settings
+// resolved from CLI flags > environment variables > ~/.config/ao/config.yml.
+type ResolvedWorkspaceConfig struct {
+	Tier                     string
+	Tier1MaxUncompressedByte int64
+	Tier1MaxCompressedByte   int64
+	Tier1GitDepth            int
+	HostID                   string
+}
+
+// NormalizeWorkspaceTier canonicalizes workspace tier selection to "auto",
+// "remote", or "local", failing closed on unknown values.
+func NormalizeWorkspaceTier(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", "auto":
+		return "auto", nil
+	case "remote", "tier1", "snapshot":
+		return "remote", nil
+	case "local", "tier2", "cow", "local-cow":
+		return "local", nil
+	default:
+		return "", fmt.Errorf("invalid workspace tier %q (want auto, remote, or local)", raw)
+	}
+}
+
+func sanitizeLocalHostID(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	for i := 0; i < len(s) && b.Len() < 128; i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	return strings.Trim(b.String(), "-._")
+}
+
+// ResolveWorkspaceConfig resolves effective workspace tier, Tier 1 snapshot
+// cutoffs, Git shallow depth, and local host ID from explicit overrides, env
+// vars, and config.yml.
+func ResolveWorkspaceConfig(
+	tierFlag string,
+	maxUncompressedMBFlag int64,
+	maxCompressedMBFlag int64,
+	hostIDFlag string,
+	getenv func(string) string,
+	cfg ClientConfigFile,
+) (ResolvedWorkspaceConfig, error) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	tier, err := NormalizeWorkspaceTier(firstNonEmpty(tierFlag, getenv("AO_WORKSPACE_TIER"), cfg.Workspace.Tier))
+	if err != nil {
+		return ResolvedWorkspaceConfig{}, err
+	}
+	parsePositiveMB := func(flagVal int64, envKey string, cfgVal int64) (int64, error) {
+		if flagVal < 0 {
+			return 0, fmt.Errorf("workspace snapshot limit must be non-negative (got %d)", flagVal)
+		}
+		if flagVal > 0 {
+			return flagVal << 20, nil
+		}
+		if raw := strings.TrimSpace(getenv(envKey)); raw != "" {
+			n, perr := strconv.ParseInt(raw, 10, 64)
+			if perr != nil || n < 0 {
+				return 0, fmt.Errorf("invalid %s=%q (want non-negative integer MiB)", envKey, raw)
+			}
+			if n > 0 {
+				return n << 20, nil
+			}
+		}
+		if cfgVal < 0 {
+			return 0, fmt.Errorf("workspace config limit must be non-negative (got %d)", cfgVal)
+		}
+		if cfgVal > 0 {
+			return cfgVal << 20, nil
+		}
+		return 0, nil
+	}
+	maxUncomp, err := parsePositiveMB(maxUncompressedMBFlag, "AO_WORKSPACE_SNAPSHOT_MAX_UNCOMPRESSED_MB", cfg.Workspace.Tier1MaxUncompressedMB)
+	if err != nil {
+		return ResolvedWorkspaceConfig{}, err
+	}
+	maxComp, err := parsePositiveMB(maxCompressedMBFlag, "AO_WORKSPACE_SNAPSHOT_MAX_COMPRESSED_MB", cfg.Workspace.Tier1MaxCompressedMB)
+	if err != nil {
+		return ResolvedWorkspaceConfig{}, err
+	}
+	gitDepth := DefaultTier1GitDepth
+	if cfg.Workspace.Tier1GitDepth != nil {
+		if *cfg.Workspace.Tier1GitDepth < 0 {
+			return ResolvedWorkspaceConfig{}, fmt.Errorf("invalid workspace.tier1_git_depth=%d (want >= 0)", *cfg.Workspace.Tier1GitDepth)
+		}
+		gitDepth = *cfg.Workspace.Tier1GitDepth
+	}
+	if raw := strings.TrimSpace(getenv("AO_WORKSPACE_GIT_DEPTH")); raw != "" {
+		d, perr := strconv.Atoi(raw)
+		if perr != nil || d < 0 {
+			return ResolvedWorkspaceConfig{}, fmt.Errorf("invalid AO_WORKSPACE_GIT_DEPTH=%q (want >= 0)", raw)
+		}
+		gitDepth = d
+	}
+	hostID := sanitizeLocalHostID(firstNonEmpty(
+		hostIDFlag,
+		getenv("AO_WORKSPACE_HOST_ID"),
+		cfg.Workspace.HostID,
+		cfg.Telemetry.HostName,
+	))
+	if hostID == "" {
+		if hn, herr := os.Hostname(); herr == nil {
+			hostID = sanitizeLocalHostID(hn)
+		}
+	}
+	return ResolvedWorkspaceConfig{
+		Tier:                     tier,
+		Tier1MaxUncompressedByte: maxUncomp,
+		Tier1MaxCompressedByte:   maxComp,
+		Tier1GitDepth:            gitDepth,
+		HostID:                   hostID,
+	}, nil
 }
 
 // AuthProviderClientConfig declares non-secret credential discovery rules for

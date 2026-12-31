@@ -21,6 +21,7 @@ func All() []*analysis.Analyzer {
 		UngatedSkipAnalyzer,
 		DomainValidateAnalyzer,
 		NoAELInRuntimeAnalyzer,
+		ConfigCutoffAnalyzer,
 	}
 }
 

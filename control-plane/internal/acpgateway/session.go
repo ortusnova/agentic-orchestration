@@ -1152,7 +1152,7 @@ func (s *acpBridgeSession) handleNewSession(ctx context.Context, msg rpcEnvelope
 		return ""
 	}()); hp != "" {
 		s.mu.Lock()
-		s.pendingHandoff = CompactHandoffPrompt(hp, DefaultMaxHandoffPromptBytes)
+		s.pendingHandoff = CompactHandoffPrompt(hp, 0)
 		s.mu.Unlock()
 	}
 

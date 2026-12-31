@@ -99,6 +99,91 @@ type Config struct {
 	// Hatchet optionally configures durable Hatchet v1 worker registration
 	// over Pomerium downstream_mtls (openspec hatchet-durable-deliverable-layer).
 	Hatchet *Hatchet `json:"hatchet,omitempty"`
+
+	// LocalCoW optionally enables Tier 2 client-local Copy-on-Write (`local://`)
+	// workspace mounts on a `smolvm` worker (Host-RO virtiofs + guest kernel
+	// overlayfs). Empty/omitted fails closed so shared workers never expose host dirs.
+	LocalCoW *LocalCoW `json:"local_cow,omitempty"`
+}
+
+// LocalCoW configures opt-in Tier 2 client-local Copy-on-Write workspace mounts.
+type LocalCoW struct {
+	// AllowedRoots is the explicit allowlist of host directories beneath which
+	// `local://<abs-path>` mounts are permitted. Empty disables Tier 2 mounts.
+	AllowedRoots []string `json:"allowed_roots,omitempty"`
+	// HostID identifies this workstation in Hatchet's `local_cow_host` label so
+	// `ao-control` schedules `local://` sessions strictly to the matching host.
+	// Defaults to the sanitized OS hostname when AllowedRoots is non-empty.
+	HostID string `json:"host_id,omitempty"`
+}
+
+func sanitizeLocalCoWHostID(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return ""
+	}
+	var b strings.Builder
+	for i := 0; i < len(s) && b.Len() < 128; i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	return strings.Trim(b.String(), "-._")
+}
+
+func (l *LocalCoW) normalize(backend string) error {
+	if l == nil {
+		return nil
+	}
+	cleaned := make([]string, 0, len(l.AllowedRoots))
+	seen := make(map[string]struct{}, len(l.AllowedRoots))
+	for i, raw := range l.AllowedRoots {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return fieldError(fmt.Sprintf("local_cow.allowed_roots[%d]", i), "must not be empty")
+		}
+		if !filepath.IsAbs(trimmed) {
+			return fieldError(fmt.Sprintf("local_cow.allowed_roots[%d]", i), "must be an absolute path")
+		}
+		for seg := range strings.SplitSeq(filepath.ToSlash(trimmed), "/") {
+			if seg == ".." {
+				return fieldError(fmt.Sprintf("local_cow.allowed_roots[%d]", i), "must not contain '..'")
+			}
+		}
+		norm := filepath.Clean(trimmed)
+		if norm == "/" {
+			return fieldError(fmt.Sprintf("local_cow.allowed_roots[%d]", i), "must not be filesystem root '/'")
+		}
+		if _, dup := seen[norm]; !dup {
+			seen[norm] = struct{}{}
+			cleaned = append(cleaned, norm)
+		}
+	}
+	l.AllowedRoots = cleaned
+	if len(l.AllowedRoots) == 0 {
+		l.HostID = ""
+		return nil
+	}
+	if backend != BackendSmolvm {
+		return fieldError("local_cow", fmt.Sprintf("requires backend %q (got %q)", BackendSmolvm, backend))
+	}
+	rawHost := strings.TrimSpace(l.HostID)
+	if rawHost == "" {
+		hn, err := os.Hostname()
+		if err != nil {
+			return fieldError("local_cow.host_id", fmt.Sprintf("resolve hostname: %v", err))
+		}
+		rawHost = hn
+	}
+	normHost := sanitizeLocalCoWHostID(rawHost)
+	if normHost == "" {
+		return fieldError("local_cow.host_id", "must contain at least one alphanumeric character")
+	}
+	l.HostID = normHost
+	return nil
 }
 
 // Defaults of config durations and paths.
@@ -791,6 +876,9 @@ func (c *Config) normalize() error {
 		return fieldError("backend", fmt.Sprintf("must be %q or %q, got %q", BackendSmolvm, BackendK8sSandbox, c.Backend))
 	}
 	if err := c.K8sSandbox.normalize(); err != nil {
+		return err
+	}
+	if err := c.LocalCoW.normalize(c.Backend); err != nil {
 		return err
 	}
 	if c.Smolvm.Binary == "" {

@@ -122,6 +122,7 @@ jobs:
       - name: Boot local kind split-role AO stack
         env:
           DOCKER_BUILDX_CACHE_DIR: /tmp/.buildx-cache
+          AO_DEV_E2E_FIXTURES: "1"
         run: |
           set -euo pipefail
           make dev-up WARM_POOL_REPLICAS="${WARM_POOL_REPLICAS}" HATCHET_UI_REPLICAS="${HATCHET_UI_REPLICAS}"

@@ -224,6 +224,12 @@ type WorkerLabels struct {
 	Backend string `json:"backend,omitempty"`
 	// KVM says whether the host offers KVM.
 	KVM bool `json:"kvm,omitempty"`
+	// LocalCoW says whether this smolvm worker permits opt-in Tier 2
+	// `local://<abs-path>` Copy-on-Write mounts under configured AllowedRoots.
+	LocalCoW bool `json:"local_cow,omitempty"`
+	// LocalCoWHost is the normalized workstation host_id advertised alongside
+	// LocalCoW=true so ao-control routes `local://` sessions to the same host.
+	LocalCoWHost string `json:"local_cow_host,omitempty"`
 	// Packs are the sorted installed smolvm pack names advertised by this
 	// worker (rendered as pack_<slug>="true").
 	Packs []string `json:"packs,omitempty"`
@@ -373,6 +379,12 @@ func BuildCapabilityLabels(cfg config.Config, snap hostinfo.Snapshot) WorkerLabe
 			baselineStates = computeBaselineStates(baselineName, nested, baselines)
 		}
 	}
+	var localCoW bool
+	var localCoWHost string
+	if backend == BackendSmolvm && cfg.LocalCoW != nil && len(cfg.LocalCoW.AllowedRoots) > 0 && strings.TrimSpace(cfg.LocalCoW.HostID) != "" {
+		localCoW = true
+		localCoWHost = strings.ToLower(strings.TrimSpace(cfg.LocalCoW.HostID))
+	}
 	return WorkerLabels{
 		DeployEnv:              cfg.DeployEnv,
 		WorkerID:               cfg.WorkerID,
@@ -384,6 +396,8 @@ func BuildCapabilityLabels(cfg config.Config, snap hostinfo.Snapshot) WorkerLabe
 		GPUArch:                gpuArch,
 		Backend:                backend,
 		KVM:                    kvm,
+		LocalCoW:               localCoW,
+		LocalCoWHost:           localCoWHost,
 		Packs:                  packs,
 		Baselines:              baselines,
 		BaselineName:           baselineName,
@@ -707,7 +721,7 @@ func reservedLabelKey(k string) bool {
 	}
 	switch k {
 	case "deploy_env", "worker_id", "os", "arch", "nested", "gpu", "gpu_vram_gib", "gpu_arch",
-		"backend", "kvm", "cpu", "mem_gib", "disk_gib", "sticky", "pressure", "psi_cpu_avg10",
+		"backend", "kvm", "local_cow", "local_cow_host", "cpu", "mem_gib", "disk_gib", "sticky", "pressure", "psi_cpu_avg10",
 		"psi_mem_avg10", "psi_io_avg10", "pressure_gate_open", "deferral_reason":
 		return true
 	}
@@ -745,6 +759,10 @@ func (l WorkerLabels) Map() map[string]any {
 	}
 	if l.KVM {
 		m["kvm"] = "true"
+	}
+	if l.LocalCoW && strings.TrimSpace(l.LocalCoWHost) != "" {
+		m["local_cow"] = "true"
+		m["local_cow_host"] = strings.ToLower(strings.TrimSpace(l.LocalCoWHost))
 	}
 	for _, pack := range l.Packs {
 		if key := PackLabelKey(pack); key != "" {
