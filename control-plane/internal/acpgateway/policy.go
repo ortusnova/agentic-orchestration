@@ -362,10 +362,13 @@ func ParsePolicy(raw []byte, drivers *DriverRegistry) (*Policy, error) {
 		return nil, errors.New("acp-gateway config: want a single JSON object with no trailing content")
 	}
 
-	if len(f.Agents) == 0 {
+	// Allow an empty static catalog (agents: {}, policies: {}) when providers are
+	// configured dynamically per tenant via provider_routes + OpenBao custody,
+	// while still failing closed on half-configured static policies.
+	if len(f.Agents) == 0 && len(f.Policies) > 0 {
 		return nil, errors.New("acp-gateway config: agents must declare at least one agent")
 	}
-	if len(f.Policies) == 0 {
+	if len(f.Agents) > 0 && len(f.Policies) == 0 {
 		return nil, errors.New("acp-gateway config: policies must declare at least one policy")
 	}
 

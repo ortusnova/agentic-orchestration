@@ -75,10 +75,10 @@ func parseHandoffPromptFromRequest(r *http.Request) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		return CompactHandoffPrompt(string(dec), DefaultMaxHandoffPromptBytes), nil
+		return CompactHandoffPrompt(string(dec), 0), nil
 	}
 	if raw := strings.TrimSpace(r.Header.Get(HeaderHandoffPrompt)); raw != "" {
-		return CompactHandoffPrompt(raw, DefaultMaxHandoffPromptBytes), nil
+		return CompactHandoffPrompt(raw, 0), nil
 	}
 	return "", nil
 }

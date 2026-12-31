@@ -529,6 +529,11 @@ func (e *Engine) ValidateBindings(req ValidateBindingsRequest) (*ValidateBinding
 
 		case ScratchScheme:
 			// Already structurally validated by ValidateWorkspaceURI.
+
+		case LocalScheme:
+			if !effectiveNested {
+				return nil, newPolicyError(403, "local_cow_requires_nested", "local:// Tier 2 CoW bindings require a nested smolvm sandbox profile")
+			}
 		}
 
 		vb := ValidatedBinding{

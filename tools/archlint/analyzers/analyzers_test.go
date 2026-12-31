@@ -37,3 +37,8 @@ func TestNoAELInRuntimeAnalyzer(t *testing.T) {
 	testdata := analysistest.TestData()
 	analysistest.Run(t, testdata, analyzers.NoAELInRuntimeAnalyzer, "noaelinruntime")
 }
+
+func TestConfigCutoffAnalyzer(t *testing.T) {
+	testdata := analysistest.TestData()
+	analysistest.Run(t, testdata, analyzers.ConfigCutoffAnalyzer, "configcutoff")
+}

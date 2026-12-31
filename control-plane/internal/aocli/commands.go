@@ -1584,11 +1584,21 @@ func runSessionCmd(ctx context.Context, args []string, g *globalFlags, opts Opti
 			_, _ = fmt.Fprintf(opts.Stderr, "ao: session %s has no checkpoint_ref to %s\n", sid, action)
 			return ExitError
 		}
-		archive, err := client.DownloadWorkspaceSnapshot(ctx, ckptRef, DefaultMaxSnapshotCompressedBytes)
+		var maxCompBytes, maxUncompBytes int64
+		if cfgLoaded, _, _, cfgRC := loadClientConfigOrReport(g, opts); cfgRC == ExitOK {
+			if wsCfg, werr := ResolveWorkspaceConfig("", 0, 0, "", opts.Env, cfgLoaded); werr == nil {
+				var caps WorkspaceCapabilities
+				if fetched, cerr := client.GetWorkspaceCapabilities(ctx, wsCfg.HostID); cerr == nil {
+					caps = fetched
+				}
+				maxUncompBytes, maxCompBytes = resolveEffectiveTier1Limits(wsCfg, caps)
+			}
+		}
+		archive, err := client.DownloadWorkspaceSnapshot(ctx, ckptRef, maxCompBytes)
 		if err != nil {
 			return handleClientError(err, opts.Stderr)
 		}
-		diff, err := DiffWorkspaceSnapshot(ctx, dir, archive)
+		diff, err := DiffWorkspaceSnapshotWithLimit(ctx, dir, archive, maxUncompBytes)
 		if err != nil {
 			_, _ = fmt.Fprintf(opts.Stderr, "ao: compute workspace diff: %v\n", err)
 			return ExitError
@@ -1868,13 +1878,21 @@ func runACPProxyCmd(ctx context.Context, args []string, g *globalFlags, opts Opt
 	fs.SetOutput(opts.Stderr)
 	g.register(fs)
 	var (
-		wsURLFlag       string
-		forgeAccessFlag string
-		forgeRepoFlags  stringSliceFlag
+		wsURLFlag            string
+		forgeAccessFlag      string
+		forgeRepoFlags       stringSliceFlag
+		workspaceTierFlag    string
+		tier1MaxUncompMBFlag int64
+		tier1MaxCompMBFlag   int64
+		workspaceHostIDFlag  string
 	)
 	fs.StringVar(&wsURLFlag, "ws-url", "", "explicit ws(s)://.../api/v1/acp URL (default: derived from --url)")
 	fs.StringVar(&forgeAccessFlag, "forge-access", "", "zero-credential GitHub egress mode for auto-detected origin repo (off, read, write; default: config.yml forge_access or off)")
 	fs.Var(&forgeRepoFlags, "forge-repo", "grant zero-credential GitHub egress to owner/repo[:read|write] (repeatable)")
+	fs.StringVar(&workspaceTierFlag, "workspace-tier", "", "workspace tier selection: auto, remote, or local (default: config.yml workspace.tier or auto)")
+	fs.Int64Var(&tier1MaxUncompMBFlag, "tier1-max-uncompressed-mb", 0, "override Tier 1 uncompressed snapshot cutoff in MiB (0 = server/config default)")
+	fs.Int64Var(&tier1MaxCompMBFlag, "tier1-max-compressed-mb", 0, "override Tier 1 compressed snapshot cutoff in MiB (0 = server/config default)")
+	fs.StringVar(&workspaceHostIDFlag, "host-id", "", "local workstation host_id for Tier 2 local smolvm CoW affinity (default: config.yml or hostname)")
 	if err := parseFlagsInterspersed(fs, args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			fs.Usage()
@@ -1929,6 +1947,11 @@ func runACPProxyCmd(ctx context.Context, args []string, g *globalFlags, opts Opt
 		_, _ = fmt.Fprintf(opts.Stderr, "ao: %v\n", err)
 		return ExitUsage
 	}
+	wsCfg, err := ResolveWorkspaceConfig(workspaceTierFlag, tier1MaxUncompMBFlag, tier1MaxCompMBFlag, workspaceHostIDFlag, opts.Env, cfg)
+	if err != nil {
+		_, _ = fmt.Fprintf(opts.Stderr, "ao: %v\n", err)
+		return ExitUsage
+	}
 
 	var frameTransformer func(ctx context.Context, line string) (string, error)
 	if httpBase := deriveHTTPBaseURL(resolveBaseURLWithConfig(g, opts.Env, cfg), wsURL); httpBase != "" {
@@ -1939,7 +1962,7 @@ func runACPProxyCmd(ctx context.Context, args []string, g *globalFlags, opts Opt
 			Headers: extraHeaders,
 			Timeout: max(resolveTimeoutWithConfig(g, cfg), 60*time.Second),
 		}); cerr == nil {
-			frameTransformer = newACPProxyLocalWorkspaceTransformerWithForge(snapClient, forgeAccess, explicitForgeRepos)
+			frameTransformer = newACPProxyLocalWorkspaceTransformerWithOptions(snapClient, forgeAccess, explicitForgeRepos, wsCfg)
 		}
 	}
 

@@ -266,7 +266,8 @@ function parseAOModelsPayload(raw: string): PiModelDef[] {
     }
   }
 
-  return [...primary, ...fixtures];
+  // Never clutter the model picker with E2E fixture providers when real providers exist.
+  return primary.length > 0 ? primary : fixtures;
 }
 
 function fetchAOModelsSync(aoBin: string): PiModelDef[] {

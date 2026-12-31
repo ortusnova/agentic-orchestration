@@ -1,0 +1,21 @@
+# E2E test fixture overlay for local kind / CI (`make e2e` or `AO_DEV_E2E_FIXTURES=1 make dev-up`).
+# Adds deterministic offline `fake-llm` and `fake-git` deployments and wires the
+# E2E fixture routes/sources/rehearsal flags into AO components.
+# Never applied by default on `make dev-up`.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+resources:
+  - ../../manifests
+  - fixtures.yaml
+
+patches:
+  - path: patch-configmaps.yaml
+  - path: patch-nono.yaml
+  - target:
+      group: apps
+      version: v1
+      kind: Deployment
+      name: ao-control
+      namespace: ao-dev
+    path: patch-ao-control.yaml

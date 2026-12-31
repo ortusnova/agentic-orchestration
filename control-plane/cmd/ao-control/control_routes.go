@@ -42,6 +42,7 @@ type controlRouteDeps struct {
 	remoteTasks          *apihttp.RemoteTaskService
 	sessMgr              *apihttp.InteractiveSessionManager
 	snapshotStore        apihttp.WorkspaceSnapshotStore
+	workerLister         apihttp.WorkspaceWorkerLister
 	bundlesHandler       *bundles.Handler
 	ciPoller             *cirehearsal.Poller
 	dispHandler          *dispatcher.Handler
@@ -222,9 +223,13 @@ func mountControlRoutes(d controlRouteDeps) *http.ServeMux {
 		Logger:           log,
 	})
 	apihttp.RegisterInteractiveSessionRoutes(mux, auth, apihttp.InteractiveSessionRouteDeps{
-		Manager:       d.sessMgr,
-		FilesPolicy:   d.fpEngine,
-		SnapshotStore: d.snapshotStore,
+		Manager:                      d.sessMgr,
+		FilesPolicy:                  d.fpEngine,
+		SnapshotStore:                d.snapshotStore,
+		MaxSnapshotBytes:             cfg.WorkspaceSnapshotMaxBytes,
+		MaxSnapshotUncompressedBytes: cfg.WorkspaceSnapshotMaxUncompressedBytes,
+		DeployEnv:                    cfg.DeployEnv,
+		WorkerLister:                 d.workerLister,
 		CallbackTokens: &sessionCallbackTokenVerifier{
 			tokens: d.tokenSvc,
 		},

@@ -31,28 +31,29 @@ AO_CONFIG=~/.config/ao/config.dev.yml make dev-setup  # bootstrap dual-config di
 Open `http://ao.localhost:8793` (not `127.0.0.1:8793` — OIDC redirect is bound to `ao.localhost`). If your OS lacks RFC 6761 `*.localhost` resolution, add to `/etc/hosts`:
 
 ```text
-127.0.0.1 ao.localhost dex.localhost hatchet.localhost fake-llm.localhost fake-git.localhost org-context.localhost
+127.0.0.1 ao.localhost dex.localhost hatchet.localhost org-context.localhost
 ```
 
 ## Day-to-Day Commands
 
 | Command | Description |
 | --- | --- |
-| `make dev-up` | Create/converge the `ao-dev` `kind` cluster, build/load local images + `control-plane/bin/ao`, bootstrap dev CA + Hatchet + multi-tenant memberships, and run first-time onboarding. |
+| `make dev-up` | Create/converge the clean `ao-dev` `kind` cluster (no fake E2E fixtures), build/load local images + `control-plane/bin/ao`, bootstrap dev CA + Hatchet + your local org/admin user, and run first-time onboarding. |
 | `make dev-setup` | Re-run the interactive onboarding wizard (`config.yml` or dual `config.dev.yml`, Dex admin user, `ao login`, `ao provider setup`, `ao doctor`). |
-| `make dev-reload COMPONENT=<name>` | Rebuild and reload a single component (`ao-control`, `ao-egress`, `ao-acp`, `worker-daemon`, `ao-sandbox`, `org-context`, `fake-llm`, `fake-git`, `nono`, `config`) while preserving Postgres and Hatchet state. |
-| `make dev-reset` | Interactively reset local AO config/credentials, in-cluster Postgres/OpenBao DBs, and/or `fake-llm`/`fake-git` fixtures (prompts `[y/N]` for each). |
-| `make dev-status` | Show pod status, `*.localhost` URLs, Tenant A & Tenant B Dex personas, and CLI quickstart commands. |
+| `make dev-reload COMPONENT=<name>` | Rebuild and reload a single component (`ao-control`, `ao-egress`, `ao-acp`, `worker-daemon`, `ao-sandbox`, `org-context`, `nono`, `config`) while preserving Postgres and Hatchet state. |
+| `make dev-reset` | Interactively reset local AO config/credentials and/or in-cluster Postgres/OpenBao DBs (prompts `[y/N]` for each). |
+| `make dev-status` | Show pod status, `*.localhost` URLs, active `AO_CONFIG` hint, local Dex admin account, and CLI quickstart commands. |
 | `make dev-logs [COMPONENT=<name>]` | Tail logs for a specific component (or recent logs across `ao-dev`). |
 | `make dev-down` | Stop the `ao-dev` `kind` node container(s) without deleting the cluster (state preserved for next `make dev-up`). |
 | `make dev-destroy` | Delete the `ao-dev` `kind` cluster cleanly. |
-| `make e2e` | Run the full portable E2E suite against the running `kind` cluster with `--enforce-ratchet`. |
+| `make e2e` | Temporarily apply the `deploy/kind/overlays/e2e/` test fixture overlay (`fake-llm`, `fake-git`), run the full portable E2E suite with `--enforce-ratchet`, and restore the clean dev stack. |
 
 Optional environment knobs:
 
 - `CONTAINER_ENGINE=podman|docker` — override container engine auto-detection.
 - `WARM_POOL_REPLICAS=1` — tune `SandboxWarmPool/ao-sandbox-warm` size (default `1`).
 - `HATCHET_UI_REPLICAS=0` — disable `hatchet-frontend` in headless/CI runs (default `1`).
+- `AO_DEV_E2E_FIXTURES=1` — opt-in to deploy the E2E `fake-llm`/`fake-git` overlay directly on `make dev-up` (used by CI).
 - `CLUSTER_NAME=ao-dev` — override `kind` cluster name.
 
 ## Local Ports (`127.0.0.1` Only)
@@ -60,11 +61,10 @@ Optional environment knobs:
 All `kind` `extraPortMappings` bind strictly to loopback `127.0.0.1`:
 
 - `http://ao.localhost:8793` -> `ao-control` (embedded Svelte UI, Control API, `WS /api/v1/acp`)
-- `http://dex.localhost:5556/dex` -> Dex OIDC provider (`storage: memory`)
+- `http://dex.localhost:5556/dex` -> Dex OIDC provider (PostgreSQL-backed)
 - `http://hatchet.localhost:8088` -> Hatchet dashboard (with `/api/*` proxied to `hatchet-api`)
-- `http://fake-llm.localhost:8090` -> `fake-llm` admin inspection (`/__admin/requests`)
-- `http://fake-git.localhost:8091` -> `fake-git` smart-HTTP and GitHub-compatible REST API
 - `http://org-context.localhost:8092` -> `org-context` multi-tenant MCP service (`/mcp/org-context`)
+- *(E2E overlay only)* `http://fake-llm.localhost:8090` & `http://fake-git.localhost:8091`
 
 ## Optional Real-Provider Override (`.env.local`)
 

@@ -12,7 +12,9 @@ import (
 )
 
 func TestAuthConnectResolvesFromConfigFileEnvAndPrompt(t *testing.T) {
-	t.Parallel()
+	// Isolate from host gh CLI credentials / HOME so prompt fallback is deterministic.
+	t.Setenv("PATH", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
 
 	var gotBodies []map[string]any
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

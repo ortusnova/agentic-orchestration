@@ -335,7 +335,7 @@ func (c *acpWSClient) handleSessionNew(reqID any, hasID bool, params map[string]
 		asString(params["workspace"]),
 	)
 	if wsURI == "" {
-		if strings.HasPrefix(cwdVal, "git://") || strings.HasPrefix(cwdVal, "scratch://") || strings.HasPrefix(cwdVal, "files://") {
+		if strings.HasPrefix(cwdVal, "git://") || strings.HasPrefix(cwdVal, "scratch://") || strings.HasPrefix(cwdVal, "files://") || strings.HasPrefix(cwdVal, "local://") {
 			wsURI = cwdVal
 		} else {
 			wsURI = "scratch://" + firstNonEmpty(c.principal.Username, c.principal.Subject, "workspace")
@@ -346,6 +346,7 @@ func (c *acpWSClient) handleSessionNew(reqID any, hasID bool, params map[string]
 		Profile:           firstNonEmpty(asString(params["profile"]), "standard"),
 		WorkspaceURI:      wsURI,
 		SeedCheckpointRef: firstNonEmpty(asString(params["seedCheckpointRef"]), asString(params["seed_checkpoint_ref"])),
+		LocalCoWHost:      firstNonEmpty(asString(params["localCowHost"]), asString(params["local_cow_host"])),
 		Bindings:          parseRPCBindings(params["bindings"]),
 		ForgeRepos:        parseRPCForgeRepos(params["forgeRepos"], params["forge_repos"]),
 		Model:             asString(params["model"]),
