@@ -1852,6 +1852,8 @@ lines = [
     "  - id: ao-cli",
     '    name: "AO CLI"',
     "    public: true",
+    "    redirectURIs:",
+    "      - /dex/device/callback",
     "staticPasswords:",
 ]
 for u in users:
